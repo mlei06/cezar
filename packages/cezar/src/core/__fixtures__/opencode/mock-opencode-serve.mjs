@@ -95,6 +95,7 @@ function recordCapabilityRequest(request) {
 
 const server = createServer((req, res) => {
   const url = req.url ?? '';
+  if (process.env.MOCK_REQUESTS_FILE) appendFileSync(process.env.MOCK_REQUESTS_FILE, `${req.method} ${url}\n`);
   if (req.method === 'GET' && url === '/path') {
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ directory: process.env.MOCK_PATH_DIR ?? process.cwd() }));
@@ -197,6 +198,7 @@ const server = createServer((req, res) => {
       recordCapabilityRequest({
         method: 'POST', url, text: promptText, hasRevokedKey: Boolean(process.env.D3_REVOKED_KEY),
       });
+      if (process.env.MOCK_PROMPTS_FILE) appendFileSync(process.env.MOCK_PROMPTS_FILE, `${JSON.stringify(promptText)}\n`);
       const script = promptText.includes('#drop-then-die')
         ? 'drop-then-die'
         : promptText.includes('#drop-post')
