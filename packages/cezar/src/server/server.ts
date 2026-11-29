@@ -5754,7 +5754,7 @@ export function createAppParts(deps: ServerDeps) {
     })
 
     .post('/runs', jsonZodValidator(createRunInputSchema), async (c): Promise<Response & (
-      TypedResponse<CreatedRunBody | CreatedVariantsBody, 201, 'json'> | TypedResponse<{ error: string }, 400 | 403 | 404 | 409, 'json'>
+      TypedResponse<CreatedRunBody | CreatedVariantsBody, 201, 'json'> | TypedResponse<{ error: string }, 400 | 403 | 404 | 409 | 500, 'json'>
     )> => {
       const { root: repoRoot, dataDir, manager, store, id: projectId } = c.get('project');
       const parsed = { data: c.req.valid('json') };

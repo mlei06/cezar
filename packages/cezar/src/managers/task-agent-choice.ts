@@ -83,7 +83,8 @@ export function chooseTaskAgent<T extends AccountOption>(
     };
   }
   const source = options.fromSettings ? 'default from manager settings' : 'automatic selection';
-  if (options.roles) return chooseByRole(candidates, options.roles, busy, open, options);
+  // The chosen option is always one of `candidates`, so it is a T.
+  if (options.roles) return chooseByRole(candidates, options.roles, busy, open, options) as TaskAgentChoice<T>;
   const available = candidates.find(open);
   const skipped = candidates.slice(0, available ? candidates.indexOf(available) : candidates.length);
   const skippedText = skipped.map((option) => `${accountName(option)} out of limits until ${iso(option.until!)}`).join('; ');
@@ -116,6 +117,7 @@ export function accountUsageAbove(
     if (entry.at >= (latest.get(entry.window)?.at ?? 0)) latest.set(entry.window, entry);
   }
   return [...latest.values()].some((entry) => entry.resetsAt > now && entry.usedPercent > threshold * 100);
+}
 
 const loadText = (option: AccountOption) => `${option.load ?? 0} running${option.usage !== undefined ? `, ${Math.round(option.usage)}% of 5h` : ''}`;
 

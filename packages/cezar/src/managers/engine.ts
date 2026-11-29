@@ -98,7 +98,6 @@ import { supportsProfiles } from '../core/agent-profiles.ts';
 import { readOnlyEnv } from '../core/read-only-env.ts';
 import { canEnforceReadOnly, createRunner } from '../core/runner-factory.ts';
 import { noCompatibleRunnerRefusal, readOnlyWorkflowRefusal, workflowSupportsBackend } from '../workflows/capabilities.ts';
-import { loadWorkflows } from '../workflows/load.ts';
 import { parseUsageLimit } from '../core/usage-limit.ts';
 import type { UiEvent } from '../core/ui-events.ts';
 import { assertCezarHomeWriteIsSandboxed, managersDir } from '../paths.ts';
@@ -3688,6 +3687,7 @@ export class ManagerEngine {
           }
         }
       }
+    }
     if (!readOnly) {
       const workflowRefusal = readOnlyWorkflowRefusal(workflowDef, runner, workflowCatalog);
       if (workflowRefusal) return { error: workflowRefusal, status: 400 };

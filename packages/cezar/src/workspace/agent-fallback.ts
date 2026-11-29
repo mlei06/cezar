@@ -84,8 +84,10 @@ export async function managerSecretAccountAllowed(
   account: AgentFallbackCandidate,
   repoRoot: string,
 ): Promise<boolean> {
-  const list = managerTaskAccounts?.(managerId, account);
-  if (list === undefined) return false;
+  const found = managerTaskAccounts?.(managerId, account);
+  if (found === undefined) return false;
+  // A routing object (spec 2026-11-25-manager-task-routing) carries its agents; a bare list is them.
+  const list = found && 'agents' in found ? found.agents : found;
   const accounts = await loadAgentAccounts().catch(() => null);
   if (account.profileId !== DEFAULT_AGENT_ACCOUNT_ID
     && !accounts?.accounts.some((entry) => entry.provider === account.provider && entry.id === account.profileId)) return false;
