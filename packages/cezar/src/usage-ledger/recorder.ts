@@ -215,6 +215,7 @@ export const INTERNAL_CONSUMERS = {
   commit: { id: 'internal:commit-messages', kind: 'internal', title: 'Commit messages' },
   planner: { id: 'internal:planner', kind: 'internal', title: 'Planner' },
   scoring: { id: 'internal:scoring', kind: 'internal', title: 'Task scoring' },
+  checks: { id: 'internal:check-commands', kind: 'internal', title: 'Check commands (global instructions)' },
 } as const satisfies Record<string, LedgerConsumer>;
 
 /**
