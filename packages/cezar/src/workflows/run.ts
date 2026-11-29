@@ -6955,7 +6955,13 @@ export class RunManager {
         stats.event(event);
         if (event.type === 'turn-end') saveStats();
       }
-      if (event.type === 'error') failed = true;
+      if (event.type === 'error') {
+        // A usage limit or a transient provider error is the live session answering: keep its id,
+        // so the reset-time auto-resume and the transient retry can resume it. A spawn failure stays unrecorded.
+        const failure = classifyAgentFailure(event.message);
+        if (failure === 'usage_limit' || failure === 'transient') confirm();
+        failed = true;
+      }
       if (event.type === 'session') confirm(event.sessionId);
       if (!confirmed && (event.type === 'text' || event.type === 'tool-call' ||
         event.type === 'tool-result' || event.type === 'image' || event.type === 'mcp-servers' ||
