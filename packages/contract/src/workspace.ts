@@ -21,6 +21,9 @@ export const workspaceOperatorOpenInputSchema = z.object({
 }).strict();
 export type WorkspaceOperatorOpenInput = z.infer<typeof workspaceOperatorOpenInputSchema>;
 
+export const workspaceOperatorPermissionsInputSchema = workspaceOperatorOpenInputSchema.pick({ fullAccess: true, resume: true }).required();
+export type WorkspaceOperatorPermissionsInput = z.infer<typeof workspaceOperatorPermissionsInputSchema>;
+
 // ---- workspace settings (`GET/PUT /api/v1/workspace/config`) --------------------------------
 
 /**

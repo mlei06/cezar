@@ -188,6 +188,8 @@ import {
   modelDiscoveryRunnerSchema,
   openProjectInSchema,
   workspaceOperatorOpenInputSchema,
+  workspaceOperatorPermissionsInputSchema,
+  type WorkspaceOperatorOpenInput,
   perRunner,
   startTodoInputSchema,
   registerProjectInputSchema,
@@ -9547,6 +9549,31 @@ export function createAppParts(deps: ServerDeps) {
       : terminalPolicyRefusal(caps);
   };
   const operatorTerminal = (id: string) => terminalSessions.get(id)?.runId === operatorOwner;
+  const operatorLaunches = new Map<string, WorkspaceOperatorOpenInput>();
+  const launchOperator = async (input: WorkspaceOperatorOpenInput) => {
+    let launch: Awaited<ReturnType<typeof prepareWorkspaceOperator>>;
+    try {
+      launch = await prepareWorkspaceOperator(input);
+    } catch (error) {
+      return { ok: false as const, status: 400 as const, error: error instanceof Error ? error.message : String(error) };
+    }
+    const env = Object.fromEntries(Object.entries(launch.env).filter((entry): entry is [string, string] =>
+      entry[1] !== undefined && entry[1] !== process.env[entry[0]]));
+    env.CEZ_API_URL = launch.env.CEZ_API_URL ?? '';
+    env.CEZ_PROJECT_ID = '';
+    const result = await terminalSessions.create({
+      runId: operatorOwner, cwd: homedir(), label: `Operator · ${input.runner} · ${launch.fullAccess ? 'Full access' : 'Harness permissions'}`,
+      program: { file: launch.command, args: launch.args }, env,
+    });
+    if (!result.ok) return { ok: false as const, status: 409 as const, error: result.reason };
+    const id = result.session.id;
+    operatorLaunches.set(id, input);
+    terminalSessions.subscribe(id, () => {
+      if (!terminalSessions.get(id)) operatorLaunches.delete(id);
+    });
+    registerTerminalTopic(id);
+    return { ok: true as const, session: terminalSessionSchema.parse(withTopic(result.session)) };
+  };
   const operatorTerminalRoutes = new Hono<ProjectApiEnv>()
     .get('/workspace/operator/terminal', async (c) => {
       c.header('Cache-Control', 'no-store');
@@ -9557,25 +9584,35 @@ export function createAppParts(deps: ServerDeps) {
     .post('/workspace/operator/terminal', jsonZodValidator(workspaceOperatorOpenInputSchema), async (c) => {
       const refusal = operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
       if (refusal) return c.json({ error: refusal }, 409);
-      const input = c.req.valid('json');
-      let launch: Awaited<ReturnType<typeof prepareWorkspaceOperator>>;
-      try {
-        launch = await prepareWorkspaceOperator(input);
-      } catch (error) {
-        return c.json({ error: error instanceof Error ? error.message : String(error) }, 400);
-      }
-      const env = Object.fromEntries(Object.entries(launch.env).filter((entry): entry is [string, string] =>
-        entry[1] !== undefined && entry[1] !== process.env[entry[0]]));
-      env.CEZ_API_URL = launch.env.CEZ_API_URL ?? '';
-      env.CEZ_PROJECT_ID = '';
-      const result = await terminalSessions.create({
-        runId: operatorOwner, cwd: homedir(), label: `Operator · ${input.runner} · ${launch.fullAccess ? 'Full access' : 'Harness permissions'}`,
-        program: { file: launch.command, args: launch.args }, env,
-      });
-      if (!result.ok) return c.json({ error: result.reason }, 409);
-      registerTerminalTopic(result.session.id);
-      return c.json(terminalSessionSchema.parse(withTopic(result.session)), 201);
+      const result = await launchOperator(c.req.valid('json'));
+      return result.ok ? c.json(result.session, 201) : c.json({ error: result.error }, result.status);
     })
+    .post('/workspace/operator/terminal/:sessionId/permissions', paramZodValidator(projectTerminalSessionParamsSchema),
+      jsonZodValidator(workspaceOperatorPermissionsInputSchema), async (c) => {
+        const refusal = operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
+        if (refusal) return c.json({ error: refusal }, 409);
+        const { sessionId } = c.req.valid('param');
+        const prior = operatorLaunches.get(sessionId);
+        const session = terminalSessions.get(sessionId);
+        if (!session || !prior) return c.json({ error: 'operator session not found' }, 404);
+        if (session.exitCode === null) return c.json({ error: 'Exit the native harness before resuming with different permissions.' }, 409);
+        if (prior.runner === 'opencode') return c.json({ error: 'Configure permissions in OpenCode.' }, 400);
+        // Consume the old session's launch options while resuming so two tabs cannot resume it twice.
+        operatorLaunches.delete(sessionId);
+        let result: Awaited<ReturnType<typeof launchOperator>>;
+        try {
+          result = await launchOperator({ ...prior, ...c.req.valid('json') });
+        } finally {
+          if (terminalSessions.get(sessionId)) operatorLaunches.set(sessionId, prior);
+        }
+        if (!result.ok) return c.json({ error: result.error }, result.status);
+        if (!terminalSessions.get(sessionId)) {
+          terminalSessions.kill(result.session.id);
+          return c.json({ error: 'The original operator session was closed.' }, 409);
+        }
+        terminalSessions.kill(sessionId);
+        return c.json(result.session, 201);
+      })
     .get('/workspace/operator/terminal/:sessionId/output', paramZodValidator(projectTerminalSessionParamsSchema),
       queryZodValidator(terminalOutputQuerySchema), (c) => {
         const refusal = operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));

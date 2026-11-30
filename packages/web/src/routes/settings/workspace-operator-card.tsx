@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { lazy, Suspense, useState } from 'react'
 import type { WorkspaceOperatorOpenInput } from '@open-mercato/cezar-api-client'
-import { ApiError, createOperatorTerminal, getOperatorTerminal, openWorkspaceOperator, operatorTerminalIo, putWorkspaceConfig, stopOperatorTerminal } from '@/api/client'
+import { ApiError, createOperatorTerminal, getOperatorTerminal, openWorkspaceOperator, operatorTerminalIo, putWorkspaceConfig, resumeOperatorWithPermissions, stopOperatorTerminal } from '@/api/client'
 import { useAgentProfiles, useHealth, workspaceQueryKeys } from '@/api/queries'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -60,6 +60,16 @@ function OperatorControls({ browser, defaultFullAccess }: { browser: boolean; de
     mutationFn: stopOperatorTerminal,
     onSuccess: () => { void terminal.refetch() },
   })
+  const [relaunchId, setRelaunchId] = useState('')
+  const [relaunchFullAccess, setRelaunchFullAccess] = useState(false)
+  const relaunch = useMutation({
+    mutationFn: (sessionId: string) => resumeOperatorWithPermissions(sessionId, { resume: relaunchId.trim(), fullAccess: relaunchFullAccess }),
+    onSuccess: (session) => {
+      setRelaunchId('')
+      setSelected(session.id)
+      void terminal.refetch()
+    },
+  })
   const command = launch.error instanceof ApiError ? launch.error.command : undefined
 
   return (
@@ -114,9 +124,9 @@ function OperatorControls({ browser, defaultFullAccess }: { browser: boolean; de
       {browser && terminal.data?.reason && <p role="status" className="px-4 pb-4 text-sm">{terminal.data.reason}</p>}
       {active && (
         <>
-          <FormRow label="Operator session">
+          <FormRow label="Operator session" description={active.exitCode === null ? 'To change permissions, copy the native session ID and exit the harness.' : undefined}>
             <div className="flex flex-wrap gap-2">
-              <Select value={active.id} onValueChange={setSelected}>
+              <Select value={active.id} onValueChange={(id) => { setSelected(id); setRelaunchId(''); relaunch.reset() }}>
                 <SelectTrigger aria-label="Operator session"><SelectValue /></SelectTrigger>
                 <SelectContent>{sessions.map((session) => (
                   <SelectItem key={session.id} value={session.id}>{session.label} · {session.startedAt.slice(11, 19)}</SelectItem>
@@ -125,16 +135,25 @@ function OperatorControls({ browser, defaultFullAccess }: { browser: boolean; de
               <Button variant="outline" disabled={close.isPending} onClick={() => close.mutate(active.id)}>Close session</Button>
             </div>
           </FormRow>
-          <div className="flex h-96 min-h-0 flex-col px-4 pb-4">
+          {active.exitCode !== null && !active.label.startsWith('Operator · opencode ·') && (
+            <FormRow label="Resume with different permissions" description="Enter the native session ID to resume on the same harness and account.">
+              <div className="flex flex-wrap items-center gap-2">
+                <Input aria-label="Resume operator session ID" value={relaunchId} onChange={(event) => setRelaunchId(event.target.value)} maxLength={200} />
+                <Switch aria-label="Resume with Full access" checked={relaunchFullAccess} onCheckedChange={setRelaunchFullAccess} />
+                <Button variant="outline" disabled={!relaunchId.trim() || relaunch.isPending} onClick={() => relaunch.mutate(active.id)}>Resume session</Button>
+              </div>
+            </FormRow>
+          )}
+          <div className="relative flex h-96 min-h-0 flex-col">
             <Suspense fallback={<p>Loading terminal…</p>}>
               <TerminalPane key={active.id} runId={active.id} session={active} active io={operatorTerminalIo(active.id)} />
             </Suspense>
           </div>
         </>
       )}
-      {(launch.error || close.error || terminal.error || saveDefault.error) && (
+      {(launch.error || close.error || terminal.error || saveDefault.error || relaunch.error) && (
         <div role="alert" className="space-y-2 px-4 pb-4 text-sm">
-          <p>{(launch.error ?? close.error ?? terminal.error ?? saveDefault.error)?.message}</p>
+          <p>{(launch.error ?? close.error ?? terminal.error ?? saveDefault.error ?? relaunch.error)?.message}</p>
           {command && <code className="block wrap-anywhere select-all">{command}</code>}
         </div>
       )}

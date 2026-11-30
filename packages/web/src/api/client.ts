@@ -2190,6 +2190,10 @@ export async function createOperatorTerminal(input: import('@open-mercato/cezar-
   return unwrap(await operatorTerminal.$post({ json: input }), '/workspace/operator/terminal')
 }
 
+export async function resumeOperatorWithPermissions(sessionId: string, input: import('@open-mercato/cezar-api-client').WorkspaceOperatorPermissionsInput): Promise<TerminalSession> {
+  return unwrap(await operatorTerminal[':sessionId'].permissions.$post({ param: { sessionId }, json: input }), '/workspace/operator/terminal/permissions')
+}
+
 export async function stopOperatorTerminal(sessionId: string): Promise<void> {
   await unwrap(await operatorTerminal[':sessionId'].$delete({ param: { sessionId } }), '/workspace/operator/terminal')
 }

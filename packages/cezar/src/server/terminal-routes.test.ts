@@ -24,8 +24,10 @@ class FakePty implements PtyProcess {
   resized: Array<[number, number]> = [];
   killed = 0;
   private data?: (chunk: string) => void;
+  private exited?: (event: { exitCode: number }) => void;
   onData(listener: (chunk: string) => void) { this.data = listener; return { dispose: () => {} }; }
-  onExit() { return { dispose: () => {} }; }
+  onExit(listener: (event: { exitCode: number }) => void) { this.exited = listener; return { dispose: () => {} }; }
+  exit() { this.exited?.({ exitCode: 0 }); }
   write(data: string) { this.written.push(data); }
   resize(cols: number, rows: number) { this.resized.push([cols, rows]); }
   kill() { this.killed += 1; }
@@ -144,6 +146,25 @@ describe('the workspace terminal routes', () => {
     expect(ptys[0]?.resized).toContainEqual([90, 30]);
     expect((await apiRequest(app, `${path}/${id}`, { method: 'DELETE' })).status).toBe(200);
     expect((await apiRequest(app, `${path}/${id}/output`)).status).toBe(404);
+  });
+
+  it('resumes an exited operator terminal with explicit permissions and its original harness', async () => {
+    const app = makeApp();
+    const path = '/api/v1/workspace/operator/terminal';
+    const send = (url: string, body: unknown) => apiRequest(app, url, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    });
+    const opened = await send(path, { runner: 'codex', fullAccess: true });
+    expect(opened.status).toBe(201);
+    const { id } = await opened.json() as { id: string };
+    const resume = () => send(`${path}/${id}/permissions`, { resume: 'native-1', fullAccess: false });
+    expect((await resume()).status).toBe(409);
+    ptys[0]?.exit();
+    const resumed = await resume();
+    expect(resumed.status).toBe(201);
+    expect(await resumed.json()).toMatchObject({ label: 'Operator · codex · Harness permissions' });
+    expect(commands[1]?.args.slice(0, 2)).toEqual(['resume', 'native-1']);
+    expect((await resume()).status).toBe(404);
   });
 
   /** A run with a worktree the terminal is allowed to open. */

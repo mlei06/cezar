@@ -203,7 +203,9 @@ The workspace operator uses the harness’s configured permissions unless you
 save Full access as the default. Use `--full-access` or `--harness-permissions`
 to override the saved default for one Codex or Claude launch. For
 OpenCode, configure permissions in OpenCode. Use the same harness, account
-and directory when resuming a native session.
+and directory when resuming a native session. In a hosted operator terminal,
+copy the native session ID, exit the harness, and use **Resume with different
+permissions** to reopen it on the same account.
 
 Settings is one full-screen surface with one navigation (the app sidebar is
 hidden there; **Back** or Escape returns to the page you came from). The
