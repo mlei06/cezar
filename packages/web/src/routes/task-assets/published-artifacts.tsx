@@ -62,7 +62,7 @@ export function PublishedArtifacts({ runId }: { runId?: string }) {
               <div className="mt-2 flex flex-wrap gap-2">
                 {/\.pdf$/i.test(entry.name) ? (
                   <Button asChild variant="outline" size="sm">
-                    <a href={publishedArtifactUrl(entry.id, entry.name, true)} target="_blank" rel="noreferrer">Open PDF</a>
+                    <a href={publishedArtifactUrl(entry.id, entry.name, 'preview')} target="_blank" rel="noreferrer">Open PDF</a>
                   </Button>
                 ) : entry.kind !== 'other' || /\.mp4$/i.test(entry.name) ? (
                   <Button variant="outline" size="sm" onClick={() => setPreviewId(previewId === entry.id ? undefined : entry.id)}>
@@ -70,7 +70,7 @@ export function PublishedArtifacts({ runId }: { runId?: string }) {
                   </Button>
                 ) : null}
                 <Button asChild variant="outline" size="sm">
-                  <a href={publishedArtifactUrl(entry.id, entry.name)} download={entry.name.split('/').at(-1)}>Download</a>
+                  <a href={publishedArtifactUrl(entry.id, entry.name, 'download')} download={entry.name.split('/').at(-1)}>Download</a>
                 </Button>
                 <Button variant="outline" size="sm" onClick={() => {
                   if (!navigator.clipboard) {
@@ -104,7 +104,7 @@ export function PublishedArtifacts({ runId }: { runId?: string }) {
 }
 
 function PublishedPreview({ entry }: { entry: { id: string; name: string; kind: string; label: string } }) {
-  const src = publishedArtifactUrl(entry.id, entry.name, true)
+  const src = publishedArtifactUrl(entry.id, entry.name, 'preview')
   const text = useQuery({
     queryKey: ['published-artifact-text', useActiveProjectId(), entry.id],
     queryFn: ({ signal }) => getPublishedArtifactText(entry.id, entry.name, { signal }),

@@ -1513,8 +1513,8 @@ export async function revealTaskArtifact(runId: string, name: string, version?: 
   }), runPath(runId, '/artifacts/reveal'))
 }
 
-export function publishedArtifactUrl(id: string, name: string, preview = false): string {
-  return apiPath(`/published-artifacts/${encodeURIComponent(id)}/files/${artifactPath(name)}${preview ? '?preview=1' : ''}`)
+export function publishedArtifactUrl(id: string, name: string, mode?: 'preview' | 'download'): string {
+  return apiPath(`/published-artifacts/${encodeURIComponent(id)}/files/${artifactPath(name)}${mode ? `?${mode}=1` : ''}`)
 }
 
 export function getPublishedArtifactText(id: string, name: string, opts?: ReadOptions): Promise<string> {

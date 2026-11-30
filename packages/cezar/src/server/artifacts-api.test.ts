@@ -102,6 +102,7 @@ describe('GET /runs/:id/artifacts[/:name]', () => {
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     store.flush();
     rmSync(repoRoot, { recursive: true, force: true });
     rmSync(outside, { recursive: true, force: true });
@@ -158,6 +159,18 @@ describe('GET /runs/:id/artifacts[/:name]', () => {
     expect((await apiRequest(app, `${base}/files/report/shot.png`)).status).toBe(404);
   });
 
+  it('downloads a published report with its filename instead of opening the preview', async () => {
+    mkdirSync(join(dir, 'report'));
+    writeFileSync(join(dir, 'report', 'plan.html'), '<h1>Plan</h1>');
+    const published = await publishArtifact(join(repoRoot, '.ai', 'cezar'), runId, 'report/plan.html');
+    const url = `/api/v1/published-artifacts/${published!.id}/files/report/plan.html`;
+    const download = await apiRequest(app, `${url}?download=1&preview=1`);
+    expect(download.status).toBe(200);
+    expect(download.headers.get('content-type')).toBe('application/octet-stream');
+    expect(download.headers.get('content-disposition')).toBe('attachment; filename="plan.html"');
+    expect(await download.text()).toBe('<h1>Plan</h1>');
+  });
+
   it('serves MP4 as video only when preview is requested', async () => {
     writeFileSync(join(dir, 'recording.mp4'), 'video');
     const published = await publishArtifact(join(repoRoot, '.ai/cezar'), runId, 'recording.mp4');
@@ -186,6 +199,7 @@ describe('GET /runs/:id/artifacts[/:name]', () => {
   });
 
   it('hands only explicitly selected prior-task bytes to the review attachment pipeline', async () => {
+    vi.stubEnv('CEZ_DRY_RUN', '1');
     writeFileSync(join(dir, 'evidence.md'), 'selected evidence');
     writeFileSync(join(dir, 'sibling.md'), 'unselected evidence');
     const startRun = vi.fn((_workflow, input: { images?: PastedContent[] }) => {

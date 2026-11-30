@@ -5656,7 +5656,11 @@ export function createAppParts(deps: ServerDeps) {
     if (!result) return c.json({ error: 'artifact not found' }, 404);
     const { entry } = result;
     const headers = artifactHeaders(entry, artifactsCdnEnabled(), artifactsBaseUrl(c.req.url));
-    if (c.req.query('preview') === '1') {
+    if (c.req.query('download') === '1') {
+      headers['content-type'] = 'application/octet-stream';
+      headers['content-disposition'] = `attachment; filename="${basename(entry.name)}"`;
+      headers['content-length'] = String(entry.size);
+    } else if (c.req.query('preview') === '1') {
       const extension = extname(entry.name).toLowerCase();
       const mediaType = extension === '.pdf' ? 'application/pdf' : extension === '.mp4' ? 'video/mp4' : undefined;
       if (mediaType) {
