@@ -373,9 +373,10 @@ it.each(['claude', 'codex', 'opencode'] as const)('does not forward tracker cred
 });
 
 it.each(['0', '1', 'true', 'yes'])('drops inherited tracker capabilities but admits an explicitly issued launch grant (FULL=%s)', full => {
-  const source = { CEZ_AGENT_ENV_FULL: full, PATH: '/usr/bin', NORMAL_HOST_SETTING: 'preserved-in-full', CEZ_TRACKER_CAPABILITY: 'parent-grant', cez_tracker_capability: 'mixed-case-parent', CEZ_API_URL: 'http://127.0.0.1:3456' };
+  const source = { CEZ_AGENT_ENV_FULL: full, PATH: '/usr/bin', NORMAL_HOST_SETTING: 'preserved-in-full', CEZ_TRACKER_CAPABILITY: 'parent-grant', cez_tracker_capability: 'mixed-case-parent', CEZ_BROWSER_CAPABILITY: 'parent-browser-grant', CEZ_API_URL: 'http://127.0.0.1:3456' };
   const unbound = buildChildEnv({ backend: 'codex', source });
   expect(unbound.CEZ_TRACKER_CAPABILITY).toBeUndefined();
+  expect(unbound.CEZ_BROWSER_CAPABILITY).toBeUndefined();
   expect(unbound.cez_tracker_capability).toBeUndefined();
   expect(unbound.CEZ_API_URL).toBe(source.CEZ_API_URL);
   expect(unbound.PATH).toBe(source.PATH);

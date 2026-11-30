@@ -139,6 +139,23 @@ describe('manager task instruction propagation through the HTTP API and workflow
     expect(specs.at(-1)?.resumeSystemPrompt).not.toContain('Sibling repositories');
   }, 45_000);
 
+  it('gives a running task a browser capability scoped to its project and revokes it on cancel', async () => {
+    vi.stubEnv('CEZ_PROJECT_BROWSER', '1');
+    const sibling = join(root, 'browser-sibling');
+    mkdirSync(sibling);
+    const other = await registerProject(sibling);
+    const task = await createTask('quick-task', 'claude', 'Wait for the owner', [bootProjectId]);
+    await expect.poll(() => specs.at(-1)?.env?.CEZ_BROWSER_CAPABILITY, { timeout: 20_000 }).toBeTruthy();
+    const capability = specs.at(-1)?.env?.CEZ_BROWSER_CAPABILITY;
+    const url = (id: string) => `/api/v1/p/${id}/browser-sessions`;
+    const get = (id: string, value: string | undefined) => apiRequest(app, url(id), { headers: { Authorization: `Bearer ${value}` } });
+    await expect.poll(async () => (await get(bootProjectId, capability)).status, { timeout: 5_000 }).toBe(200);
+    expect((await get(other.id, capability)).status).toBe(403);
+    expect((await get(bootProjectId, 'invalid')).status).toBe(403);
+    runs.cancel(task.runId);
+    expect((await get(bootProjectId, capability)).status).toBe(403);
+  }, 30_000);
+
   it('discovers task capabilities and applies CLI overrides through the manager and run APIs', async () => {
     writeFileSync(join(root, '.ai/cezar/workflows/override.yaml'), [
       'name: override', 'budget: { tokens: 500, minutes: 20 }', 'steps:',

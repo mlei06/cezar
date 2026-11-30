@@ -1,6 +1,6 @@
 # The self-improving factory
 
-Status: draft v5.60, 2026-11-30. Fork: `mlei06/cezar`, trunk `factory`. Spec owner: the overseer (see the roadmap). Implementation plan: `2026-11-25-self-improving-factory-roadmap.md`. Findings during the build: `2026-11-25-self-improving-factory-observations.md`.
+Status: draft v5.61, 2026-11-30. Fork: `mlei06/cezar`, trunk `factory`. Spec owner: the overseer (see the roadmap). Implementation plan: `2026-11-25-self-improving-factory-roadmap.md`. Findings during the build: `2026-11-25-self-improving-factory-observations.md`.
 
 ## TLDR
 
@@ -684,6 +684,8 @@ Use the project as the access scope and isolate browser profiles per session. Th
 
 **Host browser lifecycle.** With `CEZ_PROJECT_BROWSER=1`, the owner API can list, start, navigate, capture PNGs and close named sessions within a project. Each session has its own sandboxed Chromium process and temporary profile. Closing or removing the project releases the process. Idle sessions close after 30 minutes. Playwright is optional at install time and loaded when a session starts. Provision its Chromium binary and system dependencies under the Cezar service account. The existing `agent-browser` adapter continues to serve test fixtures.
 
+**Task CLI.** A running writable Cezar task can use `node "$CEZ_BIN" browser --help` and then list, start, navigate, inspect, click, type, capture a screenshot or close sessions in its own project. The loopback CLI carries a per-execution browser grant. Read-only and replay runs receive no grant, and a saved token stops working when its execution stops running. Screenshots default to the task’s artifacts directory and can be published through D13. Tab selection, live cockpit input and controller handoff are follow-ups.
+
 **Agent and owner controls.** Start with a project-scoped Cezar CLI that lets an authorized task launch or select a session, navigate, inspect pages, click, type, switch tabs and capture screenshots. Each operation targets that session ID and uses the task's existing project scope. An MCP adapter can expose the same operations later if needed. The cockpit streams the view of that session and routes the owner's mouse and keyboard input to the same tab. Playwright supplies browser automation. Cezar supplies the live view, input routing and control handoff.
 
 Only one controller sends input at a time. The owner can watch while the agent drives, take control once an in-flight action settles or is cancelled, and hand control back. The agent sees the current tab and page state on return. Handoff preserves cookies, storage and open tabs.
@@ -952,6 +954,7 @@ Every route has its zod schema in `packages/contract` first, per AGENTS.md.
 
 ## Changelog
 
+- **v5.61:** D15 documents the task CLI and execution-bound browser authorization.
 - **v5.60:** D15 records the project browser host lifecycle and owner API.
 - **v5.59:** D14 documents per-launch native manager permissions.
 - **v5.58:** D14 documents manager chat terminal handoff and ownership.

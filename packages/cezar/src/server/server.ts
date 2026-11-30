@@ -87,7 +87,7 @@ import { DetectedUrls } from './terminal/detected-urls.ts';
 import { processSnapshot } from './terminal/foreground.ts';
 import { loadPty } from './terminal/pty-module.ts';
 import { discoverShells } from './terminal/shells.ts';
-import { projectBrowserCreateSchema, projectBrowserNavigateSchema, projectBrowserSessionParamsSchema } from '@open-mercato/cezar-contract';
+import { projectBrowserActionSchema, projectBrowserCreateSchema, projectBrowserNavigateSchema, projectBrowserSessionParamsSchema } from '@open-mercato/cezar-contract';
 import { BrowserSessionError, ProjectBrowserSessions } from './browser/project-sessions.ts';
 import { TerminalSessions, projectTerminalOwner, type TerminalSessionInfo } from './terminal/sessions.ts';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
@@ -9661,6 +9661,10 @@ export function createAppParts(deps: ServerDeps) {
     if (process.env.CEZ_PROJECT_BROWSER !== '1' || inRelayScope() || c.req.header(MANAGER_AGENT_HEADER)) {
       return c.json({ error: 'Project browser sessions are unavailable on this connection.' }, 409);
     }
+    const credential = c.req.header('authorization');
+    if (credential && /^Bearer\b/i.test(credential) && !c.get('project').manager.browserTaskForCapability(credential.match(/^Bearer (\S+)$/i)?.[1])) {
+      return c.json({ error: 'This task has no active browser grant for this project.' }, 403);
+    }
     await next();
   });
   const projectBrowserRoutes = new Hono<ProjectApiEnv>()
@@ -9678,6 +9682,12 @@ export function createAppParts(deps: ServerDeps) {
       jsonZodValidator(projectBrowserNavigateSchema), async (c) => {
         try {
           return c.json(await projectBrowsers.navigate(c.get('project').root, c.req.valid('param').sessionId, c.req.valid('json').url));
+        } catch (error) { if (!(error instanceof BrowserSessionError)) throw error; return c.json({ error: error.message }, error.status); }
+      })
+    .post('/browser-sessions/:sessionId/action', paramZodValidator(projectBrowserSessionParamsSchema),
+      jsonZodValidator(projectBrowserActionSchema), async (c) => {
+        try {
+          return c.json(await projectBrowsers.act(c.get('project').root, c.req.valid('param').sessionId, c.req.valid('json')));
         } catch (error) { if (!(error instanceof BrowserSessionError)) throw error; return c.json({ error: error.message }, error.status); }
       })
     .get('/browser-sessions/:sessionId/screenshot', paramZodValidator(projectBrowserSessionParamsSchema), async (c) => {

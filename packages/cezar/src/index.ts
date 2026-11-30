@@ -69,6 +69,7 @@ import { runImpactCommand } from './impact/impact-cli.ts';
 import { runUsageCommand } from './usage-ledger/cli.ts';
 
 import { runTrackerConnectionsCommand } from './server/tracker/connections-cli.ts';
+import { runProjectBrowserCommand } from './server/browser/task-cli.ts';
 import { runTrackerCommand } from './server/tracker/task-cli.ts';
 import { runSecretsCommand } from './workspace/secrets-cli.ts';
 import { launchPageUrl } from './cockpit-address.ts';
@@ -99,6 +100,7 @@ Usage:
   cezar task <create|report|list>  dispatch or report from inside a running task (CEZ_DISPATCH=0 turns it off)
   cezar automation <add|create|check|run|list|…>  create and manage automations (GitHub polls, schedules) on a running cockpit
   cezar manager <status|tasks|merge|…>  the tools a manager's agent calls on a running cockpit (needs CEZ_MANAGER_ID)
+  cezar browser <command>   control project browser sessions from an authorized task
   cezar operator [--runner <id>]  open a native workspace operator session
   cezar handoff <log|resume>  update a running task's handoff file (CEZ_HANDOFF_FILE)
   cezar runs list           list a running cockpit's tasks from a shell (CEZ_API_URL=http://127.0.0.1:4321)
@@ -179,6 +181,10 @@ async function main(): Promise<void> {
     const command = process.argv[2] === 'score' ? runScoreCommand
       : process.argv[2] === 'improve' ? runImproveCommand : runReplayCommand;
     process.exitCode = await command(process.argv.slice(3), repo?.root ?? cwd);
+    return;
+  }
+  if (process.argv[2] === 'browser') {
+    process.exitCode = await runProjectBrowserCommand(process.argv.slice(3));
     return;
   }
   if (process.argv[2] === 'tracker') {

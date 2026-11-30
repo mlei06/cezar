@@ -207,6 +207,11 @@ and directory when resuming a native session. In a hosted operator terminal,
 copy the native session ID, exit the harness, and use **Resume with different
 permissions** to reopen it on the same account.
 
+When project browsers are enabled, a running writable task can use
+`node "$CEZ_BIN" browser --help` to list, start, navigate, inspect, click, type,
+capture a screenshot or close a session in its own project. Screenshots
+default to the task’s artifacts directory.
+
 Settings is one full-screen surface with one navigation (the app sidebar is
 hidden there; **Back** or Escape returns to the page you came from). The
 **General settings** group — **Appearance**, **Notifications**, **Resources**,

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { Browser, Page } from 'playwright-core';
-import type { ProjectBrowserSession } from '@open-mercato/cezar-contract';
+import type { ProjectBrowserAction, ProjectBrowserSession } from '@open-mercato/cezar-contract';
 
 const IDLE_MS = 30 * 60_000;
 const NAVIGATION_TIMEOUT_MS = 15_000;
@@ -82,6 +82,24 @@ export class ProjectBrowserSessions {
     this.touch(entry);
     await this.goto(live.page, url);
     return this.summary(entry, live);
+  }
+
+  async act(projectRoot: string, id: string, action: ProjectBrowserAction) {
+    const entry = this.find(projectRoot, id);
+    const live = await entry.launching;
+    this.touch(entry);
+    try {
+      if (action.kind === 'inspect') {
+        const text = await live.page.locator('body').innerText({ timeout: NAVIGATION_TIMEOUT_MS });
+        return { session: this.summary(entry, live), text: text.slice(0, 16_000) };
+      }
+      const target = live.page.locator(action.selector);
+      if (action.kind === 'click') await target.click({ timeout: NAVIGATION_TIMEOUT_MS });
+      else await target.fill(action.text, { timeout: NAVIGATION_TIMEOUT_MS });
+      return { session: this.summary(entry, live) };
+    } catch {
+      throw new BrowserSessionError('The browser action could not complete on this tab.', 409);
+    }
   }
 
   async screenshot(projectRoot: string, id: string): Promise<Uint8Array<ArrayBuffer>> {

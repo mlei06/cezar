@@ -634,6 +634,7 @@ interface ContinueRunOptions {
 class AgentAccountUnavailableError extends Error {}
 
 interface ActiveRun {
+  browserCapability?: string;
   /** `instructedCheckCommand`'s answers this session; lazily created, so neither construction site has to know. */
   checkResolutions?: Map<string, CheckCommandResolution>;
   /** The actual definition this owner is walking, including the dequeue-time refresh. */
@@ -1359,6 +1360,9 @@ export { GLOBAL_INSTRUCTIONS_HEADING };
 export const PROJECT_INSTRUCTIONS_HEADING =
   '## Project instructions\n\nThese apply to this project unless they conflict with the global instructions above.';
 
+const browserCliHint = (env: Record<string, string>) => env.CEZ_BROWSER_CAPABILITY
+  ? 'This task can control a browser on the cockpit host. Run node "$CEZ_BIN" browser --help for project sessions and screenshot commands.'
+  : undefined;
 const MANAGER_TASK_SYSTEM_PROMPT = 'A cezar manager started this task. Do not merge pull requests or enable automations: leave that to the user.';
 
 const REPLAY_EXTERNAL_NODE_PORTS: Readonly<Partial<Record<ExecutableNode['type'], string>>> = {
@@ -1998,6 +2002,15 @@ export class RunManager {
   /** Per-execution grants retained while a live session waits for follow-up. */
   private readonly trackerCapabilities = new Map<string, { epoch: unknown; tokens: Set<string> }>();
 
+  /** A browser grant is valid only in the running execution that created it. */
+  browserTaskForCapability(capability: string | undefined): RunRecord | undefined {
+    const [id] = capability?.split('.', 1) ?? [];
+    const epoch = id ? this.active.get(id) : undefined;
+    if (!id || !epoch?.browserCapability || epoch.browserCapability !== capability || epoch.cancelled || epoch.readOnly || epoch.enforceReadOnly) return;
+    const run = this.store.getRun(id);
+    return run?.status === 'running' && !run.readOnly && !run.replayOf ? run : undefined;
+  }
+
   /** A session capability never authorizes another run, project, child or terminal task. */
   trackerTaskForCapability(token: string | undefined) {
     if (!token) return undefined;
@@ -2443,7 +2456,21 @@ export class RunManager {
         attributionDisabled = true;
       }
     } : undefined;
-    const baseEnv = { ...this.agentEnv(runId, options.generateFollowups), ...resolved.env, ...trackerEnv };
+    const epoch = this.active.get(runId);
+    const apiUrl = process.env.CEZ_API_URL;
+    const browserEnv: Record<string, string> = {};
+    const workflow = run?.workflowDef;
+    const workflowReadOnly = workflow && isReadOnlyWorkflow(workflow) && !grantsFileWrites(workflow);
+    if (process.env.CEZ_PROJECT_BROWSER === '1' && apiUrl && this.projectId && epoch && epoch === owner &&
+      run && !epoch.cancelled && !epoch.readOnly && !epoch.enforceReadOnly && !workflowReadOnly &&
+      !run.readOnly && !run.replayOf && !options.namingOnly) {
+      if (!epoch.browserCapability) {
+        epoch.browserCapability = `${runId}.${randomUUID()}${randomUUID()}`;
+        this.store.registerRunSecrets(runId, [epoch.browserCapability]);
+      }
+      Object.assign(browserEnv, { CEZ_API_URL: apiUrl, CEZ_PROJECT_ID: this.projectId, CEZ_BROWSER_CAPABILITY: epoch.browserCapability });
+    }
+    const baseEnv = { ...this.agentEnv(runId, options.generateFollowups), ...resolved.env, ...trackerEnv, ...browserEnv };
     const { values, secrets } = await this.agentVaultEnv(runId, options.secretNames, backend, resolved.profile.id, baseEnv);
     return {
       env: { ...values, ...baseEnv },
@@ -7672,6 +7699,7 @@ export class RunManager {
     if (continueSkills.missingShared.length) this.store.appendEvent(runId, missingSharedSkillsEvent(stepId, continueSkills.missingShared));
     const expandedPrompt = [
       continueProfile.trackerContext,
+      browserCliHint(continueProfile.env),
       prCheckoutNote,
       expandRegistrySlashSkillText(prompt, state.skills ?? [], continueBackend, continueSkills.missingShared),
       ...taskSkillNotes(continueSkills),
@@ -10607,7 +10635,7 @@ export class RunManager {
               : HANDOFF_ONLY_INSTRUCTIONS,
           ),
           resumeSystemPrompt: composeSystemPrompt(siblings, capability, prPrompt),
-          userPrompt: [profile.trackerContext, prompt].filter(Boolean).join('\n\n'),
+          userPrompt: [profile.trackerContext, browserCliHint(profile.env), prompt].filter(Boolean).join('\n\n'),
           images,
           cwd: replayScratch ?? state.cwd,
           ...stepTools,
@@ -12323,7 +12351,7 @@ export class RunManager {
     // Parent task authority never belongs to a check, including trusted checks.
     // Match case-insensitively as agent env filtering does (and Windows requires).
     for (const name of Object.keys(base)) {
-      if (name.toUpperCase() === 'CEZ_TRACKER_CAPABILITY') delete base[name];
+      if (['CEZ_TRACKER_CAPABILITY', 'CEZ_BROWSER_CAPABILITY'].includes(name.toUpperCase())) delete base[name];
     }
     for (const name of CHECK_CONTEXT_VARS) {
       // `CEZ_PROJECT_ID` is the one context name that is ALSO a documented CLI input
