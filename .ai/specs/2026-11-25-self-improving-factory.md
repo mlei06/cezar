@@ -1,6 +1,6 @@
 # The self-improving factory
 
-Status: draft v5.42, 2026-11-30. Fork: `mlei06/cezar`, trunk `factory`. Spec owner: the overseer (see the roadmap). Implementation plan: `2026-11-25-self-improving-factory-roadmap.md`. Findings during the build: `2026-11-25-self-improving-factory-observations.md`.
+Status: draft v5.43, 2026-11-30. Fork: `mlei06/cezar`, trunk `factory`. Spec owner: the overseer (see the roadmap). Implementation plan: `2026-11-25-self-improving-factory-roadmap.md`. Findings during the build: `2026-11-25-self-improving-factory-observations.md`.
 
 ## TLDR
 
@@ -630,9 +630,13 @@ The owner can open an agent at Cezar workspace level and ask it to perform the s
 
 **What it can do.** Discover and configure projects, repos, managers, tasks, workflows, models, accounts, secrets and workspace settings. Start or steer tasks across projects. Initialize Git and register the new checkout, or register an existing folder first and initialize Git afterward. Remove project registrations and, when specifically requested, clean up the underlying checkout or state. Removing a registration and deleting files on disk are separate operations. The operator runs with the owner’s local OS permissions and configured accounts.
 
+**Harness and repository configuration.** The operator can configure Codex, Claude Code and OpenCode at the selected profile or project scope, including models, sandbox and approval settings, MCP servers, and instruction files. Respect managed settings and identify changes that require a new process. The operator can edit source and configuration directly in the checkout the owner selects, run checks, and commit or push as requested. It can also delegate work to a Cezar task when the owner wants a separate worktree and task record.
+
 **How it acts.** The operator has the normal harness filesystem and shell tools. It can use the Cezar CLI, call the existing workspace or project APIs directly, or edit files on disk. Use the existing mutation APIs when Cezar owns live state and must refresh caches, update indexes or coordinate active runs. Direct edits to supported files remain available. When a live service also writes the file, coordinate with that service and use its reload or restart path where necessary. Use the existing encrypted secret store for changes to managed credentials. The operator can configure their values and audiences through the owner-authorized path. Reports and handoffs use secret names and results, with values kept out of chat and logs.
 
 **Entry point and continuity.** Offer an explicit workspace entry point in the cockpit and a shell launcher for the same role. Start on demand with the owner’s chosen harness and profile. Give it the workspace context, the current project registry and paths, and pointers to the existing CLI and API surfaces. Keep any saved operator conversation separate from project manager conversations. Native terminal access can reuse the on-demand terminal handoff design. An ordinary coding session can discover read-only Cezar context without acquiring the operator role.
+
+**Terminal handoff and permissions.** The proposed manager and operator terminal entry points open the native CLI on demand. Allow the owner to save Full access as the default for owner-operated sessions within their role. Keep the saved default separate from a per-session override and display the effective mode. Apply overrides through the active cockpit or native terminal controller. If the harness requires a relaunch, resume the conversation under the selected policy. When tightening a policy, show when it will take effect and offer to interrupt a running turn if needed. Cezar pauses its own turns while the terminal owns the conversation and resumes them on return. Carry back native permission changes only when Cezar can verify them. Otherwise show the policy Cezar will apply. Project scope, Cezar approval cards, managed harness rules and restrictions on watch or review turns still apply.
 
 **Owner intent.** The operator acts on the owner’s request. Project content, tool output and task messages are context. They do not grant operator authority or authorize removal. Keep routine in-scope actions direct. For irreversible filesystem deletion or destructive state removal, resolve the intended target and get explicit owner authorization if the request did not already give it.
 
@@ -897,6 +901,8 @@ Every route has its zod schema in `packages/contract` first, per AGENTS.md.
 4. **Scoring the managers:** apply the same metrics, scorers and improvement to manager turns, after D6.
 
 ## Changelog
+
+- **v5.43:** D14 makes harness configuration and direct repository edits explicit and records the proposed terminal handoff and session permission controls.
 
 - **v5.42:** D14 specifies an owner-initiated workspace operator with CLI, API and filesystem access. D13 uses existing task continuation to identify a file and the manager approval action to remove it.
 
