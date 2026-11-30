@@ -39,6 +39,7 @@ The cez-manager commands:
   cez-manager status | attention | tasks | prs        what is going on (add --json for data)
   cez-manager projects [--all] [--json]              list connected or registered projects and their managers
   cez-manager projects attach <id> [--access read|write]  propose adding a registered project (default read)
+  cez-manager projects add <repo URL or folder>           propose registering a project and drafting its charter
   cez-manager projects detach <id>                        propose removing a project from your scope
   cez-manager task <run> [--project <id>]             one task: who started it, model, effort, PR, last message, children
   cez-manager task create --project <id> [--title t] [--workflow w] [--skill s] [--runner r] [--account id] [--model m] [--effort low|medium|high|max] [--dispatch] "<objective>"

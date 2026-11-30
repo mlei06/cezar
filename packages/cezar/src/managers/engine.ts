@@ -8,6 +8,7 @@ import {
   managerAccessOf,
   managerProjectsResponseSchema,
   projectsResponseSchema,
+  registerProjectResponseSchema,
   managerConnectorToolMode,
   MAX_ATTACHMENTS_PER_MESSAGE,
   MAX_ATTACHMENTS_TOTAL_BASE64,
@@ -103,10 +104,11 @@ import { canEnforceReadOnly, createRunner } from '../core/runner-factory.ts';
 import { noCompatibleRunnerRefusal, readOnlyWorkflowRefusal, workflowSupportsBackend } from '../workflows/capabilities.ts';
 import { parseUsageLimit } from '../core/usage-limit.ts';
 import type { UiEvent } from '../core/ui-events.ts';
-import { assertCezarHomeWriteIsSandboxed, managersDir } from '../paths.ts';
+import { assertCezarHomeWriteIsSandboxed, expandTilde, isAbsolutePath, managersDir } from '../paths.ts';
 import { withoutAgentLogins, type SecretStore } from '../workspace/secrets.ts';
 import { managerSkillSources, provisionManagerSkills } from './manager-skills.ts';
-import { projectCharterPrompt } from './project-charter.ts';
+import { checkoutRef } from '../server/checkout.ts';
+import { hasCommittedCharter, projectCharterPrompt } from './project-charter.ts';
 import { resolveProfileEnvForRoot } from '../workspace/agent-profiles.ts';
 import {
   changedSettingFields,
@@ -715,6 +717,7 @@ function lastAssistantText(root: string, runId: string): string | undefined {
 
 export class ManagerEngine {
   private readonly runtimes = new Map<string, Runtime>();
+  private readonly charterStarts = new Set<string>();
   private readonly leases = new Map<string, () => void>();
   private readonly settling = new Set<Promise<unknown>>();
   private timer?: NodeJS.Timeout;
@@ -4241,6 +4244,14 @@ ${guidance}` : ''}`,
 
   /** Checked against the forge now, so a card never offers a merge that was already impossible. */
   private async stampAction(id: string, action: ManagerActionRequest): Promise<ManagerActionRequest | ManagerRefusal> {
+    if (action.type === 'add-project') {
+      const target = checkoutRef(action.target)?.cloneUrl
+        ?? (isAbsolutePath(action.target) || /^~[/\\]/.test(action.target) ? action.target : undefined);
+      if (!target || /[\p{Cc}]/u.test(target)) {
+        return { error: 'Give an absolute folder path or a GitHub or Azure Repos URL.', status: 400 };
+      }
+      return { ...action, target };
+    }
     if (isProjectScopeAction(action)) {
       const checked = await this.checkScopeAction(id, action);
       return 'error' in checked ? checked : action;
@@ -4302,6 +4313,11 @@ ${guidance}` : ''}`,
     // From here to `publish` nothing awaits, so two racing proposals see each other's card.
     const same = (other: ManagerActionRequest) => actionKey(other) === actionKey(action) && sameMethod(other, action);
     const pending = this.deps.store.messages(id).find((message) => message.kind === 'action' && message.status === 'pending' && same(message.action));
+    if (action.type === 'add-project') {
+      const running = this.deps.store.messages(id).find((message) =>
+        message.kind === 'action' && message.status === 'running' && same(message.action));
+      if (running) return { actionId: running.id, status: 'running' };
+    }
     if (pending?.kind === 'action') {
       // A retry re-checks a card held by an older policy (the v5.31 path and size holds) against today's.
       if (scope.manager.autonomous === true && pending.action.type === 'merge-pr' && !(await this.autonomousHold(pending.action, scope.source, reviewedHead))) {
@@ -4351,6 +4367,19 @@ ${guidance}` : ''}`,
 
   /** Why an autonomous manager's card still waits for the user, if it does. */
   private async autonomousHold(action: ManagerActionRequest, source?: ManagerProjectSource, reviewedHead?: string, manager?: Manager): Promise<string | undefined> {
+    if (action.type === 'add-project' && manager) {
+      if (manager.access === 'read') return 'adding a project with write access requires owner approval';
+      const listing = await this.projectListing(manager.id, true);
+      if ('error' in listing) return listing.error;
+      const ref = checkoutRef(action.target);
+      let folder: string | undefined;
+      if (!ref) {
+        try { folder = realpathSync(expandTilde(action.target)); } catch { /* The registration route reports absent folders. */ }
+      }
+      const project = ref ? this.findCheckout(listing, ref.cloneUrl)
+        : listing.projects.find((row) => !row.unregistered && row.root === folder);
+      if (project && managerAccessOf(manager, project.id) === 'read') return 'changing an existing read-only grant requires owner approval';
+    }
     if (isProjectScopeAction(action) && manager && scopeChangeNeedsOwner(manager, action)) return 'changing an existing read-only grant requires owner approval';
     if (action.type === 'remove-artifact') return 'removing a published file requires owner approval';
     if (action.type === 'merge-pr') return reviewedHead === undefined ? NO_REVIEWED_HEAD : this.improvementApprovalHold(action, source);
@@ -4567,7 +4596,72 @@ ${guidance}` : ''}`,
     }
   }
 
+  private findCheckout(listing: ManagerProjectsResponse, url: string) {
+    return listing.projects.find((row) => !row.unregistered && checkoutRef(row.repoUrl ?? '')?.cloneUrl === url);
+  }
+
+  private async addProject(id: string, target: string, autonomous: boolean): Promise<{ ok: boolean; result: string }> {
+    const canAdd = (manager: Manager): boolean => !autonomous || (manager.autonomous === true && manager.access !== 'read');
+    const before = this.deps.store.get(id);
+    if (!before || !canAdd(before)) return { ok: false, result: 'Manager permissions changed. Propose the project again.' };
+
+    const ref = checkoutRef(target);
+    const listing = ref ? await this.projectListing(id, true) : undefined;
+    if (listing && 'error' in listing) return { ok: false, result: listing.error };
+    let project = listing && ref ? this.findCheckout(listing, ref.cloneUrl) : undefined;
+    if (!project) {
+      const response = await this.forward(ref ? '/projects/checkout' : '/projects', {
+        method: 'POST', body: ref ? { url: ref.cloneUrl } : { root: target },
+      });
+      if (!response.ok && (ref || response.status !== 409)) {
+        return { ok: false, result: (await ManagerEngine.refusalOf(response)).error };
+      }
+      const registered = registerProjectResponseSchema.safeParse(await response.json().catch(() => undefined));
+      if (!registered.success) return { ok: false, result: 'Could not register that project.' };
+      project = { ...registered.data.project, access: null, supervisors: [] };
+    }
+
+    const { id: projectId, root } = project;
+    const current = this.deps.store.get(id);
+    if (!current || !canAdd(current) || (autonomous && managerAccessOf(current, projectId) === 'read')) {
+      return { ok: false, result: `Registered ${projectId} at ${root}. Attaching with write access requires owner approval.` };
+    }
+    if (!connectedTo(current, projectId) || managerAccessOf(current, projectId) === 'read') {
+      this.deps.store.update(id, (manager) => ({
+        ...manager,
+        projects: manager.projects === 'all' || manager.projects.includes(projectId) ? manager.projects : [...manager.projects, projectId],
+        projectAccess: { ...manager.projectAccess, [projectId]: 'write' },
+        updatedAt: this.iso(),
+      }));
+      this.reschedule();
+    }
+
+    if (this.charterStarts.has(projectId)) return { ok: true, result: `Attached ${projectId}. Another onboarding action is starting its charter task.` };
+    this.charterStarts.add(projectId);
+    try {
+      return await this.startProjectCharter(id, projectId, root);
+    } finally {
+      this.charterStarts.delete(projectId);
+    }
+  }
+
+  private async startProjectCharter(id: string, projectId: string, root: string): Promise<{ ok: boolean; result: string }> {
+    if (await hasCommittedCharter(root)) return { ok: true, result: `Attached ${projectId}. Its charter is already committed.` };
+    const title = 'Draft the project charter';
+    const source = (await this.deps.projects()).find((entry) => entry.id === projectId);
+    const existing = source?.runs().find((run) => run.title === title && !run.archived && run.status !== 'failed' && run.status !== 'cancelled');
+    if (existing) return { ok: true, result: `Attached ${projectId}. Charter task: [[task:${projectId}/${existing.id}]].` };
+    const task = await this.createTask(id, {
+      projectId, title, secrets: [],
+      task: 'Draft .ai/project.md using this repository’s README, AGENTS.md, planning docs and recent history. Include Vision, Goals, Non-goals, Backlog, Progress and Open questions. Link existing roadmaps and flag decisions the owner must make. Change only the charter and leave it for owner review.',
+    });
+    return 'error' in task
+      ? { ok: false, result: `Attached ${projectId} at ${root}. Charter task could not start: ${task.error}. Retry using this folder path.` }
+      : { ok: true, result: `Attached ${projectId}. Charter task: [[task:${projectId}/${task.runId}]].` };
+  }
+
   private async perform(id: string, action: ManagerActionRequest, ctx: ManagerTelemetryContext, autonomous: boolean): Promise<{ ok: boolean; result: string; dismissed?: boolean }> {
+    if (action.type === 'add-project') return this.addProject(id, action.target, autonomous);
     if (isProjectScopeAction(action)) {
       const checked = await this.checkScopeAction(id, action);
       if ('error' in checked) return { ok: false, result: checked.error };
@@ -4718,7 +4812,7 @@ const scopeChangeNeedsOwner = (manager: Manager, action: ProjectScopeAction): bo
   action.type === 'attach-project' && action.access === 'write' && managerAccessOf(manager, action.projectId) === 'read';
 
 const actionProject = (action: ManagerActionRequest): string | undefined =>
-  action.type === 'add-job' || action.type === 'connector-call' || isProjectScopeAction(action) ? undefined : action.projectId;
+  action.type === 'add-job' || action.type === 'add-project' || action.type === 'connector-call' || isProjectScopeAction(action) ? undefined : action.projectId;
 
 /** Also read at the decision: a grant revoked while the card waited fails it. */
 const accessRefusal = (manager: Manager, action: ManagerActionRequest): string | undefined => {
@@ -4740,6 +4834,7 @@ const actionKey = (action: ManagerActionRequest): string => {
   if (action.type === 'connector-call') return `connector:${action.connector}:${action.tool}:${canonicalJson(action.args)}`;
   if (action.type === 'remove-artifact') return `artifact:${action.projectId}:${action.artifactId}`;
   if (isProjectScopeAction(action)) return `${action.type}:${action.projectId}:${action.type === 'attach-project' ? action.access : ''}`;
+  if (action.type === 'add-project') return `add-project:${action.target}`;
   return `job:${action.name}:${action.everyMinutes}:${action.prompt}`;
 };
 
@@ -4767,6 +4862,7 @@ export const describeAction = (action: ManagerActionRequest): string => {
   if (action.type === 'remove-artifact') return `Removing project file ${action.label ?? action.artifactId}`;
   if (action.type === 'attach-project') return `Attaching ${action.projectId} with ${action.access} access`;
   if (action.type === 'detach-project') return `Detaching ${action.projectId}`;
+  if (action.type === 'add-project') return `Adding project ${action.target}`;
   return `Adding job ${action.name}`;
 };
 

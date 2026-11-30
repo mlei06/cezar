@@ -53,7 +53,12 @@ async function committedCharter(root: string) {
   if ((await git(root, ['rev-parse', '--show-prefix']))?.trim() !== '') return;
   const ref = await charterRef(root);
   // Read the committed blob. Git doesn't follow symlinks or expose working-tree drafts.
-  return { ref, sections: previewSections(await git(root, ['show', `${ref}:${CHARTER_PATH}`]) ?? '') };
+  const content = await git(root, ['show', `${ref}:${CHARTER_PATH}`]);
+  return { ref, exists: content !== undefined, sections: previewSections(content ?? '') };
+}
+
+export async function hasCommittedCharter(root: string): Promise<boolean> {
+  return (await committedCharter(root))?.exists === true;
 }
 
 export async function projectCharterProgress(root: string): Promise<string> {

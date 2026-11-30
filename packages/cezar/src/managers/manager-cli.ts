@@ -145,7 +145,7 @@ Starts a task.
   --effort <e>       ${EFFORTS.join(' | ')}; refused when the runner or model has no such level
   --dispatch         start it as the root of a dispatch tree, only for work worth splitting;
                      ignored in a trunk-based project, whose tasks work in its checkout${CONTENT_HELP}`,
-  projects: 'cez manager projects [--all] [--json] — list connected or registered projects and their managers. Use projects attach <id> [--access read|write] or projects detach <id> to propose a scope change.',
+  projects: 'cez manager projects [--all] [--json] — list connected or registered projects and their managers. Use projects attach <id> [--access read|write] or projects detach <id> to propose a scope change. Use projects add <repo URL or folder> to onboard a project.',
   artifacts: 'cez manager artifacts --project <id>',
   'remove-artifact': 'cez manager remove-artifact --project <id> <artifact-id> [--reason "…"]',
   scores: 'cez manager scores [--project <id>] [--since <date|7d>] [--group-by scorer|category|target]',
@@ -490,6 +490,10 @@ export async function runManagerCommand(
     const proposed = await call<{ actionId: string; status?: string; result?: string; replaced?: string[]; alsoWaitingIn?: string[] }>('/actions', { method: 'POST', body });
     const waiting = before.messages.find((message) => message.id === proposed.actionId);
     // An autonomous manager's action ran at once, a reused card included: the settled status wins over the snapshot.
+    if (proposed.status === 'running') {
+      io.log(`running ${proposed.actionId}: ${what} is already in progress`);
+      return;
+    }
     if (proposed.status && proposed.status !== 'pending') {
       io.log(proposed.status === 'done'
         ? `done ${proposed.actionId}: ${what} — ${proposed.result ?? 'ok'}`
@@ -527,6 +531,16 @@ export async function runManagerCommand(
     switch (command) {
       case 'projects': {
         const [operation, ...args] = rest;
+        if (operation === 'add') {
+          const { positionals, values } = parse('projects', args, { reason: { type: 'string' } }, true);
+          const [target] = positionals;
+          if (!target || positionals.length !== 1) fail('give exactly one repository URL or folder path');
+          await propose({
+            action: { type: 'add-project', target },
+            ...(values.reason ? { reason: values.reason } : {}),
+          }, 'adding a project and drafting its charter');
+          return 0;
+        }
         if (operation === 'attach' || operation === 'detach') {
           const { positionals, values } = parse('projects', args, {
             ...(operation === 'attach' ? { access: { type: 'string' } as const } : {}),

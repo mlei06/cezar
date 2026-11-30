@@ -78,6 +78,12 @@ describe('cez manager', () => {
     ]);
   });
 
+  it('proposes onboarding a folder with spaces as a single target', async () => {
+    const { run, calls } = harness();
+    expect(await run('projects', 'add', '/projects/Web UI', '--reason', 'Owner request')).toBe(0);
+    expect(calls.at(-1)?.body).toEqual({ action: { type: 'add-project', target: '/projects/Web UI' }, reason: 'Owner request' });
+  });
+
   it('prints attention and tasks', async () => {
     const { run, logs } = harness();
     expect(await run('status')).toBe(0);

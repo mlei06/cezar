@@ -1410,6 +1410,45 @@ describe('ManagerEngine', () => {
       expect(await engine.propose(auto.id, { action: { ...attach, projectId: 'missing' } })).toMatchObject({ status: 404 });
     });
 
+    it('registers and attaches only after approval, and retries charter creation through the registered folder', async () => {
+      const beta = { ...connected, id: 'beta', root: '/projects/beta' };
+      const row = { id: beta.id, name: beta.name, root: beta.root, addedAt: '', lastOpenedAt: '', status: 'ok', source: 'local' };
+      let registered = false;
+      let charterAttempts = 0;
+      const engine = makeEngine({
+        projects: async () => registered ? [connected, beta] : [connected],
+        request: async (path, init) => {
+          if (path.endsWith('/projects')) {
+            expect(JSON.parse(String(init?.body))).toEqual({ root: beta.root });
+            const response = Response.json({ project: row }, { status: registered ? 409 : 200 });
+            registered = true;
+            return response;
+          }
+          if (path.endsWith('/runs')) {
+            expect(JSON.parse(String(init?.body))).toMatchObject({ task: expect.stringContaining('.ai/project.md'), secrets: [] });
+            if (++charterAttempts === 1) return Response.json({ error: 'Agent unavailable' }, { status: 503 });
+            return Response.json({ id: 'charter-run' });
+          }
+          return Response.json({});
+        },
+      });
+      const manager = await engine.create({ name: 'Onboarding', instructions: '', projects: ['alpha'], autonomous: false });
+      if ('error' in manager) throw manager;
+      for (const expected of ['failed', 'done']) {
+        const proposed = await engine.propose(manager.id, { action: { type: 'add-project', target: beta.root } });
+        if ('error' in proposed) throw proposed;
+        expect(proposed.status).toBe('pending');
+        expect(charterAttempts).toBe(expected === 'failed' ? 0 : 1);
+        await engine.decide(manager.id, proposed.actionId, 'approve');
+        expect(engine.messages(manager.id, {}).messages.find((message) => message.id === proposed.actionId)).toMatchObject({
+          status: expected,
+          result: expect.stringContaining(expected === 'failed' ? 'Agent unavailable' : 'charter-run'),
+        });
+        expect(await engine.summary(manager.id)).toMatchObject({ connectedProjectIds: ['alpha', 'beta'] });
+      }
+      expect(charterAttempts).toBe(2);
+    });
+
     it('starts only a read-only task, on whichever agent was asked for', async () => {
       const engine = makeEngine();
       const id = await readOnly(engine);

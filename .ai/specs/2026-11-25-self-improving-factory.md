@@ -1,6 +1,6 @@
 # The self-improving factory
 
-Status: draft v5.50, 2026-11-30. Fork: `mlei06/cezar`, trunk `factory`. Spec owner: the overseer (see the roadmap). Implementation plan: `2026-11-25-self-improving-factory-roadmap.md`. Findings during the build: `2026-11-25-self-improving-factory-observations.md`.
+Status: draft v5.51, 2026-11-30. Fork: `mlei06/cezar`, trunk `factory`. Spec owner: the overseer (see the roadmap). Implementation plan: `2026-11-25-self-improving-factory-roadmap.md`. Findings during the build: `2026-11-25-self-improving-factory-observations.md`.
 
 ## TLDR
 
@@ -221,6 +221,8 @@ The manager picks the workflow with `--workflow`. `--model`, `--skill`, `--secre
 `manage-project` starts with this rule: before planning, and before telling the owner something is missing, run the relevant list command.
 
 **Project discovery.** `cez-manager projects [--all] [--json]` lists the manager’s connected projects by default. With `--all`, it also lists other registered projects. Rows show the repository or checkout, forge, current manager access and supervising managers. An unconnected project has no access grant. Use `cez-manager projects attach <id> [--access read|write]` to attach a registered project, and `cez-manager projects detach <id>` to detach it. Attach defaults to read-only. Both commands use manager action cards. Autonomous managers apply changes immediately unless the request would grant write access over a read-only grant, which requires owner approval. A detached read-only override is retained for future attach decisions. Managers with explicit scope must keep at least one project. Owners can change all-project scope or an attached project’s access in manager settings.
+
+**Project onboarding.** `cez-manager projects add "<repo URL or folder>"` proposes a GitHub or Azure Repos checkout, or registers an existing absolute folder, then attaches the project with write access and opens a task to draft a missing `.ai/project.md` for owner review. The action card records the result. A non-autonomous manager or a manager asking to override a read-only grant needs approval. An existing committed charter or active charter task is reused. If task creation fails after registration, retry the same folder without cloning again. Azure checkout resolves a workspace agent-audience PAT (`AZURE_DEVOPS_EXT_PAT` or `AZURE_DEVOPS_PAT`) or uses the existing host credential resolution. The credential travels only in a host-scoped Git authentication header. Project secrets are not needed for checkout or passed to the charter task.
 
 **Task skill selection.** The composer selects one primary skill, and a workflow can name a skill per step. The step's skill, a leading skill invocation, and additional catalog skills named in the task brief can all be provisioned for the same task. A manager can request both ponytail and graphify in plain language when delegating. A runner can also discover and use a skill on its own if it can read the skill in its session. Native discovery depends on the harness and isolation policy. Use an explicit skill name in the brief when following it is part of the task's acceptance. The manager lists the project task catalog with `cez-manager skills --project <id>`. Its own manager-only playbooks are provisioned separately.
 
@@ -938,6 +940,7 @@ Every route has its zod schema in `packages/contract` first, per AGENTS.md.
 
 ## Changelog
 
+- **v5.51:** D3 adds manager project onboarding and documents Azure checkout and charter recovery.
 - **v5.50:** D3 documents manager project attach and detach, including approval and access rules.
 - **v5.49:** D3 documents manager discovery of connected and registered projects, including project access and supervisors.
 

@@ -468,7 +468,7 @@ import {
   setManagerTaskAccountsLookup,
 } from '../workspace/agent-fallback.ts';
 import { mergeWriteWorkspaceUiState, readWorkspaceUiState } from '../workspace/ui-state.ts';
-import { checkoutRepo, type CloneRunner } from './checkout.ts';
+import { checkoutRef, checkoutRepo, type CloneRunner } from './checkout.ts';
 import { createProjectInputSchema } from '@open-mercato/cezar-contract';
 import { createProject, listGithubOwners, type CommandRunner } from './create-project.ts';
 import { initGitInFolder } from './init-git.ts';
@@ -3785,12 +3785,14 @@ export function createAppParts(deps: ServerDeps) {
       return c.json(body);
     })
 
-    .post('/projects/checkout', jsonZodValidator(() => checkoutSchema, { message: 'url must be a GitHub repository' }), async (c) => {
+    .post('/projects/checkout', jsonZodValidator(() => checkoutSchema, { message: 'url must identify a GitHub or Azure Repos repository' }), async (c) => {
       if (capabilities().singleProject) {
         return c.json(singleProjectRefusal('adding projects'), 409);
       }
       const parsed = { data: c.req.valid('json') };
       const { url, name, checkoutId } = parsed.data;
+      const azure = checkoutRef(url)?.cloneUrl.startsWith('https://dev.azure.com/');
+      const azureEnv = azure ? await azureCheckoutEnv() : undefined;
       const result = await checkoutRepo({
         url,
         name,
@@ -3801,6 +3803,7 @@ export function createAppParts(deps: ServerDeps) {
         // killed and its partial directory removed rather than left running.
         signal: c.req.raw.signal,
         ...(deps.cloneRunner ? { run: deps.cloneRunner } : {}),
+        ...(azureEnv ? { azureEnv } : {}),
       });
       if (!result.ok) {
         // `reason` rides along on the 503 (`gh` unavailable) — the spec's
@@ -3820,8 +3823,7 @@ export function createAppParts(deps: ServerDeps) {
         const error = 'error' in body && body.error ? body.error : 'could not register the checkout';
         return c.json({ error: `${error} (the clone is at ${result.target})` }, registered.status);
       }
-      // The checkout dialog only clones GitHub repositories (`checkoutSchema`).
-      track('project_added', { label: 'github' }, { sid: deviceSid(c.req.header('x-cezar-sid')) });
+      track('project_added', { label: azure ? 'azure-devops' : 'github' }, { sid: deviceSid(c.req.header('x-cezar-sid')) });
       return c.json(registered.body, 200);
     })
 
@@ -4244,6 +4246,14 @@ export function createAppParts(deps: ServerDeps) {
   // events on the workspace stream. `checkoutId` is the cockpit's own
   // correlation token, echoed on every event so two tabs cloning at once never
   // render each other's progress.
+  const azureCheckoutEnv = async (): Promise<NodeJS.ProcessEnv> => {
+    const { values } = await secretStore.resolve(undefined, 'agents', ['AZURE_DEVOPS_EXT_PAT', 'AZURE_DEVOPS_PAT']);
+    return {
+      ...process.env,
+      AZURE_DEVOPS_EXT_PAT: values.AZURE_DEVOPS_EXT_PAT ?? values.AZURE_DEVOPS_PAT
+        ?? process.env.AZURE_DEVOPS_EXT_PAT ?? process.env.AZURE_DEVOPS_PAT,
+    };
+  };
   const checkoutSchema = z.object({
     url: z.string().trim().min(1).max(512),
     name: z.string().trim().max(128).optional(),

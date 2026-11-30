@@ -102,6 +102,7 @@ const ACTION_LABEL: Record<ManagerActionRequest['type'], 'merge' | 'automation' 
   'add-job': 'job',
   'connector-call': 'connector',
   'remove-artifact': 'artifact',
+  'add-project': 'project-scope',
   'attach-project': 'project-scope',
   'detach-project': 'project-scope',
 };

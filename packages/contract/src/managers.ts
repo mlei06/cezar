@@ -478,6 +478,10 @@ export const managerActionRequestSchema = z.discriminatedUnion('type', [
     type: z.literal('detach-project'),
     projectId: boundedId,
   }),
+  z.object({
+    type: z.literal('add-project'),
+    target: z.string().trim().min(1).max(4096),
+  }),
   /** A job runs unattended, so one the agent asks for waits for the user too. */
   z.object({
     type: z.literal('add-job'),

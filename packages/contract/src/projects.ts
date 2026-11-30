@@ -166,8 +166,8 @@ export const updateProjectInputSchema = z
 export type UpdateProjectInput = z.infer<typeof updateProjectInputSchema>;
 
 /**
- * `POST /api/v1/projects/checkout` (multi-project spec, step 4.3) — the clone-from-GitHub body.
- * `name` defaults server-side to the repo name; `checkoutId` is the cockpit's own correlation
+ * `POST /api/v1/projects/checkout` (multi-project spec, step 4.3) — the GitHub or Azure Repos checkout body.
+ * `name` defaults server-side to the repo name (with spaces replaced by hyphens for Azure); `checkoutId` is the cockpit's own correlation
  * token, echoed on every `checkout-progress` event so two tabs cloning at once never render each
  * other's progress.
  */
