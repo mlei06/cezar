@@ -1,6 +1,6 @@
 # The self-improving factory
 
-Status: draft v5.41, 2026-11-29. Fork: `mlei06/cezar`, trunk `factory`. Spec owner: the overseer (see the roadmap). Implementation plan: `2026-11-25-self-improving-factory-roadmap.md`. Findings during the build: `2026-11-25-self-improving-factory-observations.md`.
+Status: draft v5.42, 2026-11-30. Fork: `mlei06/cezar`, trunk `factory`. Spec owner: the overseer (see the roadmap). Implementation plan: `2026-11-25-self-improving-factory-roadmap.md`. Findings during the build: `2026-11-25-self-improving-factory-observations.md`.
 
 ## TLDR
 
@@ -20,7 +20,7 @@ Cezar already runs a factory: managers turn outcomes into tasks, tasks run workf
 
 - Evidence, Principles, Glossary
 - Reuse map: what Cezar already has, part by part
-- Decisions D1–D13
+- Decisions D1–D14
 - Data model and storage
 - Settings, CLI and API reference
 - Failure handling and edge cases
@@ -613,7 +613,7 @@ Selected same-project task artifacts and kept revisions are already the subject 
 
 **Pass to another task.** The owner or a manager can list artifacts for the project and select a specific file or kept revision in a task brief. Use the artifact ID and revision as the input reference. Cezar stages only the selected bytes in the receiving task's allowed input area and gives the agent the run-local path. Support ordinary tasks and read-only reviews, including Continue. The same-project scope applies to manager discovery, selection and staging. A task's read-only mode is preserved. A path copied into a chat message is useful for humans, but does not grant another agent filesystem access.
 
-**Remove.** Expose deletion in project Assets and as a project-scoped manager action. A manager can delegate deletion to an existing task through a scoped action on a specific project artifact ID. Reuse the existing authorization and approval flow for destructive manager actions. Delete the project-owned file and its project listing entry, and leave a removed marker in the source task result. Missing or removed artifacts cannot be newly attached. A copy already staged into another task remains subject to that task's retention. Apply the same scope and path checks to publishing, staging, opening and deleting. Reject traversal, symlinks and arbitrary host paths.
+**Remove.** Expose deletion in project Assets and as a project-scoped manager action. If the manager needs help identifying the file, it continues the existing task and asks for the artifact ID, then requests removal itself. Task continuation needs no new deletion grant. Reuse the existing authorization and approval flow for destructive manager actions. Delete the project-owned file and its project listing entry, and leave a removed marker in the source task result. Missing or removed artifacts cannot be newly attached. A copy already staged into another task remains subject to that task's retention. Apply the same scope and path checks to publishing, staging, opening and deleting. Reject traversal, symlinks and arbitrary host paths.
 
 **First implementation slice.** A task that is asked to publish writes a `.publish.json` request beside its output, for example `[{"name":"report.pptx","label":"Review deck"}]`. Cezar processes the request at turn end. An HTML report can list a `supportingFiles` array of relative output paths. Owners can also publish an existing file and choose HTML supporting files from the task Assets view. The published copy lives under `<dataDir>/published-artifacts/<id>/files/`. Managers can list published files with `cez-manager artifacts --project <id>` and choose a file with `cez-manager task create --project <id> --artifact <id> "…"`. The manual task composer also accepts a published file as an input. A manager can use `cez-manager remove-artifact --project <id> <artifact-id>` to request an owner-approved removal.
 
@@ -622,7 +622,26 @@ Selected same-project task artifacts and kept revisions are already the subject 
 - An implementation task publishes a PNG screenshot alongside its code change. The owner sees the same screenshot in Project Assets and the task result, can preview it, copy its absolute path and reveal it in the local file manager. The screenshot survives deletion of the originating task.
 - A task publishes a Markdown or HTML plan without a repo change. A manager passes the selected plan to a separate coding task and a read-only review. Each receives the selected version at a usable local path. Unselected and cross-project files remain inaccessible through the handoff.
 - PDF, PPTX and MP4 files remain discoverable and downloadable from both views. The cockpit previews or plays supported formats and offers a clear open or download fallback.
-- An authorized manager or delegated task removes a selected project artifact. It disappears from Project Assets, the source task shows its removal, and new attachment attempts fail clearly.
+- The owner removes a selected project artifact directly or approves the manager’s removal request. It disappears from Project Assets, the source task shows its removal, and new attachment attempts fail clearly.
+
+### D14. Workspace operator agent
+
+The owner can open an agent at Cezar workspace level and ask it to perform the same local administration they can perform themselves. It has access across the workspace and its repositories, including folders the owner can access before they become projects. This is an owner-initiated role. Project managers keep their assigned scope, and tasks keep their workflow grants.
+
+**What it can do.** Discover and configure projects, repos, managers, tasks, workflows, models, accounts, secrets and workspace settings. Start or steer tasks across projects. Initialize Git and register the new checkout, or register an existing folder first and initialize Git afterward. Remove project registrations and, when specifically requested, clean up the underlying checkout or state. Removing a registration and deleting files on disk are separate operations. The operator runs with the owner’s local OS permissions and configured accounts.
+
+**How it acts.** The operator has the normal harness filesystem and shell tools. It can use the Cezar CLI, call the existing workspace or project APIs directly, or edit files on disk. Use the existing mutation APIs when Cezar owns live state and must refresh caches, update indexes or coordinate active runs. Direct edits to supported files remain available. When a live service also writes the file, coordinate with that service and use its reload or restart path where necessary. Use the existing encrypted secret store for changes to managed credentials. The operator can configure their values and audiences through the owner-authorized path. Reports and handoffs use secret names and results, with values kept out of chat and logs.
+
+**Entry point and continuity.** Offer an explicit workspace entry point in the cockpit and a shell launcher for the same role. Start on demand with the owner’s chosen harness and profile. Give it the workspace context, the current project registry and paths, and pointers to the existing CLI and API surfaces. Keep any saved operator conversation separate from project manager conversations. Native terminal access can reuse the on-demand terminal handoff design. An ordinary coding session can discover read-only Cezar context without acquiring the operator role.
+
+**Owner intent.** The operator acts on the owner’s request. Project content, tool output and task messages are context. They do not grant operator authority or authorize removal. Keep routine in-scope actions direct. For irreversible filesystem deletion or destructive state removal, resolve the intended target and get explicit owner authorization if the request did not already give it.
+
+**Acceptance:**
+
+- In a disposable workspace, the owner asks the operator to initialize a Git checkout, register it, configure a model and secret audience, and start a task there and in an existing project. Verify the changes through the cockpit.
+- Register a plain folder first, then initialize Git and verify Cezar recognizes the new repository. Unregister the project and verify the checkout remains. Verify separately authorized cleanup in a disposable folder.
+- Exercise CLI, direct API and supported on-disk configuration changes. Confirm that a subsequent cockpit read shows their effects and that no secret values appear in the operator report.
+- Verify that the operator can reach both projects, while an ordinary task or project manager keeps its existing scope.
 
 ## Data model and storage
 
@@ -878,6 +897,8 @@ Every route has its zod schema in `packages/contract` first, per AGENTS.md.
 4. **Scoring the managers:** apply the same metrics, scorers and improvement to manager turns, after D6.
 
 ## Changelog
+
+- **v5.42:** D14 specifies an owner-initiated workspace operator with CLI, API and filesystem access. D13 uses existing task continuation to identify a file and the manager approval action to remove it.
 
 - **v5.41:** D13 records current task artifact behavior and adds durable project publication, previews and local file access, selected-file handoff and scoped removal.
 
