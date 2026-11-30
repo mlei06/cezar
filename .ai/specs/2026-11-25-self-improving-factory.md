@@ -1,6 +1,6 @@
 # The self-improving factory
 
-Status: draft v5.45, 2026-11-30. Fork: `mlei06/cezar`, trunk `factory`. Spec owner: the overseer (see the roadmap). Implementation plan: `2026-11-25-self-improving-factory-roadmap.md`. Findings during the build: `2026-11-25-self-improving-factory-observations.md`.
+Status: draft v5.46, 2026-11-30. Fork: `mlei06/cezar`, trunk `factory`. Spec owner: the overseer (see the roadmap). Implementation plan: `2026-11-25-self-improving-factory-roadmap.md`. Findings during the build: `2026-11-25-self-improving-factory-observations.md`.
 
 ## TLDR
 
@@ -662,12 +662,19 @@ The owner can open an agent at Cezar workspace level and ask it to perform the s
 
 Use the project as the access scope and isolate browser profiles per session. The cockpit delivers the view and user input through authenticated access. A session can outlive the task that launched it and can be reopened while it runs. Stop and reclaim idle sessions, with an explicit keep-open option. A closed session releases its browser process. Screenshots and recordings can be published through D13.
 
+**Browser automation.** Use Playwright to drive Chromium on the VM. Check whether Cezar's existing `agent-browser` test adapter can drive a Cezar-owned session before adding a runtime dependency. Give each named session an isolated browser context with its own cookies, storage and tabs. Cezar owns session IDs, lifecycle and project access. Keep the Playwright or browser debugging endpoint private to the VM service.
+
+**Agent and owner controls.** Start with a project-scoped Cezar CLI that lets an authorized task launch or select a session, navigate, inspect pages, click, type, switch tabs and capture screenshots. Each operation targets that session ID and uses the task's existing project scope. An MCP adapter can expose the same operations later if needed. The cockpit streams the view of that session and routes the owner's mouse and keyboard input to the same tab. Playwright supplies browser automation. Cezar supplies the live view, input routing and control handoff.
+
+Only one controller sends input at a time. The owner can watch while the agent drives, take control once an in-flight action settles or is cancelled, and hand control back. The agent sees the current tab and page state on return. Handoff preserves cookies, storage and open tabs.
+
 **Reuse and boundary.** Cezar already has a task Preview for browser-reachable URLs. The [task preview apps spec](2026-10-31-task-preview-apps.md) describes a separate-origin hosted gateway for framed previews. Reuse Preview and its project or task navigation where they fit. D15's VM-side browser has its own tabs, profile and live controls. It can open a VM-local app without requiring that app to be exposed on an externally reachable port.
 
 **Acceptance:**
 
 - From a laptop, sign in to the cockpit through HTTPS and download a project artifact. Open an explicitly network-reachable app at its VM address and port in a separate tab.
 - In the same project, have task agents launch two browser sessions against different apps, including one loopback-only VM app. See both sessions in the project list, open either live view and interact with it, and return control to the agent.
+- Have the agent open a VM-loopback app. Take control in the cockpit and change a form field. Hand control back and verify the agent reads the new value in the same tab with its session state intact.
 - Close one session and verify the other remains usable. A different project cannot attach to either session. Publish a screenshot to the originating project.
 
 ## Data model and storage
@@ -924,6 +931,8 @@ Every route has its zod schema in `packages/contract` first, per AGENTS.md.
 4. **Scoring the managers:** apply the same metrics, scorers and improvement to manager turns, after D6.
 
 ## Changelog
+
+- **v5.46:** D15 specifies Playwright-backed agent controls, a shared browser session, and owner-to-agent control handoff.
 
 - **v5.45:** D15 records authenticated HTTPS cockpit access, direct VM app access, and on-demand project browser sessions.
 
