@@ -16,6 +16,8 @@ export const projectBrowserSessionSchema = z.object({
   name: z.string(),
   url: z.string(),
   startedAt: z.string(),
+  controller: z.string().nullable().optional(),
+  activeTabId: z.uuid().nullable().optional(),
 });
 
 export type ProjectBrowserSession = z.infer<typeof projectBrowserSessionSchema>;
@@ -23,7 +25,12 @@ export type ProjectBrowserSession = z.infer<typeof projectBrowserSessionSchema>;
 const selector = z.string().min(1).max(1000);
 export const projectBrowserActionSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('inspect') }),
+  z.strictObject({ kind: z.literal('tabs') }),
+  z.strictObject({ kind: z.literal('new-tab'), url: projectBrowserUrlSchema.optional() }),
+  z.strictObject({ kind: z.literal('select-tab'), tabId: z.uuid() }),
   z.strictObject({ kind: z.literal('click'), selector }),
   z.strictObject({ kind: z.literal('type'), selector, text: z.string().max(20_000) }),
 ]);
 export type ProjectBrowserAction = z.infer<typeof projectBrowserActionSchema>;
+
+export const projectBrowserControlSchema = z.strictObject({ taskId: z.uuid().nullable() });

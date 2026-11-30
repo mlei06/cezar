@@ -87,7 +87,7 @@ import { DetectedUrls } from './terminal/detected-urls.ts';
 import { processSnapshot } from './terminal/foreground.ts';
 import { loadPty } from './terminal/pty-module.ts';
 import { discoverShells } from './terminal/shells.ts';
-import { projectBrowserActionSchema, projectBrowserCreateSchema, projectBrowserNavigateSchema, projectBrowserSessionParamsSchema } from '@open-mercato/cezar-contract';
+import { projectBrowserActionSchema, projectBrowserControlSchema, projectBrowserCreateSchema, projectBrowserNavigateSchema, projectBrowserSessionParamsSchema } from '@open-mercato/cezar-contract';
 import { BrowserSessionError, ProjectBrowserSessions } from './browser/project-sessions.ts';
 import { TerminalSessions, projectTerminalOwner, type TerminalSessionInfo } from './terminal/sessions.ts';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
@@ -748,7 +748,7 @@ async function legacyWorktreeMutation<T>(project: ProjectContext, runId: string,
 
 /** Hono env for the mirrored project-route table: the scope resolver puts the
  *  request's `ProjectContext` on the context, handlers read `c.get('project')`. */
-type ProjectApiEnv = { Variables: { project: ProjectContext } };
+type ProjectApiEnv = { Variables: { project: ProjectContext; browserActor?: string } };
 
 /** `projectId` gate at the route boundary (spec "Project identity"): the slug
  *  shape or the reserved `default` alias — validated BEFORE touching any map
@@ -9662,8 +9662,10 @@ export function createAppParts(deps: ServerDeps) {
       return c.json({ error: 'Project browser sessions are unavailable on this connection.' }, 409);
     }
     const credential = c.req.header('authorization');
-    if (credential && /^Bearer\b/i.test(credential) && !c.get('project').manager.browserTaskForCapability(credential.match(/^Bearer (\S+)$/i)?.[1])) {
-      return c.json({ error: 'This task has no active browser grant for this project.' }, 403);
+    if (credential && /^Bearer\b/i.test(credential)) {
+      const task = c.get('project').manager.browserTaskForCapability(credential.match(/^Bearer (\S+)$/i)?.[1]);
+      if (!task) return c.json({ error: 'This task has no active browser grant for this project.' }, 403);
+      c.set('browserActor', task.id);
     }
     await next();
   });
@@ -9675,19 +9677,34 @@ export function createAppParts(deps: ServerDeps) {
       return c.json({ sessions: projectBrowsers.list(c.get('project').root) });
     })
     .post('/browser-sessions', jsonZodValidator(projectBrowserCreateSchema), async (c) => {
-      try { return c.json(await projectBrowsers.create(c.get('project').root, c.req.valid('json')), 201); }
+      try { return c.json(await projectBrowsers.create(c.get('project').root, c.req.valid('json'), c.get('browserActor') ?? null), 201); }
       catch (error) { if (!(error instanceof BrowserSessionError)) throw error; return c.json({ error: error.message }, error.status); }
     })
     .post('/browser-sessions/:sessionId/navigate', paramZodValidator(projectBrowserSessionParamsSchema),
       jsonZodValidator(projectBrowserNavigateSchema), async (c) => {
         try {
-          return c.json(await projectBrowsers.navigate(c.get('project').root, c.req.valid('param').sessionId, c.req.valid('json').url));
+          return c.json(await projectBrowsers.navigate(c.get('project').root, c.req.valid('param').sessionId, c.req.valid('json').url, c.get('browserActor') ?? null));
         } catch (error) { if (!(error instanceof BrowserSessionError)) throw error; return c.json({ error: error.message }, error.status); }
       })
     .post('/browser-sessions/:sessionId/action', paramZodValidator(projectBrowserSessionParamsSchema),
       jsonZodValidator(projectBrowserActionSchema), async (c) => {
         try {
-          return c.json(await projectBrowsers.act(c.get('project').root, c.req.valid('param').sessionId, c.req.valid('json')));
+          return c.json(await projectBrowsers.act(c.get('project').root, c.req.valid('param').sessionId, c.req.valid('json'), c.get('browserActor') ?? null));
+        } catch (error) { if (!(error instanceof BrowserSessionError)) throw error; return c.json({ error: error.message }, error.status); }
+      })
+    .post('/browser-sessions/:sessionId/control', paramZodValidator(projectBrowserSessionParamsSchema),
+      jsonZodValidator(projectBrowserControlSchema), async (c) => {
+        if (c.get('browserActor')) return c.json({ error: 'Only the workspace owner can hand over control.' }, 403);
+        const project = c.get('project');
+        const { taskId } = c.req.valid('json');
+        if (taskId) {
+          const task = project.store.getRun(taskId);
+          if (!task || !['running', 'waiting'].includes(task.status) || task.readOnly || task.replayOf) {
+            return c.json({ error: 'Choose a running or waiting writable task in this project.' }, 409);
+          }
+        }
+        try {
+          return c.json(await projectBrowsers.setController(project.root, c.req.valid('param').sessionId, taskId));
         } catch (error) { if (!(error instanceof BrowserSessionError)) throw error; return c.json({ error: error.message }, error.status); }
       })
     .get('/browser-sessions/:sessionId/screenshot', paramZodValidator(projectBrowserSessionParamsSchema), async (c) => {
@@ -9698,7 +9715,7 @@ export function createAppParts(deps: ServerDeps) {
     })
     .delete('/browser-sessions/:sessionId', paramZodValidator(projectBrowserSessionParamsSchema), async (c) => {
       try {
-        await projectBrowsers.close(c.get('project').root, c.req.valid('param').sessionId);
+        await projectBrowsers.close(c.get('project').root, c.req.valid('param').sessionId, c.get('browserActor') ?? null);
         return c.json({ closed: true as const });
       } catch (error) { if (!(error instanceof BrowserSessionError)) throw error; return c.json({ error: error.message }, error.status); }
     });

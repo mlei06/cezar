@@ -2,13 +2,13 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { projectBrowserActionSchema, projectBrowserCreateSchema, projectBrowserNavigateSchema, projectBrowserSessionParamsSchema } from '@open-mercato/cezar-contract';
 
-const USAGE = 'cezar browser list | start <name> [url] | navigate <session> <url> | inspect <session> | click <session> <selector> | type <session> <selector> <text> | screenshot <session> [output.png] | close <session>';
+const USAGE = 'cezar browser list | start <name> [url] | navigate <session> <url> | inspect <session> | click <session> <selector> | type <session> <selector> <text> | tabs <session> | new-tab <session> [url] | select-tab <session> <tab> | screenshot <session> [output.png] | close <session>';
 
 export async function runProjectBrowserCommand(args: string[], env: NodeJS.ProcessEnv = process.env, io = { fetch, log: console.log, error: console.error }): Promise<number> {
   const [command, first, second, third] = args;
   if (!command || command === '--help') { io.log(USAGE); return 0; }
   const usage = () => { io.error(USAGE); return 1; };
-  const match = { list: [1], start: [2, 3], navigate: [3], inspect: [2], click: [3], type: [4], screenshot: [2, 3], close: [2] };
+  const match = { list: [1], start: [2, 3], navigate: [3], inspect: [2], click: [3], type: [4], tabs: [2], 'new-tab': [2, 3], 'select-tab': [3], screenshot: [2, 3], close: [2] };
   if (!Object.hasOwn(match, command) || !match[command as keyof typeof match].includes(args.length)) return usage();
 
   if (!env.CEZ_API_URL || !env.CEZ_PROJECT_ID || !env.CEZ_BROWSER_CAPABILITY) {
@@ -40,9 +40,11 @@ export async function runProjectBrowserCommand(args: string[], env: NodeJS.Proce
           body = projectBrowserNavigateSchema.parse({ url: second });
         } else {
           url += '/action';
-          body = projectBrowserActionSchema.parse(command === 'inspect' ? { kind: command }
-            : command === 'click' ? { kind: command, selector: second }
-              : { kind: command, selector: second, text: third });
+          const payload = command === 'click' ? { selector: second }
+            : command === 'type' ? { selector: second, text: third }
+              : command === 'new-tab' ? { url: second }
+                : command === 'select-tab' ? { tabId: second } : {};
+          body = projectBrowserActionSchema.parse({ kind: command, ...payload });
         }
       }
     }

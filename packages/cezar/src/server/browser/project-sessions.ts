@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { Browser, Page } from 'playwright-core';
+import type { Browser, BrowserContext, Page } from 'playwright-core';
 import type { ProjectBrowserAction, ProjectBrowserSession } from '@open-mercato/cezar-contract';
 
 const IDLE_MS = 30 * 60_000;
@@ -18,7 +18,9 @@ async function launchChromium(): Promise<Browser> {
 
 interface LiveBrowser {
   browser: Browser;
+  context: BrowserContext;
   page: Page;
+  tabs: WeakMap<Page, string>;
 }
 
 interface Entry {
@@ -29,6 +31,8 @@ interface Entry {
   launching: Promise<LiveBrowser>;
   live?: LiveBrowser;
   idle?: ReturnType<typeof setTimeout>;
+  controller: string | null;
+  busy?: boolean;
 }
 
 export class BrowserSessionError extends Error {
@@ -48,7 +52,7 @@ export class ProjectBrowserSessions {
       entry.projectRoot === projectRoot && entry.live ? [this.summary(entry, entry.live)] : []);
   }
 
-  async create(projectRoot: string, input: { name: string; url?: string }): Promise<ProjectBrowserSession> {
+  async create(projectRoot: string, input: { name: string; url?: string }, actor: string | null = null): Promise<ProjectBrowserSession> {
     if (this.disposed) throw new BrowserSessionError('Browser sessions are shutting down.', 503);
     if (this.entries.size >= MAX_WORKSPACE_SESSIONS ||
       [...this.entries.values()].filter((entry) => entry.projectRoot === projectRoot).length >= MAX_PROJECT_SESSIONS) {
@@ -56,7 +60,7 @@ export class ProjectBrowserSessions {
     }
     const id = randomUUID();
     const launching = this.open(input.url);
-    const entry: Entry = { id, name: input.name, projectRoot, startedAt: new Date().toISOString(), launching };
+    const entry: Entry = { id, name: input.name, projectRoot, startedAt: new Date().toISOString(), launching, controller: actor };
     this.entries.set(id, entry);
     let live: LiveBrowser;
     try {
@@ -76,30 +80,67 @@ export class ProjectBrowserSessions {
     return this.summary(entry, live);
   }
 
-  async navigate(projectRoot: string, id: string, url: string): Promise<ProjectBrowserSession> {
+  async navigate(projectRoot: string, id: string, url: string, actor: string | null = null): Promise<ProjectBrowserSession> {
     const entry = this.find(projectRoot, id);
-    const live = await entry.launching;
+    return this.input(entry, actor, async (live) => {
+      await this.goto(this.page(live), url);
+      return this.summary(entry, live);
+    });
+  }
+
+  async setController(projectRoot: string, id: string, taskId: string | null): Promise<ProjectBrowserSession> {
+    const entry = this.find(projectRoot, id);
+    const live = entry.live;
+    if (!live || entry.busy) throw new BrowserSessionError('Wait for the current browser action to finish.', 409);
+    entry.controller = taskId;
     this.touch(entry);
-    await this.goto(live.page, url);
     return this.summary(entry, live);
   }
 
-  async act(projectRoot: string, id: string, action: ProjectBrowserAction) {
+  async act(projectRoot: string, id: string, action: ProjectBrowserAction, actor: string | null = null) {
     const entry = this.find(projectRoot, id);
     const live = await entry.launching;
     this.touch(entry);
-    try {
-      if (action.kind === 'inspect') {
-        const text = await live.page.locator('body').innerText({ timeout: NAVIGATION_TIMEOUT_MS });
-        return { session: this.summary(entry, live), text: text.slice(0, 16_000) };
-      }
-      const target = live.page.locator(action.selector);
-      if (action.kind === 'click') await target.click({ timeout: NAVIGATION_TIMEOUT_MS });
-      else await target.fill(action.text, { timeout: NAVIGATION_TIMEOUT_MS });
-      return { session: this.summary(entry, live) };
-    } catch {
-      throw new BrowserSessionError('The browser action could not complete on this tab.', 409);
+    if (action.kind === 'tabs') {
+      return { session: this.summary(entry, live), tabs: live.context.pages().map((page) => ({ id: this.tabId(live, page), url: page.url() })) };
     }
+    if (action.kind === 'inspect') {
+      try {
+        const text = await this.page(live).locator('body').innerText({ timeout: NAVIGATION_TIMEOUT_MS });
+        return { session: this.summary(entry, live), text: text.slice(0, 16_000) };
+      } catch {
+        throw new BrowserSessionError('Could not inspect the active tab.', 409);
+      }
+    }
+    return this.input(entry, actor, async () => {
+      try {
+        if (action.kind === 'new-tab') {
+          live.page = await live.context.newPage();
+          if (action.url) await this.goto(live.page, action.url);
+        } else if (action.kind === 'select-tab') {
+          const page = live.context.pages().find((page) => this.tabId(live, page) === action.tabId);
+          if (!page) throw new BrowserSessionError('Browser tab not found.', 404);
+          live.page = page;
+        } else {
+          const target = this.page(live).locator(action.selector);
+          if (action.kind === 'click') await target.click({ timeout: NAVIGATION_TIMEOUT_MS });
+          else await target.fill(action.text, { timeout: NAVIGATION_TIMEOUT_MS });
+        }
+        return { session: this.summary(entry, live) };
+      } catch (error) {
+        if (error instanceof BrowserSessionError) throw error;
+        throw new BrowserSessionError('The browser action could not complete on this tab.', 409);
+      }
+    });
+  }
+
+  private async input<T>(entry: Entry, actor: string | null, action: (live: LiveBrowser) => Promise<T>): Promise<T> {
+    if (!entry.live || entry.busy) throw new BrowserSessionError('Wait for the current browser action to finish.', 409);
+    if (entry.controller !== actor) throw new BrowserSessionError('Hand over browser control before sending input.', 409);
+    entry.busy = true;
+    this.touch(entry);
+    try { return await action(entry.live); }
+    finally { entry.busy = false; }
   }
 
   async screenshot(projectRoot: string, id: string): Promise<Uint8Array<ArrayBuffer>> {
@@ -107,14 +148,16 @@ export class ProjectBrowserSessions {
     const live = await entry.launching;
     this.touch(entry);
     try {
-      return Uint8Array.from(await live.page.screenshot({ timeout: NAVIGATION_TIMEOUT_MS }));
+      return Uint8Array.from(await this.page(live).screenshot({ timeout: NAVIGATION_TIMEOUT_MS }));
     } catch {
       throw new BrowserSessionError('Could not capture the browser tab.', 409);
     }
   }
 
-  async close(projectRoot: string, id: string): Promise<void> {
-    await this.stop(this.find(projectRoot, id));
+  async close(projectRoot: string, id: string, actor: string | null = null): Promise<void> {
+    const entry = this.find(projectRoot, id);
+    if (actor !== null && entry.controller !== actor) throw new BrowserSessionError('Hand over browser control before closing this session.', 409);
+    await this.stop(entry);
   }
 
   async closeProject(projectRoot: string): Promise<void> {
@@ -133,7 +176,23 @@ export class ProjectBrowserSessions {
   }
 
   private summary(entry: Entry, live: LiveBrowser): ProjectBrowserSession {
-    return { id: entry.id, name: entry.name, startedAt: entry.startedAt, url: live.page.url() };
+    const page = live.page.isClosed() ? live.context.pages()[0] : live.page;
+    return {
+      id: entry.id, name: entry.name, startedAt: entry.startedAt, url: page?.url() ?? 'about:blank',
+      controller: entry.controller, activeTabId: page ? this.tabId(live, page) : null,
+    };
+  }
+
+  private page(live: LiveBrowser): Page {
+    const page = live.page.isClosed() ? live.context.pages()[0] : live.page;
+    if (!page) throw new BrowserSessionError('Open a browser tab first.', 409);
+    return page;
+  }
+
+  private tabId(live: LiveBrowser, page: Page): string {
+    const id = live.tabs.get(page) ?? randomUUID();
+    live.tabs.set(page, id);
+    return id;
   }
 
   private async open(url: string | undefined): Promise<LiveBrowser> {
@@ -147,7 +206,7 @@ export class ProjectBrowserSessions {
       const context = await browser.newContext({ acceptDownloads: false });
       const page = await context.newPage();
       if (url) await this.goto(page, url);
-      return { browser, page };
+      return { browser, context, page, tabs: new WeakMap() };
     } catch (error) {
       await browser.close().catch(() => {});
       if (error instanceof BrowserSessionError) throw error;

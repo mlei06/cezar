@@ -151,6 +151,10 @@ describe('manager task instruction propagation through the HTTP API and workflow
     const get = (id: string, value: string | undefined) => apiRequest(app, url(id), { headers: { Authorization: `Bearer ${value}` } });
     await expect.poll(async () => (await get(bootProjectId, capability)).status, { timeout: 5_000 }).toBe(200);
     expect((await get(other.id, capability)).status).toBe(403);
+    const handoff = await apiRequest(app, `${url(bootProjectId)}/22222222-2222-4222-8222-222222222222/control`, {
+      method: 'POST', headers: { Authorization: `Bearer ${capability}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ taskId: null }),
+    });
+    expect(handoff.status).toBe(403);
     expect((await get(bootProjectId, 'invalid')).status).toBe(403);
     runs.cancel(task.runId);
     expect((await get(bootProjectId, capability)).status).toBe(403);

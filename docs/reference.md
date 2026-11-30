@@ -209,7 +209,8 @@ permissions** to reopen it on the same account.
 
 When project browsers are enabled, a running writable task can use
 `node "$CEZ_BIN" browser --help` to list, start, navigate, inspect, click, type,
-capture a screenshot or close a session in its own project. Screenshots
+switch tabs, capture a screenshot or close a session in its own project. The
+owner can take control or hand it to a writable task in that project. Screenshots
 default to the task’s artifacts directory.
 
 Settings is one full-screen surface with one navigation (the app sidebar is
