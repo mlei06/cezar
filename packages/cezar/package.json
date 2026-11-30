@@ -78,6 +78,7 @@
   },
   "optionalDependencies": {
     "@lydell/node-pty": "^1.2.0-beta.15",
-    "@napi-rs/keyring": "^2.1.1"
+    "@napi-rs/keyring": "^2.1.1",
+    "playwright-core": "1.63.0"
   }
 }

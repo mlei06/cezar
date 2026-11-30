@@ -87,6 +87,8 @@ import { DetectedUrls } from './terminal/detected-urls.ts';
 import { processSnapshot } from './terminal/foreground.ts';
 import { loadPty } from './terminal/pty-module.ts';
 import { discoverShells } from './terminal/shells.ts';
+import { projectBrowserCreateSchema, projectBrowserNavigateSchema, projectBrowserSessionParamsSchema } from '@open-mercato/cezar-contract';
+import { BrowserSessionError, ProjectBrowserSessions } from './browser/project-sessions.ts';
 import { TerminalSessions, projectTerminalOwner, type TerminalSessionInfo } from './terminal/sessions.ts';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { AutomationStore } from '../automations/store.ts';
@@ -118,6 +120,7 @@ import { homedir } from 'node:os';
 import { basename, delimiter, dirname, extname, join, posix, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Hono, type Context } from 'hono';
+import { createMiddleware } from 'hono/factory';
 import type { TypedResponse } from 'hono';
 import type { HonoBase } from 'hono/hono-base';
 import type { BlankEnv, MergeSchemaPath, Next, Schema } from 'hono/types';
@@ -572,6 +575,7 @@ import {
 export interface ServerDeps {
   /** Register app-owned cleanup for the hosting server lifecycle. */
   onDispose?: (cleanup: () => void) => void;
+  projectBrowserSessions?: ProjectBrowserSessions;
   enableFactoryScoring?: boolean;
   factoryScoringRecoveredSince?: number;
   repoRoot: string;
@@ -1809,6 +1813,8 @@ export function createAppParts(deps: ServerDeps) {
   const accountsVisible = () => accountsEnabled() || phoneAccounts();
   // The task terminal's registry (spec `2026-10-07-task-workspace` §6): one per server, because a
   // shell outlives the request that opened it and belongs to the host, not to a project context.
+  const projectBrowsers = deps.projectBrowserSessions ?? new ProjectBrowserSessions();
+  deps.onDispose?.(() => { void projectBrowsers.dispose(); });
   const detectedUrls = new DetectedUrls();
   const terminalSessions = deps.terminalSessions ?? new TerminalSessions(undefined, detectedUrls);
   deps.onDispose?.(() => terminalSessions.closeAll());
@@ -3703,6 +3709,7 @@ export function createAppParts(deps: ServerDeps) {
       // Its terminals live in the app-level registry, which no project route reaches once it is gone.
       for (const run of contexts.peek(id)?.store.listRuns() ?? []) stopTaskProcesses(run.id);
       stopTaskProcesses(projectTerminalOwner(entry.root));
+      void projectBrowsers.closeProject(entry.root);
       contexts.dispose(id);
       workspaceEvents.emit('project-removed', { id });
       const body: RemoveProjectResponse = { removed: true, id, ...(webhookWarning ? { warning: webhookWarning } : {}) };
@@ -9650,6 +9657,42 @@ export function createAppParts(deps: ServerDeps) {
       return c.json({ stopped: true });
     });
 
+  const browserSessionAccess = createMiddleware<ProjectApiEnv>(async (c, next) => {
+    if (process.env.CEZ_PROJECT_BROWSER !== '1' || inRelayScope() || c.req.header(MANAGER_AGENT_HEADER)) {
+      return c.json({ error: 'Project browser sessions are unavailable on this connection.' }, 409);
+    }
+    await next();
+  });
+  const projectBrowserRoutes = new Hono<ProjectApiEnv>()
+    .use('/browser-sessions', browserSessionAccess)
+    .use('/browser-sessions/*', browserSessionAccess)
+    .get('/browser-sessions', (c) => {
+      c.header('Cache-Control', 'no-store');
+      return c.json({ sessions: projectBrowsers.list(c.get('project').root) });
+    })
+    .post('/browser-sessions', jsonZodValidator(projectBrowserCreateSchema), async (c) => {
+      try { return c.json(await projectBrowsers.create(c.get('project').root, c.req.valid('json')), 201); }
+      catch (error) { if (!(error instanceof BrowserSessionError)) throw error; return c.json({ error: error.message }, error.status); }
+    })
+    .post('/browser-sessions/:sessionId/navigate', paramZodValidator(projectBrowserSessionParamsSchema),
+      jsonZodValidator(projectBrowserNavigateSchema), async (c) => {
+        try {
+          return c.json(await projectBrowsers.navigate(c.get('project').root, c.req.valid('param').sessionId, c.req.valid('json').url));
+        } catch (error) { if (!(error instanceof BrowserSessionError)) throw error; return c.json({ error: error.message }, error.status); }
+      })
+    .get('/browser-sessions/:sessionId/screenshot', paramZodValidator(projectBrowserSessionParamsSchema), async (c) => {
+      try {
+        const png = await projectBrowsers.screenshot(c.get('project').root, c.req.valid('param').sessionId);
+        return c.body(png, 200, { 'Content-Type': 'image/png', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+      } catch (error) { if (!(error instanceof BrowserSessionError)) throw error; return c.json({ error: error.message }, error.status); }
+    })
+    .delete('/browser-sessions/:sessionId', paramZodValidator(projectBrowserSessionParamsSchema), async (c) => {
+      try {
+        await projectBrowsers.close(c.get('project').root, c.req.valid('param').sessionId);
+        return c.json({ closed: true as const });
+      } catch (error) { if (!(error instanceof BrowserSessionError)) throw error; return c.json({ error: error.message }, error.status); }
+    });
+
   // Installing an agent changes the host and signing in changes its credentials, so setup follows
   // the provider login and the GitHub sign-in: never hosted, never in a single-project workspace.
   const latestAgentVersions = deps.latestAgentVersions ?? new LatestVersions();
@@ -9728,7 +9771,8 @@ export function createAppParts(deps: ServerDeps) {
     .route('/', repoRoutes)
     .route('/', configRoutes)
     .route('/', agentConfigRoutes)
-    .route('/', terminalRoutes);
+    .route('/', terminalRoutes)
+    .route('/', projectBrowserRoutes);
 
   // ---- chained family: the cross-project run index (workspace-level) -------
   /**
