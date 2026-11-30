@@ -49,6 +49,8 @@ const SHEET_COPY: Record<string, { title: string; confirm: string; effect: strin
   'merge-pr': { title: 'Merge this pull request?', confirm: 'Merge', effect: 'The merge is refused if the pull request changed after this proposal.' },
   'enable-automation': { title: 'Enable this automation?', confirm: 'Enable', effect: 'It starts launching tasks on its own. It is refused if the automation was edited after this proposal.' },
   'remove-artifact': { title: 'Remove this project file?', confirm: 'Remove file', effect: 'This removes the published copy from Project Assets.' },
+  'attach-project': { title: 'Attach this project?', confirm: 'Attach project', effect: 'This adds the project to this manager’s scope with the access shown.' },
+  'detach-project': { title: 'Detach this project?', confirm: 'Detach project', effect: 'This removes the project from this manager’s scope.' },
   'add-job': { title: 'Add this job?', confirm: 'Add job', effect: 'It runs unattended on this interval until you remove it.' },
   'connector-call': { title: 'Make this call?', confirm: 'Make call', effect: 'cezar makes exactly this call with these arguments, and nothing else.' },
 }
@@ -66,6 +68,8 @@ function actionDetail(action: ManagerActionRequest): string | undefined {
     case 'add-job': return action.prompt
     case 'enable-automation': return action.summary
     case 'connector-call': return JSON.stringify(action.args, null, 2)
+    case 'attach-project':
+    case 'detach-project':
     case 'remove-artifact':
     case 'merge-pr': return undefined
   }
@@ -95,6 +99,8 @@ const CARD_TITLE: Record<string, string | undefined> = {
   'enable-automation': 'Enable automation',
   'add-job': 'Add job',
   'remove-artifact': 'Remove project file',
+  'attach-project': 'Attach project',
+  'detach-project': 'Detach project',
   'connector-call': 'Connector call',
 }
 
@@ -145,6 +151,9 @@ function CardFacts({ action, projectName, origin }: { action: ManagerActionReque
         <Fact label="Tool"><code className="font-mono text-xs">{action.tool}</code></Fact>
       </>
     )
+  }
+  if (action.type === 'attach-project' || action.type === 'detach-project') {
+    return <ProjectScopeFacts action={action} projectName={projectName} />
   }
   if (action.type === 'remove-artifact') {
     return (
@@ -231,10 +240,24 @@ function MergeFacts({ action }: { action: Extract<ManagerActionRequest, { type: 
   )
 }
 
+function ProjectScopeFacts({ action, projectName }: {
+  action: Extract<ManagerActionRequest, { type: 'attach-project' | 'detach-project' }>
+  projectName?: string
+}) {
+  return (
+    <>
+      <Fact label="Project">{projectName ?? action.projectId}</Fact>
+      {action.type === 'attach-project' && <Fact label="Access">{action.access === 'read' ? 'Read-only' : 'Write'}</Fact>}
+    </>
+  )
+}
+
 /** What the user reads before approving: the pinned facts, by type (mobile spec, Approval cards). */
 function ActionFacts({ action }: { action: ManagerActionRequest }) {
   switch (action.type) {
     case 'merge-pr': return <MergeFacts action={action} />
+    case 'attach-project':
+    case 'detach-project': return <ProjectScopeFacts action={action} />
     case 'remove-artifact':
       return (
         <>

@@ -96,15 +96,17 @@ export function changedSettingFields(before: Manager, after: Manager): ManagerSe
   return MANAGER_SETTING_FIELDS.filter((field) => changed.has(field));
 }
 
-const ACTION_LABEL: Record<ManagerActionRequest['type'], 'merge' | 'automation' | 'job' | 'connector' | 'artifact'> = {
+const ACTION_LABEL: Record<ManagerActionRequest['type'], 'merge' | 'automation' | 'job' | 'connector' | 'artifact' | 'project-scope'> = {
   'merge-pr': 'merge',
   'enable-automation': 'automation',
   'add-job': 'job',
   'connector-call': 'connector',
   'remove-artifact': 'artifact',
+  'attach-project': 'project-scope',
+  'detach-project': 'project-scope',
 };
 
-export function managerActionLabel(action: Pick<ManagerActionRequest, 'type'>): 'merge' | 'automation' | 'job' | 'connector' | 'artifact' {
+export function managerActionLabel(action: Pick<ManagerActionRequest, 'type'>): 'merge' | 'automation' | 'job' | 'connector' | 'artifact' | 'project-scope' {
   return ACTION_LABEL[action.type];
 }
 

@@ -145,7 +145,7 @@ Starts a task.
   --effort <e>       ${EFFORTS.join(' | ')}; refused when the runner or model has no such level
   --dispatch         start it as the root of a dispatch tree, only for work worth splitting;
                      ignored in a trunk-based project, whose tasks work in its checkout${CONTENT_HELP}`,
-  projects: 'cez manager projects [--all] [--json] — list connected or registered projects and their managers.',
+  projects: 'cez manager projects [--all] [--json] — list connected or registered projects and their managers. Use projects attach <id> [--access read|write] or projects detach <id> to propose a scope change.',
   artifacts: 'cez manager artifacts --project <id>',
   'remove-artifact': 'cez manager remove-artifact --project <id> <artifact-id> [--reason "…"]',
   scores: 'cez manager scores [--project <id>] [--since <date|7d>] [--group-by scorer|category|target]',
@@ -526,6 +526,22 @@ export async function runManagerCommand(
   try {
     switch (command) {
       case 'projects': {
+        const [operation, ...args] = rest;
+        if (operation === 'attach' || operation === 'detach') {
+          const { positionals, values } = parse('projects', args, {
+            ...(operation === 'attach' ? { access: { type: 'string' } as const } : {}),
+            reason: { type: 'string' },
+          }, true);
+          const [projectId] = positionals;
+          if (!projectId || positionals.length !== 1) fail('give exactly one registered project ID');
+          const access = values.access ?? 'read';
+          if (access !== 'read' && access !== 'write') fail('--access must be read or write');
+          await propose({
+            action: operation === 'attach' ? { type: 'attach-project', projectId, access } : { type: 'detach-project', projectId },
+            ...(values.reason ? { reason: values.reason } : {}),
+          }, `${operation === 'attach' ? 'attaching' : 'detaching'} ${projectId}`);
+          return 0;
+        }
         const { values } = parse('projects', rest, { all: { type: 'boolean' }, json: { type: 'boolean' } });
         const listing = managerProjectsResponseSchema.parse(await call(values.all ? '/projects?all=1' : '/projects'));
         if (values.json) {

@@ -4218,8 +4218,33 @@ ${guidance}` : ''}`,
     return created;
   }
 
+  private async checkScopeAction(id: string, action: ProjectScopeAction): Promise<ManagerRefusal | { manager: Manager; projects: string[] }> {
+    if (action.type === 'attach-project') {
+      const listing = await this.projectListing(id, true);
+      if ('error' in listing) return listing;
+      if (!listing.projects.some((project) => project.id === action.projectId)) {
+        return { error: 'registered project not found', status: 404 };
+      }
+    }
+    const manager = this.deps.store.get(id);
+    if (!manager) return { error: 'manager not found', status: 404 };
+    if (manager.projects === 'all') return { error: 'Change the all-projects scope in manager settings first.', status: 409 };
+    const connected = manager.projects.includes(action.projectId);
+    if (action.type === 'attach-project') {
+      if (connected) return { error: 'Project is already attached. Change its access in manager settings.', status: 409 };
+      return { manager, projects: [...manager.projects, action.projectId] };
+    }
+    if (!connected) return { error: 'Project is not attached.', status: 409 };
+    if (manager.projects.length === 1) return { error: 'A manager must keep at least one project.', status: 409 };
+    return { manager, projects: manager.projects.filter((project) => project !== action.projectId) };
+  }
+
   /** Checked against the forge now, so a card never offers a merge that was already impossible. */
   private async stampAction(id: string, action: ManagerActionRequest): Promise<ManagerActionRequest | ManagerRefusal> {
+    if (isProjectScopeAction(action)) {
+      const checked = await this.checkScopeAction(id, action);
+      return 'error' in checked ? checked : action;
+    }
     if (action.type === 'add-job') return action;
     // Claude's server name, never the agent's: the card is what the user decides on.
     if (action.type === 'connector-call') return { ...action, connectorName: connectorDisplayName(action.connector, this.deps.store.state(id).connectors).slice(0, 200) };
@@ -4308,7 +4333,7 @@ ${guidance}` : ''}`,
     this.deps.telemetry?.track('manager_action_proposed', managerActionLabel(action));
     this.emitChange(id);
     // Explicit owner approval policy and credential checks (factory D6): these wait even for an autonomous manager.
-    const ownerOnly = scope.manager.autonomous === true ? await this.autonomousHold(action, scope.source, reviewedHead) : undefined;
+    const ownerOnly = scope.manager.autonomous === true ? await this.autonomousHold(action, scope.source, reviewedHead, scope.manager) : undefined;
     // Autonomy is re-read after the policy check: switched off meanwhile, the card waits like any approval.
     if (ownerOnly && stillAutonomous()) {
       this.alert(id, message, `Needs your approval: ${describeAction(action)} (${ownerOnly})`, 'approval');
@@ -4325,7 +4350,8 @@ ${guidance}` : ''}`,
   }
 
   /** Why an autonomous manager's card still waits for the user, if it does. */
-  private async autonomousHold(action: ManagerActionRequest, source?: ManagerProjectSource, reviewedHead?: string): Promise<string | undefined> {
+  private async autonomousHold(action: ManagerActionRequest, source?: ManagerProjectSource, reviewedHead?: string, manager?: Manager): Promise<string | undefined> {
+    if (isProjectScopeAction(action) && manager && scopeChangeNeedsOwner(manager, action)) return 'changing an existing read-only grant requires owner approval';
     if (action.type === 'remove-artifact') return 'removing a published file requires owner approval';
     if (action.type === 'merge-pr') return reviewedHead === undefined ? NO_REVIEWED_HEAD : this.improvementApprovalHold(action, source);
     if (action.type === 'enable-automation' && action.automationId === CREDENTIAL_HEALTH) return 'credential checks use project secrets';
@@ -4333,7 +4359,7 @@ ${guidance}` : ''}`,
 
   /** Autonomous: the card is the record, not a question — it runs now, as an approval would. */
   private async runAutonomous(id: string, actionId: string, replaced: string[]): Promise<{ actionId: string; status: ManagerActionStatus; replaced?: string[]; result?: string }> {
-    const decided = await this.decide(id, actionId, 'approve');
+    const decided = await this.decide(id, actionId, 'approve', {}, false, true);
     const settled = this.deps.store.message(id, actionId);
     const status = settled?.kind === 'action' ? settled.status : 'failed';
     const result = settled?.kind === 'action' ? settled.result : 'error' in decided ? decided.error : undefined;
@@ -4395,6 +4421,7 @@ ${guidance}` : ''}`,
     decision: 'approve' | 'reject' | 'dismiss',
     ctx: ManagerTelemetryContext = {},
     onlyIfStale = false,
+    autonomous = false,
   ): Promise<{ ok: true } | ManagerRefusal> {
     const manager = this.deps.store.get(id);
     if (!manager) return { error: 'manager not found', status: 404 };
@@ -4438,7 +4465,7 @@ ${guidance}` : ''}`,
         ? { ok: false, result: `This manager is no longer connected to ${projectId}.` }
         : refused
           ? { ok: false, result: refused }
-          : await this.perform(id, message.action);
+          : await this.perform(id, message.action, ctx, autonomous);
     } catch (cause) {
       // `running` has no other exit but a restart.
       outcome = { ok: false, result: cause instanceof Error ? cause.message : String(cause) };
@@ -4540,7 +4567,29 @@ ${guidance}` : ''}`,
     }
   }
 
-  private async perform(id: string, action: ManagerActionRequest): Promise<{ ok: boolean; result: string; dismissed?: boolean }> {
+  private async perform(id: string, action: ManagerActionRequest, ctx: ManagerTelemetryContext, autonomous: boolean): Promise<{ ok: boolean; result: string; dismissed?: boolean }> {
+    if (isProjectScopeAction(action)) {
+      const checked = await this.checkScopeAction(id, action);
+      if ('error' in checked) return { ok: false, result: checked.error };
+      const { manager, projects } = checked;
+      if (autonomous && (manager.autonomous !== true || scopeChangeNeedsOwner(manager, action))) {
+        return { ok: false, result: 'Manager permissions changed. Propose the scope change again.' };
+      }
+      const projectAccess = action.type === 'attach-project'
+        ? { ...manager.projectAccess, [action.projectId]: action.access }
+        : { ...manager.projectAccess };
+      // Keep a read-only override so detaching and reattaching cannot grant write.
+      if (action.type === 'detach-project' && projectAccess[action.projectId] !== 'read') delete projectAccess[action.projectId];
+      const updated = this.deps.store.update(id, (current) => ({
+        ...current, projects, projectAccess, updatedAt: this.iso(),
+      }));
+      if (!updated) return { ok: false, result: 'manager not found' };
+      this.deps.telemetry?.track('manager_settings_changed', 'projects', ctx);
+      this.reschedule();
+      return { ok: true, result: action.type === 'attach-project'
+        ? `Attached ${action.projectId} with ${action.access} access`
+        : `Detached ${action.projectId}` };
+    }
     if (action.type === 'connector-call') return this.callConnector(id, action);
     if (action.type === 'add-job') {
       // Counted from now: an approved job must not fire seconds after the click.
@@ -4661,8 +4710,15 @@ function descendantsOf(runs: RunRecord[], rootId: string): RunRecord[] {
 const askNote = (message: Extract<ManagerMessage, { kind: 'assistant' }>): string =>
   `Your ${message.turn} turn asked the user, who answers in their next message: ${(message.ask?.questions ?? []).map((question) => `${question.header}: ${question.question}`).join(' / ')}`.slice(0, 2_000);
 
+type ProjectScopeAction = Extract<ManagerActionRequest, { type: 'attach-project' | 'detach-project' }>;
+const isProjectScopeAction = (action: ManagerActionRequest): action is ProjectScopeAction =>
+  action.type === 'attach-project' || action.type === 'detach-project';
+
+const scopeChangeNeedsOwner = (manager: Manager, action: ProjectScopeAction): boolean =>
+  action.type === 'attach-project' && action.access === 'write' && managerAccessOf(manager, action.projectId) === 'read';
+
 const actionProject = (action: ManagerActionRequest): string | undefined =>
-  action.type === 'add-job' || action.type === 'connector-call' ? undefined : action.projectId;
+  action.type === 'add-job' || action.type === 'connector-call' || isProjectScopeAction(action) ? undefined : action.projectId;
 
 /** Also read at the decision: a grant revoked while the card waited fails it. */
 const accessRefusal = (manager: Manager, action: ManagerActionRequest): string | undefined => {
@@ -4683,6 +4739,7 @@ const actionKey = (action: ManagerActionRequest): string => {
   if (action.type === 'enable-automation') return `enable:${action.projectId}:${action.automationId}:${action.revision}`;
   if (action.type === 'connector-call') return `connector:${action.connector}:${action.tool}:${canonicalJson(action.args)}`;
   if (action.type === 'remove-artifact') return `artifact:${action.projectId}:${action.artifactId}`;
+  if (isProjectScopeAction(action)) return `${action.type}:${action.projectId}:${action.type === 'attach-project' ? action.access : ''}`;
   return `job:${action.name}:${action.everyMinutes}:${action.prompt}`;
 };
 
@@ -4708,6 +4765,8 @@ export const describeAction = (action: ManagerActionRequest): string => {
   if (action.type === 'enable-automation') return `Enabling automation ${action.name ?? action.automationId}`;
   if (action.type === 'connector-call') return `Calling ${action.tool} on ${action.connectorName ?? action.connector}`;
   if (action.type === 'remove-artifact') return `Removing project file ${action.label ?? action.artifactId}`;
+  if (action.type === 'attach-project') return `Attaching ${action.projectId} with ${action.access} access`;
+  if (action.type === 'detach-project') return `Detaching ${action.projectId}`;
   return `Adding job ${action.name}`;
 };
 

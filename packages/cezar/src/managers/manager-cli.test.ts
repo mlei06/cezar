@@ -67,6 +67,17 @@ describe('cez manager', () => {
     expect(JSON.parse(logs.join(''))).toMatchObject({ projects: [{ id: 'alpha', access: 'write' }] });
   });
 
+  it('submits validated project scope changes through manager actions', async () => {
+    const { run, calls } = harness();
+    expect(await run('projects', 'attach', 'beta')).toBe(0);
+    expect(await run('projects', 'detach', 'beta', '--reason', 'Done')).toBe(0);
+    expect(await run('projects', 'attach', 'beta', '--access', 'admin')).toBe(1);
+    expect(calls.filter(({ method }) => method === 'POST')).toEqual([
+      { url: 'http://x/api/v1/workspace/managers/m1/actions', method: 'POST', body: { action: { type: 'attach-project', projectId: 'beta', access: 'read' } } },
+      { url: 'http://x/api/v1/workspace/managers/m1/actions', method: 'POST', body: { action: { type: 'detach-project', projectId: 'beta' }, reason: 'Done' } },
+    ]);
+  });
+
   it('prints attention and tasks', async () => {
     const { run, logs } = harness();
     expect(await run('status')).toBe(0);

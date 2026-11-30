@@ -14,6 +14,7 @@ type Command = (typeof MANAGER_COMMANDS)[number];
 
 /** Each command's subcommands; a command missing here takes none. */
 export const MANAGER_SUBCOMMANDS: Partial<Record<Command, readonly string[]>> = {
+  projects: ['attach', 'detach'],
   task: MANAGER_TASK_SUBCOMMANDS,
   job: MANAGER_JOB_SUBCOMMANDS,
   memory: MANAGER_MEMORY_SUBCOMMANDS,
@@ -23,6 +24,7 @@ export const MANAGER_SUBCOMMANDS: Partial<Record<Command, readonly string[]>> = 
 /** What acts on cezar or hands work on; every other command word only reads. `true`: the command
  *  itself acts; a set: those subcommands act. */
 export const MANAGER_ROUTES: Partial<Record<Command, true | ReadonlySet<string>>> = {
+  projects: new Set(['attach', 'detach']),
   merge: true,
   improve: true,
   'remove-artifact': true,

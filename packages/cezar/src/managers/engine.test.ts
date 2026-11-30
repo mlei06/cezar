@@ -1375,6 +1375,41 @@ describe('ManagerEngine', () => {
       expect(await engine.createTask(id, { projectId: 'beta', task: 'Out of scope' })).toMatchObject({ status: 403 });
     });
 
+    it('changes project scope through owner and autonomous action decisions', async () => {
+      const sources = [connected, { ...connected, id: 'beta', name: 'Beta', root: '/projects/beta' }];
+      const engine = makeEngine({
+        projects: async () => sources,
+        request: async () => Response.json({
+          projectsDir: '/projects', bootProject: 'alpha',
+          projects: sources.map(({ id, name, root }) => ({ id, name, root, addedAt: '', lastOpenedAt: '', status: 'ok', source: 'local' })),
+        }),
+      });
+      const ownerApproval = await engine.create({ name: 'Owner approval', instructions: '', projects: ['alpha'], autonomous: false });
+      if ('error' in ownerApproval) throw ownerApproval;
+      const attach = { type: 'attach-project', projectId: 'beta', access: 'write' } as const;
+      const proposed = await engine.propose(ownerApproval.id, { action: attach });
+      if ('error' in proposed) throw proposed;
+      expect(proposed.status).toBe('pending');
+      expect(await engine.projectListing(ownerApproval.id, false)).toMatchObject({ projects: [{ id: 'alpha' }] });
+      await engine.decide(ownerApproval.id, proposed.actionId, 'approve');
+      expect(await engine.projectListing(ownerApproval.id, false)).toMatchObject({ projects: [{ id: 'alpha' }, { id: 'beta', access: 'write' }] });
+
+      const auto = await engine.create({ name: 'Autonomous', instructions: '', projects: ['alpha'], autonomous: true, access: 'read' });
+      if ('error' in auto) throw auto;
+      const writeProposal = await engine.propose(auto.id, { action: attach });
+      if ('error' in writeProposal) throw writeProposal;
+      expect(writeProposal.status).toBe('pending');
+      await engine.decide(auto.id, writeProposal.actionId, 'reject');
+      expect(await engine.propose(auto.id, { action: { ...attach, access: 'read' } })).toMatchObject({ status: 'done' });
+      expect(await engine.projectListing(auto.id, false)).toMatchObject({ projects: [{ id: 'alpha' }, { id: 'beta', access: 'read' }] });
+      expect(await engine.propose(auto.id, { action: { type: 'detach-project', projectId: 'beta' } })).toMatchObject({ status: 'done' });
+      expect(await engine.projectListing(auto.id, false)).toMatchObject({ projects: [{ id: 'alpha' }] });
+      await engine.update(auto.id, { access: 'write' });
+      expect(await engine.propose(auto.id, { action: attach })).toMatchObject({ status: 'pending' });
+      expect(await engine.propose(auto.id, { action: { type: 'detach-project', projectId: 'alpha' } })).toMatchObject({ status: 409 });
+      expect(await engine.propose(auto.id, { action: { ...attach, projectId: 'missing' } })).toMatchObject({ status: 404 });
+    });
+
     it('starts only a read-only task, on whichever agent was asked for', async () => {
       const engine = makeEngine();
       const id = await readOnly(engine);

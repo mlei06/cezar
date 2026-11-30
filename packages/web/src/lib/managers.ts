@@ -418,6 +418,8 @@ export function actionTitle(action: ManagerActionRequest): string {
     case 'merge-pr': return `Merge #${action.number}${action.title ? ` — ${action.title}` : ''}`
     case 'enable-automation': return `Enable automation ${action.name ?? action.automationId}`
     case 'add-job': return `Add job ${action.name}`
+    case 'attach-project': return `Attach ${action.projectId} with ${action.access} access`
+    case 'detach-project': return `Detach ${action.projectId}`
     case 'remove-artifact': return `Remove project file ${action.label ?? action.artifactId}`
     case 'connector-call': return `${action.connectorName ?? action.connector}: ${action.tool}`
   }
