@@ -106,8 +106,8 @@ describe('manager task instruction propagation through the HTTP API and workflow
     }
   }, 20_000);
 
-  async function createTask(workflow: string, runner: 'claude' | 'codex', text = 'Fix the module mock:done') {
-    const created = await request(BASE, { instructions: 'Help with tasks', projects: 'all', cronMinutes: 0 });
+  async function createTask(workflow: string, runner: 'claude' | 'codex', text = 'Fix the module mock:done', projects: 'all' | string[] = 'all') {
+    const created = await request(BASE, { instructions: 'Help with tasks', projects, cronMinutes: 0 });
     expect(created.status).toBe(201);
     const manager = await created.json() as { id: string; connectedProjectIds: string[] };
     await engine.update(manager.id, { followUp: false, notify: false });
@@ -117,6 +117,27 @@ describe('manager task instruction propagation through the HTTP API and workflow
     const task = await response.json() as { runId: string };
     return { ...task, managerId: manager.id, projectId };
   }
+
+  it('gives manager tasks sibling base context and drops it on Continue after detach', async () => {
+    const sibling = join(root, 'sibling');
+    mkdirSync(sibling);
+    execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: sibling });
+    execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@local', 'commit', '--allow-empty', '-qm', 'base'], { cwd: sibling });
+    const commit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: sibling, encoding: 'utf8' }).trim();
+    const project = await registerProject(sibling);
+
+    const task = await createTask('quick-task', 'claude', 'Inspect the contract mock:done', [bootProjectId, project.id]);
+    await expect.poll(() => store.getRun(task.runId)?.status, { timeout: 20_000 }).toMatch(/done|review/);
+    expect(specs.at(-1)?.systemPrompt).toContain(`show '${commit}:<path>'`);
+    expect(specs.at(-1)?.cwd).not.toBe(project.root);
+
+    await engine.update(task.managerId, { projects: [bootProjectId] });
+    const before = specs.length;
+    expect(runs.continueRun(task.runId, { text: 'Recheck the contract mock:done' }).ok).toBe(true);
+    await expect.poll(() => specs.length, { timeout: 20_000 }).toBeGreaterThan(before);
+    expect(specs.at(-1)?.systemPrompt).not.toContain('Sibling repositories');
+    expect(specs.at(-1)?.resumeSystemPrompt).not.toContain('Sibling repositories');
+  }, 45_000);
 
   it('discovers task capabilities and applies CLI overrides through the manager and run APIs', async () => {
     writeFileSync(join(root, '.ai/cezar/workflows/override.yaml'), [

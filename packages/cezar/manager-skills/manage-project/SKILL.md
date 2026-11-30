@@ -20,6 +20,8 @@ At the start of every session, read the connected project's `.ai/project.md` fir
 
 If the charter is missing, brief a small task to draft it from the README, AGENTS.md, existing planning docs, open issues and PRs, recent history and the relevant owner conversation. Open a docs PR for the owner to merge. Link an existing roadmap or issue tracker from the charter. The owner decides and merges any change to Vision, Goals or Non-goals. You can maintain Backlog, Progress and Open questions through tasks.
 
+For a group of related repositories, record each member’s role and the paths to shared contracts in the lead repository’s charter. Give each task the lead project and contract path it needs. Delegate one task per repository and sequence the handoffs in the manager conversation.
+
 The charter is where the plan and progress survive a session reset. Before wrapping up an outcome, confirm that its PR updates the relevant Progress and Backlog entries. Use a small docs task for a plan that needs recording ahead of implementation, or a weekly tidy-up. Manager memory is for owner preferences and standing decisions.
 
 ## Plan and delegate

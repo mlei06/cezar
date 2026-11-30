@@ -197,6 +197,7 @@ import {
   loadFallbackAccounts,
   type AgentFallbackPolicy,
 } from '../workspace/agent-fallback.ts';
+import { managerSiblingPrompt } from '../managers/project-charter.ts';
 import { DEFAULT_IDLE_TIMEOUT_MINUTES } from '../workspace/config.ts';
 import { WorkspaceSemaphore, type AccountHolds } from '../workspace/semaphore.ts';
 import { SecretStore } from '../workspace/secrets.ts';
@@ -6535,6 +6536,11 @@ export class RunManager {
     return false;
   }
 
+  private async siblingContext(run: RunRecord | undefined): Promise<string | undefined> {
+    if (!this.projectId || !run?.startedByManager || run.replayOf) return;
+    return managerSiblingPrompt(run.startedByManager.id, this.projectId).catch(() => undefined);
+  }
+
   /** `withCurrentGlobalInstructions` for one session, echoed on the record so it shows what ran. */
   private async refreshedExtraPrompt(runId: string, stored: string | undefined): Promise<string | undefined> {
     const refreshed = withCurrentGlobalInstructions(stored, (await loadWorkspaceConfig().catch(() => null))?.systemPrompt);
@@ -7689,6 +7695,7 @@ export class RunManager {
       : openingPrompt;
     state.grantedAttachmentLibrary = this.prepareAttachmentLibrary();
     const recordedPrompt = await this.refreshedExtraPrompt(runId, record?.systemPrompt);
+    const siblings = await this.siblingContext(record);
     this.clearTestCommandRecord(runId);
     const planUsage = this.planUsageTracker(runId, continueProfile.planUsageAccount);
     const launch = (
@@ -7709,11 +7716,12 @@ export class RunManager {
             dispatchPromptPart(state.dispatchPrompt, recordedPrompt),
             state.automationsPrompt,
             recordedPrompt,
+            siblings,
             capability,
             artifactsPromptPart(artifactsDir(this.dataDir, runId)),
             generateFollowups ? HANDOFF_INSTRUCTIONS : HANDOFF_ONLY_INSTRUCTIONS,
           ),
-          resumeSystemPrompt: capability,
+          resumeSystemPrompt: composeSystemPrompt(siblings, capability),
           userPrompt: attachments.length
             ? `${contextualOpeningPrompt}\n\n${pastedAttachmentsText(attachments, this.attachmentLibraryHint(attachments, state.grantedAttachmentLibrary))}`
             : contextualOpeningPrompt,
@@ -10563,6 +10571,7 @@ export class RunManager {
     const runner = createRunner(stepBackend);
     const stepMcp = stepPrivateMcp && !replay && !launchRecord?.improvementId ? await this.privateMcpForLaunch(stepBackend, onEvent) : [];
     const stepExtraPrompt = await this.refreshedExtraPrompt(runId, extraSystemPrompt);
+    const siblings = await this.siblingContext(launchRecord);
     this.clearTestCommandRecord(runId);
     let session: AgentSession;
     let replayScratch: string | undefined;
@@ -10589,6 +10598,7 @@ export class RunManager {
             dispatchPromptPart(state.dispatchPrompt, stepExtraPrompt),
             state.automationsPrompt,
             stepExtraPrompt,
+            siblings,
             capability,
             prPrompt,
             artifactsPromptPart(artifactsDir(this.dataDir, runId)),
@@ -10596,7 +10606,7 @@ export class RunManager {
               ? HANDOFF_INSTRUCTIONS
               : HANDOFF_ONLY_INSTRUCTIONS,
           ),
-          resumeSystemPrompt: prPrompt ? composeSystemPrompt(capability, prPrompt) : capability,
+          resumeSystemPrompt: composeSystemPrompt(siblings, capability, prPrompt),
           userPrompt: [profile.trackerContext, prompt].filter(Boolean).join('\n\n'),
           images,
           cwd: replayScratch ?? state.cwd,
