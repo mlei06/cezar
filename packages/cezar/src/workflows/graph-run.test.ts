@@ -553,7 +553,10 @@ describe('graph workflows run through RunManager', () => {
   it.each([undefined, {}, { validation: {} }])('falls back to the package test script with config %j', async (config) => {
     if (config !== undefined) writeFileSync(join(repoRoot, '.ai/agentic.config.json'), JSON.stringify(config));
     writeFileSync(join(repoRoot, 'package.json'), JSON.stringify({ scripts: { test: 'node --test' } }));
-    expect((await builtin('implement')).steps.filter((step) => step.command).map((step) => step.command)).toEqual(['npm test']);
+    const checks = (await builtin('implement')).steps.filter((step) => step.command);
+    // The related-tests gate first, then the project's validation list.
+    expect(checks.map((step) => step.id)[0]).toBe('focused');
+    expect(checks.filter((step) => step.id !== 'focused').map((step) => step.command)).toEqual(['npm test']);
   });
 
   it.each([

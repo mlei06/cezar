@@ -313,20 +313,35 @@ export const REVIEW_PR = builtIn(
 export const LOW_REASONING_MODEL_ALIAS = 'low-reasoning';
 export const HIGH_REASONING_MODEL_ALIAS = 'high-reasoning';
 
+/**
+ * The implement workflow's first gate: the tests the agent recorded for its change. A fix round
+ * re-runs only these, so the project's full validation runs once, on the round that passes them,
+ * not on every round. Nothing recorded passes with a note: the full validation comes next anyway.
+ */
+export const FOCUSED_TESTS_COMMAND =
+  'f="${CEZ_TEST_COMMAND_FILE:-}"; ' +
+  'if [ -n "$f" ] && [ -f "$f" ] && grep -qvE \'^[[:space:]]*(#.*)?$\' "$f"; then ' +
+  'echo "Related-tests command recorded by the agent ($f):"; sed \'s/^/  | /\' "$f"; echo; ' +
+  '( set -eo pipefail; . "$f" ); ' +
+  'else echo \'No related-tests command recorded in $CEZ_TEST_COMMAND_FILE: the full validation runs next.\'; fi';
+
 export function implementWorkflow(commands: readonly string[]): WorkflowDef {
   const checks = commands.map((command, index) => ({
     id: `check-${index + 1}`, type: 'check' as const, literalCommand: true as const, name: command, command,
   }));
+  // Only in front of a real validation list: with none, nothing would ever run the full suite.
+  const focused = checks.length ? [{ id: 'focused', type: 'check' as const, name: 'Related tests', command: FOCUSED_TESTS_COMMAND }] : [];
+  const gates = [...focused, ...checks];
   const nodes: GraphNode[] = [
     { id: 'start', type: 'start' },
-    { id: 'work', type: 'agent', prompt: '{{task}}\n\nLeave your changes in the task worktree. Cezar runs validation and opens the PR itself. Use focused checks during implementation, and leave the full validation run to the workflow.' },
-    ...checks,
+    { id: 'work', type: 'agent', prompt: '{{task}}\n\nLeave your changes in the task worktree. Cezar runs validation and opens the PR itself. Use focused checks during implementation, and leave the full validation run to the workflow.' + (checks.length ? `\n\n${RECORD_TESTS_PROMPT}` : '') },
+    ...gates,
     { id: 'pr', type: 'github.draft-pr' },
     { id: 'done', type: 'end', status: 'success' },
   ];
   const edges: WorkflowGraph['edges'] = [
     { from: 'start', to: 'work' },
-    { from: 'work.done', to: checks[0]?.id ?? 'pr' },
+    { from: 'work.done', to: gates[0]?.id ?? 'pr' },
     { from: 'pr.created', to: 'done' },
     { from: 'pr.nothing', to: 'done' },
   ];
@@ -336,18 +351,20 @@ export function implementWorkflow(commands: readonly string[]): WorkflowDef {
       { id: 'stopped', type: 'end', status: 'failed' },
       {
         id: 'fix', type: 'agent', session: { continue: 'work' },
-        prompt: 'Repair the validation failures and leave changes in the task worktree. Cezar reruns validation and handles publication.\n\n' +
-          checks.map(({ id }) => `${id}: exit {{nodes.${id}.exitCode}}\n{{nodes.${id}.output}}`).join('\n\n'),
+        prompt: 'Repair the validation failures and leave changes in the task worktree. Cezar reruns validation and handles publication.' +
+          UPDATE_TESTS_NOTE + '\n\n' +
+          gates.map(({ id }) => `${id}: exit {{nodes.${id}.exitCode}}\n{{nodes.${id}.output}}`).join('\n\n'),
       },
     );
     edges.push(
-      ...checks.flatMap(({ id }, index) => [
-        { from: `${id}.pass`, to: checks[index + 1]?.id ?? 'pr' },
+      ...gates.flatMap(({ id }, index) => [
+        { from: `${id}.pass`, to: gates[index + 1]?.id ?? 'pr' },
         { from: `${id}.fail`, to: 'retry' },
       ]),
       { from: 'retry.repeat', to: 'fix' },
       { from: 'retry.exhausted', to: 'stopped' },
-      { from: 'fix.done', to: checks[0]!.id },
+      // Every round re-enters at the related tests, so a cheap failure never costs the full list.
+      { from: 'fix.done', to: gates[0]!.id },
     );
   }
   return {
@@ -368,7 +385,7 @@ export function improveFactoryWorkflow(commands: readonly string[]): WorkflowDef
         if (node.type !== 'agent') return node;
         if (node.id === 'work') return {
           ...node, ...(builtin ? { skill: IMPROVE_FACTORY } : {}),
-          prompt: '{{task}}\n\nLeave proposed changes in the worktree. The workflow owns validation and PR publication.',
+          prompt: `{{task}}\n\nLeave proposed changes in the worktree. The workflow owns validation and PR publication.\n\n${RECORD_TESTS_PROMPT}`,
         };
         return { ...node, prompt: node.prompt?.replaceAll('nodes.check-1.', 'nodes.' + IMPROVEMENT_CHECK + '.') };
       }),
