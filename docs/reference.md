@@ -186,6 +186,21 @@ cezar projects tag api storefront backend   # set the grouping tags (no tags cle
 These read and write `~/.cezar/config.json` directly, so they work with the
 server stopped, and `CEZ_HOME` selects which workspace they operate on.
 
+The workspace operator opens the harness’s native terminal interface in your
+current directory. It receives the registered project paths and the local
+cockpit URL when Cezar can identify one.
+
+```bash
+cezar operator --runner codex
+cezar operator --runner claude --profile work
+cezar operator --runner codex --full-access --resume <native-session-id>
+```
+
+The launcher uses the harness’s configured permissions by default.
+`--full-access` sets Codex or Claude to full access for that invocation. For
+OpenCode, configure permissions in OpenCode. Use the same harness, account
+and directory when resuming a native session.
+
 Settings is one full-screen surface with one navigation (the app sidebar is
 hidden there; **Back** or Escape returns to the page you came from). The
 **General settings** group — **Appearance**, **Notifications**, **Resources**,
