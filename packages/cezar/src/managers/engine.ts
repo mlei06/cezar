@@ -3786,6 +3786,7 @@ export class ManagerEngine {
         workflow: input.workflow ?? 'quick-task',
         task: composed.text,
         ...(forward && forward.images.length > 0 ? { images: forward.images } : {}),
+        ...(input.artifactIds?.length ? { artifacts: input.artifactIds.map((publishedId) => ({ publishedId })) } : {}),
         ...(readOnly ? { readOnly: true, enforceReadOnly: true } : {}),
         runner,
         ...(agentProfile !== undefined ? { agentProfile } : {}),
@@ -4037,6 +4038,14 @@ ${guidance}` : ''}`,
     return true;
   }
 
+  async publishedArtifacts(id: string, projectId: string): Promise<{ artifacts: unknown[] } | ManagerRefusal> {
+    const scope = await this.toolScope(id, projectId, false);
+    if ('error' in scope) return scope;
+    const response = await this.forward(`/p/${encodeURIComponent(projectId)}/published-artifacts`);
+    if (!response.ok) return ManagerEngine.refusalOf(response);
+    return { artifacts: (await response.json()) as unknown[] };
+  }
+
   async scores(id: string, input: ManagerScoresQuery): Promise<ScoresResponse | ManagerRefusal> {
     const scope = await this.toolScope(id, input.projectId, false);
     if ('error' in scope) return scope;
@@ -4179,6 +4188,14 @@ ${guidance}` : ''}`,
     // Claude's server name, never the agent's: the card is what the user decides on.
     if (action.type === 'connector-call') return { ...action, connectorName: connectorDisplayName(action.connector, this.deps.store.state(id).connectors).slice(0, 200) };
     const prefix = `/p/${encodeURIComponent(action.projectId)}`;
+    if (action.type === 'remove-artifact') {
+      const response = await this.forward(`${prefix}/published-artifacts`);
+      if (!response.ok) return ManagerEngine.refusalOf(response);
+      const entries = (await response.json()) as Array<{ id: string; label: string }>;
+      const entry = entries.find(({ id }) => id === action.artifactId);
+      if (!entry) return { error: 'published artifact not found', status: 404 };
+      return { ...action, label: entry.label };
+    }
     if (action.type === 'merge-pr') {
       // A reviewed head is compared with the live forge, never a cached read (factory D6, v5.39).
       const response = await this.forward(`${prefix}/github/prs/${action.number}/merge-state${action.headSha !== undefined ? '?refresh=1' : ''}`);
@@ -4273,6 +4290,7 @@ ${guidance}` : ''}`,
 
   /** Why an autonomous manager's card still waits for the user, if it does. */
   private async autonomousHold(action: ManagerActionRequest, source?: ManagerProjectSource, reviewedHead?: string): Promise<string | undefined> {
+    if (action.type === 'remove-artifact') return 'removing a published file requires owner approval';
     if (action.type === 'merge-pr') return reviewedHead === undefined ? NO_REVIEWED_HEAD : this.improvementApprovalHold(action, source);
     if (action.type === 'enable-automation' && action.automationId === CREDENTIAL_HEALTH) return 'credential checks use project secrets';
   }
@@ -4494,6 +4512,11 @@ ${guidance}` : ''}`,
       return 'error' in added ? { ok: false, result: added.error } : { ok: true, result: `Added job ${action.name}` };
     }
     const prefix = `/p/${encodeURIComponent(action.projectId)}`;
+    if (action.type === 'remove-artifact') {
+      const response = await this.forward(`${prefix}/published-artifacts/${action.artifactId}`, { method: 'DELETE' });
+      if (response.ok) return { ok: true, result: `Removed ${action.label ?? action.artifactId}` };
+      return { ok: false, result: (await ManagerEngine.refusalOf(response)).error };
+    }
     if (action.type === 'enable-automation') {
       const current = await this.forward(`${prefix}/automations/${encodeURIComponent(action.automationId)}`);
       if (!current.ok) return { ok: false, result: (await ManagerEngine.refusalOf(current)).error };
@@ -4623,6 +4646,7 @@ const actionKey = (action: ManagerActionRequest): string => {
   if (action.type === 'merge-pr') return `merge:${action.projectId}:${action.number}:${action.headSha}`;
   if (action.type === 'enable-automation') return `enable:${action.projectId}:${action.automationId}:${action.revision}`;
   if (action.type === 'connector-call') return `connector:${action.connector}:${action.tool}:${canonicalJson(action.args)}`;
+  if (action.type === 'remove-artifact') return `artifact:${action.projectId}:${action.artifactId}`;
   return `job:${action.name}:${action.everyMinutes}:${action.prompt}`;
 };
 
@@ -4647,6 +4671,7 @@ export const describeAction = (action: ManagerActionRequest): string => {
   if (action.type === 'merge-pr') return `Merge of ${action.projectId}#${action.number}`;
   if (action.type === 'enable-automation') return `Enabling automation ${action.name ?? action.automationId}`;
   if (action.type === 'connector-call') return `Calling ${action.tool} on ${action.connectorName ?? action.connector}`;
+  if (action.type === 'remove-artifact') return `Removing project file ${action.label ?? action.artifactId}`;
   return `Adding job ${action.name}`;
 };
 

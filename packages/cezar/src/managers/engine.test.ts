@@ -1366,6 +1366,27 @@ describe('ManagerEngine', () => {
       expect(await engine.propose(id, { action: { type: 'enable-automation', projectId: 'alpha', automationId: 'a1' } })).toMatchObject({ status: 403 });
     });
 
+    it('requires approval to remove a project file even for an autonomous manager', async () => {
+      const artifactId = 'c60611de-01ee-4fc8-9f29-ed7f7e2e59f1';
+      const engine = makeEngine({
+        request: async (path, init) => {
+          requests.push({ path, method: init?.method ?? 'GET' });
+          return path.endsWith('/published-artifacts')
+            ? Response.json([{ id: artifactId, label: 'Review deck' }])
+            : Response.json({ removed: true });
+        },
+      });
+      const id = await create(engine);
+      await engine.update(id, { autonomous: true });
+      const proposed = await engine.propose(id, { action: { type: 'remove-artifact', projectId: 'alpha', artifactId } });
+      expect(proposed).toMatchObject({ status: 'pending' });
+      if ('error' in proposed) throw proposed;
+      expect(requests.some(({ method }) => method === 'DELETE')).toBe(false);
+      await engine.decide(id, proposed.actionId, 'approve');
+      expect(requests).toContainEqual({ path: `/api/v1/p/alpha/published-artifacts/${artifactId}`, method: 'DELETE' });
+      expect(store.message(id, proposed.actionId)).toMatchObject({ status: 'done', result: 'Removed Review deck' });
+    });
+
     it('will not steer a write task', async () => {
       const engine = makeEngine();
       const id = await readOnly(engine);

@@ -615,6 +615,8 @@ Selected same-project task artifacts and kept revisions are already the subject 
 
 **Remove.** Expose deletion in project Assets and as a project-scoped manager action. A manager can delegate deletion to an existing task through a scoped action on a specific project artifact ID. Reuse the existing authorization and approval flow for destructive manager actions. Delete the project-owned file and its project listing entry, and leave a removed marker in the source task result. Missing or removed artifacts cannot be newly attached. A copy already staged into another task remains subject to that task's retention. Apply the same scope and path checks to publishing, staging, opening and deleting. Reject traversal, symlinks and arbitrary host paths.
 
+**First implementation slice.** A task that is asked to publish writes a `.publish.json` request beside its output, for example `[{"name":"report.pptx","label":"Review deck"}]`. Cezar processes the request at turn end. Owners can also publish an existing file from the task Assets view. The published copy lives under `<dataDir>/published-artifacts/<id>/files/`. Managers can list published files with `cez-manager artifacts --project <id>` and choose a file with `cez-manager task create --project <id> --artifact <id> "…"`. The manual task composer also accepts a published file as an input. A manager can use `cez-manager remove-artifact --project <id> <artifact-id>` to request an owner-approved removal.
+
 **Acceptance:**
 
 - An implementation task publishes a PNG screenshot alongside its code change. The owner sees the same screenshot in Project Assets and the task result, can preview it, copy its absolute path and reveal it in the local file manager. The screenshot survives deletion of the originating task.

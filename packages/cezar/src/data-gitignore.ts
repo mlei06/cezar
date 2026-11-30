@@ -29,6 +29,7 @@ export const DATA_GITIGNORE_ENTRIES = [
   'attachments/',
   'worktrees/',
   'artifacts/', // agent-published pages per run (spec 2026-10-22-html-artifacts-and-impact)
+  'published-artifacts/', // project-owned files (factory spec D13)
   'lifecycle/', // independent durable worktree preparation/cleanup history
   'config.lifecycle.lock/',
   'config.json.*.tmp',

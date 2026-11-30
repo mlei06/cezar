@@ -294,10 +294,15 @@ import {
   artifactsBaseUrl,
   artifactsFrame,
   openArtifact,
+  readSelectedArtifacts,
   type ArtifactsBusPayload,
 } from './artifacts.ts';
 import { newestSubjectRun, parseSubjectQuery, resolveImpactSubject, subjectStale } from '../impact/launch.ts';
 import { listProjectAssets } from '../runs/project-assets.ts';
+import {
+  getPublishedArtifact, listPublishedArtifacts, openPublishedArtifact, publishArtifact,
+  removePublishedArtifact,
+} from '../runs/published-artifacts.ts';
 import type { RunArtifact } from '@open-mercato/cezar-contract';
 import { ASSESS_IMPACT_WORKFLOW } from '../workflows/templates.ts';
 import { onRunFrames } from './run-frames.ts';
@@ -347,6 +352,7 @@ import {
   runHistoryQuerySchema,
   runIdParamSchema,
   artifactNameParamSchema,
+  publishedArtifactIdSchema,
   artifactNestedParamSchema,
   artifactFileQuerySchema,
   artifactsBySubjectQuerySchema,
@@ -5835,8 +5841,24 @@ export function createAppParts(deps: ServerDeps) {
           );
         }
       }
-      const images = resolveAttachments(parsed.data.images);
-      if (typeof images === 'string') return c.json({ error: images }, 400);
+      const attachments = resolveAttachments(parsed.data.images);
+      if (typeof attachments === 'string') return c.json({ error: attachments }, 400);
+      const refs = parsed.data.artifacts ?? [];
+      if ((attachments?.length ?? 0) + refs.length > MAX_ATTACHMENTS_PER_MESSAGE) {
+        return c.json({ error: `A task can have at most ${MAX_ATTACHMENTS_PER_MESSAGE} attachments.` }, 400);
+      }
+      const inlineChars = (attachments ?? []).reduce((total, file) =>
+        total + (file.type === 'file' ? file.data.length : file.type === 'image' ? file.source.data.length : 0), 0);
+      const selected = await readSelectedArtifacts(
+        dataDir, (id) => Boolean(store.getRun(id)), refs, MAX_ATTACHMENTS_TOTAL_BASE64 - inlineChars,
+        (id) => openPublishedArtifact(dataDir, id),
+      );
+      if ('error' in selected) return c.json({ error: selected.error }, selected.status);
+      // Keep selected evidence in this run's own attachment folder. A name here would also
+      // publish a copy to the project-wide attachment library.
+      const images = selected.length
+        ? [...(attachments ?? []), ...selected.map((file) => ({ type: 'file' as const, ...file }))]
+        : attachments;
       // Resolved before the run exists, so a bad ref creates nothing (spec 2026-11-23-task-tags § 5).
       let tags: RunTag[] = [];
       if (parsed.data.tags && parsed.data.tags.length > 0) {
@@ -6814,6 +6836,44 @@ export function createAppParts(deps: ServerDeps) {
         subjectStale(repoRoot, subject, { prHeadSha: async (root, number) => peekPrHeadSha(root, number) ?? null }),
       );
       return c.json(listing);
+    })
+
+    .get('/published-artifacts', queryZodValidator(z.object({ runId: z.string().optional() })), async (c) => {
+      const { dataDir } = c.get('project');
+      const { runId } = c.req.valid('query');
+      return c.json(await listPublishedArtifacts(dataDir, { sourceRunId: runId }));
+    })
+    .post('/published-artifacts', jsonZodValidator(z.object({
+      runId: z.string(),
+      name: z.string(),
+      label: z.string().trim().min(1).max(200).optional(),
+      version: z.number().int().positive().optional(),
+    })), async (c) => {
+      const { dataDir, store } = c.get('project');
+      const { runId, name, label, version } = c.req.valid('json');
+      if (!store.getRun(runId)) return c.json({ error: 'source task not found' }, 404);
+      const published = await publishArtifact(dataDir, runId, name, { label, version });
+      return published ? c.json(published, 201) : c.json({ error: 'source artifact not found' }, 404);
+    })
+    .get('/published-artifacts/:id/file', paramZodValidator(z.object({ id: publishedArtifactIdSchema })), async (c) => {
+      const { dataDir } = c.get('project');
+      const { id } = c.req.valid('param');
+      const result = await openPublishedArtifact(dataDir, id);
+      if (!result) return c.json({ error: 'artifact not found' }, 404);
+      return c.body(result.stream, 200, artifactHeaders(result.entry, artifactsCdnEnabled()));
+    })
+    .post('/published-artifacts/:id/reveal', paramZodValidator(z.object({ id: publishedArtifactIdSchema })), async (c) => {
+      if (!capabilities().localHandoff || inRelayScope()) return c.json({ error: 'opening folders requires a local cockpit' }, 409);
+      const { dataDir } = c.get('project');
+      const entry = await getPublishedArtifact(dataDir, c.req.valid('param').id);
+      if (!entry || entry.removed) return c.json({ error: 'artifact not found' }, 404);
+      const opened = await openInApp('finder', dirname(entry.localPath));
+      return opened ? c.json({ opened }, 200) : c.json({ error: 'could not open the file manager' }, 409);
+    })
+    .delete('/published-artifacts/:id', paramZodValidator(z.object({ id: publishedArtifactIdSchema })), async (c) => {
+      const { dataDir } = c.get('project');
+      const removed = await removePublishedArtifact(dataDir, c.req.valid('param').id);
+      return removed ? c.json({ removed }, 200) : c.json({ error: 'artifact not found' }, 404);
     })
 
     // Files tab: directory listing (path omitted or a dir) or file content
@@ -10276,6 +10336,10 @@ export function createAppParts(deps: ServerDeps) {
       const { projectId, runId } = c.req.valid('query');
       const detail = await managerEngine.taskDetail(c.req.valid('param').id, projectId, runId);
       return 'error' in detail ? c.json({ error: detail.error }, detail.status) : c.json(detail);
+    })
+    .get('/workspace/managers/:id/artifacts', paramZodValidator(managerIdParamSchema), queryZodValidator(managerAgentsQuerySchema), async (c) => {
+      const result = await managerEngine.publishedArtifacts(c.req.valid('param').id, c.req.valid('query').projectId);
+      return 'error' in result ? c.json({ error: result.error }, result.status) : c.json(result);
     })
     .get('/workspace/managers/:id/scores', paramZodValidator(managerIdParamSchema), queryZodValidator(managerScoresQuerySchema), async (c): Promise<Response & (
       TypedResponse<ScoresBody, 200, 'json'> | TypedResponse<{ error: string }, 400 | 403 | 404 | 409 | 502, 'json'>

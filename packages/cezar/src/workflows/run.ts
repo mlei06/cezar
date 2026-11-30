@@ -134,6 +134,7 @@ import { instructionsConcernChecks, packageScriptReader, resolveCheckCommand, re
 import { artifactsDir, authParkForAccount, FRESH_PROMPT_MAX, isIdleParked, prCheckoutDir, testCommandFile } from '../runs/store.ts';
 import { checkoutPr, existingPrCheckout, parsePrUrls, pickPr, prCheckoutPromptNote, remotePrHead } from './pr-checkout.ts';
 import { artifactsPromptPart, scanArtifacts, watchArtifacts } from '../runs/artifacts.ts';
+import { publishRequestedArtifacts } from '../runs/published-artifacts.ts';
 import { backstopRender } from '../impact/publish.ts';
 // Task dispatch (spec 2026-09-10-dispatch). Every import below is inert unless the feature is
 // ON *and* the run carries a `dispatch`: `dispatchOf()` is the single gate, and a run without one
@@ -870,7 +871,7 @@ function workflowChecksOutPr(def: WorkflowDef | undefined): boolean {
 export function workflowLaunchSpec(
   def: WorkflowDef | undefined,
   state: Pick<ActiveRun, 'readOnly'>,
-  dirs: { artifacts: string; prCheckout: string },
+  dirs: { artifacts: string; prCheckout: string; attachments?: string },
   exists: (path: string) => boolean = existsSync,
 ): { readOnlyWorkflow: boolean; artifactsWriteDir?: string; prDirs: string[]; readOnlyPaths: string[] } {
   const readOnlyWorkflow = !!def && isReadOnlyWorkflow(def) && !grantsFileWrites(def);
@@ -882,7 +883,8 @@ export function workflowLaunchSpec(
     prDirs: checksOutPr && exists(dirs.prCheckout) ? [dirs.prCheckout] : [],
     // What the judge and the user read must stay what the checkout wrote.
     readOnlyPaths: checksOutPr
-      ? [`${dirs.prCheckout}/**`, `${dirs.artifacts}/pr-*.diff`, `${dirs.artifacts}/pr-*.json`]
+      ? [`${dirs.prCheckout}/**`, `${dirs.artifacts}/pr-*.diff`, `${dirs.artifacts}/pr-*.json`,
+         ...(readOnlyWorkflow && dirs.attachments && exists(dirs.attachments) ? [`${dirs.attachments}/**`] : [])]
       : [],
   };
 }
@@ -3823,10 +3825,12 @@ export class RunManager {
   async rescanArtifacts(runId: string, options: { render?: boolean } = {}): Promise<void> {
     const dir = artifactsDir(this.dataDir, runId);
     if (options.render) await backstopRender(dir);
+    const publish = options.render && !this.store.getRun(runId)?.replayOf;
+    const published = publish && await publishRequestedArtifacts(this.dataDir, runId).catch(() => false);
     const listing = await scanArtifacts(dir);
     const signature = JSON.stringify(listing);
     const previous = this.artifactSignatures.get(runId) ?? JSON.stringify({ artifacts: [], truncated: false });
-    if (signature === previous) return;
+    if (signature === previous && !published) return;
     this.artifactSignatures.set(runId, signature);
     this.store.publishArtifacts(runId, listing);
   }
@@ -5996,6 +6000,15 @@ export class RunManager {
     };
   }
 
+  private persistedAttachmentPaths(runId: string, urls: readonly string[]): PersistedAttachment[] {
+    return urls.flatMap((url) => {
+      const name = url.split('/').pop();
+      if (!name || name.includes('..') || name.includes('\\')) return [];
+      const path = join(this.attachmentsDir(runId), name);
+      return existsSync(path) ? [{ name, url, path }] : [];
+    });
+  }
+
   /** Where `persistAttachment` writes a run's pasted files. */
   private attachmentsDir(runId: string): string {
     return join(this.dataDir, 'runs', `${runId}-images`);
@@ -7170,7 +7183,11 @@ export class RunManager {
     // model can view it; a file (#950) has nothing to view and travels as its path alone.
     const freshAttachments = this.persistPastedAttachments(runId, images);
     const openingImages = [...contentBlocksOf(images), ...persistedImages];
-    const attachments = [...freshAttachments, ...persistedAttachments];
+    const originalAttachments = workflowChecksOutPr(record?.workflowDef)
+      ? this.persistedAttachmentPaths(runId, record?.taskImages ?? [])
+      : [];
+    const messageAttachments = [...freshAttachments, ...persistedAttachments];
+    const attachments = [...originalAttachments, ...messageAttachments];
     this.store.appendEvent(runId, {
       type: 'user-message',
       stepId,
@@ -7178,7 +7195,7 @@ export class RunManager {
         ? 'Sent automatically by cezar: Continue this task from the previous agent’s handoff and the existing worktree.'
         : prompt,
       imageCount: openingImages.filter((b) => b.type === 'image').length,
-      ...(attachments.length ? { images: attachments.map((saved) => saved.url) } : {}),
+      ...(messageAttachments.length ? { images: messageAttachments.map((saved) => saved.url) } : {}),
     });
     this.openingContinuations.delete(runId);
     const switchRecord = this.store.getRun(runId)?.agentSwitch;
@@ -7583,7 +7600,11 @@ export class RunManager {
       this.dropActive(runId, state);
       return;
     }
-    const continueLaunch = workflowLaunchSpec(record?.workflowDef, state, { artifacts: artifactsDir(this.dataDir, runId), prCheckout: prCheckoutDir(this.dataDir, runId) });
+    const continueLaunch = workflowLaunchSpec(record?.workflowDef, state, {
+      artifacts: artifactsDir(this.dataDir, runId),
+      prCheckout: prCheckoutDir(this.dataDir, runId),
+      attachments: this.attachmentsDir(runId),
+    });
     this.store.updateStep(runId, stepId, { toolPolicy: continuationTools });
     // The temp-directory preflight (#785) rides along with account resolution on resume.
     let continueProfile: Awaited<ReturnType<RunManager['agentEnvForStep']>>;
@@ -8244,17 +8265,10 @@ export class RunManager {
     // note that covered the initial prompt alone would hand it a task about a file it was never
     // told the path of (#950).
     const startRecord = this.store.getRun(runId);
-    const startAttachments: PersistedAttachment[] = [
+    const startAttachments = this.persistedAttachmentPaths(runId, [
       ...(startRecord?.taskImages ?? []),
       ...(startRecord?.queuedMessages ?? []).flatMap((m) => m.images ?? []),
-    ]
-      .map((url): PersistedAttachment | null => {
-        const name = url.split('/').pop();
-        if (!name || name.includes('..') || name.includes('/') || name.includes('\\')) return null;
-        const path = join(this.dataDir, 'runs', `${runId}-images`, name);
-        return existsSync(path) ? { name, url, path } : null;
-      })
-      .filter((saved): saved is PersistedAttachment => saved !== null);
+    ]);
     // Task screenshots go with the FIRST agent step's opening message only —
     // later steps and retry loops run in fresh sessions without them. Stacked
     // attachments (#472) ride along too, but are NOT re-persisted above: they
@@ -10533,7 +10547,11 @@ export class RunManager {
     if (replay) {
       stepTools.allowedTools = [...READ_ONLY_TOOLS.filter(tool => originalTools.includes(tool)), ...(replayBash ? ['Bash'] : [])];
     }
-    const stepLaunch = workflowLaunchSpec(stepDef, state, { artifacts: artifactsDir(this.dataDir, runId), prCheckout: prCheckoutDir(this.dataDir, runId) });
+    const stepLaunch = workflowLaunchSpec(stepDef, state, {
+      artifacts: artifactsDir(this.dataDir, runId),
+      prCheckout: prCheckoutDir(this.dataDir, runId),
+      attachments: this.attachmentsDir(runId),
+    });
     this.store.updateStep(runId, step.id, { toolPolicy: stepTools });
     const envOverrides = stepTools.enforceReadOnly ? readOnlyEnv() : undefined;
     const capabilities = await this.taskCapabilityPrompt(

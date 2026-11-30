@@ -2,12 +2,14 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, truncateSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Hono } from 'hono';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runArtifactsEventSchema, runArtifactsResponseSchema } from '@open-mercato/cezar-contract';
 import { MAX_ARTIFACT_BYTES } from '../runs/artifacts.ts';
 import { artifactsDir, RunStore } from '../runs/store.ts';
-import type { RunManager } from '../workflows/run.ts';
-import { artifactCsp, artifactPickerOrigins, artifactPickerTag, artifactsBaseUrl, artifactsFrame, openArtifact, sameFileInside } from './artifacts.ts';
+import { publishArtifact } from '../runs/published-artifacts.ts';
+import type { ArtifactInput } from '@open-mercato/cezar-contract';
+import type { PastedContent, RunManager } from '../workflows/run.ts';
+import { artifactCsp, artifactPickerOrigins, artifactPickerTag, artifactsBaseUrl, artifactsFrame, openArtifact, readSelectedArtifacts, sameFileInside } from './artifacts.ts';
 import { artifactPickerScript } from './preview/picker-script.ts';
 import { apiRequest } from './loopback-request.testkit.ts';
 import { createApp } from './server.ts';
@@ -110,6 +112,99 @@ describe('GET /runs/:id/artifacts[/:name]', () => {
   const get = (path: string) => apiRequest(app, `/api/v1/runs/${runId}/artifacts${path}`);
   // `app.request` resolves a bare path against http://localhost.
   const ownBase = () => `http://localhost/api/v1/runs/${runId}/artifacts/`;
+
+  it('publishes a durable copy visible to the project and run, then leaves a removal marker', async () => {
+    const request = (path: string, init?: RequestInit) => apiRequest(app, `/api/v1/published-artifacts${path}`, init);
+    writeFileSync(join(dir, 'plan.md'), '# Original plan');
+    const publish = await request('', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ runId, name: 'plan.md' }),
+    });
+    expect(publish.status).toBe(201);
+    const entry = await publish.json() as { id: string; localPath: string };
+    expect(entry.localPath).toContain('/published-artifacts/');
+    writeFileSync(join(dir, 'plan.md'), '# New draft');
+    expect(await (await request(`/${entry.id}/file`)).text()).toBe('# Original plan');
+    rmSync(dir, { recursive: true });
+    expect(await (await request('')).json()).toEqual([expect.objectContaining({ id: entry.id, sourceRunId: runId })]);
+    expect((await request(`/${entry.id}`, { method: 'DELETE' })).status).toBe(200);
+    expect((await request(`/${entry.id}/file`)).status).toBe(404);
+    expect(await (await request('')).json()).toEqual([]);
+    expect(await (await request(`?runId=${runId}`)).json()).toEqual([
+      expect.objectContaining({ id: entry.id, removed: true }),
+    ]);
+  });
+
+  it('limits the combined size of selected artifacts', async () => {
+    writeFileSync(join(dir, 'first.txt'), 'one');
+    writeFileSync(join(dir, 'second.txt'), 'two');
+    const selections = [{ runId, name: 'first.txt' }, { runId, name: 'second.txt' }];
+    expect(await readSelectedArtifacts(join(repoRoot, '.ai/cezar'), (id) => id === runId, selections, 4)).toEqual({
+      error: 'task attachments exceed the combined size limit', status: 400,
+    });
+  });
+
+  it('hands only explicitly selected prior-task bytes to the review attachment pipeline', async () => {
+    writeFileSync(join(dir, 'evidence.md'), 'selected evidence');
+    writeFileSync(join(dir, 'sibling.md'), 'unselected evidence');
+    const startRun = vi.fn((_workflow, input: { images?: PastedContent[] }) => {
+      expect(input.images).toEqual([{
+        type: 'file', mediaType: 'text/markdown', data: Buffer.from('selected evidence').toString('base64'),
+      }]);
+      return store.createRun({ title: 'review', workflow: 'review-pr', task: 'Review PR #1', steps: [] });
+    });
+    app = createApp({
+      repoRoot,
+      store,
+      manager: { isActive: () => false, startRun } as unknown as RunManager,
+      version: '0.0.0-test',
+    });
+    const startReview = (selection: ArtifactInput) => apiRequest(app, '/api/v1/runs', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ task: 'Review PR #1', workflow: 'review-pr', runner: 'codex', artifacts: [selection] }),
+    });
+    const res = await startReview({ runId, name: 'evidence.md' });
+    expect(res.status, await res.text()).toBe(201);
+
+    const revision = join(dir, '.versions', '1');
+    mkdirSync(revision, { recursive: true });
+    writeFileSync(join(revision, 'evidence.md'), 'selected evidence');
+    writeFileSync(join(dir, 'evidence.md'), 'new current evidence');
+    expect((await startReview({ runId, name: 'evidence.md', version: 1 })).status).toBe(201);
+    const projectEntry = await publishArtifact(join(repoRoot, '.ai', 'cezar'), runId, 'evidence.md', { version: 1 });
+    expect((await startReview({ publishedId: projectEntry!.id })).status).toBe(201);
+    await apiRequest(app, `/api/v1/published-artifacts/${projectEntry!.id}`, { method: 'DELETE' });
+    expect((await startReview({ publishedId: projectEntry!.id })).status).toBe(404);
+    expect((await startReview({ runId, name: 'evidence.md', version: 2 })).status).toBe(404);
+    expect((await startReview({ runId, name: 'missing.md' })).status).toBe(404);
+    expect((await startReview({ runId, name: '../evidence.md' })).status).toBe(400);
+
+    const otherData = join(outside, '.ai', 'cezar');
+    const otherStore = RunStore.open(otherData);
+    const otherId = otherStore.createRun({ title: 'other', workflow: 'quick-task', task: 'other', steps: [] }).id;
+    otherStore.flush();
+    const otherDir = artifactsDir(otherData, otherId);
+    mkdirSync(otherDir, { recursive: true });
+    writeFileSync(join(otherDir, 'evidence.md'), 'other project evidence');
+    expect((await startReview({ runId: otherId, name: 'evidence.md' })).status).toBe(404);
+
+    symlinkSync(join(otherDir, 'evidence.md'), join(dir, 'link.md'), 'file');
+    symlinkSync(otherDir, join(dir, 'linked-folder'), 'junction');
+    symlinkSync(revision, join(dir, '.versions', '3'), 'junction');
+    expect((await startReview({ runId, name: 'link.md' })).status).toBe(404);
+    expect((await startReview({ runId, name: 'linked-folder/evidence.md' })).status).toBe(404);
+    expect((await startReview({ runId, name: 'evidence.md', version: 3 })).status).toBe(404);
+    const linkedRun = store.createRun({ title: 'linked', workflow: 'quick-task', task: 'linked', steps: [] });
+    symlinkSync(otherDir, artifactsDir(join(repoRoot, '.ai', 'cezar'), linkedRun.id), 'junction');
+    expect((await startReview({ runId: linkedRun.id, name: 'evidence.md' })).status).toBe(404);
+
+    writeFileSync(join(dir, 'large.md'), '');
+    truncateSync(join(dir, 'large.md'), MAX_ARTIFACT_BYTES);
+    expect((await startReview({ runId, name: 'large.md' })).status).toBe(400);
+    expect(startRun).toHaveBeenCalledTimes(3);
+  });
 
   it('lists and serves a file one folder down, by encoded name and by the relative URL a page uses', async () => {
     mkdirSync(join(dir, 'shots'));

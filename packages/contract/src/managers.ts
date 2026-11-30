@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { MAX_SELECTED_ARTIFACTS, publishedArtifactIdSchema } from './artifacts.ts';
 import { attachmentListSchema, runBudgetSchema } from './runs.ts';
 import { agentStepSecretsSchema } from './workflows.ts';
 import { runnerSchema } from './runners.ts';
@@ -451,6 +452,12 @@ export const managerActionRequestSchema = z.discriminatedUnion('type', [
     revision: z.number().int().optional(),
     summary: z.string().max(20_000).optional(),
   }),
+  z.object({
+    type: z.literal('remove-artifact'),
+    projectId: boundedId,
+    artifactId: publishedArtifactIdSchema,
+    label: z.string().max(200).optional(),
+  }),
   /** A job runs unattended, so one the agent asks for waits for the user too. */
   z.object({
     type: z.literal('add-job'),
@@ -835,6 +842,7 @@ export const managerCreateTaskInputSchema = z.object({
   dispatch: z.boolean().optional(),
   secrets: agentStepSecretsSchema.optional(),
   budget: runBudgetSchema.optional(),
+  artifactIds: z.array(publishedArtifactIdSchema).max(MAX_SELECTED_ARTIFACTS).optional(),
   ...forwardFields,
 }).refine((input) => Boolean(input.task) || input.fromMessage !== undefined, {
   message: 'write an objective or forward a message (fromMessage)',

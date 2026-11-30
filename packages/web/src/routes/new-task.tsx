@@ -28,6 +28,8 @@ import {
   useHealth,
   useProviderStatus,
   useProjects,
+  useProjectAssets,
+  useRunArtifacts,
   useRepo,
   useModelRefreshAction,
   useRunnerModels,
@@ -40,6 +42,7 @@ import {
 import {
   DEFAULT_AGENT_ACCOUNT_ID,
   type AttachmentEntry,
+  type SelectedArtifact,
   type DispatchIntent,
   type DeferredCreateInput,
   type ProjectListEntry,
@@ -56,6 +59,7 @@ import { PickerPill, RunnerPill, chevron, chipClass, engineLeftClass, engineRigh
 import { PromptTemplateMenu } from '@/components/prompt-template-menu'
 import { ReasoningEffortPill, reasoningEffortOffered } from '@/components/reasoning-effort-pill'
 import { AddTagButton, TaskTagChip, TaskTagPicker, type TagRowState } from '@/components/task-tag-picker'
+import { usePublishedArtifacts } from './task-assets/published-artifacts'
 import { useActiveProjectId, useTaskTags } from '@/api/task-tags'
 import { applyTagDelta, resolveRunTags } from '@/lib/task-tags'
 import { SourcePill } from '@/components/source-pill'
@@ -282,6 +286,17 @@ export function NewTaskRoute() {
   const source =
     (catalogFailed ? draft.source : resolveSource(draft.source, skillList, workflowList)) ??
     projectDefaultSource(config.data, askWanted, catalogFailed ? null : skillList)
+  const pickingReviewEvidence = source?.source === 'workflow' && source.ref === 'review-pr'
+  const projectAssets = useProjectAssets(pickingReviewEvidence)
+  const publishedAssets = usePublishedArtifacts()
+  const [publishedSelection, setPublishedSelection] = useState<{ projectId: typeof draftProjectId; id: string }>()
+  const selectedPublishedId = publishedSelection?.projectId === draftProjectId ? publishedSelection?.id : undefined
+  const [evidence, setEvidence] = useState<{ projectId: typeof draftProjectId; selection: SelectedArtifact }>()
+  const selectedEvidence = pickingReviewEvidence && evidence?.projectId === draftProjectId ? evidence?.selection : undefined
+  const evidenceListing = useRunArtifacts(selectedEvidence?.runId)
+  const evidenceRevisions = evidenceListing.data?.versions?.filter((revision) =>
+    selectedEvidence && revision.files.includes(selectedEvidence.name))
+  const evidenceKey = (asset: SelectedArtifact) => `${asset.runId}/${asset.name}`
   const selectedSkill = source?.source === 'skill'
     ? skillList.find((skill) => skill.name === source.ref)
     : undefined
@@ -639,7 +654,7 @@ export function NewTaskRoute() {
   const tagStateOf = (id: string) => (draftTags.some((t) => t.id === id) ? 'checked' : 'empty') as TagRowState
   // Trimmed on both sides: the composer submits the trimmed body, so the preview must match it.
   const taskBody = (text: string, submitted: AttachmentEntry[]) => {
-    return buildCreateRunBody({
+    const body = buildCreateRunBody({
         task: text.trim(),
         source,
         model,
@@ -667,8 +682,13 @@ export function NewTaskRoute() {
         inPlaceByDefault,
         tagIds: shownTags.map((tag) => tag.id),
       })
+    const artifacts = [
+      ...(selectedEvidence ? [selectedEvidence] : []),
+      ...(selectedPublishedId ? [{ publishedId: selectedPublishedId }] : []),
+    ]
+    return artifacts.length ? { ...body, artifacts } : body
   }
-  const schedulingDisabledReason = images.length ? 'Remove attachments to schedule this task.' : deepLink.todo ? 'Tasks linked to a todo can only start now.' : health.data?.capabilities?.automations !== true ? 'Scheduling is disabled on this server.' : undefined
+  const schedulingDisabledReason = images.length || selectedEvidence || selectedPublishedId ? 'Remove attachments to schedule this task.' : deepLink.todo ? 'Tasks linked to a todo can only start now.' : health.data?.capabilities?.automations !== true ? 'Scheduling is disabled on this server.' : undefined
   const previewTask = taskBody(draft.text, images)
   const scheduleReady = !schedulingDisabledReason && !!startChoice?.preview && Date.parse(startChoice.preview.notBefore) > Date.now() && startChoice.settingsKey === previewSettingsKey(previewTask)
   // The start-time machine runs HERE, not inside the Options panel it is picked from: a preview
@@ -1062,6 +1082,55 @@ export function NewTaskRoute() {
           </div>
         )}
         {recoveryError && <p role="alert" className="mb-3 text-sm">{recoveryError}</p>}
+        {!!publishedAssets.data?.length && (
+          <div className="mb-3 flex flex-wrap items-center gap-2 text-ui">
+            <label htmlFor="published-evidence">Project file</label>
+            <select
+              id="published-evidence"
+              className="max-w-full rounded-md border bg-background p-2"
+              value={selectedPublishedId ?? ''}
+              onChange={(event) => setPublishedSelection(event.target.value
+                ? { projectId: draftProjectId, id: event.target.value } : undefined)}
+            >
+              <option value="">No project file</option>
+              {publishedAssets.data.map((entry) => <option key={entry.id} value={entry.id}>{entry.label}</option>)}
+            </select>
+          </div>
+        )}
+        {pickingReviewEvidence && (
+          <div className="mb-3 flex flex-wrap items-center gap-2 text-ui">
+            <label htmlFor="review-evidence">Review evidence</label>
+            <select
+              id="review-evidence"
+              className="max-w-full rounded-md border bg-background p-2"
+              value={selectedEvidence ? evidenceKey(selectedEvidence) : ''}
+              onChange={(event) => {
+                const asset = projectAssets.data?.assets.find((row) => evidenceKey(row) === event.target.value)
+                setEvidence(asset ? { projectId: draftProjectId, selection: { runId: asset.runId, name: asset.name } } : undefined)
+              }}
+            >
+              <option value="">No prior task asset</option>
+              {projectAssets.data?.assets.map((asset) => (
+                <option key={evidenceKey(asset)} value={evidenceKey(asset)}>{asset.runTitle} · {asset.name}</option>
+              ))}
+            </select>
+            {projectAssets.isError && <span role="status">Could not load project assets.</span>}
+            {!!evidenceRevisions?.length && selectedEvidence && (
+              <select
+                aria-label="Evidence revision"
+                className="rounded-md border bg-background p-2"
+                value={selectedEvidence.version ?? ''}
+                onChange={(event) => setEvidence({
+                  projectId: draftProjectId,
+                  selection: { ...selectedEvidence, version: event.target.value ? Number(event.target.value) : undefined },
+                })}
+              >
+                <option value="">Current file</option>
+                {evidenceRevisions.map(({ version }) => <option key={version} value={version}>Revision {version}</option>)}
+              </select>
+            )}
+          </div>
+        )}
         <Composer
           ref={composerRef}
           onSubmit={submit}

@@ -2,13 +2,15 @@
 
 The overseer's resume point for the self-improving factory build. Updated and pushed at every milestone step and every overseer decision, so the work survives a crashed machine or a new session. Read this first, then the roadmap's Progress table and the observation log.
 
-Last updated: 2026-11-30 03:43 UTC.
+Last updated: 2026-11-30 04:00 UTC.
 
 ## Resume here: on-demand factory and project artifacts
 
 - Base: fork `factory` at `00de9a5ce` (#51). The released factory still scores tasks and collects causes. Scheduled improvement is disabled across registered projects. Manual improvement remains available. The project-side acceptance still needs measured results after the first project improvement merged, and the deployment project still needs its one-message bug trial.
-- Spec v5.41 adds D13 and roadmap B37. Work on `feat/project-artifact-lifecycle`, branched from `factory`. The implementation starts with the prior selected-file handoff for PR reviews. Carry forward its runtime and test diff. Its unpublished investigation records stay local.
-- Next slices: validate and publish the carried-forward review handoff, add project-owned file publication and removal with stable IDs, wire the task and Project Assets views and local file controls, then add scoped manager and task actions and project artifact inputs. Verify that a manually created task can publish on request or the owner can publish afterward.
+- Spec v5.41 and B37 are on `feat/project-artifact-lifecycle`, based on `factory`. The first runtime checkpoint incorporates the earlier selected-file handoff for PR reviews. Its unpublished investigation records stayed local.
+- Runtime checkpoint: project copies live in `<dataDir>/published-artifacts/<id>/files/`. An agent publishes a requested file with `.publish.json` in its output directory. The owner can also publish afterward in task Assets. Both Assets views show published files with their local path, open/download controls and local folder reveal. Removal keeps a tombstone for the producing task. Manual tasks and managers can select a published file for staging, and the manager can request removal through an owner approval card.
+- Validation: typecheck, the focused artifact and manager suites, 54 unit tests, build and 35 package tests passed. An isolated built cockpit verified publish, fetch after source removal, deletion and the source-task tombstone. An earlier full-suite run overlapped edits and reported failures, including two changed artifact suites that passed in focused runs. Re-run the full suite on a fixed head before merging. No deployment or live configuration changes were made.
+- Next: review this branch and finish the fixed-head full-suite gate before merging. Complete project publication of HTML bundles, dedicated PDF and MP4 previews, source task links and local-path controls for unpublished files, and task-delegated deletion with narrowly scoped approval. Also verify manager handoff for binary files at the attachment size boundary. D13 remains open.
 - The four- and six-worker benchmark runs each failed ten tests. Keep the default worker setting until the benchmark is clean. Four release-fixture failures in each run reflect the inherited worker environment.
 
 The entries below are historical checkpoints. Use this resume section and the current roadmap when their status differs.

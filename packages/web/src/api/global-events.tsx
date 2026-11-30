@@ -889,6 +889,7 @@ export function useGlobalEvents(usage: UsageStore, url: string = SSE_URL): void 
           inactiveProjectRefresher.onEvent(project)
           return
         }
+        void queryClient.invalidateQueries({ queryKey: ['published-artifacts'] })
         const listing: RunArtifactsResponse = { artifacts, truncated, ...(versions ? { versions } : {}) }
         const key = queryKeys.runs.artifacts(runId)
         if (queryClient.getQueryData(key) !== undefined) queryClient.setQueryData<RunArtifactsResponse>(key, listing)

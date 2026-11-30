@@ -65,6 +65,27 @@ export const artifactNestedParamSchema = z.object({
 });
 export type ArtifactNestedParam = z.infer<typeof artifactNestedParamSchema>;
 
+/** Prior-task artifacts a new task may stage per request (`POST /runs` `artifacts`). */
+export const MAX_SELECTED_ARTIFACTS = 5;
+
+/**
+ * One prior task's artifact, selected for a new task (a review's evidence). Resolved only in the
+ * same project's run store, by the serving route's own guard (`findArtifact`); `version` is a kept
+ * revision (`?v=`), absent for the current file.
+ */
+export const selectedArtifactSchema = z.object({
+  runId: artifactRunId,
+  name: z.string().regex(ARTIFACT_PATH_RE),
+  version: z.number().int().min(1).max(999_999).optional(),
+}).strict();
+export type SelectedArtifact = z.infer<typeof selectedArtifactSchema>;
+export const publishedArtifactIdSchema = z.string().uuid();
+export const artifactInputSchema = z.union([
+  selectedArtifactSchema,
+  z.object({ publishedId: publishedArtifactIdSchema }).strict(),
+]);
+export type ArtifactInput = z.infer<typeof artifactInputSchema>;
+
 /**
  * `GET /runs/:id/artifacts/:name?v=<n>` — serve kept revision `n` (spec R4), same headers.
  * `picker=1` appends the Design Mode picker to an HTML artifact (other kinds are unchanged).

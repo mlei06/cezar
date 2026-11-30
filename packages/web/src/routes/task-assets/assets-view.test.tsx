@@ -116,6 +116,35 @@ describe('AssetsView', () => {
     expect(screen.getByText('sandboxed')).toBeTruthy()
   })
 
+  it('publishes the open file and shows its project path in the task', async () => {
+    const fetch = vi.mocked(globalThis.fetch)
+    const previous = fetch.getMockImplementation()!
+    const entry = {
+      ...DEMO,
+      id: 'c60611de-01ee-4fc8-9f29-ed7f7e2e59f1',
+      label: 'Published demo',
+      localPath: '/project/.ai/cezar/published-artifacts/published/demo.html',
+      sourceRunId: 'r1',
+      publishedAt: DEMO.updatedAt,
+      removed: false,
+    }
+    let published = false
+    fetch.mockImplementation(async (input, init) => {
+      if (String(input).includes('/published-artifacts')) {
+        if (init?.method === 'POST') {
+          expect(JSON.parse(String(init.body))).toMatchObject({ runId: 'r1', name: 'demo.html' })
+          published = true
+          return Response.json(entry, { status: 201 })
+        }
+        return Response.json(published ? [entry] : [])
+      }
+      return previous(input, init)
+    })
+    mount()
+    fireEvent.click(await screen.findByRole('button', { name: 'Publish to project' }))
+    expect(await screen.findByText(entry.localPath)).toBeTruthy()
+  })
+
   it('opens the asset the URL names, and the switcher writes the choice back into the URL', async () => {
     mount('/tasks/r1/assets/notes.md')
     await screen.findByText('Hello notes')

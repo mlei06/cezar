@@ -12,6 +12,7 @@ import { shortAge } from '@/lib/format'
 import { Link } from '@/lib/project-router'
 import { cn } from '@/lib/utils'
 
+import { PublishedArtifacts } from '../task-assets/published-artifacts'
 import { ASSET_FILTERS, assetState, filterAssets, subjectLink, taskAssetPath, type AssetFilter, type AssetState } from './assets-model'
 
 /**
@@ -37,6 +38,7 @@ export function AssetsRoute() {
       </header>
 
       <div className="flex flex-1 flex-col gap-3 p-3 pb-[calc(90px+env(safe-area-inset-bottom))] md:p-5 md:pb-5">
+        <PublishedArtifacts />
         {assets.isPending ? (
           <p data-slot="assets-loading" className="py-6 text-center text-label text-muted-foreground">Loading assets…</p>
         ) : assets.isError ? (
@@ -56,7 +58,7 @@ export function AssetsRoute() {
         ) : total === 0 ? (
           <CenteredState
             icon={<LayersIcon />}
-            title="No assets yet"
+            title="No task assets yet"
             subtitle="When an agent writes a page or report into its artifacts folder, it shows up here and in its task's Assets tab."
           />
         ) : (

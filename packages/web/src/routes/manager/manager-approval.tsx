@@ -48,6 +48,7 @@ const statusOf = (message: ActionMessage) => {
 const SHEET_COPY: Record<string, { title: string; confirm: string; effect: string } | undefined> = {
   'merge-pr': { title: 'Merge this pull request?', confirm: 'Merge', effect: 'The merge is refused if the pull request changed after this proposal.' },
   'enable-automation': { title: 'Enable this automation?', confirm: 'Enable', effect: 'It starts launching tasks on its own. It is refused if the automation was edited after this proposal.' },
+  'remove-artifact': { title: 'Remove this project file?', confirm: 'Remove file', effect: 'This removes the published copy from Project Assets.' },
   'add-job': { title: 'Add this job?', confirm: 'Add job', effect: 'It runs unattended on this interval until you remove it.' },
   'connector-call': { title: 'Make this call?', confirm: 'Make call', effect: 'cezar makes exactly this call with these arguments, and nothing else.' },
 }
@@ -65,6 +66,7 @@ function actionDetail(action: ManagerActionRequest): string | undefined {
     case 'add-job': return action.prompt
     case 'enable-automation': return action.summary
     case 'connector-call': return JSON.stringify(action.args, null, 2)
+    case 'remove-artifact':
     case 'merge-pr': return undefined
   }
 }
@@ -92,6 +94,7 @@ const CARD_TITLE: Record<string, string | undefined> = {
   'merge-pr': 'Merge pull request',
   'enable-automation': 'Enable automation',
   'add-job': 'Add job',
+  'remove-artifact': 'Remove project file',
   'connector-call': 'Connector call',
 }
 
@@ -140,6 +143,14 @@ function CardFacts({ action, projectName, origin }: { action: ManagerActionReque
       <>
         <Fact label="Connector">{action.connectorName ?? action.connector}</Fact>
         <Fact label="Tool"><code className="font-mono text-xs">{action.tool}</code></Fact>
+      </>
+    )
+  }
+  if (action.type === 'remove-artifact') {
+    return (
+      <>
+        <Fact label="Project">{projectName ?? action.projectId}</Fact>
+        <Fact label="File">{action.label ?? action.artifactId}</Fact>
       </>
     )
   }
@@ -224,6 +235,13 @@ function MergeFacts({ action }: { action: Extract<ManagerActionRequest, { type: 
 function ActionFacts({ action }: { action: ManagerActionRequest }) {
   switch (action.type) {
     case 'merge-pr': return <MergeFacts action={action} />
+    case 'remove-artifact':
+      return (
+        <>
+          <Fact label="Project">{action.projectId}</Fact>
+          <Fact label="File">{action.label ?? action.artifactId}</Fact>
+        </>
+      )
     case 'add-job':
       return (
         <>

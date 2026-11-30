@@ -1,17 +1,21 @@
 import { execFile } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentEvent, AgentRunResult, AgentRunSpec, RunnerId } from '../core/agent-runner.ts';
-import { prCheckoutDir, RunStore } from '../runs/store.ts';
+import { artifactsDir, prCheckoutDir, RunStore } from '../runs/store.ts';
 import { buildClaudeArgs } from '../core/claude-cli-runner.ts';
+import { compileCodexRestrictedPolicy } from '../core/codex-restricted-policy.ts';
+import { CodexReadBroker } from '../core/codex-restricted-tools.ts';
 import { cezarHomeDir } from '../paths.ts';
 import { RunManager, replayMode } from './run.ts';
 import { graphToSteps, type WorkflowGraph } from './graph.ts';
 import { PLAN, REVIEW_PR } from './templates.ts';
 import { QUICK_TASK_WORKFLOW } from './types.ts';
+import { apiRequest } from '../server/loopback-request.testkit.ts';
+import { createApp } from '../server/server.ts';
 import { GIT_SHOW_AT_REF } from '../core/read-grants.ts';
 
 const run = promisify(execFile);
@@ -326,6 +330,60 @@ describe('a read-only workflow', { timeout: 30_000 }, () => {
     expect(contGateArgs[contGateArgs.indexOf('--permission-mode') + 1]).toBe('dontAsk');
     expect(continued.allowedTools).toEqual(['Read', 'Grep', 'Glob', 'Bash']);
     expect(deniesOf(continued, { CEZ_APPROVAL_GATE: '1' })).toEqual(expect.arrayContaining(PROTECTED));
+  });
+
+  it('stages only a selected prior asset and gives every reviewer, the judge and Continue its path', async () => {
+    await preparePr({ 'a.txt': 'current PR file' });
+    const dataDir = join(repoRoot, '.ai/cezar');
+    const prior = store.createRun({ title: 'prior', workflow: 'quick-task', task: 'prior', steps: [] });
+    const sourceDir = artifactsDir(dataDir, prior.id);
+    mkdirSync(sourceDir, { recursive: true });
+    writeFileSync(join(sourceDir, 'evidence.md'), 'selected evidence');
+    writeFileSync(join(sourceDir, 'sibling.md'), 'unselected evidence');
+    const app = createApp({ repoRoot, store, manager: manager!, version: '0.0.0-test' });
+    const response = await apiRequest(app, '/api/v1/runs', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        task: 'https://github.com/o/r/pull/1',
+        workflow: 'review-pr',
+        runner: 'codex',
+        artifacts: [{ runId: prior.id, name: 'evidence.md' }],
+      }),
+    });
+    const created = await response.json() as { id: string; taskImages: string[] };
+    expect(response.status, JSON.stringify(created)).toBe(201);
+    expect(created.taskImages).toHaveLength(1);
+    const name = created.taskImages[0]!.split('/').at(-1)!;
+    const stagedDir = join(dataDir, 'runs', `${created.id}-images`);
+    const stagedPath = join(stagedDir, name);
+    expect(readdirSync(stagedDir)).toEqual([name]);
+    expect(readFileSync(stagedPath, 'utf8')).toBe('selected evidence');
+    expect(existsSync(join(dataDir, 'attachments'))).toBe(false);
+
+    await terminal(created.id);
+    expect(store.getRun(created.id)?.status, store.getRun(created.id)?.error).not.toBe('failed');
+    expect(captured.launches).toHaveLength(4);
+    expect(manager!.continueRun(created.id, { text: 'look again', runner: 'codex' })).toEqual({ ok: true });
+    await vi.waitFor(() => expect(captured.launches).toHaveLength(5), { timeout: 15_000 });
+    await terminal(created.id);
+    for (const { spec } of captured.launches) {
+      expect(spec.userPrompt).toContain(stagedPath);
+      expect(spec.userPrompt).not.toContain(sourceDir);
+      expect(spec.additionalDirectories).toContain(join(dataDir, 'runs'));
+      expect(spec.additionalDirectories).not.toContain(sourceDir);
+      expect(spec.readOnlyPaths).toContain(`${stagedDir}/**`);
+      const policy = compileCodexRestrictedPolicy(spec);
+      expect(policy).toBeDefined();
+      const broker = new CodexReadBroker(policy!, spec, {});
+      try {
+        const read = (path: string) => broker.call({ tool: 'cezar_read', arguments: { tool: 'Read', path } });
+        expect((await read(stagedPath)).contentItems[0]?.text).toBe('selected evidence');
+        expect((await read(join(sourceDir, 'sibling.md'))).success).toBe(false);
+      } finally {
+        broker.close();
+      }
+    }
   });
 
   it('still reviews when the checkout fails, through the gh fallback', async () => {

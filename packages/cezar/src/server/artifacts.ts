@@ -1,8 +1,10 @@
 import { constants } from 'node:fs';
-import { open, realpath, stat } from 'node:fs/promises';
+import { lstat, open, realpath, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
-import type { RunArtifact, RunArtifactsEvent, RunArtifactVersion } from '@open-mercato/cezar-contract';
+import { MAX_ATTACHMENT_BASE64, MAX_ATTACHMENTS_TOTAL_BASE64, type RunArtifact, type RunArtifactsEvent, type RunArtifactVersion, type ArtifactInput } from '@open-mercato/cezar-contract';
+import { existingVersionDir, findArtifact } from '../runs/artifacts.ts';
+import { artifactsDir } from '../runs/store.ts';
 import { imageMimeType } from './git-changes.ts';
 import { artifactPickerScript } from './preview/picker-script.ts';
 
@@ -163,6 +165,104 @@ export async function openArtifact(dir: string, name: string): Promise<ReadableS
     return null;
   }
   return Readable.toWeb(handle.createReadStream()) as ReadableStream<Uint8Array>;
+}
+
+/** Decoded bytes per staged artifact: what one inline attachment may carry (`attachmentInputSchema`). */
+const MAX_SELECTED_ARTIFACT_BYTES = Math.floor((MAX_ATTACHMENT_BASE64 * 3) / 4);
+
+const TEXT_ARTIFACT_EXTENSIONS = new Set(['txt', 'html', 'htm', 'json', 'csv', 'log', 'diff', 'patch', 'yaml', 'yml', 'xml', 'svg', 'ndjson']);
+
+/** The attachment media type a staged artifact travels as: an image stays viewable, Markdown and
+ *  PDF keep theirs, other text lands as `.txt` so a reader's file tools open it, the rest as bytes. */
+function selectedArtifactMediaType(name: string): string {
+  const ext = name.includes('.') ? (name.split('.').pop() ?? '').toLowerCase() : '';
+  const image = imageMimeType(name);
+  if (image && ext !== 'svg') return image;
+  if (ext === 'md' || ext === 'markdown') return 'text/markdown';
+  if (ext === 'pdf') return 'application/pdf';
+  return TEXT_ARTIFACT_EXTENSIONS.has(ext) ? 'text/plain' : 'application/octet-stream';
+}
+
+interface StagedArtifact {
+  mediaType: string;
+  data: string;
+}
+
+/**
+ * Read the artifacts a new task selected from prior tasks (a review's evidence), by the serving
+ * route's rules: the run must be in THIS project's store, the file must pass `findArtifact` (no
+ * dot paths, no symlinks, top level or one real folder down) and is opened without following a
+ * link. Only the selected files are read; an unknown run or file is a 404, as `GET` answers it.
+ */
+export async function readSelectedArtifacts(
+  dataDir: string,
+  hasRun: (id: string) => boolean,
+  selections: readonly ArtifactInput[],
+  remainingBase64 = MAX_ATTACHMENTS_TOTAL_BASE64,
+  openPublished?: (id: string) => Promise<{ entry: RunArtifact; stream: ReadableStream<Uint8Array> } | null>,
+): Promise<StagedArtifact[] | { error: string; status: 404 | 400 }> {
+  const staged: StagedArtifact[] = [];
+  for (const selection of selections) {
+    const label = 'publishedId' in selection ? selection.publishedId
+      : `${selection.runId}/${selection.name}${selection.version ? ` (revision ${selection.version})` : ''}`;
+    const source = 'publishedId' in selection
+      ? await openPublished?.(selection.publishedId)
+      : await openTaskArtifact(dataDir, hasRun, selection);
+    if (!source) return { error: `artifact not found: ${label}`, status: 404 };
+    const { stream, entry } = source;
+    const byteLimit = Math.min(MAX_SELECTED_ARTIFACT_BYTES, Math.floor(remainingBase64 / 4) * 3);
+    const limitError = {
+      error: entry.size > MAX_SELECTED_ARTIFACT_BYTES ? `artifact too large to attach: ${label}`
+        : 'task attachments exceed the combined size limit',
+      status: 400 as const,
+    };
+    if (entry.size > byteLimit) {
+      await stream.cancel().catch(() => undefined);
+      return limitError;
+    }
+    const reader = stream.getReader();
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > byteLimit) {
+          await reader.cancel();
+          return limitError;
+        }
+        chunks.push(value);
+      }
+    } catch {
+      return { error: `artifact not found: ${label}`, status: 404 };
+    } finally {
+      reader.releaseLock();
+    }
+    const data = Buffer.concat(chunks, size).toString('base64');
+    remainingBase64 -= data.length;
+    staged.push({ mediaType: selectedArtifactMediaType(entry.name), data });
+  }
+  return staged;
+}
+
+async function openTaskArtifact(
+  dataDir: string,
+  hasRun: (id: string) => boolean,
+  selection: Exclude<ArtifactInput, { publishedId: string }>,
+): Promise<{ entry: RunArtifact; stream: ReadableStream<Uint8Array> } | null> {
+  if (!hasRun(selection.runId)) return null;
+  const runDir = artifactsDir(dataDir, selection.runId);
+  const [rootInfo, runInfo] = await Promise.all([
+    lstat(dirname(runDir)).catch(() => undefined),
+    lstat(runDir).catch(() => undefined),
+  ]);
+  if (!rootInfo?.isDirectory() || !runInfo?.isDirectory()) return null;
+  const dir = selection.version === undefined ? runDir : await existingVersionDir(runDir, selection.version);
+  const entry = dir && await findArtifact(dir, selection.name);
+  if (!dir || !entry) return null;
+  const stream = await openArtifact(dir, selection.name);
+  return stream ? { stream, entry } : null;
 }
 
 /**

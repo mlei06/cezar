@@ -122,12 +122,13 @@ cez manager task create|say|switch|cancel|retry|budget|follow|unfollow …   (ea
 
 One task as JSON: status, startedBy, runner, model, actualModel (what the agent reported running), effort, prNumber/prUrl, its last message and its children.
   --project <id>   the task's project; found from the snapshot when omitted`,
-  'task create': `cez manager task create --project <id> [flags] "<objective>"
+  'task create': `cez manager task create --project <id> [--artifact <id>] [flags] "<objective>"
 
 Starts a task.
   --project <id>     the project (required unless only one is connected)
   --title <t>        its title
   --workflow <w>     a workflow name (default quick-task); see cez manager workflows
+  --artifact <id>    stage a published project file (repeatable)
   --secrets <names>  comma-separated agent secret names; pass an empty string for none
   --budget-usd <n>   record a positive USD budget
   --budget-tokens <n>  record a positive integer input-token budget
@@ -144,6 +145,8 @@ Starts a task.
   --effort <e>       ${EFFORTS.join(' | ')}; refused when the runner or model has no such level
   --dispatch         start it as the root of a dispatch tree, only for work worth splitting;
                      ignored in a trunk-based project, whose tasks work in its checkout${CONTENT_HELP}`,
+  artifacts: 'cez manager artifacts --project <id>',
+  'remove-artifact': 'cez manager remove-artifact --project <id> <artifact-id> [--reason "…"]',
   scores: 'cez manager scores [--project <id>] [--since <date|7d>] [--group-by scorer|category|target]',
   improve: 'cez manager improve [--project <id>]',
   'task budget': 'cez manager task budget <run> [--project <id>] [--tokens N] [--minutes N] [--usd N] — raise a task budget.',
@@ -582,7 +585,7 @@ export async function runManagerCommand(
           const { values, positionals } = parse('task create', taskArgs, {
             project: { type: 'string' }, title: { type: 'string' }, workflow: { type: 'string' },
             runner: { type: 'string' }, account: { type: 'string' }, model: { type: 'string' }, effort: { type: 'string' }, dispatch: { type: 'boolean' },
-            skill: { type: 'string' }, secrets: { type: 'string' },
+            artifact: { type: 'string', multiple: true }, skill: { type: 'string' }, secrets: { type: 'string' },
             'budget-usd': { type: 'string' }, 'budget-tokens': { type: 'string' }, 'budget-minutes': { type: 'string' },
             ...CONTENT_OPTIONS,
           }, true);
@@ -608,6 +611,7 @@ export async function runManagerCommand(
               projectId: project.projectId,
               ...(task ? { task } : {}),
               ...content,
+              ...(values.artifact?.length ? { artifactIds: values.artifact } : {}),
               ...(values.title ? { title: values.title } : {}),
               ...(values.workflow ? { workflow: values.workflow } : {}),
               ...(values.runner ? { runner: values.runner } : {}),
@@ -789,6 +793,26 @@ export async function runManagerCommand(
           if (values.json) printJson({ accounts });
           else for (const account of accounts) io.log(`${account.runner}  ${account.account}  ${account.label}  ${account.outOfLimitsUntil ? `out of limits until ${account.outOfLimitsUntil}` : 'available'}`);
         }
+        return 0;
+      }
+
+      case 'remove-artifact': {
+        const { values, positionals } = parse('remove-artifact', rest, { project: { type: 'string' }, reason: { type: 'string' } }, true);
+        const [artifactId] = positionals;
+        if (!artifactId || positionals.length !== 1) fail('give exactly one published artifact ID');
+        const project = await projectOf(values.project);
+        await propose({
+          action: { type: 'remove-artifact', projectId: project.projectId, artifactId },
+          ...(values.reason ? { reason: values.reason } : {}),
+        }, 'removing the published project file');
+        return 0;
+      }
+
+      case 'artifacts': {
+        const { values } = parse('artifacts', rest, { project: { type: 'string' } });
+        const project = await projectOf(values.project);
+        const query = new URLSearchParams({ projectId: project.projectId });
+        printJson(await call(`/artifacts?${query}`));
         return 0;
       }
 

@@ -109,7 +109,7 @@ describe('AssetsRoute', () => {
 
   it('shows the empty state before any agent wrote an artifact', async () => {
     renderAssets({ assets: [], truncated: false })
-    expect(await screen.findByText('No assets yet')).toBeTruthy()
+    expect(await screen.findByText('No task assets yet')).toBeTruthy()
     expect(screen.getByText(/shows up here and in its task's Assets tab/)).toBeTruthy()
     expect(screen.queryByRole('table')).toBeNull()
   })

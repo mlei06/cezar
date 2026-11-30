@@ -1605,9 +1605,10 @@ export function useImpactForSubject(subject: ImpactSubjectInput | null) {
 
 /** Every artifact across the project's runs (the project Assets page). Event-driven, never a
  *  poll: the `artifacts` frame invalidates it, and it sits under `runs` for the reconnect reconcile. */
-export function useProjectAssets() {
+export function useProjectAssets(enabled = true) {
   return useQuery({
     queryKey: queryKeys.runs.projectAssets,
+    enabled,
     queryFn: ({ signal }) => getProjectAssets({ signal }),
     retry: false,
   })

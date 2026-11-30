@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { listPublishedArtifacts, removePublishedArtifact } from '../runs/published-artifacts.ts';
 import { artifactsDir, RunStore, type RunRecord } from '../runs/store.ts';
 import { RunManager } from './run.ts';
 import { ASSESS_IMPACT_WORKFLOW } from './templates.ts';
@@ -83,6 +84,24 @@ describe('artifacts rescan at turn end', () => {
     expect(existsSync(artifactsDir(join(repoRoot, '.ai/cezar'), record.id))).toBe(true);
     await waitFor(() => published.some((p) => p.names.includes('demo.html')), 5_000);
     expect(published.find((p) => p.names.includes('demo.html'))).toMatchObject({ runId: record.id });
+  }, 40_000);
+
+  it('publishes an explicit request once and keeps removals during later rescans', async () => {
+    const record = manager.startRun(SINGLE_STEP, { task: 'write a page', worktree: false });
+    currentId = record.id;
+    const dataDir = join(repoRoot, '.ai/cezar');
+    await waitFor(() => published.some((p) => p.names.includes('demo.html')), 5_000);
+    const dir = artifactsDir(dataDir, record.id);
+    writeFileSync(join(dir, '.publish.json'), JSON.stringify([{ name: 'demo.html', label: 'Demo' }]));
+
+    await manager.rescanArtifacts(record.id, { render: true });
+    await manager.rescanArtifacts(record.id, { render: true });
+    const entries = await listPublishedArtifacts(dataDir);
+    expect(entries).toEqual([expect.objectContaining({ name: 'demo.html', label: 'Demo', sourceRunId: record.id })]);
+
+    await removePublishedArtifact(dataDir, entries[0]!.id);
+    await manager.rescanArtifacts(record.id, { render: true });
+    expect(await listPublishedArtifacts(dataDir)).toEqual([]);
   }, 40_000);
 
   it('runContinuation: a Continue session publishes what its turn wrote, while parked', async () => {

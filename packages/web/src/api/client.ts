@@ -1483,6 +1483,34 @@ export function runArtifactRawUrl(id: string, name: string, version?: number): s
   return apiPath(runPath(id, `/artifacts/${artifactPath(name)}${kept}`))
 }
 
+export async function getPublishedArtifacts(runId?: string, opts?: ReadOptions) {
+  return unwrap(await cez.api.v1.p[':projectId']['published-artifacts'].$get({
+    param: { projectId: queryScope() }, query: { runId },
+  }, init(opts)), '/published-artifacts')
+}
+
+export async function publishTaskArtifact(input: { runId: string; name: string; version?: number }) {
+  return unwrap(await cez.api.v1.p[':projectId']['published-artifacts'].$post({
+    param: { projectId: queryScope() }, json: input,
+  }), '/published-artifacts')
+}
+
+export async function deletePublishedArtifact(id: string) {
+  return unwrap(await cez.api.v1.p[':projectId']['published-artifacts'][':id'].$delete({
+    param: { projectId: queryScope(), id },
+  }), '/published-artifacts')
+}
+
+export async function revealPublishedArtifact(id: string) {
+  return unwrap(await cez.api.v1.p[':projectId']['published-artifacts'][':id'].reveal.$post({
+    param: { projectId: queryScope(), id },
+  }), '/published-artifacts')
+}
+
+export function publishedArtifactUrl(id: string): string {
+  return apiPath(`/published-artifacts/${encodeURIComponent(id)}/file`)
+}
+
 /** `pr:<n>` / `spec:<path>` — the `GET /artifacts?subject=` spelling of a subject. */
 export function impactSubjectKey(subject: ImpactSubjectInput): string {
   return subject.kind === 'pr' ? `pr:${subject.number}` : `spec:${subject.path}`

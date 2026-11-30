@@ -5,7 +5,7 @@ import { reasoningEffortSchema } from './agent.ts';
 import { webhookAttentionRequestSchema, webhookCompletionReasonSchema } from './webhooks.ts';
 import { worktreeLifecycleProjectionSchema } from './worktree-lifecycle.ts';
 import { runnerSchema } from './health.ts';
-import { runSubjectSchema } from './artifacts.ts';
+import { MAX_SELECTED_ARTIFACTS, runSubjectSchema, artifactInputSchema } from './artifacts.ts';
 import { runParkedSchema } from './agent-login.ts';
 import { referenceStatusSchema } from './github.ts';
 // The chain shapes belong to the workflows family; the run record embeds one, so this file
@@ -1380,6 +1380,8 @@ export function sanitizeAttachmentName(name: string, mediaType: string): string 
   return `${safeStem}.${keepsExtension ? ext : canonical}`;
 }
 
+export const MAX_ATTACHMENT_BASE64 = 7_000_000;
+
 /**
  * One inline attachment, base64 — ~5 MB each once decoded; a request carries an
  * `attachmentListSchema` of them.
@@ -1399,7 +1401,7 @@ export const attachmentInputSchema = z.object({
   mediaType: z.string().refine(isAttachmentMediaType, {
     message: 'unsupported attachment type — send other files as application/octet-stream',
   }),
-  data: z.string().min(1).max(7_000_000),
+  data: z.string().min(1).max(MAX_ATTACHMENT_BASE64),
   name: z.string().max(255).optional(),
 });
 export type AttachmentInput = z.input<typeof attachmentInputSchema>;
@@ -1527,6 +1529,9 @@ export const createRunInputBaseSchema = z
      *  too; delivered with the first agent step. The key keeps its name: the wire contract widened
      *  in place rather than growing a second list. */
     images: attachmentListSchema.optional(),
+    /** Prior tasks' artifacts in this project, copied into the run's attachment folder and listed
+     *  with the task's attachments (a review's evidence). Never another project's. */
+    artifacts: z.array(artifactInputSchema).max(MAX_SELECTED_ARTIFACTS).optional(),
     /** The inbox entry this task came from (#374). Best-effort bookkeeping: an unknown or
      *  already-started id never fails the run. For ×2/×3 the FIRST variant is recorded. */
     todoId: z.string().min(1).max(200, 'must be at most 200 characters').optional(),
