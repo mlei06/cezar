@@ -689,6 +689,17 @@ describe('graph workflows run through RunManager', () => {
     }
   }, 30_000);
 
+  it('records the clean tree a validation command passed on, and not one a check left dirty', async () => {
+    vi.stubEnv('CEZ_HOME', join(repoRoot, 'fixture-home'));
+    const final = await settle(manager.startRun(templates.implementWorkflow(['true', 'echo report > checks.log', 'true']), { task: 'inspect', runner: 'codex' }).id);
+    expect(final.status, final.error).not.toBe('failed');
+    const { readTestedTrees } = await import('../factory/tested-trees.ts');
+    const entries = readTestedTrees(join(repoRoot, 'fixture-home', 'factory', 'tested-trees.json'));
+    // `true` ran on a clean tree; the second check left checks.log behind, so the third proves nothing.
+    expect(entries.map((entry) => entry.command)).toEqual(['true', 'echo report > checks.log']);
+    expect(new Set(entries.map((entry) => entry.tree)).size).toBe(1);
+  }, 30_000);
+
   it('does not publish a branch whose only changes are check artifacts', async () => {
     const final = await settle(manager.startRun(templates.implementWorkflow(['echo report > checks.log']), { task: 'inspect', runner: 'codex' }).id);
     expect(final.status, final.error).not.toBe('failed');

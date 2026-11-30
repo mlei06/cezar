@@ -15,6 +15,7 @@
 //          --require-real-replays (for the protected workflow, validate affected real runner paths)
 //          --hold-new-tasks (lease admission while waiting and switching; needs a compatible live cockpit)
 //          --stage-only (build and check an isolated cockpit; leave the live version active)
+//          --retest (run typecheck and tests even when a task already passed them on this exact tree)
 //          --simulate-unhealthy (rollback drill; with --benchmark the post-switch smoke task fails after
 //            the candidate answers health, without it the health check is skipped and fails)
 // The health URL must be <origin>/api/v1/health and must answer it before anything switches.
@@ -30,6 +31,8 @@ const HOME = process.env.CEZ_HOME || join(homedir(), '.cezar');
 const FACTORY = join(HOME, 'factory');
 const BUILDS = join(FACTORY, 'builds');
 const LOG = join(FACTORY, 'release-log.ndjson');
+// Written by the cockpit (packages/cezar/src/factory/tested-trees.ts): { entries: [{ tree, command, node, at }] }.
+const TESTED_TREES = join(FACTORY, 'tested-trees.json');
 const FACTORY_REF = 'refs/remotes/origin/factory';
 
 const args = process.argv.slice(2);
@@ -64,6 +67,17 @@ const runLoud = (cmd, argv, cwd) => {
   const res = spawnSync(cmd, argv, { cwd, stdio: 'inherit' });
   if (res.status !== 0) throw new Error(`${cmd} ${argv.join(' ')} failed (exit ${res.status})`);
 };
+/** A cezar task already ran `command` green on exactly this tree, under this Node version. */
+function testedOnTree(tree, command) {
+  try {
+    const doc = JSON.parse(readFileSync(TESTED_TREES, 'utf8'));
+    return Array.isArray(doc.entries) && doc.entries.some((entry) =>
+      entry && entry.tree === tree && entry.command === command && entry.node === process.version);
+  } catch {
+    return false;
+  }
+}
+
 function log(entry) {
   mkdirSync(FACTORY, { recursive: true });
   appendFileSync(LOG, `${JSON.stringify({ at: new Date().toISOString(), ...entry })}\n`);
@@ -421,10 +435,21 @@ async function release() {
     }
     // An existing build may have come from staging or from an interrupted validation.
     if (!built || validateRelease) {
-      if (!flag('skip-checks')) runLoud('npm', ['run', 'typecheck'], dir);
+      // A squash merge of an up-to-date PR has the tree its task already validated: skip what passed there.
+      const tree = run('git', ['rev-parse', '--verify', `${sha}^{tree}`]);
+      const check = (argv) => {
+        const command = ['npm', ...argv].join(' ');
+        if (!flag('retest') && testedOnTree(tree, command)) {
+          say(`skipping \`${command}\`: a task already passed it on tree ${tree.slice(0, 12)}`);
+          log({ action: 'check', sha, tree, command, result: 'skipped', reason: 'tree already tested' });
+          return;
+        }
+        runLoud('npm', argv, dir);
+      };
+      if (!flag('skip-checks')) check(['run', 'typecheck']);
       if (validateRelease) {
-        runLoud('npm', ['test'], dir);
-        runLoud('npm', ['run', 'test:unit'], dir);
+        check(['test']);
+        check(['run', 'test:unit']);
       }
       runLoud('npm', ['run', 'build'], dir);
       if (validateRelease) runLoud('npm', ['run', 'test:package'], dir);
