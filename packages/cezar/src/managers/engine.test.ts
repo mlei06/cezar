@@ -5095,7 +5095,7 @@ describe('ManagerEngine', () => {
       expect(backend.specs).toEqual([]);
     });
 
-    it('posts the saved harness release once without starting a manager turn', async () => {
+    it('posts the saved harness release and wakes its manager only once', async () => {
       const engine = followedEngine();
       const id = await started(engine);
       await engine.update(id, { projects: ['alpha'] });
@@ -5108,6 +5108,7 @@ describe('ManagerEngine', () => {
         benchmark: { passRate: 80, baseline: 90, tolerance: 10 },
         changes: ['fix(fixture): preserve the previous release (#1)'],
       };
+      backend.scripts.push(say('Release follow-up complete.'));
       expect(engine.reportHarnessRelease('unrelated', report)).toBe(false);
       expect(engine.reportHarnessRelease('alpha', report)).toBe(true);
       expect(engine.reportHarnessRelease('alpha', report)).toBe(true);
@@ -5115,7 +5116,18 @@ describe('ManagerEngine', () => {
         turn: 'watch', headline: 'Harness release rolled back',
         text: expect.stringContaining('Benchmark 80%, baseline 90%, tolerance 10 points.'),
       })]);
-      expect(backend.specs).toEqual([]);
+      await vi.waitFor(() => expect(backend.specs).toHaveLength(1), { timeout: 5_000 });
+      await settled(engine);
+      expect(prompts()[0]).toContain('Benchmark 80%, baseline 90%, tolerance 10 points.');
+      expect(store.state(id).followups).toEqual([]);
+      expect(engine.reportHarnessRelease('alpha', report)).toBe(true);
+      expect(store.state(id).followups).toEqual([]);
+
+      await engine.update(id, { followUp: false });
+      expect(engine.reportHarnessRelease('alpha', { ...report, id: '41a8ac9a-32a5-4318-9a7f-000000000002' })).toBe(true);
+      expect(store.state(id).followups).toEqual([]);
+      expect(store.state(id).notes.join()).toContain('Harness release rolled back');
+      expect(backend.specs).toHaveLength(1);
     });
 
     it('only forwards a budget raise for a task started by this manager', async () => {

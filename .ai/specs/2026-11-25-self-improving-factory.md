@@ -1,6 +1,6 @@
 # The self-improving factory
 
-Status: draft v5.47, 2026-11-30. Fork: `mlei06/cezar`, trunk `factory`. Spec owner: the overseer (see the roadmap). Implementation plan: `2026-11-25-self-improving-factory-roadmap.md`. Findings during the build: `2026-11-25-self-improving-factory-observations.md`.
+Status: draft v5.48, 2026-11-30. Fork: `mlei06/cezar`, trunk `factory`. Spec owner: the overseer (see the roadmap). Implementation plan: `2026-11-25-self-improving-factory-roadmap.md`. Findings during the build: `2026-11-25-self-improving-factory-observations.md`.
 
 ## TLDR
 
@@ -528,7 +528,7 @@ The harness uses exactly that:
 3. **Wait for idle:** wait until no task is running and no manager turn is active, holding new task starts (they queue) for at most 15 minutes; then stop and report.
 4. **Switch:** `cezar use <id>`, then a supervisor restart. Then check `/api/v1/health` within 60 s and run one dry-run task.
 5. **Roll back** on any failure: `cezar use <previous id>`, restart, and report.
-6. **Report:** post the release notes (the merged PRs since the last release), the benchmark comparison and the switch result to the harness manager. Append every step to `~/.cezar/factory/release-log.ndjson`.
+6. **Report:** post the release notes (the merged PRs since the last release), the benchmark comparison and the switch result to the harness manager. Queue one follow-up turn through the existing manager follow-up queue, deduplicated by release report ID. An inactive manager or a manager with follow-ups off receives the report without a turn. Append every step to `~/.cezar/factory/release-log.ndjson`.
 
 The new pieces are waiting for idle, the health check with automatic rollback, the staging cockpit and the log. Linking, switching and the launchers are self-update's. The release script also removes old build worktrees (keeping 5) and their links. The workflow is runtime, so a change to it gets a review task under D11.2, and the overseer audits it after merge, like the grader's (v5.39).
 
@@ -935,6 +935,8 @@ Every route has its zod schema in `packages/contract` first, per AGENTS.md.
 4. **Scoring the managers:** apply the same metrics, scorers and improvement to manager turns, after D6.
 
 ## Changelog
+
+- **v5.48:** D9 specifies waking the harness manager once per release report through its existing follow-up policy.
 
 - **v5.47:** D15 records the VM toolchain, shared skills, and separate GitHub and Azure CLI and Cezar forge credential checks.
 

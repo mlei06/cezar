@@ -4035,6 +4035,16 @@ ${guidance}` : ''}`,
       ...report.changes.map((change) => `- ${change}`),
     ].join('\n');
     this.postDirect(manager.id, { messageId, turn: 'watch', text, headline, fields: {}, attentionKeys: [] });
+    if (manager.followUp === false || this.inactive(manager.id)) {
+      this.addNote(manager.id, `${headline}. Cezar posted the report in this chat.`);
+      return true;
+    }
+    this.deps.store.updateState(manager.id, (state) => ({
+      ...state,
+      followups: [...state.followups, { ledger: messageId, line: text.slice(0, FOLLOWUP_EXCERPT_LIMIT) }]
+        .slice(-PENDING_FOLLOWUP_LIMIT),
+    }));
+    this.scheduleFollowup(manager.id);
     return true;
   }
 
