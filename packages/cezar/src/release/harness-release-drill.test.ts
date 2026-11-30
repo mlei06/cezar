@@ -352,3 +352,18 @@ it.skipIf(skip)('passes --test-workers to the release\'s own checks, and refuses
     .rejects.toMatchObject({ code: 1 });
 }, 40_000);
 
+it.skipIf(skip)('defaults to the short path: tests an untested tree once, no benchmark, then switches', async () => {
+  const release = await fixture();
+  await release.execute('--no-restart', '--health-url', release.healthUrl());
+  expect(await release.npm()).toEqual(['run typecheck', 'test', 'run test:unit', 'run build', 'run test:package']);
+  expect(await release.smokes()).toEqual([]);
+  expect(await release.active()).toBe('candidate');
+  expect((await release.log()).some((line) => line.action === 'benchmark')).toBe(false);
+  // The release recorded what it passed: a retry of the same tree only builds.
+  const trees = JSON.parse(await readFile(join(release.workspace, 'factory', 'tested-trees.json'), 'utf8')).entries;
+  expect(trees.map((entry: { command: string }) => entry.command)).toEqual(['npm run typecheck', 'npm test', 'npm run test:unit']);
+  await writeFile(release.state, 'previous');
+  await release.execute('--no-restart', '--health-url', release.healthUrl());
+  expect((await release.npm()).slice(5)).toEqual(['run build', 'run test:package']);
+}, 40_000);
+

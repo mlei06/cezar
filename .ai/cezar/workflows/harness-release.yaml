@@ -1,5 +1,5 @@
 name: harness-release
-description: Stage and benchmark the merged factory commit before switching the harness.
+description: Release the merged factory commit, testing only what its tree has not passed yet, then switch with a health check and automatic rollback.
 steps:
   - id: schedule
     name: Schedule the release

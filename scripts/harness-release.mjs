@@ -6,13 +6,15 @@
 // automatic rollback, build pruning, and the release log.
 //
 //   node scripts/harness-release.mjs [<commit>]   build, link, wait for idle, switch, health-check
+//     The default is the short path: typecheck and tests run only for commands no task (or earlier
+//     release) already passed on this exact tree, then build, switch, health check, automatic rollback.
 //   node scripts/harness-release.mjs --rollback   switch back to the previous release and open a draft revert PR
 //   flags: --force (skip the idle wait)  --wait-minutes N (default 15)  --no-restart
 //          --health-url URL (default http://127.0.0.1:4321/api/v1/health)  --keep N (default 5)
 //          --health-seconds N (1-60, default 60; how long a restart has to answer with a new runtime id)
 //          --unit NAME (default cezar)  --skip-checks (build only; no typecheck/tests)
-//          --benchmark (stage and compare the harness smoke suite before switching)
-//          --require-real-replays (for the protected workflow, validate affected real runner paths)
+//          --benchmark (opt-in: stage and compare the harness smoke suite before switching, then a post-switch smoke task)
+//          --require-real-replays (opt-in, with --benchmark: validate affected real runner paths)
 //          --hold-new-tasks (lease admission while waiting and switching; needs a compatible live cockpit)
 //          --stage-only (build and check an isolated cockpit; leave the live version active)
 //          --retest (run typecheck and tests even when a task already passed them on this exact tree)
@@ -76,6 +78,22 @@ function testedOnTree(tree, command) {
       entry && entry.tree === tree && entry.command === command && entry.node === process.version);
   } catch {
     return false;
+  }
+}
+
+/** Records a command the release itself ran green, so a retried release skips it (same file as the cockpit). */
+function recordTestedTree(tree, command) {
+  try {
+    const doc = existsSync(TESTED_TREES) ? JSON.parse(readFileSync(TESTED_TREES, 'utf8')) : {};
+    const entries = (Array.isArray(doc.entries) ? doc.entries : [])
+      .filter((entry) => !(entry && entry.tree === tree && entry.command === command && entry.node === process.version));
+    entries.push({ tree, command, node: process.version, at: new Date().toISOString() });
+    mkdirSync(FACTORY, { recursive: true });
+    const temp = `${TESTED_TREES}.${process.pid}.tmp`;
+    writeFileSync(temp, `${JSON.stringify({ entries: entries.slice(-500) }, null, 2)}\n`, { mode: 0o600 });
+    renameSync(temp, TESTED_TREES);
+  } catch {
+    // An optimisation only: the next release runs the command again.
   }
 }
 
@@ -427,7 +445,8 @@ async function release() {
   log({ action: 'build', sha, result: 'started' });
 
   const built = existsSync(join(packageRoot, 'dist', 'index.js')) && existsSync(join(packageRoot, 'web', 'dist'));
-  const validateRelease = !stageOnly && flag('benchmark') && !flag('skip-checks');
+  // Tests are part of every release, but only what this tree has not passed yet (see testedOnTree).
+  const validateRelease = !stageOnly && !flag('skip-checks');
   try {
     if (!built) {
       mkdirSync(BUILDS, { recursive: true });
@@ -450,6 +469,7 @@ async function release() {
           return;
         }
         runLoud('npm', argv, dir, testEnv);
+        recordTestedTree(tree, command);
       };
       if (!flag('skip-checks')) check(['run', 'typecheck']);
       if (validateRelease) {
