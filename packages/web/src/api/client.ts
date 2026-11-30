@@ -2176,6 +2176,10 @@ export async function getOpenTargets(opts?: ReadOptions): Promise<OpenTargetsRes
   )
 }
 
+export async function openWorkspaceOperator(input: import('@open-mercato/cezar-api-client').WorkspaceOperatorOpenInput) {
+  return unwrap(await cez.api.v1.workspace.operator.open.$post({ json: input }), '/workspace/operator/open')
+}
+
 /** Open the ACTIVE PROJECT's own folder in the chosen local app (Settings → "Project folder").
  *  No path travels: the server opens the scoped project's registered root. 400 for an app this
  *  machine does not have or a `cli:` handoff, 409 in hosted mode or when the launch failed. */

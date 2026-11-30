@@ -13,6 +13,14 @@ import { MAX_SAVED_WORKSPACE_LAYOUTS, savedWorkspaceLayoutSchema } from './works
  * Node-free by construction (see README rule 1) — `zod` and the sibling contract modules only.
  */
 
+export const workspaceOperatorOpenInputSchema = z.object({
+  runner: z.enum(['codex', 'claude', 'opencode']),
+  profile: z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/).optional(),
+  fullAccess: z.boolean().optional(),
+  resume: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,199}$/).optional(),
+}).strict();
+export type WorkspaceOperatorOpenInput = z.infer<typeof workspaceOperatorOpenInputSchema>;
+
 // ---- workspace settings (`GET/PUT /api/v1/workspace/config`) --------------------------------
 
 /**

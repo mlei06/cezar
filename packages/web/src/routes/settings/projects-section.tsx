@@ -30,6 +30,7 @@ import { LoadingState, SettingsSkeleton } from '@/components/loading-state'
 import { allProjectTags, suggestTags } from '@/lib/project-tags'
 import { cn } from '@/lib/utils'
 import { CardNote, FormRow, SettingsCard, isCommitKey, useSavedFlash } from './form-row'
+import { WorkspaceOperatorCard } from './workspace-operator-card'
 import { RemoveProjectDialog, useProjectRemoval } from './remove-project'
 
 /**
@@ -130,6 +131,7 @@ function ProjectsPane({
         />
       </SettingsCard>
       <RegistryTable registry={registry} workspaceMax={config.resources.maxParallel} />
+      <WorkspaceOperatorCard />
     </div>
   )
 }

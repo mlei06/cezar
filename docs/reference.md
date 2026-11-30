@@ -186,8 +186,9 @@ cezar projects tag api storefront backend   # set the grouping tags (no tags cle
 These read and write `~/.cezar/config.json` directly, so they work with the
 server stopped, and `CEZ_HOME` selects which workspace they operate on.
 
-The workspace operator opens the harness’s native terminal interface in your
-current directory. It receives the registered project paths and the local
+Settings → Projects → Workspace operator opens a native terminal on the local
+cockpit host, with harness, account, permission and resume controls. The shell
+launcher opens the harness in your current directory. It receives the registered project paths and the local
 cockpit URL when Cezar can identify one.
 
 ```bash

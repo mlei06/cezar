@@ -187,6 +187,7 @@ import {
   uploadIdParamSchema,
   modelDiscoveryRunnerSchema,
   openProjectInSchema,
+  workspaceOperatorOpenInputSchema,
   perRunner,
   startTodoInputSchema,
   registerProjectInputSchema,
@@ -4267,6 +4268,36 @@ export function createAppParts(deps: ServerDeps) {
   // setting) is deliberately omitted.
   // ---- chained family: workspace settings + GUI prefs (workspace-level) ----
   const workspaceConfigRoutes = new Hono<ProjectApiEnv>()
+    .post('/workspace/operator/open', jsonZodValidator(workspaceOperatorOpenInputSchema), async (c) => {
+      const caps = capabilities();
+      if (inRelayScope() || !caps.localHandoff || !caps.terminal || caps.singleProject || c.req.header(MANAGER_AGENT_HEADER)) {
+        return c.json({ error: 'Open the workspace operator from an owner terminal on this machine.' }, 409);
+      }
+      const { runner, profile, fullAccess, resume } = c.req.valid('json');
+      if (runner === 'opencode' && (fullAccess || (profile && profile !== DEFAULT_AGENT_ACCOUNT_ID))) {
+        return c.json({ error: 'Configure permissions and sign-in in OpenCode.' }, 400);
+      }
+      if (profile) {
+        const account = await resolveWorkspaceProfile(runner, profile);
+        if ('error' in account) return c.json({ error: account.error }, 400);
+      }
+      const args = ['operator', '--runner', runner];
+      if (profile) args.push('--profile', profile);
+      if (fullAccess) args.push('--full-access');
+      if (resume) args.push('--resume', resume);
+      const node = quoteResumeBin(process.execPath);
+      const entry = process.env.CEZ_BIN ? quoteResumeBin(process.env.CEZ_BIN) : null;
+      const command = [node && entry ? `${node} ${entry}` : 'cezar', ...args].join(' ');
+      const env = {
+        ...(process.env.CEZ_HOME ? { CEZ_HOME: process.env.CEZ_HOME } : {}),
+        ...(process.env.CEZ_API_URL ? { CEZ_API_URL: process.env.CEZ_API_URL } : {}),
+      };
+      let opened = false;
+      try { opened = await openTerminal(homedir(), command, env); } catch { /* Return the same manual fallback. */ }
+      if (opened) return c.json({ opened: true as const });
+      const fallback = withEnvPrefix(['cezar', ...args].join(' '), env, process.platform);
+      return c.json({ error: 'No terminal emulator could be opened.', ...(fallback ? { command: fallback } : {}) }, 409);
+    })
     .get('/workspace/config', async (c): Promise<Response & TypedResponse<WorkspaceConfigBody, 200, 'json'>> =>
       c.json(workspaceConfigBody(await loadWorkspaceConfig(), phonePairing.computerName()), 200))
 

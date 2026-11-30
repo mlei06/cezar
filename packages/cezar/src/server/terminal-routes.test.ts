@@ -91,6 +91,29 @@ describe('the workspace terminal routes', () => {
       ...over,
     });
 
+  it('launches the workspace operator only for a local owner and accepts only typed options', async () => {
+    const openTerminal = vi.fn(async () => false);
+    const app = makeApp({ openTerminal });
+    const launch = (body: unknown, extra?: Record<string, string>) => apiRequest(app, '/api/v1/workspace/operator/open', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...extra },
+      body: JSON.stringify(body),
+    });
+    expect((await launch({ runner: 'codex', resume: 'session;echo x' })).status).toBe(400);
+    expect((await launch({ runner: 'codex' }, { 'x-cezar-manager-agent': 'fixture' })).status).toBe(409);
+    expect((await launch({ runner: 'opencode', fullAccess: true })).status).toBe(400);
+    expect((await launch({ runner: 'codex', profile: 'missing-profile' })).status).toBe(400);
+    process.env.CEZ_REMOTE = '1';
+    expect((await launch({ runner: 'codex' })).status).toBe(409);
+    expect(openTerminal).not.toHaveBeenCalled();
+    delete process.env.CEZ_REMOTE;
+
+    const response = await launch({ runner: 'claude', fullAccess: true, resume: 'session-1' });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ command: expect.stringContaining('cezar operator --runner claude --full-access --resume session-1') });
+    expect(openTerminal.mock.calls).toHaveLength(1);
+  });
+
   /** A run with a worktree the terminal is allowed to open. */
   const seedRun = (over: Record<string, unknown> = {}) => {
     const run = store.createRun({ title: 't', workflow: 'quick-task', task: 'do a thing', steps: [] });
