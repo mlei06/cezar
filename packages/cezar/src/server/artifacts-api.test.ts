@@ -136,6 +136,46 @@ describe('GET /runs/:id/artifacts[/:name]', () => {
     ]);
   });
 
+  it('keeps only the selected support files in a published HTML bundle', async () => {
+    mkdirSync(join(dir, 'report'));
+    writeFileSync(join(dir, 'report', 'index.html'), '<img src="shot.png">');
+    writeFileSync(join(dir, 'report', 'shot.png'), 'selected image');
+    writeFileSync(join(dir, 'report', 'other.png'), 'unselected image');
+    const publish = await apiRequest(app, '/api/v1/published-artifacts', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ runId, name: 'report/index.html', supportingFiles: ['report/shot.png'] }),
+    });
+    expect(publish.status).toBe(201);
+    const { id } = await publish.json() as { id: string };
+    const base = `/api/v1/published-artifacts/${id}`;
+    const html = await apiRequest(app, `${base}/files/report/index.html`);
+    expect(html.headers.get('content-security-policy')).toContain(`http://localhost${base}/files/`);
+    expect(await html.text()).toBe('<img src="shot.png">');
+    expect(await (await apiRequest(app, `${base}/files/report/shot.png`)).text()).toBe('selected image');
+    expect((await apiRequest(app, `${base}/files/report/other.png`)).status).toBe(404);
+    await apiRequest(app, base, { method: 'DELETE' });
+    expect((await apiRequest(app, `${base}/files/report/shot.png`)).status).toBe(404);
+  });
+
+  it('serves MP4 as video only when preview is requested', async () => {
+    writeFileSync(join(dir, 'recording.mp4'), 'video');
+    const published = await publishArtifact(join(repoRoot, '.ai/cezar'), runId, 'recording.mp4');
+    const url = `/api/v1/published-artifacts/${published!.id}/files/recording.mp4`;
+    expect((await apiRequest(app, url)).headers.get('content-disposition')).toMatch(/^attachment/);
+    const preview = await apiRequest(app, `${url}?preview=1`);
+    expect(preview.headers.get('content-type')).toBe('video/mp4');
+    expect(await preview.text()).toBe('video');
+  });
+
+  it('preserves the deck extension during binary handoff without naming a project-library copy', async () => {
+    writeFileSync(join(dir, 'review.pptx'), 'deck');
+    const result = await readSelectedArtifacts(join(repoRoot, '.ai/cezar'), (id) => id === runId, [{ runId, name: 'review.pptx' }]);
+    expect(result).toEqual([{
+      mediaType: 'application/octet-stream', data: Buffer.from('deck').toString('base64'), sourceName: 'review.pptx',
+    }]);
+  });
+
   it('limits the combined size of selected artifacts', async () => {
     writeFileSync(join(dir, 'first.txt'), 'one');
     writeFileSync(join(dir, 'second.txt'), 'two');
@@ -428,7 +468,7 @@ describe('GET /runs/:id/artifacts[/:name]', () => {
   it('answers an empty listing when the directory does not exist yet', async () => {
     rmSync(dir, { recursive: true, force: true });
     const body = runArtifactsResponseSchema.parse(await (await get('')).json());
-    expect(body).toEqual({ artifacts: [], truncated: false });
+    expect(body).toEqual({ artifacts: [], truncated: false, outputDirectory: dir });
   });
 });
 

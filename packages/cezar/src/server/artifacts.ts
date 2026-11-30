@@ -1,8 +1,8 @@
 import { constants } from 'node:fs';
 import { lstat, open, realpath, stat } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
-import { MAX_ATTACHMENT_BASE64, MAX_ATTACHMENTS_TOTAL_BASE64, type RunArtifact, type RunArtifactsEvent, type RunArtifactVersion, type ArtifactInput } from '@open-mercato/cezar-contract';
+import { MAX_ATTACHMENT_BASE64, MAX_ATTACHMENTS_TOTAL_BASE64, BINARY_ATTACHMENT_MEDIA_TYPE, sanitizeAttachmentName, type RunArtifact, type RunArtifactsEvent, type RunArtifactVersion, type ArtifactInput } from '@open-mercato/cezar-contract';
 import { existingVersionDir, findArtifact } from '../runs/artifacts.ts';
 import { artifactsDir } from '../runs/store.ts';
 import { imageMimeType } from './git-changes.ts';
@@ -60,7 +60,7 @@ export function artifactsBaseUrl(requestUrl: string): string | undefined {
     return undefined;
   }
   // The route's own `/runs/<id>/artifacts/`, never a folder that happens to be named `artifacts`.
-  const route = /^.*?\/runs\/[^/]+\/artifacts\//.exec(url.pathname);
+  const route = /^.*?\/(?:runs\/[^/]+\/artifacts|published-artifacts\/[^/]+\/files)\//.exec(url.pathname);
   if (!route || (url.protocol !== 'http:' && url.protocol !== 'https:')) return undefined;
   const base = `${url.origin}${route[0]}`;
   return /^[A-Za-z0-9:/._~%@[\]-]+$/.test(base) ? base : undefined;
@@ -180,12 +180,13 @@ function selectedArtifactMediaType(name: string): string {
   if (image && ext !== 'svg') return image;
   if (ext === 'md' || ext === 'markdown') return 'text/markdown';
   if (ext === 'pdf') return 'application/pdf';
-  return TEXT_ARTIFACT_EXTENSIONS.has(ext) ? 'text/plain' : 'application/octet-stream';
+  return TEXT_ARTIFACT_EXTENSIONS.has(ext) ? 'text/plain' : BINARY_ATTACHMENT_MEDIA_TYPE;
 }
 
 interface StagedArtifact {
   mediaType: string;
   data: string;
+  sourceName?: string;
 }
 
 /**
@@ -241,7 +242,9 @@ export async function readSelectedArtifacts(
     }
     const data = Buffer.concat(chunks, size).toString('base64');
     remainingBase64 -= data.length;
-    staged.push({ mediaType: selectedArtifactMediaType(entry.name), data });
+    const mediaType = selectedArtifactMediaType(entry.name);
+    const sourceName = mediaType === BINARY_ATTACHMENT_MEDIA_TYPE ? sanitizeAttachmentName(basename(entry.name), mediaType) : null;
+    staged.push({ mediaType, data, ...(sourceName ? { sourceName } : {}) });
   }
   return staged;
 }

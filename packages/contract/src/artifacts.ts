@@ -41,6 +41,7 @@ export const runArtifactsResponseSchema = z.object({
   artifacts: z.array(runArtifactSchema),
   truncated: z.boolean(),
   versions: z.array(runArtifactVersionSchema).optional(),
+  outputDirectory: z.string().optional(),
 });
 export type RunArtifactsResponse = z.infer<typeof runArtifactsResponseSchema>;
 

@@ -890,9 +890,13 @@ export function useGlobalEvents(usage: UsageStore, url: string = SSE_URL): void 
           return
         }
         void queryClient.invalidateQueries({ queryKey: ['published-artifacts'] })
-        const listing: RunArtifactsResponse = { artifacts, truncated, ...(versions ? { versions } : {}) }
         const key = queryKeys.runs.artifacts(runId)
-        if (queryClient.getQueryData(key) !== undefined) queryClient.setQueryData<RunArtifactsResponse>(key, listing)
+        const cached = queryClient.getQueryData<RunArtifactsResponse>(key)
+        const listing: RunArtifactsResponse = {
+          artifacts, truncated, ...(versions ? { versions } : {}),
+          ...(cached?.outputDirectory ? { outputDirectory: cached.outputDirectory } : {}),
+        }
+        if (cached !== undefined) queryClient.setQueryData<RunArtifactsResponse>(key, listing)
         // An impact control showing this run (Assessing… → Open impact) takes the same listing.
         queryClient.setQueriesData<ArtifactsBySubjectResponse>(
           { queryKey: queryKeys.runs.impactSubjects },

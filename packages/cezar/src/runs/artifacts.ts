@@ -81,7 +81,7 @@ export function artifactsPromptPart(dir: string, cdnEnabled = artifactsCdnEnable
   const network = cdnEnabled
     ? 'Scripts may load only from cdnjs, jsDelivr or unpkg with an exact pinned version; no fetch/XHR to any host.'
     : 'Inline every script and style — no external URL loads; no fetch/XHR to any host.';
-  return `To deliver a file to the user, save it in the requested format (such as HTML, Markdown, PDF, PPTX, PNG or MP4) into \`${dir}\` (also $CEZ_ARTIFACTS_DIR); it appears live in the cockpit's Assets view. A page may show images saved beside it or one folder down by relative path (<img src="shots/a.png">). ${network} If the task asks to publish a file to Project Assets, write a .publish.json file in that output directory containing a JSON array of objects with a relative "name" and optional "label", for example [{"name":"report.pdf","label":"Review report"}]. Cezar publishes the selected files at turn end.`;
+  return `To deliver a file to the user, save it in the requested format (such as HTML, Markdown, PDF, PPTX, PNG or MP4) into \`${dir}\` (also $CEZ_ARTIFACTS_DIR); it appears live in the cockpit's Assets view. A page may show images saved beside it or one folder down by relative path (<img src="shots/a.png">). ${network} If the task asks to publish a file to Project Assets, write a .publish.json file in that output directory containing a JSON array of objects with a relative "name" and optional "label", for example [{"name":"report.pdf","label":"Review report"}]. An HTML file can include a supportingFiles array of relative paths to copy beside it. Cezar publishes the selected files at turn end.`;
 }
 
 function kindOf(name: string, size: number): RunArtifactKind {

@@ -115,7 +115,7 @@ import { trackerAutomationOptionsSchema, trackerAutomationOptionsQuerySchema, sc
 import type { IncomingMessage } from 'node:http';
 import { access, constants as fsConstants, lstat, mkdir, readdir, readFile, realpath, stat, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, dirname, join, posix, resolve, sep } from 'node:path';
+import { basename, dirname, extname, join, posix, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Hono, type Context } from 'hono';
 import type { TypedResponse } from 'hono';
@@ -351,6 +351,7 @@ import {
   type RunEventsTruncatedFrame,
   runHistoryQuerySchema,
   runIdParamSchema,
+  ARTIFACT_PATH_RE,
   artifactNameParamSchema,
   publishedArtifactIdSchema,
   artifactNestedParamSchema,
@@ -5648,6 +5649,24 @@ export function createAppParts(deps: ServerDeps) {
     return c.body(body, 200, artifactHeaders(artifact, artifactsCdnEnabled(), artifactsBaseUrl(c.req.url)));
   };
 
+  const servePublished = async (c: Context<ProjectApiEnv>, id: string, name?: string) => {
+    const { dataDir } = c.get('project');
+    const result = await openPublishedArtifact(dataDir, id, name);
+    if (!result) return c.json({ error: 'artifact not found' }, 404);
+    const { entry } = result;
+    const headers = artifactHeaders(entry, artifactsCdnEnabled(), artifactsBaseUrl(c.req.url));
+    if (c.req.query('preview') === '1') {
+      const extension = extname(entry.name).toLowerCase();
+      const mediaType = extension === '.pdf' ? 'application/pdf' : extension === '.mp4' ? 'video/mp4' : undefined;
+      if (mediaType) {
+        headers['content-type'] = mediaType;
+        headers['content-disposition'] = 'inline';
+        headers['content-length'] = String(entry.size);
+      }
+    }
+    return c.body(result.stream, 200, headers);
+  };
+
   // ---- chained family: runs lifecycle + artifacts (project-scoped) ----
   const runsRoutes = new Hono<ProjectApiEnv>()
     // `workflowDef` is ~1.3 MB per run; the list leaves it out (`?full=1` opts back in, GET /runs/:id is always complete).
@@ -6753,7 +6772,27 @@ export function createAppParts(deps: ServerDeps) {
       const { dataDir, store } = c.get('project');
       const { id } = c.req.valid('param');
       if (!store.getRun(id)) return c.json({ error: 'not found' }, 404);
-      return c.json(await scanArtifacts(artifactsDir(dataDir, id)));
+      const outputDirectory = artifactsDir(dataDir, id);
+      const listing = await scanArtifacts(outputDirectory);
+      return c.json({ ...listing, outputDirectory });
+    })
+
+    .post('/runs/:id/artifacts/reveal', paramZodValidator(runIdParamSchema), jsonZodValidator(z.object({
+      name: z.string().regex(ARTIFACT_PATH_RE),
+      version: z.number().int().positive().optional(),
+    })), async (c) => {
+      if (!capabilities().localHandoff || inRelayScope()) return c.json({ error: 'opening folders requires a local cockpit' }, 409);
+      const { dataDir, store } = c.get('project');
+      const { id } = c.req.valid('param');
+      const { name, version } = c.req.valid('json');
+      if (!store.getRun(id)) return c.json({ error: 'source task not found' }, 404);
+      const runDir = artifactsDir(dataDir, id);
+      const [root, run] = await Promise.all([lstat(dirname(runDir)), lstat(runDir)]).catch(() => []);
+      if (!root?.isDirectory() || !run?.isDirectory()) return c.json({ error: 'source artifact not found' }, 404);
+      const dir = version === undefined ? runDir : await existingVersionDir(runDir, version);
+      if (!dir || !(await findArtifact(dir, name))) return c.json({ error: 'source artifact not found' }, 404);
+      const opened = await openInApp('finder', dirname(join(dir, name)));
+      return opened ? c.json({ opened }, 200) : c.json({ error: 'could not open the file manager' }, 409);
     })
 
     // One artifact's bytes. `findArtifact` (the scan's own rules, uncapped) is the traversal guard:
@@ -6839,28 +6878,33 @@ export function createAppParts(deps: ServerDeps) {
     })
 
     .get('/published-artifacts', queryZodValidator(z.object({ runId: z.string().optional() })), async (c) => {
-      const { dataDir } = c.get('project');
+      const { dataDir, store } = c.get('project');
       const { runId } = c.req.valid('query');
-      return c.json(await listPublishedArtifacts(dataDir, { sourceRunId: runId }));
+      const artifacts = await listPublishedArtifacts(dataDir, { sourceRunId: runId });
+      return c.json(artifacts.map((entry) => ({ ...entry, sourceAvailable: Boolean(store.getRun(entry.sourceRunId)) })));
     })
     .post('/published-artifacts', jsonZodValidator(z.object({
       runId: z.string(),
       name: z.string(),
       label: z.string().trim().min(1).max(200).optional(),
       version: z.number().int().positive().optional(),
+      supportingFiles: z.array(z.string().regex(ARTIFACT_PATH_RE)).max(20).optional(),
     })), async (c) => {
       const { dataDir, store } = c.get('project');
-      const { runId, name, label, version } = c.req.valid('json');
+      const { runId, name, label, version, supportingFiles } = c.req.valid('json');
       if (!store.getRun(runId)) return c.json({ error: 'source task not found' }, 404);
-      const published = await publishArtifact(dataDir, runId, name, { label, version });
+      const published = await publishArtifact(dataDir, runId, name, { label, version, supportingFiles });
       return published ? c.json(published, 201) : c.json({ error: 'source artifact not found' }, 404);
     })
-    .get('/published-artifacts/:id/file', paramZodValidator(z.object({ id: publishedArtifactIdSchema })), async (c) => {
-      const { dataDir } = c.get('project');
-      const { id } = c.req.valid('param');
-      const result = await openPublishedArtifact(dataDir, id);
-      if (!result) return c.json({ error: 'artifact not found' }, 404);
-      return c.body(result.stream, 200, artifactHeaders(result.entry, artifactsCdnEnabled()));
+    .get('/published-artifacts/:id/file', paramZodValidator(z.object({ id: publishedArtifactIdSchema })), (c) =>
+      servePublished(c, c.req.valid('param').id))
+    .get('/published-artifacts/:id/files/:name', paramZodValidator(artifactNameParamSchema.extend({ id: publishedArtifactIdSchema })), (c) => {
+      const { id, name } = c.req.valid('param');
+      return servePublished(c, id, name);
+    })
+    .get('/published-artifacts/:id/files/:dir/:name', paramZodValidator(artifactNestedParamSchema.extend({ id: publishedArtifactIdSchema })), (c) => {
+      const { id, dir, name } = c.req.valid('param');
+      return servePublished(c, id, `${dir}/${name}`);
     })
     .post('/published-artifacts/:id/reveal', paramZodValidator(z.object({ id: publishedArtifactIdSchema })), async (c) => {
       if (!capabilities().localHandoff || inRelayScope()) return c.json({ error: 'opening folders requires a local cockpit' }, 409);

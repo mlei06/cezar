@@ -1489,7 +1489,7 @@ export async function getPublishedArtifacts(runId?: string, opts?: ReadOptions) 
   }, init(opts)), '/published-artifacts')
 }
 
-export async function publishTaskArtifact(input: { runId: string; name: string; version?: number }) {
+export async function publishTaskArtifact(input: { runId: string; name: string; version?: number; supportingFiles?: string[] }) {
   return unwrap(await cez.api.v1.p[':projectId']['published-artifacts'].$post({
     param: { projectId: queryScope() }, json: input,
   }), '/published-artifacts')
@@ -1507,8 +1507,19 @@ export async function revealPublishedArtifact(id: string) {
   }), '/published-artifacts')
 }
 
-export function publishedArtifactUrl(id: string): string {
-  return apiPath(`/published-artifacts/${encodeURIComponent(id)}/file`)
+export async function revealTaskArtifact(runId: string, name: string, version?: number) {
+  return unwrap(await cez.api.v1.p[':projectId'].runs[':id'].artifacts.reveal.$post({
+    param: { projectId: queryScope(), id: runId }, json: { name, version },
+  }), runPath(runId, '/artifacts/reveal'))
+}
+
+export function publishedArtifactUrl(id: string, name: string, preview = false): string {
+  return apiPath(`/published-artifacts/${encodeURIComponent(id)}/files/${artifactPath(name)}${preview ? '?preview=1' : ''}`)
+}
+
+export function getPublishedArtifactText(id: string, name: string, opts?: ReadOptions): Promise<string> {
+  return requestText(`/published-artifacts/${encodeURIComponent(id)}/files/${artifactPath(name)}`,
+    { method: 'GET', signal: opts?.signal })
 }
 
 /** `pr:<n>` / `spec:<path>` — the `GET /artifacts?subject=` spelling of a subject. */

@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants, createWriteStream } from 'node:fs';
-import { lstat, mkdir, mkdtemp, open, readFile, readdir, rename, rm, unlink, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { lstat, mkdir, mkdtemp, open, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { ARTIFACT_PATH_RE, publishedArtifactIdSchema, runArtifactSchema } from '@open-mercato/cezar-contract';
@@ -17,6 +17,7 @@ const entrySchema = runArtifactSchema.extend({
   sourceRunId: z.string(),
   sourceVersion: z.number().int().positive().optional(),
   publishedAt: z.string(),
+  supportingFiles: z.array(z.string().regex(ARTIFACT_PATH_RE)).max(20).optional(),
 });
 type Entry = z.infer<typeof entrySchema>;
 export type PublishedArtifact = Entry & { localPath: string; removed: boolean };
@@ -38,7 +39,7 @@ export async function publishArtifact(
   dataDir: string,
   sourceRunId: string,
   name: string,
-  options: { version?: number; label?: string; id?: string } = {},
+  options: { version?: number; label?: string; id?: string; supportingFiles?: string[] } = {},
 ): Promise<PublishedArtifact | null> {
   if (!/^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$/.test(sourceRunId)) return null;
   const root = join(dataDir, 'artifacts');
@@ -46,6 +47,7 @@ export async function publishArtifact(
   if (!(await isDirectory(root)) || !(await isDirectory(runDir))) return null;
   const sourceDir = options.version === undefined ? runDir : await existingVersionDir(runDir, options.version);
   const file = sourceDir && await findArtifact(sourceDir, name);
+  const supportingFiles = [...new Set(options.supportingFiles)].filter((path) => path !== name);
   if (!sourceDir || !file) return null;
 
   const id = options.id ?? randomUUID();
@@ -61,20 +63,22 @@ export async function publishArtifact(
     sourceRunId,
     sourceVersion: options.version,
     publishedAt: new Date().toISOString(),
+    ...(supportingFiles.length ? { supportingFiles } : {}),
   });
   const library = projectLibrary(dataDir);
   await mkdir(library, { recursive: true, mode: 0o700 });
   if (!(await isDirectory(library))) return null;
   const staging = await mkdtemp(join(library, '.publish-'));
   try {
-    const destination = pathFor(staging, entry);
-    await mkdir(join(staging, 'files', ...(name.includes('/') ? [name.split('/')[0]!] : [])), {
-      recursive: true, mode: 0o700,
-    });
-    const source = await openArtifact(sourceDir, name);
-    if (!source) return null;
-    await pipeline(Readable.fromWeb(source), createWriteStream(destination, { flags: 'wx', mode: 0o600 }));
-    entry.size = (await lstat(destination)).size;
+    for (const path of [name, ...supportingFiles]) {
+      if (!(await findArtifact(sourceDir, path))) return null;
+      const destination = join(staging, 'files', path);
+      await mkdir(dirname(destination), { recursive: true, mode: 0o700 });
+      const source = await openArtifact(sourceDir, path);
+      if (!source) return null;
+      await pipeline(Readable.fromWeb(source), createWriteStream(destination, { flags: 'wx', mode: 0o600 }));
+    }
+    entry.size = (await lstat(pathFor(staging, entry))).size;
     await writeFile(join(staging, 'artifact.json'), JSON.stringify(entry), { flag: 'wx', mode: 0o600 });
     const dir = join(library, id);
     try {
@@ -129,11 +133,14 @@ export async function listPublishedArtifacts(
 export async function removePublishedArtifact(dataDir: string, id: string): Promise<boolean> {
   const entry = await getPublishedArtifact(dataDir, id);
   if (!entry) return false;
+  const dir = join(projectLibrary(dataDir), id);
+  const removed = join(dir, '.removed');
   if (!entry.removed) {
-    await unlink(entry.localPath).catch((error: NodeJS.ErrnoException) => {
+    await rename(join(dir, 'files'), removed).catch((error: NodeJS.ErrnoException) => {
       if (error.code !== 'ENOENT') throw error;
     });
   }
+  await rm(removed, { recursive: true, force: true });
   return true;
 }
 
@@ -141,16 +148,23 @@ export async function removePublishedArtifact(dataDir: string, id: string): Prom
 export async function openPublishedArtifact(
   dataDir: string,
   id: string,
-): Promise<{ entry: PublishedArtifact; stream: ReadableStream<Uint8Array> } | null> {
+  name?: string,
+): Promise<{ entry: Entry; stream: ReadableStream<Uint8Array> } | null> {
   const entry = await getPublishedArtifact(dataDir, id);
   if (!entry || entry.removed) return null;
-  const stream = await openArtifact(join(projectLibrary(dataDir), id, 'files'), entry.name);
-  return stream ? { entry, stream } : null;
+  const path = name ?? entry.name;
+  if (path !== entry.name && !entry.supportingFiles?.includes(path)) return null;
+  const dir = join(projectLibrary(dataDir), id, 'files');
+  const file = path === entry.name ? entry : await findArtifact(dir, path);
+  if (!file) return null;
+  const stream = await openArtifact(dir, path);
+  return stream ? { entry: { ...entry, ...file }, stream } : null;
 }
 
 const publicationRequest = z.array(z.object({
   name: z.string().regex(ARTIFACT_PATH_RE),
   label: z.string().trim().min(1).max(200).optional(),
+  supportingFiles: z.array(z.string().regex(ARTIFACT_PATH_RE)).max(20).optional(),
 })).max(20);
 const MAX_REQUEST_BYTES = 16 * 1024;
 
@@ -175,11 +189,11 @@ export async function publishRequestedArtifacts(dataDir: string, runId: string):
     await request.close();
   }
   let published = false;
-  for (const { name, label } of entries) {
-    const hash = createHash('sha256').update(JSON.stringify([runId, name, label])).digest('hex');
+  for (const { name, label, supportingFiles } of entries) {
+    const hash = createHash('sha256').update(JSON.stringify(supportingFiles?.length ? [runId, name, label, supportingFiles] : [runId, name, label])).digest('hex');
     const id = `${hash.slice(0, 8)}-${hash.slice(8, 12)}-4${hash.slice(13, 16)}-8${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
     if (await getPublishedArtifact(dataDir, id)) continue;
-    const entry = await publishArtifact(dataDir, runId, name, { label, id }).catch(() => null);
+    const entry = await publishArtifact(dataDir, runId, name, { label, id, supportingFiles }).catch(() => null);
     published ||= Boolean(entry && !entry.removed);
   }
   return published;

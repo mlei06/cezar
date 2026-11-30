@@ -1636,6 +1636,8 @@ export interface FileBlock {
    *  client sent none, or when nothing usable survived sanitization. Names the copy in the
    *  per-project attachment library (#929); the run folder still names files itself. */
   name?: string;
+  /** Preserve the staged file extension without making a second project-library copy. */
+  sourceName?: string;
 }
 
 /** What the routes hand the engine: image/text blocks the session will see, plus file blocks it
@@ -11596,7 +11598,7 @@ export class RunManager {
             )
           : b.type === 'file'
             ? this.fileInAttachmentLibrary(
-                this.persistAttachment(runId, b.mediaType, b.data, 'pasted', storedAttachmentExtension(b.mediaType, b.name)),
+                this.persistAttachment(runId, b.mediaType, b.data, 'pasted', storedAttachmentExtension(b.mediaType, b.sourceName ?? b.name)),
                 b.name,
               )
             : null,
