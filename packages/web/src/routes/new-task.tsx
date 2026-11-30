@@ -71,6 +71,7 @@ import {
   CommandList,
 } from '@/components/ui/command'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { toast } from '@/components/ui/toaster'
 import {
   autoApplyText,
@@ -1085,49 +1086,43 @@ export function NewTaskRoute() {
         {!!publishedAssets.data?.length && (
           <div className="mb-3 flex flex-wrap items-center gap-2 text-ui">
             <label htmlFor="published-evidence">Project file</label>
-            <select
-              id="published-evidence"
-              className="max-w-full rounded-md border bg-background p-2"
-              value={selectedPublishedId ?? ''}
-              onChange={(event) => setPublishedSelection(event.target.value
-                ? { projectId: draftProjectId, id: event.target.value } : undefined)}
-            >
-              <option value="">No project file</option>
-              {publishedAssets.data.map((entry) => <option key={entry.id} value={entry.id}>{entry.label}</option>)}
-            </select>
+            <Select value={selectedPublishedId ?? 'none'} onValueChange={(value) => setPublishedSelection(value === 'none'
+              ? undefined : { projectId: draftProjectId, id: value })}>
+              <SelectTrigger id="published-evidence" size="sm" className="max-w-full"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="none">No project file</SelectItem>
+                {publishedAssets.data.map((entry) => <SelectItem key={entry.id} value={entry.id}>{entry.label}</SelectItem>)}
+              </SelectContent>
+            </Select>
           </div>
         )}
         {pickingReviewEvidence && (
           <div className="mb-3 flex flex-wrap items-center gap-2 text-ui">
             <label htmlFor="review-evidence">Review evidence</label>
-            <select
-              id="review-evidence"
-              className="max-w-full rounded-md border bg-background p-2"
-              value={selectedEvidence ? evidenceKey(selectedEvidence) : ''}
-              onChange={(event) => {
-                const asset = projectAssets.data?.assets.find((row) => evidenceKey(row) === event.target.value)
-                setEvidence(asset ? { projectId: draftProjectId, selection: { runId: asset.runId, name: asset.name } } : undefined)
-              }}
-            >
-              <option value="">No prior task asset</option>
-              {projectAssets.data?.assets.map((asset) => (
-                <option key={evidenceKey(asset)} value={evidenceKey(asset)}>{asset.runTitle} · {asset.name}</option>
-              ))}
-            </select>
+            <Select value={selectedEvidence ? evidenceKey(selectedEvidence) : 'none'} onValueChange={(value) => {
+              const asset = projectAssets.data?.assets.find((row) => evidenceKey(row) === value)
+              setEvidence(asset ? { projectId: draftProjectId, selection: { runId: asset.runId, name: asset.name } } : undefined)
+            }}>
+              <SelectTrigger id="review-evidence" size="sm" className="max-w-full"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="none">No prior task asset</SelectItem>
+                {projectAssets.data?.assets.map((asset) => (
+                  <SelectItem key={evidenceKey(asset)} value={evidenceKey(asset)}>{asset.runTitle} · {asset.name}</SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
             {projectAssets.isError && <span role="status">Could not load project assets.</span>}
             {!!evidenceRevisions?.length && selectedEvidence && (
-              <select
-                aria-label="Evidence revision"
-                className="rounded-md border bg-background p-2"
-                value={selectedEvidence.version ?? ''}
-                onChange={(event) => setEvidence({
-                  projectId: draftProjectId,
-                  selection: { ...selectedEvidence, version: event.target.value ? Number(event.target.value) : undefined },
-                })}
-              >
-                <option value="">Current file</option>
-                {evidenceRevisions.map(({ version }) => <option key={version} value={version}>Revision {version}</option>)}
-              </select>
+              <Select value={selectedEvidence.version?.toString() ?? 'current'} onValueChange={(value) => setEvidence({
+                projectId: draftProjectId,
+                selection: { ...selectedEvidence, version: value === 'current' ? undefined : Number(value) },
+              })}>
+                <SelectTrigger aria-label="Evidence revision" size="sm"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="current">Current file</SelectItem>
+                  {evidenceRevisions.map(({ version }) => <SelectItem key={version} value={String(version)}>Revision {version}</SelectItem>)}
+                </SelectContent>
+              </Select>
             )}
           </div>
         )}

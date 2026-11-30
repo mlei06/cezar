@@ -353,6 +353,7 @@ import {
   runIdParamSchema,
   ARTIFACT_PATH_RE,
   artifactNameParamSchema,
+  type RunArtifactsResponse,
   publishedArtifactIdSchema,
   artifactNestedParamSchema,
   artifactFileQuerySchema,
@@ -6774,7 +6775,7 @@ export function createAppParts(deps: ServerDeps) {
       if (!store.getRun(id)) return c.json({ error: 'not found' }, 404);
       const outputDirectory = artifactsDir(dataDir, id);
       const listing = await scanArtifacts(outputDirectory);
-      return c.json({ ...listing, outputDirectory });
+      return c.json<RunArtifactsResponse>({ ...listing, outputDirectory });
     })
 
     .post('/runs/:id/artifacts/reveal', paramZodValidator(runIdParamSchema), jsonZodValidator(z.object({
