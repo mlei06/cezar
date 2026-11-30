@@ -39,6 +39,7 @@ describe('the workspace terminal routes', () => {
   let sessions: TerminalSessions;
   let ptys: FakePty[];
   let spawned: PtySpawnOptions[];
+  let commands: Array<{ file: string; args: string[] }>;
   const savedRemote = process.env.CEZ_REMOTE;
   const savedTerminal = process.env.CEZ_TERMINAL;
   const savedDryRun = process.env.CEZ_DRY_RUN;
@@ -53,10 +54,12 @@ describe('the workspace terminal routes', () => {
     process.env.CEZ_DRY_RUN = '1';
     ptys = [];
     spawned = [];
+    commands = [];
     const binding = async (): Promise<PtyBinding> => ({
       available: true,
       module: {
-        spawn: (_file: string, _args: string[], options: PtySpawnOptions) => {
+        spawn: (file: string, args: string[], options: PtySpawnOptions) => {
+          commands.push({ file, args });
           spawned.push(options);
           const pty = new FakePty();
           ptys.push(pty);
@@ -112,6 +115,35 @@ describe('the workspace terminal routes', () => {
     expect(response.status).toBe(409);
     expect(await response.json()).toMatchObject({ command: expect.stringContaining('cezar operator --runner claude --full-access --resume session-1') });
     expect(openTerminal.mock.calls).toHaveLength(1);
+  });
+
+  it('keeps hosted operator PTYs behind the terminal opt-in and scoped to the workspace', async () => {
+    const app = makeApp();
+    const path = '/api/v1/workspace/operator/terminal';
+    const send = (url: string, body: unknown, headers?: Record<string, string>) => apiRequest(app, url, {
+      method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body),
+    });
+    process.env.CEZ_REMOTE = '1';
+    expect((await send(path, { runner: 'codex' })).status).toBe(409);
+    process.env.CEZ_TERMINAL = '1';
+    expect((await send(path, { runner: 'codex' }, { 'x-cezar-manager-agent': 'fixture' })).status).toBe(409);
+    const opened = await send(path, { runner: 'codex', fullAccess: true, resume: 'native-1' });
+    expect(opened.status).toBe(201);
+    const { id } = await opened.json() as { id: string };
+    expect(commands[0]?.args.slice(0, 6)).toEqual(['--sandbox', 'danger-full-access', '--ask-for-approval', 'never', 'resume', 'native-1']);
+    expect(commands[0]?.args.at(-1)).toContain('Cezar workspace operator');
+
+    ptys[0]?.emit('operator output');
+    const output = await apiRequest(app, `${path}/${id}/output`);
+    expect(output.headers.get('cache-control')).toBe('no-store');
+    expect(await output.json()).toMatchObject({ data: 'operator output' });
+    expect((await apiRequest(app, `/api/v1/terminal/${id}/output`)).status).toBe(404);
+    expect((await send(`${path}/${id}/input`, { data: 'input' })).status).toBe(200);
+    expect(ptys[0]?.written).toContain('input');
+    expect((await send(`${path}/${id}/resize`, { cols: 90, rows: 30 })).status).toBe(200);
+    expect(ptys[0]?.resized).toContainEqual([90, 30]);
+    expect((await apiRequest(app, `${path}/${id}`, { method: 'DELETE' })).status).toBe(200);
+    expect((await apiRequest(app, `${path}/${id}/output`)).status).toBe(404);
   });
 
   /** A run with a worktree the terminal is allowed to open. */

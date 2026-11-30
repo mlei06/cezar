@@ -498,6 +498,7 @@ import { ensureFactoryAutomation, FACTORY_AUTOMATION, runFactoryAutomation } fro
 import { ensureDataGitignore } from '../data-gitignore.ts';
 import { fetchGithub, fetchGithubChecks, fetchGithubComments, fetchGithubPrDiff, fetchGithubRefStatus, forgetRefStatus, readCachedPrEnds, readCachedRefStatuses, refNumberFromUrl, searchGithubItems, GithubPrNotFoundError, GH_CHECKS_MAX, GH_SEARCH_MAX, GH_REF_STATUS_MAX, forgetGithubListCache } from './github.ts';
 import { ensureLaunchKey } from './launch-key.ts';
+import { prepareWorkspaceOperator } from '../workspace/operator.ts';
 import { openInTerminal } from './open-in-terminal.ts';
 import { AGENT_SETUP_OWNER, agentSetupRoutes, withoutHostPaths } from './agent-setup-routes.ts';
 import { countActiveRuns } from './agent-active-runs.ts';
@@ -9531,6 +9532,78 @@ export function createAppParts(deps: ServerDeps) {
       return c.json({ stopped: true });
     });
 
+  const operatorOwner = 'workspace-operator';
+  const operatorTerminalRefusal = (header: string | undefined) => {
+    const caps = capabilities();
+    return inRelayScope() || caps.singleProject || header
+      ? 'The workspace operator is only available to the workspace owner.'
+      : terminalPolicyRefusal(caps);
+  };
+  const operatorTerminal = (id: string) => terminalSessions.get(id)?.runId === operatorOwner;
+  const operatorTerminalRoutes = new Hono<ProjectApiEnv>()
+    .get('/workspace/operator/terminal', async (c) => {
+      c.header('Cache-Control', 'no-store');
+      const refusal = operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
+      if (refusal) return c.json(terminalStateSchema.parse({ available: false, reason: refusal, sessions: [] }));
+      return c.json(await terminalStateFor(operatorOwner));
+    })
+    .post('/workspace/operator/terminal', jsonZodValidator(workspaceOperatorOpenInputSchema), async (c) => {
+      const refusal = operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
+      if (refusal) return c.json({ error: refusal }, 409);
+      const input = c.req.valid('json');
+      let launch: Awaited<ReturnType<typeof prepareWorkspaceOperator>>;
+      try {
+        launch = await prepareWorkspaceOperator(input);
+      } catch (error) {
+        return c.json({ error: error instanceof Error ? error.message : String(error) }, 400);
+      }
+      const env = Object.fromEntries(Object.entries(launch.env).filter((entry): entry is [string, string] =>
+        entry[1] !== undefined && entry[1] !== process.env[entry[0]]));
+      env.CEZ_API_URL = launch.env.CEZ_API_URL ?? '';
+      env.CEZ_PROJECT_ID = '';
+      const result = await terminalSessions.create({
+        runId: operatorOwner, cwd: homedir(), label: `Operator · ${input.runner}`,
+        program: { file: launch.command, args: launch.args }, env,
+      });
+      if (!result.ok) return c.json({ error: result.reason }, 409);
+      registerTerminalTopic(result.session.id);
+      return c.json(terminalSessionSchema.parse(withTopic(result.session)), 201);
+    })
+    .get('/workspace/operator/terminal/:sessionId/output', paramZodValidator(projectTerminalSessionParamsSchema),
+      queryZodValidator(terminalOutputQuerySchema), (c) => {
+        const refusal = operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
+        if (refusal) return c.json({ error: refusal }, 409);
+        const { sessionId } = c.req.valid('param');
+        const result = operatorTerminal(sessionId) ? terminalSessions.read(sessionId, c.req.valid('query').cursor ?? 0) : null;
+        if (!result) return c.json({ error: 'terminal session not found' }, 404);
+        c.header('Cache-Control', 'no-store');
+        return c.json(terminalOutputSchema.parse(result));
+      })
+    .post('/workspace/operator/terminal/:sessionId/input', paramZodValidator(projectTerminalSessionParamsSchema),
+      jsonZodValidator(terminalInputSchema), (c) => {
+        const refusal = operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
+        if (refusal) return c.json({ error: refusal }, 409);
+        const { sessionId } = c.req.valid('param');
+        if (!operatorTerminal(sessionId)) return c.json({ error: 'terminal session not found' }, 404);
+        return c.json({ delivered: terminalSessions.write(sessionId, c.req.valid('json').data) });
+      })
+    .post('/workspace/operator/terminal/:sessionId/resize', paramZodValidator(projectTerminalSessionParamsSchema),
+      jsonZodValidator(terminalResizeSchema), (c) => {
+        const refusal = operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
+        if (refusal) return c.json({ error: refusal }, 409);
+        const { sessionId } = c.req.valid('param');
+        if (!operatorTerminal(sessionId)) return c.json({ error: 'terminal session not found' }, 404);
+        const { cols, rows } = c.req.valid('json');
+        return c.json({ resized: terminalSessions.resize(sessionId, cols, rows) });
+      })
+    .delete('/workspace/operator/terminal/:sessionId', paramZodValidator(projectTerminalSessionParamsSchema), (c) => {
+      if (inRelayScope() || c.req.header(MANAGER_AGENT_HEADER)) return c.json({ error: 'Owner access required' }, 403);
+      const { sessionId } = c.req.valid('param');
+      if (!operatorTerminal(sessionId)) return c.json({ error: 'terminal session not found' }, 404);
+      terminalSessions.kill(sessionId);
+      return c.json({ stopped: true });
+    });
+
   // Installing an agent changes the host and signing in changes its credentials, so setup follows
   // the provider login and the GitHub sign-in: never hosted, never in a single-project workspace.
   const latestAgentVersions = deps.latestAgentVersions ?? new LatestVersions();
@@ -10694,6 +10767,7 @@ export function createAppParts(deps: ServerDeps) {
     .route('/', starCountRoutes)
     .route('/', previewRoutes)
     .route('/', workspaceConfigRoutes)
+    .route('/', operatorTerminalRoutes)
     .route('/', workspaceSecretsRoutes)
     .route('/', transferRoutes)
     .route('/', githubLoginRoutes)

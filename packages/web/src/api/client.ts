@@ -2180,6 +2180,35 @@ export async function openWorkspaceOperator(input: import('@open-mercato/cezar-a
   return unwrap(await cez.api.v1.workspace.operator.open.$post({ json: input }), '/workspace/operator/open')
 }
 
+const operatorTerminal = cez.api.v1.workspace.operator.terminal
+
+export async function getOperatorTerminal(): Promise<TerminalState> {
+  return unwrap(await operatorTerminal.$get(), '/workspace/operator/terminal')
+}
+
+export async function createOperatorTerminal(input: import('@open-mercato/cezar-api-client').WorkspaceOperatorOpenInput): Promise<TerminalSession> {
+  return unwrap(await operatorTerminal.$post({ json: input }), '/workspace/operator/terminal')
+}
+
+export async function stopOperatorTerminal(sessionId: string): Promise<void> {
+  await unwrap(await operatorTerminal[':sessionId'].$delete({ param: { sessionId } }), '/workspace/operator/terminal')
+}
+
+export function operatorTerminalIo(sessionId: string) {
+  const route = operatorTerminal[':sessionId']
+  const param = { sessionId }
+  return {
+    read: async (cursor: number): Promise<TerminalOutput> => unwrap(
+      await route.output.$get({ param, query: { cursor: String(cursor) } }), '/workspace/operator/terminal/output'),
+    write: async (data: string): Promise<void> => {
+      await unwrap(await route.input.$post({ param, json: { data } }), '/workspace/operator/terminal/input')
+    },
+    resize: async (cols: number, rows: number): Promise<void> => {
+      await unwrap(await route.resize.$post({ param, json: { cols, rows } }), '/workspace/operator/terminal/resize')
+    },
+  }
+}
+
 /** Open the ACTIVE PROJECT's own folder in the chosen local app (Settings → "Project folder").
  *  No path travels: the server opens the scoped project's registered root. 400 for an app this
  *  machine does not have or a `cli:` handoff, 409 in hosted mode or when the launch failed. */

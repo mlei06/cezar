@@ -1,7 +1,7 @@
-import { useMutation } from '@tanstack/react-query'
-import { useState } from 'react'
+import { useMutation, useQuery } from '@tanstack/react-query'
+import { lazy, Suspense, useState } from 'react'
 import type { WorkspaceOperatorOpenInput } from '@open-mercato/cezar-api-client'
-import { ApiError, openWorkspaceOperator } from '@/api/client'
+import { ApiError, createOperatorTerminal, getOperatorTerminal, openWorkspaceOperator, operatorTerminalIo, stopOperatorTerminal } from '@/api/client'
 import { useAgentProfiles, useHealth } from '@/api/queries'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -10,28 +10,54 @@ import { Switch } from '@/components/ui/switch'
 import { toast } from '@/components/ui/toaster'
 import { FormRow, SettingsCard } from './form-row'
 
+const TerminalPane = lazy(() => import('../task-workspace/terminal-pane').then((module) => ({ default: module.TerminalPane })))
+
 const RUNNERS = { codex: 'Codex', claude: 'Claude Code', opencode: 'OpenCode' } as const
 
 export function WorkspaceOperatorCard() {
   const caps = useHealth().data?.capabilities
-  if (!caps?.localHandoff || !caps.terminal || caps.singleProject) return null
-  return <OperatorControls />
+  if (!caps?.terminal || caps.singleProject) return null
+  return <OperatorControls browser={!caps.localHandoff} />
 }
 
-function OperatorControls() {
+function OperatorControls({ browser }: { browser: boolean }) {
   const [runner, setRunner] = useState<WorkspaceOperatorOpenInput['runner']>('codex')
   const [profile, setProfile] = useState('default')
   const [fullAccess, setFullAccess] = useState(false)
   const [resume, setResume] = useState('')
   const accounts = useAgentProfiles().data?.profiles.filter((account) => account.provider === runner && !account.isDefault) ?? []
+  const [selected, setSelected] = useState<string>()
+  const terminal = useQuery({
+    queryKey: ['workspace', 'operator-terminal'],
+    queryFn: getOperatorTerminal,
+    enabled: browser,
+    refetchInterval: browser ? 2000 : false,
+  })
+  const sessions = terminal.data?.sessions ?? []
+  const active = sessions.find(({ id }) => id === selected) ?? sessions.at(-1)
   const launch = useMutation({
-    mutationFn: openWorkspaceOperator,
-    onSuccess: () => toast('Workspace operator terminal opened'),
+    mutationFn: async (input: WorkspaceOperatorOpenInput) => {
+      if (browser) return (await createOperatorTerminal(input)).id
+      await openWorkspaceOperator(input)
+      return undefined
+    },
+    onSuccess: (id) => {
+      if (id) {
+        setSelected(id)
+        void terminal.refetch()
+      } else {
+        toast('Workspace operator terminal opened')
+      }
+    },
+  })
+  const close = useMutation({
+    mutationFn: stopOperatorTerminal,
+    onSuccess: () => { void terminal.refetch() },
   })
   const command = launch.error instanceof ApiError ? launch.error.command : undefined
 
   return (
-    <SettingsCard title="Workspace operator" description="Open a native agent terminal with access to your workspace.">
+    <SettingsCard title="Workspace operator" description={browser ? 'Open an agent terminal on the cockpit host.' : 'Open a native agent terminal with access to your workspace.'}>
       <FormRow label="Harness">
         <Select value={runner} onValueChange={(value) => {
           if (value !== 'codex' && value !== 'claude' && value !== 'opencode') return
@@ -66,7 +92,7 @@ function OperatorControls() {
         <Input aria-label="Native session ID" value={resume} onChange={(event) => setResume(event.target.value)} maxLength={200} />
       </FormRow>
       <FormRow label="Terminal">
-        <Button disabled={launch.isPending} onClick={() => launch.mutate({
+        <Button disabled={launch.isPending || (browser && !terminal.data?.available)} onClick={() => launch.mutate({
           runner,
           ...(runner !== 'opencode' && profile !== 'default' ? { profile } : {}),
           ...(runner !== 'opencode' && fullAccess ? { fullAccess: true } : {}),
@@ -75,9 +101,30 @@ function OperatorControls() {
           {launch.isPending ? 'Opening…' : 'Open terminal'}
         </Button>
       </FormRow>
-      {launch.error && (
+      {browser && terminal.data?.reason && <p role="status" className="px-4 pb-4 text-sm">{terminal.data.reason}</p>}
+      {active && (
+        <>
+          <FormRow label="Operator session">
+            <div className="flex flex-wrap gap-2">
+              <Select value={active.id} onValueChange={setSelected}>
+                <SelectTrigger aria-label="Operator session"><SelectValue /></SelectTrigger>
+                <SelectContent>{sessions.map((session) => (
+                  <SelectItem key={session.id} value={session.id}>{session.label} · {session.startedAt.slice(11, 19)}</SelectItem>
+                ))}</SelectContent>
+              </Select>
+              <Button variant="outline" disabled={close.isPending} onClick={() => close.mutate(active.id)}>Close session</Button>
+            </div>
+          </FormRow>
+          <div className="flex h-96 min-h-0 flex-col px-4 pb-4">
+            <Suspense fallback={<p>Loading terminal…</p>}>
+              <TerminalPane key={active.id} runId={active.id} session={active} active io={operatorTerminalIo(active.id)} />
+            </Suspense>
+          </div>
+        </>
+      )}
+      {(launch.error || close.error || terminal.error) && (
         <div role="alert" className="space-y-2 px-4 pb-4 text-sm">
-          <p>{launch.error.message}</p>
+          <p>{(launch.error ?? close.error ?? terminal.error)?.message}</p>
           {command && <code className="block wrap-anywhere select-all">{command}</code>}
         </div>
       )}

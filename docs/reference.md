@@ -188,7 +188,9 @@ server stopped, and `CEZ_HOME` selects which workspace they operate on.
 
 Settings → Projects → Workspace operator opens a native terminal on the local
 cockpit host, with harness, account, permission and resume controls. The shell
-launcher opens the harness in your current directory. It receives the registered project paths and the local
+launcher opens the harness in your current directory. On authenticated hosted
+cockpits with `CEZ_TERMINAL=1`, the same card opens or reattaches to a workspace
+terminal in the browser. The operator receives the registered project paths and the local
 cockpit URL when Cezar can identify one.
 
 ```bash

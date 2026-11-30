@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { readdir } from 'node:fs/promises';
 import { parseArgs } from 'node:util';
 import { profileEnv } from '../core/agent-profiles.ts';
-import { resolveClaudeBin } from '../core/claude-bin.ts';
+import { resolveClaudeExecutable } from '../core/claude-cli-runner.ts';
 import { resolveCodexExecutable } from '../core/codex-app-server-transport.ts';
 import { resolveOpencodeExecutable } from '../core/opencode-model-catalog.ts';
 import { cockpitRuntimeRoot, inspectCockpitRuntime } from '../runtime/cockpit-runtime.ts';
@@ -83,7 +83,7 @@ export async function prepareWorkspaceOperator(options: OperatorOptions, env: No
   delete launchEnv.CEZ_API_URL;
   delete launchEnv.CEZ_PROJECT_ID;
   if (origin) launchEnv.CEZ_API_URL = origin;
-  const command = options.runner === 'claude' ? resolveClaudeBin()
+  const command = options.runner === 'claude' ? resolveClaudeExecutable()
     : options.runner === 'codex' ? resolveCodexExecutable() : resolveOpencodeExecutable();
   return { command, args, env: launchEnv };
 }
