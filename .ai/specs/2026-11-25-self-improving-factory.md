@@ -1,6 +1,6 @@
 # The self-improving factory
 
-Status: draft v5.40, 2026-11-29. Fork: `mlei06/cezar`, trunk `factory`. Spec owner: the overseer (see the roadmap). Implementation plan: `2026-11-25-self-improving-factory-roadmap.md`. Findings during the build: `2026-11-25-self-improving-factory-observations.md`.
+Status: draft v5.41, 2026-11-29. Fork: `mlei06/cezar`, trunk `factory`. Spec owner: the overseer (see the roadmap). Implementation plan: `2026-11-25-self-improving-factory-roadmap.md`. Findings during the build: `2026-11-25-self-improving-factory-observations.md`.
 
 ## TLDR
 
@@ -20,7 +20,7 @@ Cezar already runs a factory: managers turn outcomes into tasks, tasks run workf
 
 - Evidence, Principles, Glossary
 - Reuse map: what Cezar already has, part by part
-- Decisions D1–D12
+- Decisions D1–D13
 - Data model and storage
 - Settings, CLI and API reference
 - Failure handling and edge cases
@@ -597,10 +597,36 @@ A manager is the project's lead and the owner's stand-in: accountable for where 
 
 The manager still never writes code itself (every change is a task, D11), and hand-made tasks stay first-class: the owner can add to the backlog, start tasks by hand or redirect the manager at any time.
 
+### D13. Project artifacts and task handoff
+
+A plan, review, report or screenshot can be a deliverable in its own right. Keep these files in Cezar-managed storage outside the task worktree, where they can be reviewed and reused without a repository commit or a PR attachment. One task may deliver both a code change and files for the project.
+
+**What ships today.** The [existing artifacts spec](2026-10-22-html-artifacts-and-impact.md) describes task-owned files. The agent receives the absolute output directory in its prompt and in `CEZ_ARTIFACTS_DIR`. It writes the file there, normally at `<repo>/.ai/cezar/artifacts/<runId>/`, and names it in its result. Cezar scans the directory while the task runs and at turn end. The owner can open the task's **Assets** view, use supported links in the task thread, or browse the project's **Assets** page and follow an entry to its originating task. The project page aggregates task assets. Files survive worktree cleanup but are removed when the run record is deleted. HTML, Markdown and supported images have dedicated previews. PDF, PPTX and MP4 are generic files with download rather than dedicated previews. Current listing limits include one nested directory level and 64 entries per level. Files over 10 MiB are classified as generic files. The project listing has a separate cap.
+
+Selected same-project task artifacts and kept revisions are already the subject of a separate, unpublished `review-pr` handoff change. It stages a selected file for reviewers and the judge. Reuse that selection and staging work when it ships. The durable project lifecycle and manager operations below are follow-up requirements.
+
+**Publish and find.** Keep `CEZ_ARTIFACTS_DIR` as the output directory. Give tasks an explicit publish action for a named output, with a short label and the producing task recorded by Cezar. A manager's brief can request publication, for example “make the UI change and publish an after screenshot.” The published file appears in **Project → Assets** and in the producing task's results, linked by the same project artifact identity. The task result names the artifact and its path. A plan or review task can publish a file without opening a PR. Existing task files remain browsable and can be published from the project or task view.
+
+**Store and retain.** Store published files and their metadata in ignored Cezar data outside the worktree and independently of the task record. Capture the bytes at publication so editing the original output cannot silently change a shared file. A project entry records a stable ID, display name, filename, kind, size, publication time and producing task. Keep it across cockpit restarts, worktree pruning and task deletion. When the producer still exists, link back to the task. Reuse the existing project Assets page for published and task-only files, with a visible distinction between the two. Preserve relative supporting files when an HTML report is published as a bundle and keep its existing preview sandbox.
+
+**View and locate.** Accept HTML, Markdown, PDF, PPTX, PNG, MP4 and other regular files. Keep the existing safe previews for HTML, Markdown and images. Offer PDF preview and MP4 playback when supported, with download and local open as fallbacks. PPTX and other files can use the local app or download. Both task and project entries show the absolute path on the cockpit host and offer **Copy path**. A local cockpit can **Show in folder** using the platform's file manager, with the file selected where supported. A remote client can still copy the host path and download the file. Size and listing limits must be visible when they prevent an operation, including for large PDFs and recordings. Stream file downloads and video instead of loading the whole file into memory.
+
+**Pass to another task.** The owner or a manager can list artifacts for the project and select a specific file or kept revision in a task brief. Use the artifact ID and revision as the input reference. Cezar stages only the selected bytes in the receiving task's allowed input area and gives the agent the run-local path. Support ordinary tasks and read-only reviews, including Continue. The same-project scope applies to manager discovery, selection and staging. A task's read-only mode is preserved. A path copied into a chat message is useful for humans, but does not grant another agent filesystem access.
+
+**Remove.** Expose deletion in project Assets and as a project-scoped manager action. A manager can delegate deletion to an existing task through a scoped action on a specific project artifact ID. Reuse the existing authorization and approval flow for destructive manager actions. Delete the project-owned file and its project listing entry, and leave a removed marker in the source task result. Missing or removed artifacts cannot be newly attached. A copy already staged into another task remains subject to that task's retention. Apply the same scope and path checks to publishing, staging, opening and deleting. Reject traversal, symlinks and arbitrary host paths.
+
+**Acceptance:**
+
+- An implementation task publishes a PNG screenshot alongside its code change. The owner sees the same screenshot in Project Assets and the task result, can preview it, copy its absolute path and reveal it in the local file manager. The screenshot survives deletion of the originating task.
+- A task publishes a Markdown or HTML plan without a repo change. A manager passes the selected plan to a separate coding task and a read-only review. Each receives the selected version at a usable local path. Unselected and cross-project files remain inaccessible through the handoff.
+- PDF, PPTX and MP4 files remain discoverable and downloadable from both views. The cockpit previews or plays supported formats and offers a clear open or download fallback.
+- An authorized manager or delegated task removes a selected project artifact. It disappears from Project Assets, the source task shows its removal, and new attachment attempts fail clearly.
+
 ## Data model and storage
 
 | What | Where | Notes |
 |---|---|---|
+| Published project artifacts | Cezar-managed project data outside the task worktree | retained independently of runs, with stable IDs and origin metadata (D13) |
 | Metrics summary | `.ai/cezar/runs/<id>.metrics.json` | derived when the run ends; rebuilt on demand |
 | Scores | `.ai/cezar/runs/<id>.scores.json` | one entry per scorer; holds `harnessVersion` and project commit |
 | Project queue | `.ai/cezar/factory/queue.json` | causes with state `open`, `processing`, `processed`, `dismissed`, `escalated`, `deferred` |
@@ -850,6 +876,8 @@ Every route has its zod schema in `packages/contract` first, per AGENTS.md.
 4. **Scoring the managers:** apply the same metrics, scorers and improvement to manager turns, after D6.
 
 ## Changelog
+
+- **v5.41:** D13 records current task artifact behavior and adds durable project publication, previews and local file access, selected-file handoff and scoped removal.
 
 - **v5.40:** the owner made self-improvement on demand. The `factory` automation is created off, so nothing improves on a schedule; scoring and the cause queues continue. A manual start (owner, manager, `cez improve`) skips the threshold, the failure pause and the cooldown, never one-at-a-time. The scored reviews are documented as plain files that any agent can work from without the workflow. `improve-factory` keeps its full validation list and gets no related-tests gate, so its scope check runs before any agent-supplied command.
 - **v5.39:** the owner removed the owner-protected merge gate. D6 "Approval", the grader principle, D9 and D11.1 drop the protected path list, D7 drops its "Always the owner" row, the hold on unreadable file lists and the 400-line limit; an autonomous merge no longer looks up changed files. Independent review, exact-head checks, project access, explicit non-autonomous and `owner`-policy approval, the owner for widened secrets or permissions, and the `credential-health` enable guard stay. The overseer audits changes to scorers, the judge settings, `improve-factory` and `harness-release` after merge. Those changes get D11.2's review split: an independent review for every self-improvement PR and every runtime change, the manager's own diff check for a skill, rubric or docs-only PR outside self-improvement. A manager merge carries the reviewed full head SHA as a precondition. v5.31's history below is kept.

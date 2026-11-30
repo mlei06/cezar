@@ -2,7 +2,16 @@
 
 The overseer's resume point for the self-improving factory build. Updated and pushed at every milestone step and every overseer decision, so the work survives a crashed machine or a new session. Read this first, then the roadmap's Progress table and the observation log.
 
-Last updated: 2026-11-27 00:30 UTC.
+Last updated: 2026-11-30 03:43 UTC.
+
+## Resume here: on-demand factory and project artifacts
+
+- Base: fork `factory` at `00de9a5ce` (#51). The released factory still scores tasks and collects causes. Scheduled improvement is disabled across registered projects. Manual improvement remains available. The project-side acceptance still needs measured results after the first project improvement merged, and the deployment project still needs its one-message bug trial.
+- Spec v5.41 adds D13 and roadmap B37. Work on `feat/project-artifact-lifecycle`, branched from `factory`. The implementation starts with the prior selected-file handoff for PR reviews. Carry forward its runtime and test diff. Its unpublished investigation records stay local.
+- Next slices: validate and publish the carried-forward review handoff, add project-owned file publication and removal with stable IDs, wire the task and Project Assets views and local file controls, then add scoped manager and task actions and project artifact inputs. Verify that a manually created task can publish on request or the owner can publish afterward.
+- The four- and six-worker benchmark runs each failed ten tests. Keep the default worker setting until the benchmark is clean. Four release-fixture failures in each run reflect the inherited worker environment.
+
+The entries below are historical checkpoints. Use this resume section and the current roadmap when their status differs.
 
 ## Where the build stands
 
