@@ -107,7 +107,7 @@ async function fixture(opts: { health?: Health; smoke?: 'verified' | 'error' | '
     ].join('\n')),
     writeFile(join(dist, 'workspace', 'config.js'), 'export const loadWorkspaceConfig = async () => ({});'),
     writeFile(join(commands, 'systemctl'), '#!/bin/sh\necho "$*" >> "$RELEASE_TEST_RESTARTS"\n'),
-    writeFile(join(commands, 'npm'), '#!/bin/sh\necho "$*" >> "$RELEASE_TEST_NPM"\nexit 0\n'),
+    writeFile(join(commands, 'npm'), '#!/bin/sh\necho "$*${CEZ_TEST_WORKERS:+ workers=$CEZ_TEST_WORKERS}" >> "$RELEASE_TEST_NPM"\nexit 0\n'),
   ]);
   await Promise.all([chmod(join(commands, 'systemctl'), 0o755), chmod(join(commands, 'npm'), 0o755)]);
 
@@ -341,5 +341,14 @@ it.skipIf(skip)('runs every check with --retest, and when nothing was tested', a
     await release.execute('--benchmark', '--no-restart', '--health-url', release.healthUrl(), ...flags);
     expect(await release.npm()).toEqual(['run typecheck', 'test', 'run test:unit', 'run build', 'run test:package']);
   }
+}, 40_000);
+
+it.skipIf(skip)('passes --test-workers to the release\'s own checks, and refuses a bad value', async () => {
+  const release = await fixture();
+  await release.execute('--benchmark', '--no-restart', '--health-url', release.healthUrl(), '--test-workers', '6');
+  expect(await release.npm()).toEqual(['run typecheck workers=6', 'test workers=6', 'run test:unit workers=6', 'run build', 'run test:package']);
+  const bad = await fixture();
+  await expect(bad.execute('--benchmark', '--no-restart', '--health-url', bad.healthUrl(), '--test-workers', 'lots'))
+    .rejects.toMatchObject({ code: 1 });
 }, 40_000);
 

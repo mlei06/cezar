@@ -16,6 +16,7 @@
 //          --hold-new-tasks (lease admission while waiting and switching; needs a compatible live cockpit)
 //          --stage-only (build and check an isolated cockpit; leave the live version active)
 //          --retest (run typecheck and tests even when a task already passed them on this exact tree)
+//          --test-workers N (vitest workers for the release's own test run, via CEZ_TEST_WORKERS)
 //          --simulate-unhealthy (rollback drill; with --benchmark the post-switch smoke task fails after
 //            the candidate answers health, without it the health check is skipped and fails)
 // The health URL must be <origin>/api/v1/health and must answer it before anything switches.
@@ -41,7 +42,7 @@ const value = (name, fallback) => {
   const i = args.indexOf(`--${name}`);
   return i >= 0 && args[i + 1] ? args[i + 1] : fallback;
 };
-const positional = args.filter((a, i) => !a.startsWith('--') && !['--wait-minutes', '--health-url', '--health-seconds', '--keep', '--unit'].includes(args[i - 1]));
+const positional = args.filter((a, i) => !a.startsWith('--') && !['--wait-minutes', '--health-url', '--health-seconds', '--keep', '--unit', '--test-workers'].includes(args[i - 1]));
 const HEALTH_INPUT = value('health-url', 'http://127.0.0.1:4321/api/v1/health');
 let HEALTH;
 let API;
@@ -63,8 +64,8 @@ const seenRuntimes = new Set();
 
 const say = (line) => console.log(`harness-release: ${line}`);
 const run = (cmd, argv, cwd = REPO) => execFileSync(cmd, argv, { cwd, stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8' }).trim();
-const runLoud = (cmd, argv, cwd) => {
-  const res = spawnSync(cmd, argv, { cwd, stdio: 'inherit' });
+const runLoud = (cmd, argv, cwd, env = process.env) => {
+  const res = spawnSync(cmd, argv, { cwd, stdio: 'inherit', env });
   if (res.status !== 0) throw new Error(`${cmd} ${argv.join(' ')} failed (exit ${res.status})`);
 };
 /** A cezar task already ran `command` green on exactly this tree, under this Node version. */
@@ -435,6 +436,10 @@ async function release() {
     }
     // An existing build may have come from staging or from an interrupted validation.
     if (!built || validateRelease) {
+      const workers = value('test-workers', '');
+      if (workers && !/^[1-9][0-9]?$/.test(workers)) throw new Error('--test-workers must be a whole number from 1 to 99');
+      // A held release has the machine to itself: more workers are safe there (vitest.config.ts caps at the core count).
+      const testEnv = workers ? { ...process.env, CEZ_TEST_WORKERS: workers } : process.env;
       // A squash merge of an up-to-date PR has the tree its task already validated: skip what passed there.
       const tree = run('git', ['rev-parse', '--verify', `${sha}^{tree}`]);
       const check = (argv) => {
@@ -444,7 +449,7 @@ async function release() {
           log({ action: 'check', sha, tree, command, result: 'skipped', reason: 'tree already tested' });
           return;
         }
-        runLoud('npm', argv, dir);
+        runLoud('npm', argv, dir, testEnv);
       };
       if (!flag('skip-checks')) check(['run', 'typecheck']);
       if (validateRelease) {
