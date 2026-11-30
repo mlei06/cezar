@@ -1,6 +1,6 @@
 # The self-improving factory
 
-Status: draft v5.39, 2026-11-27. Fork: `mlei06/cezar`, trunk `factory`. Spec owner: the overseer (see the roadmap). Implementation plan: `2026-11-25-self-improving-factory-roadmap.md`. Findings during the build: `2026-11-25-self-improving-factory-observations.md`.
+Status: draft v5.40, 2026-11-29. Fork: `mlei06/cezar`, trunk `factory`. Spec owner: the overseer (see the roadmap). Implementation plan: `2026-11-25-self-improving-factory-roadmap.md`. Findings during the build: `2026-11-25-self-improving-factory-observations.md`.
 
 ## TLDR
 
@@ -356,13 +356,20 @@ So one failure can feed both queues.
 - the queue holds the threshold number of unprocessed causes, or
 - its oldest unprocessed cause is old enough and there are at least the minimum number.
 
-Each project, and the harness project, gets a **built-in automation** of kind `factory` that launches the `improve-factory` workflow when its source fires. It's enabled by default and can be paused like any automation. Its runs report to the project's manager, which is how the manager is told.
+Each project, and the harness project, gets a **built-in automation** of kind `factory` that launches the `improve-factory` workflow when its source fires. **It's created off (v5.40): improvement is on demand.** Scoring keeps collecting causes into the queues; the owner, a manager or any coding agent decides when to act on them. Enabling the automation restores the hourly check. Its runs report to the project's manager, which is how the manager is told.
 
 The source applies two guards and logs a skip with the reason when one holds:
 - **one at a time:** never while the same queue has an improvement run in flight or an improvement PR open;
 - **cooldown:** after an improvement PR merges, nothing until the cooldown has passed (D7).
 
-The project's **manager** (`cez-manager improve --project <id>`), or the **owner** (the Factory view's "Improve now", or `cez improve`), can start a run at any time. That skips the threshold but still respects both guards, and a blocked start shows the reason. It's the automation's "run now", scoped to this source: the manager may run this built-in automation, though it can't run automations in general.
+The project's **manager** (`cez-manager improve --project <id>`), or the **owner** (the Factory view's "Improve now", or `cez improve`), can start a run at any time. That skips the threshold, the failure pause and (v5.40) the cooldown, and still respects one-at-a-time, and a blocked start shows the reason. It's the automation's "run now", scoped to this source: the manager may run this built-in automation, though it can't run automations in general.
+
+**Reading the reviews without the workflow (v5.40).** Nothing requires the `improve-factory` workflow: any agent, a manager or the owner can read the scored reviews directly and fix what they find. They are plain files:
+- each project's open causes: `<project>/.ai/cezar/factory/queue.json` (scorer, label, reasoning, cause category, target, evidence, fix, run id);
+- the harness causes: `~/.cezar/factory/harness-queue.json`;
+- each run's scores: its run record in `<project>/.ai/cezar/runs.json` (`scoreSummary`) and `cez-manager scores [--project <id>] [--since 7d] [--group-by scorer|category|target]`;
+- past improvement runs and their before/after: `<project>/.ai/cezar/factory/improvements.json` and `~/.cezar/factory/harness-improvements.json`.
+A fix made this way leaves its causes open; the next improvement run, or the person, marks them processed.
 
 **The harness queue's other inputs:**
 - **Escalations:** a project improvement run may judge a cluster generic ("every project's tasks will hit this") and escalate it. Cezar moves those causes to the harness queue instead of the project patching the repo.
@@ -844,6 +851,7 @@ Every route has its zod schema in `packages/contract` first, per AGENTS.md.
 
 ## Changelog
 
+- **v5.40:** the owner made self-improvement on demand. The `factory` automation is created off, so nothing improves on a schedule; scoring and the cause queues continue. A manual start (owner, manager, `cez improve`) skips the threshold, the failure pause and the cooldown, never one-at-a-time. The scored reviews are documented as plain files that any agent can work from without the workflow. `improve-factory` keeps its full validation list and gets no related-tests gate, so its scope check runs before any agent-supplied command.
 - **v5.39:** the owner removed the owner-protected merge gate. D6 "Approval", the grader principle, D9 and D11.1 drop the protected path list, D7 drops its "Always the owner" row, the hold on unreadable file lists and the 400-line limit; an autonomous merge no longer looks up changed files. Independent review, exact-head checks, project access, explicit non-autonomous and `owner`-policy approval, the owner for widened secrets or permissions, and the `credential-health` enable guard stay. The overseer audits changes to scorers, the judge settings, `improve-factory` and `harness-release` after merge. Those changes get D11.2's review split: an independent review for every self-improvement PR and every runtime change, the manager's own diff check for a skill, rubric or docs-only PR outside self-improvement. A manager merge carries the reviewed full head SHA as a precondition. v5.31's history below is kept.
 - **v5.35:** the scoring latency target is two minutes, not one. Measured on the installed build, the self-hosted judge needs 65–82 s for Outcome on real transcripts, and the queue already gives Outcome and Efficiency priority. Reaching 60 s would mean a hosted judge, which sends transcripts off the owner's network, against D5's reason for a self-hosted one. Calibration is reliable (observations C-5). The overseer revised it as spec owner; the owner can restore one minute with a faster judge route.
 - **v5.38:** D6 scans the checked public harness improvement commit range for known private run references before the forge push. This covers commit messages and added lines in every outgoing commit. A hit or an unreadable range returns the batch for a clean candidate.

@@ -23,11 +23,26 @@ beforeEach(() => {
 
 afterEach(() => rmSync(root, { recursive: true, force: true }));
 
-it('checks once per hour and records why the factory did not launch', async () => {
+it('is created off: it never launches by itself, and a manual start still runs', async () => {
+  ensureFactoryAutomation(store, now);
+  const definition = store.get(FACTORY_AUTOMATION)!;
+  expect(definition).toMatchObject({ kind: 'factory', enabled: false, intervalSeconds: 3600 });
+  await expect(runFactoryAutomation({ project, store, definition, startedBy: 'automation', now: () => now + 2 * hour }))
+    .resolves.toEqual({ reason: 'the factory automation changed' });
+  expect(startFactoryImprovement).not.toHaveBeenCalled();
+  vi.mocked(startFactoryImprovement).mockResolvedValue({ reason: 'no open causes' });
+  await expect(runFactoryAutomation({ project, store, definition, startedBy: 'owner', now: () => now }))
+    .resolves.toEqual({ reason: 'no open causes' });
+  expect(startFactoryImprovement).toHaveBeenCalledTimes(1);
+});
+
+it('checks once per hour, once enabled, and records why the factory did not launch', async () => {
   ensureFactoryAutomation(store, now);
   ensureFactoryAutomation(store, now);
   expect(store.list()).toHaveLength(1);
-  const definition = store.get(FACTORY_AUTOMATION)!;
+  const created = store.get(FACTORY_AUTOMATION)!;
+  const { id: _id, revision: _revision, createdAt: _createdAt, updatedAt: _updatedAt, ...editable } = created;
+  const definition = store.update(created.id, created.revision, { ...editable, enabled: true });
   expect(definition).toMatchObject({ kind: 'factory', enabled: true, intervalSeconds: 3600 });
   const check = (at: number) => runFactoryAutomation({ project, store, definition, startedBy: 'automation', now: () => at });
   await expect(check(now)).resolves.toMatchObject({ reason: 'the factory automation is not due' });

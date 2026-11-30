@@ -454,7 +454,7 @@ async function release() {
       runLoud('npm', ['ci', '--no-audit', '--no-fund'], dir);
     }
     // An existing build may have come from staging or from an interrupted validation.
-    if (!built || validateRelease) {
+    if (!built || validateRelease || flag('retest')) {
       const workers = value('test-workers', '');
       if (workers && !/^[1-9][0-9]?$/.test(workers)) throw new Error('--test-workers must be a whole number from 1 to 99');
       // A held release has the machine to itself: more workers are safe there (vitest.config.ts caps at the core count).
