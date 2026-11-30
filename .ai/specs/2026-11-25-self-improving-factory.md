@@ -1,6 +1,6 @@
 # The self-improving factory
 
-Status: draft v5.44, 2026-11-30. Fork: `mlei06/cezar`, trunk `factory`. Spec owner: the overseer (see the roadmap). Implementation plan: `2026-11-25-self-improving-factory-roadmap.md`. Findings during the build: `2026-11-25-self-improving-factory-observations.md`.
+Status: draft v5.45, 2026-11-30. Fork: `mlei06/cezar`, trunk `factory`. Spec owner: the overseer (see the roadmap). Implementation plan: `2026-11-25-self-improving-factory-roadmap.md`. Findings during the build: `2026-11-25-self-improving-factory-observations.md`.
 
 ## TLDR
 
@@ -20,7 +20,7 @@ Cezar already runs a factory: managers turn outcomes into tasks, tasks run workf
 
 - Evidence, Principles, Glossary
 - Reuse map: what Cezar already has, part by part
-- Decisions D1–D14
+- Decisions D1–D15
 - Data model and storage
 - Settings, CLI and API reference
 - Failure handling and edge cases
@@ -652,6 +652,24 @@ The owner can open an agent at Cezar workspace level and ask it to perform the s
 - Exercise CLI, direct API and supported on-disk configuration changes. Confirm that a subsequent cockpit read shows their effects and that no secret values appear in the operator report.
 - Verify that the operator can reach both projects, while an ordinary task or project manager keeps its existing scope.
 
+### D15. VM app access and project browser sessions
+
+**Cockpit access.** The laptop opens an authenticated HTTPS URL in front of Cezar on the VM. The front end handles sign-in and TLS. The cockpit streams artifact downloads to the laptop browser through that origin (D13).
+
+**Direct application access.** An agent can start a development server on the VM. When the server listens on a reachable VM interface and its port is allowed by the network and firewall, the owner can open `http://<vm-ip>:<port>` in a separate browser tab. Use HTTPS if the app serves it. A loopback-only server stays reachable on the VM. Direct app access is independent of the cockpit and can be limited to the private network.
+
+**Project browser sessions.** A project can have zero, one or multiple named browser sessions. Start browsers on demand on the VM. The owner and an authorized task agent can launch a session and choose a URL, including a project app listening on VM loopback. Project navigation lists the sessions with their labels and originating tasks where available. The owner can open the live browser view inside the cockpit, see what the agent sees, and take control. The agent can resume control when the owner hands it back. The owner can close one session without stopping another.
+
+Use the project as the access scope and isolate browser profiles per session. The cockpit delivers the view and user input through authenticated access. A session can outlive the task that launched it and can be reopened while it runs. Stop and reclaim idle sessions, with an explicit keep-open option. A closed session releases its browser process. Screenshots and recordings can be published through D13.
+
+**Reuse and boundary.** Cezar already has a task Preview for browser-reachable URLs. The [task preview apps spec](2026-10-31-task-preview-apps.md) describes a separate-origin hosted gateway for framed previews. Reuse Preview and its project or task navigation where they fit. D15's VM-side browser has its own tabs, profile and live controls. It can open a VM-local app without requiring that app to be exposed on an externally reachable port.
+
+**Acceptance:**
+
+- From a laptop, sign in to the cockpit through HTTPS and download a project artifact. Open an explicitly network-reachable app at its VM address and port in a separate tab.
+- In the same project, have task agents launch two browser sessions against different apps, including one loopback-only VM app. See both sessions in the project list, open either live view and interact with it, and return control to the agent.
+- Close one session and verify the other remains usable. A different project cannot attach to either session. Publish a screenshot to the originating project.
+
 ## Data model and storage
 
 | What | Where | Notes |
@@ -906,6 +924,8 @@ Every route has its zod schema in `packages/contract` first, per AGENTS.md.
 4. **Scoring the managers:** apply the same metrics, scorers and improvement to manager turns, after D6.
 
 ## Changelog
+
+- **v5.45:** D15 records authenticated HTTPS cockpit access, direct VM app access, and on-demand project browser sessions.
 
 - **v5.44:** D3 records multi-skill task provisioning and the project-root graphify convention. D14 covers scoped skill and MCP setup prompts and distinguishes approval policy from sandbox and tool access.
 
