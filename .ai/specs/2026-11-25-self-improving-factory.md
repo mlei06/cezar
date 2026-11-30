@@ -1,6 +1,6 @@
 # The self-improving factory
 
-Status: draft v5.46, 2026-11-30. Fork: `mlei06/cezar`, trunk `factory`. Spec owner: the overseer (see the roadmap). Implementation plan: `2026-11-25-self-improving-factory-roadmap.md`. Findings during the build: `2026-11-25-self-improving-factory-observations.md`.
+Status: draft v5.47, 2026-11-30. Fork: `mlei06/cezar`, trunk `factory`. Spec owner: the overseer (see the roadmap). Implementation plan: `2026-11-25-self-improving-factory-roadmap.md`. Findings during the build: `2026-11-25-self-improving-factory-observations.md`.
 
 ## TLDR
 
@@ -656,6 +656,10 @@ The owner can open an agent at Cezar workspace level and ask it to perform the s
 
 **Cockpit access.** The laptop opens an authenticated HTTPS URL in front of Cezar on the VM. The front end handles sign-in and TLS. The cockpit streams artifact downloads to the laptop browser through that origin (D13).
 
+**VM development baseline.** Provision Git, GitHub CLI (`gh`), Azure CLI (`az`) with the `azure-devops` extension, Node/npm, Python/`uv`, `rg`, `jq`, `curl`, and Docker Engine with Compose for the containerized projects. Install Graphify and expose the Graphify and ponytail skills to the task catalog. Provision Playwright Chromium and its host dependencies for browser verification. Install the harness CLIs the workspace uses. Verify tool discovery from the Cezar service account and its actual `PATH`. Configure project-specific tools and MCP servers as needed.
+
+**Forge access.** Install the Azure extension under the Cezar service account with `az extension add --name azure-devops`. Verify GitHub and Azure reads with `gh pr view` and `az repos pr show` against the appropriate repos. When using PAT credentials, Azure CLI reads `AZURE_DEVOPS_EXT_PAT` and Cezar’s built-in Azure PR publishing reads the project’s `AZURE_DEVOPS_PAT`. Verify both paths separately for Azure projects. Keep credentials outside the installation image and supply them through the intended account or project scope.
+
 **Direct application access.** An agent can start a development server on the VM. When the server listens on a reachable VM interface and its port is allowed by the network and firewall, the owner can open `http://<vm-ip>:<port>` in a separate browser tab. Use HTTPS if the app serves it. A loopback-only server stays reachable on the VM. Direct app access is independent of the cockpit and can be limited to the private network.
 
 **Project browser sessions.** A project can have zero, one or multiple named browser sessions. Start browsers on demand on the VM. The owner and an authorized task agent can launch a session and choose a URL, including a project app listening on VM loopback. Project navigation lists the sessions with their labels and originating tasks where available. The owner can open the live browser view inside the cockpit, see what the agent sees, and take control. The agent can resume control when the owner hands it back. The owner can close one session without stopping another.
@@ -931,6 +935,8 @@ Every route has its zod schema in `packages/contract` first, per AGENTS.md.
 4. **Scoring the managers:** apply the same metrics, scorers and improvement to manager turns, after D6.
 
 ## Changelog
+
+- **v5.47:** D15 records the VM toolchain, shared skills, and separate GitHub and Azure CLI and Cezar forge credential checks.
 
 - **v5.46:** D15 specifies Playwright-backed agent controls, a shared browser session, and owner-to-agent control handoff.
 
