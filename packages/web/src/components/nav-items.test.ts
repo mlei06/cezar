@@ -92,6 +92,7 @@ describe('NAV_ITEMS', () => {
       'GitHub',
       'Tracker',
       'Assets',
+      'Browser',
       'Terminal',
       'Automations',
       'Skills',
@@ -104,7 +105,7 @@ describe('NAV_ITEMS', () => {
   it('files Inbox and Settings under Workspace, every other item under the project', () => {
     expect(NAV_ITEMS.filter((item) => item.group === 'workspace').map((item) => item.label)).toEqual(['Inbox', 'Settings'])
     expect(NAV_ITEMS.filter((item) => !item.group).map((item) => item.label)).toEqual([
-      'Now', 'Tasks', 'Git', 'GitHub', 'Tracker', 'Assets', 'Terminal', 'Automations', 'Skills', 'Workflows', 'Factory',
+      'Now', 'Tasks', 'Git', 'GitHub', 'Tracker', 'Assets', 'Browser', 'Terminal', 'Automations', 'Skills', 'Workflows', 'Factory',
     ])
   })
 
@@ -126,8 +127,8 @@ describe('visibleNavItems', () => {
     visibleNavItems(opts).map((item) => item.label)
 
   it('with everything available, the full nav renders', () => {
-    expect(labelsOf({ forge: true, inbox: true, automations: true, terminal: true, tracker: 'jira' })).toEqual([
-      'Now', 'Tasks', 'Inbox', 'Git', 'GitHub', 'Jira', 'Assets', 'Terminal', 'Automations', 'Skills', 'Workflows', 'Factory', 'Settings',
+    expect(labelsOf({ forge: true, inbox: true, automations: true, terminal: true, projectBrowser: true, tracker: 'jira' })).toEqual([
+      'Now', 'Tasks', 'Inbox', 'Git', 'GitHub', 'Jira', 'Assets', 'Browser', 'Terminal', 'Automations', 'Skills', 'Workflows', 'Factory', 'Settings',
     ])
   })
 

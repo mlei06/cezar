@@ -211,7 +211,9 @@ When project browsers are enabled, a running writable task can use
 `node "$CEZ_BIN" browser --help` to list, start, navigate, inspect, click, type,
 switch tabs, capture a screenshot or close a session in its own project. The
 owner can take control or hand it to a writable task in that project. Screenshots
-default to the task’s artifacts directory.
+default to the task’s artifacts directory. The project’s **Browser** view
+shows the same live tab. Click the view to send mouse or keyboard input
+while you have control. Press Shift+Esc to return to the cockpit controls.
 
 Settings is one full-screen surface with one navigation (the app sidebar is
 hidden there; **Back** or Escape returns to the page you came from). The

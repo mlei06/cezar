@@ -94,6 +94,9 @@ const WorkflowGraphRoute = lazyRoute('workflow-graph', () =>
 )
 
 /** Lazy: xterm is the heaviest chunk a page can pull in (#1526). */
+const ProjectBrowserRoute = lazyRoute('browser', () =>
+  import('./routes/project-browser/project-browser').then((m) => ({ default: m.ProjectBrowserRoute })),
+)
 const ProjectTerminalRoute = lazyRoute('terminal', () =>
   import('./routes/project-terminal/project-terminal').then((m) => ({ default: m.ProjectTerminalRoute })),
 )
@@ -420,6 +423,7 @@ const PAGE_TITLE_ROUTES = [
   { pattern: '/github/*', pageLabel: 'GitHub' },
   { pattern: '/tracker/*', pageLabel: 'Tracker' },
   { pattern: '/assets', pageLabel: 'Assets' },
+  { pattern: '/browser', pageLabel: 'Browser' },
   { pattern: '/terminal', pageLabel: 'Terminal' },
   { pattern: '/automations/*', pageLabel: 'Automations' },
   { pattern: '/skills', pageLabel: 'Skills' },
@@ -754,6 +758,7 @@ export const AppRoutes = memo(function AppRoutes() {
         {/* The project Assets page (spec 2026-10-22-html-artifacts-and-impact, Phase 3): a table, no
             preview — light enough to ride the main bundle like the inbox. */}
         <Route path="assets" element={<AssetsRoute />} />
+        <Route path="browser" element={<Suspense fallback={<ScopeResolving />}><ProjectBrowserRoute /></Suspense>} />
         <Route path="terminal" element={<Suspense fallback={<ScopeResolving />}><ProjectTerminalRoute /></Suspense>} />
 
         {/* The workflow node editor (spec 2026-09-30-workflow-node-editor): /workflows opens a new

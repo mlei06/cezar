@@ -28,6 +28,7 @@ export function narrowForRelay(capabilities: Capabilities): Capabilities {
     ...capabilities,
     localHandoff: false,
     terminal: false,
+    ...(capabilities.projectBrowser ? { projectBrowser: false } : {}),
     designMode: false,
     managerSystemNotifications: false,
     phonePairing: false,

@@ -3390,6 +3390,27 @@ export async function getRunTerminalCommands(id: string): Promise<DiscoveredComm
 
 /* ── The project terminal (#1526): the same shells, opened in the project root ──────────────── */
 
+const projectBrowser = cez.api.v1.p[':projectId']['browser-sessions']
+
+export function projectBrowserClient(projectId: string) {
+  const param = { projectId }
+  return {
+    list: async () => unwrap(await projectBrowser.$get({ param }), '/browser-sessions'),
+    start: async (json: import('@open-mercato/cezar-api-client').ProjectBrowserCreateInput) =>
+      unwrap(await projectBrowser.$post({ param, json }), '/browser-sessions'),
+    close: async (sessionId: string) =>
+      unwrap(await projectBrowser[':sessionId'].$delete({ param: { projectId, sessionId } }), '/browser-sessions'),
+    navigate: async (sessionId: string, url: string) =>
+      unwrap(await projectBrowser[':sessionId'].navigate.$post({ param: { projectId, sessionId }, json: { url } }), '/browser-sessions/navigate'),
+    action: async (sessionId: string, json: import('@open-mercato/cezar-api-client').ProjectBrowserAction) =>
+      unwrap(await projectBrowser[':sessionId'].action.$post({ param: { projectId, sessionId }, json }), '/browser-sessions/action'),
+    control: async (sessionId: string, taskId: string | null) =>
+      unwrap(await projectBrowser[':sessionId'].control.$post({ param: { projectId, sessionId }, json: { taskId } }), '/browser-sessions/control'),
+    screenshot: (sessionId: string, frame: number) =>
+      `/api/v1/p/${encodeURIComponent(projectId)}/browser-sessions/${encodeURIComponent(sessionId)}/screenshot?frame=${frame}`,
+  }
+}
+
 export async function getProjectTerminal(): Promise<TerminalState> {
   return unwrap(await cez.api.v1.p[':projectId'].terminal.$get({ param: { projectId: queryScope() } }), '/terminal')
 }

@@ -121,6 +121,18 @@ export class ProjectBrowserSessions {
           const page = live.context.pages().find((page) => this.tabId(live, page) === action.tabId);
           if (!page) throw new BrowserSessionError('Browser tab not found.', 404);
           live.page = page;
+        } else if (action.kind === 'pointer' || action.kind === 'key' || action.kind === 'text') {
+          const page = this.page(live);
+          if (this.tabId(live, page) !== action.tabId) throw new BrowserSessionError('The active browser tab changed. Try again.', 409);
+          if (action.kind === 'pointer') {
+            const viewport = page.viewportSize();
+            if (!viewport) throw new BrowserSessionError('Browser viewport is unavailable.', 409);
+            await page.mouse.click(action.x * (viewport.width - 1), action.y * (viewport.height - 1));
+          } else if (action.kind === 'key') {
+            await page.keyboard.press(action.key);
+          } else {
+            await page.keyboard.insertText(action.text);
+          }
         } else {
           const target = this.page(live).locator(action.selector);
           if (action.kind === 'click') await target.click({ timeout: NAVIGATION_TIMEOUT_MS });

@@ -28,9 +28,13 @@ export const projectBrowserActionSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('tabs') }),
   z.strictObject({ kind: z.literal('new-tab'), url: projectBrowserUrlSchema.optional() }),
   z.strictObject({ kind: z.literal('select-tab'), tabId: z.uuid() }),
+  z.strictObject({ kind: z.literal('pointer'), x: z.number().min(0).max(1), y: z.number().min(0).max(1), tabId: z.uuid() }),
+  z.strictObject({ kind: z.literal('key'), key: z.enum(['Enter', 'Tab', 'Shift+Tab', 'Escape', 'Backspace', 'Delete', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown', 'ControlOrMeta+A']), tabId: z.uuid() }),
+  z.strictObject({ kind: z.literal('text'), text: z.string().min(1).max(20_000), tabId: z.uuid() }),
   z.strictObject({ kind: z.literal('click'), selector }),
   z.strictObject({ kind: z.literal('type'), selector, text: z.string().max(20_000) }),
 ]);
+export type ProjectBrowserCreateInput = z.infer<typeof projectBrowserCreateSchema>;
 export type ProjectBrowserAction = z.infer<typeof projectBrowserActionSchema>;
 
 export const projectBrowserControlSchema = z.strictObject({ taskId: z.uuid().nullable() });

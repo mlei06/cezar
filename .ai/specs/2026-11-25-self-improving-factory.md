@@ -1,6 +1,6 @@
 # The self-improving factory
 
-Status: draft v5.62, 2026-11-30. Fork: `mlei06/cezar`, trunk `factory`. Spec owner: the overseer (see the roadmap). Implementation plan: `2026-11-25-self-improving-factory-roadmap.md`. Findings during the build: `2026-11-25-self-improving-factory-observations.md`.
+Status: draft v5.63, 2026-11-30. Fork: `mlei06/cezar`, trunk `factory`. Spec owner: the overseer (see the roadmap). Implementation plan: `2026-11-25-self-improving-factory-roadmap.md`. Findings during the build: `2026-11-25-self-improving-factory-observations.md`.
 
 ## TLDR
 
@@ -684,7 +684,7 @@ Use the project as the access scope and isolate browser profiles per session. Th
 
 **Host browser lifecycle.** With `CEZ_PROJECT_BROWSER=1`, the owner API can list, start, navigate, capture PNGs and close named sessions within a project. Each session has its own sandboxed Chromium process and temporary profile. Closing or removing the project releases the process. Idle sessions close after 30 minutes. Playwright is optional at install time and loaded when a session starts. Provision its Chromium binary and system dependencies under the Cezar service account. The existing `agent-browser` adapter continues to serve test fixtures.
 
-**Task CLI.** A running writable Cezar task can use `node "$CEZ_BIN" browser --help` and then list, start, navigate, inspect, click, type, capture a screenshot or close sessions in its own project. The loopback CLI carries a per-execution browser grant. Read-only and replay runs receive no grant, and a saved token stops working when its execution stops running. Screenshots default to the task’s artifacts directory and can be published through D13. The CLI also lists, opens and selects tabs. A task controls a session it starts, and the owner can take control or grant it to a writable task in the same project once the current action settles. Viewing and screenshots remain available while someone else controls the session. Live cockpit input is a follow-up.
+**Task CLI.** A running writable Cezar task can use `node "$CEZ_BIN" browser --help` and then list, start, navigate, inspect, click, type, capture a screenshot or close sessions in its own project. The loopback CLI carries a per-execution browser grant. Read-only and replay runs receive no grant, and a saved token stops working when its execution stops running. Screenshots default to the task’s artifacts directory and can be published through D13. The CLI also lists, opens and selects tabs. A task controls a session it starts, and the owner can take control or grant it to a writable task in the same project once the current action settles. Viewing and screenshots remain available while someone else controls the session. The project’s **Browser** view renders live screenshot frames and forwards mouse clicks and keyboard input while the owner holds control. It supports session and tab selection, navigation, close, and control handoff. Shift+Esc returns keyboard focus to the cockpit controls.
 
 **Agent and owner controls.** Start with a project-scoped Cezar CLI that lets an authorized task launch or select a session, navigate, inspect pages, click, type, switch tabs and capture screenshots. Each operation targets that session ID and uses the task's existing project scope. An MCP adapter can expose the same operations later if needed. The cockpit streams the view of that session and routes the owner's mouse and keyboard input to the same tab. Playwright supplies browser automation. Cezar supplies the live view, input routing and control handoff.
 
@@ -954,6 +954,7 @@ Every route has its zod schema in `packages/contract` first, per AGENTS.md.
 
 ## Changelog
 
+- **v5.63:** D15 documents the cockpit browser view and owner input.
 - **v5.62:** D15 documents tab selection and exclusive owner-task control at the browser API.
 - **v5.61:** D15 documents the task CLI and execution-bound browser authorization.
 - **v5.60:** D15 records the project browser host lifecycle and owner API.

@@ -851,6 +851,7 @@ function PaletteContent({ close }: { close: () => void }) {
             inbox: health.data?.capabilities.followups === true,
             automations: health.data?.capabilities.automations === true,
             terminal: health.data?.capabilities.terminal === true,
+            projectBrowser: health.data?.capabilities.projectBrowser === true,
             tracker: registry?.projects.find((project) => project.id === (activeProjectId ?? registry.bootProject))?.tracker,
           }).map((item) => {
             const Icon = item.icon

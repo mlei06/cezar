@@ -135,6 +135,7 @@ export type AppShellProps = {
   /** `capabilities.terminal` (#1526): `false` drops the Terminal nav item. Defaults hidden — the
    *  nav must not offer a shell before the server has said one is allowed. */
   terminalAvailable?: boolean
+  projectBrowserAvailable?: boolean
   tracker?: TrackerKind
   /** Single-project capability gating: hides workspace-expansion affordances. Defaults off so
    *  standalone and older callers preserve the multi-project shell. */
@@ -279,6 +280,7 @@ export const AppShell = React.memo(function AppShell({
   inboxAvailable = true,
   automationsAvailable = true,
   terminalAvailable = false,
+  projectBrowserAvailable = false,
   tracker,
   singleProject = false,
   banner,
@@ -366,9 +368,10 @@ export const AppShell = React.memo(function AppShell({
       inbox: inboxAvailable,
       automations: automationsAvailable,
       terminal: terminalAvailable,
+      projectBrowser: projectBrowserAvailable,
       tracker,
     }),
-    [forgeAvailable, forgeKind, inboxAvailable, automationsAvailable, terminalAvailable, tracker],
+    [forgeAvailable, forgeKind, inboxAvailable, automationsAvailable, terminalAvailable, projectBrowserAvailable, tracker],
   )
 
   const nav = {

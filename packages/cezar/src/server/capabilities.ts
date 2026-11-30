@@ -246,6 +246,7 @@ export function resolveCapabilities(env: NodeJS.ProcessEnv = process.env, bindHo
   return {
     localHandoff: localHandoffEnabled(env, bindHost),
     terminal: terminalEnabled(env, bindHost),
+    ...(env.CEZ_PROJECT_BROWSER === '1' ? { projectBrowser: true } : {}),
     designMode: designModeEnabled(env, bindHost),
     // Deliberately not re-derived here: RunManager enforces the same predicate,
     // and two spellings of "is the inbox on" would eventually disagree.

@@ -314,6 +314,7 @@ export const AppShellContainer = memo(function AppShellContainer({ children }: {
         // Hidden unless health reports the opt-in automations capability (#801).
         automationsAvailable={automationsAvailable}
         terminalAvailable={terminalAvailable}
+        projectBrowserAvailable={health.data?.capabilities.projectBrowser === true}
         tracker={tracker}
         banner={banner}
         whatsNew={whatsNew}
