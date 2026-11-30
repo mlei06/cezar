@@ -107,11 +107,12 @@ async function fixture(opts: { health?: Health; smoke?: 'verified' | 'error' | '
     ].join('\n')),
     writeFile(join(dist, 'workspace', 'config.js'), 'export const loadWorkspaceConfig = async () => ({});'),
     writeFile(join(commands, 'systemctl'), '#!/bin/sh\necho "$*" >> "$RELEASE_TEST_RESTARTS"\n'),
-    writeFile(join(commands, 'npm'), '#!/bin/sh\nexit 0\n'),
+    writeFile(join(commands, 'npm'), '#!/bin/sh\necho "$*${CEZ_TEST_WORKERS:+ workers=$CEZ_TEST_WORKERS}" >> "$RELEASE_TEST_NPM"\nexit 0\n'),
   ]);
   await Promise.all([chmod(join(commands, 'systemctl'), 0o755), chmod(join(commands, 'npm'), 0o755)]);
 
   const releaseLog = join(workspace, 'factory', 'release-log.ndjson');
+  const npmLog = join(workspace, 'npm.log');
   const lines = async (file: string) => (await readFile(file, 'utf8').catch(() => '')).trim().split('\n').filter(Boolean);
   return {
     sha,
@@ -126,11 +127,14 @@ async function fixture(opts: { health?: Health; smoke?: 'verified' | 'error' | '
         ...process.env, CEZ_HOME: workspace, PATH: commands + ':' + process.env.PATH,
         RELEASE_TEST_STATE: state, RELEASE_TEST_RESTARTS: restarts, RELEASE_TEST_SMOKES: smokes,
         RELEASE_TEST_SMOKE: opts.smoke ?? 'verified', RELEASE_TEST_INSTALLED: opts.installed ?? 'previous',
+        RELEASE_TEST_NPM: npmLog,
       },
     }),
     active: () => readFile(state, 'utf8'),
     restarts: () => lines(restarts),
     smokes: () => lines(smokes),
+    npm: () => lines(npmLog),
+    tree: () => git('rev-parse', `${sha}^{tree}`),
     log: async () => (await lines(releaseLog)).map((line) => JSON.parse(line) as Record<string, unknown>),
     report: async () => JSON.parse(await readFile(join(workspace, 'factory', 'last-release-report.json'), 'utf8')),
   };
@@ -310,3 +314,56 @@ it.skipIf(skip)('refuses a release hold too short to cover the checks and a roll
   expect(await release.restarts()).toEqual([]);
   expect(String((await release.log()).at(-1)?.reason)).toContain('The release hold (240 s) cannot cover the switch');
 }, 20_000);
+
+it.skipIf(skip)('skips the checks a task already passed on the same tree, and runs the rest', async () => {
+  const release = await fixture();
+  await mkdir(join(release.workspace, 'factory'), { recursive: true });
+  const entry = (command: string, tree = release.tree(), node = process.version) => ({ tree, command, node, at: new Date().toISOString() });
+  await writeFile(join(release.workspace, 'factory', 'tested-trees.json'), JSON.stringify({
+    entries: [entry('npm run typecheck'), entry('npm test'), entry('npm run test:unit', 'f'.repeat(40)), entry('npm run test:unit', release.tree(), 'v0.0.0')],
+  }));
+  await release.execute('--benchmark', '--no-restart', '--health-url', release.healthUrl());
+  // A different tree or a different Node proves nothing: test:unit still runs.
+  expect(await release.npm()).toEqual(['run test:unit', 'run build', 'run test:package']);
+  const skipped = (await release.log()).filter((line) => line.action === 'check');
+  expect(skipped.map((line) => [line.command, line.result])).toEqual([['npm run typecheck', 'skipped'], ['npm test', 'skipped']]);
+}, 20_000);
+
+it.skipIf(skip)('runs every check with --retest, and when nothing was tested', async () => {
+  for (const flags of [['--retest'], []]) {
+    const release = await fixture();
+    if (flags.length) {
+      await mkdir(join(release.workspace, 'factory'), { recursive: true });
+      await writeFile(join(release.workspace, 'factory', 'tested-trees.json'), JSON.stringify({
+        entries: [{ tree: release.tree(), command: 'npm test', node: process.version, at: new Date().toISOString() }],
+      }));
+    }
+    await release.execute('--benchmark', '--no-restart', '--health-url', release.healthUrl(), ...flags);
+    expect(await release.npm()).toEqual(['run typecheck', 'test', 'run test:unit', 'run build', 'run test:package']);
+  }
+}, 40_000);
+
+it.skipIf(skip)('passes --test-workers to the release\'s own checks, and refuses a bad value', async () => {
+  const release = await fixture();
+  await release.execute('--benchmark', '--no-restart', '--health-url', release.healthUrl(), '--test-workers', '6');
+  expect(await release.npm()).toEqual(['run typecheck workers=6', 'test workers=6', 'run test:unit workers=6', 'run build', 'run test:package']);
+  const bad = await fixture();
+  await expect(bad.execute('--benchmark', '--no-restart', '--health-url', bad.healthUrl(), '--test-workers', 'lots'))
+    .rejects.toMatchObject({ code: 1 });
+}, 40_000);
+
+it.skipIf(skip)('defaults to the short path: tests an untested tree once, no benchmark, then switches', async () => {
+  const release = await fixture();
+  await release.execute('--no-restart', '--health-url', release.healthUrl());
+  expect(await release.npm()).toEqual(['run typecheck', 'test', 'run test:unit', 'run build', 'run test:package']);
+  expect(await release.smokes()).toEqual([]);
+  expect(await release.active()).toBe('candidate');
+  expect((await release.log()).some((line) => line.action === 'benchmark')).toBe(false);
+  // The release recorded what it passed: a retry of the same tree only builds.
+  const trees = JSON.parse(await readFile(join(release.workspace, 'factory', 'tested-trees.json'), 'utf8')).entries;
+  expect(trees.map((entry: { command: string }) => entry.command)).toEqual(['npm run typecheck', 'npm test', 'npm run test:unit']);
+  await writeFile(release.state, 'previous');
+  await release.execute('--no-restart', '--health-url', release.healthUrl());
+  expect((await release.npm()).slice(5)).toEqual(['run build', 'run test:package']);
+}, 40_000);
+

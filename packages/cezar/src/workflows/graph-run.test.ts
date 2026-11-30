@@ -553,7 +553,10 @@ describe('graph workflows run through RunManager', () => {
   it.each([undefined, {}, { validation: {} }])('falls back to the package test script with config %j', async (config) => {
     if (config !== undefined) writeFileSync(join(repoRoot, '.ai/agentic.config.json'), JSON.stringify(config));
     writeFileSync(join(repoRoot, 'package.json'), JSON.stringify({ scripts: { test: 'node --test' } }));
-    expect((await builtin('implement')).steps.filter((step) => step.command).map((step) => step.command)).toEqual(['npm test']);
+    const checks = (await builtin('implement')).steps.filter((step) => step.command);
+    // The related-tests gate first, then the project's validation list.
+    expect(checks.map((step) => step.id)[0]).toBe('focused');
+    expect(checks.filter((step) => step.id !== 'focused').map((step) => step.command)).toEqual(['npm test']);
   });
 
   it.each([
@@ -684,6 +687,17 @@ describe('graph workflows run through RunManager', () => {
     } finally {
       launch.mockRestore();
     }
+  }, 30_000);
+
+  it('records the clean tree a validation command passed on, and not one a check left dirty', async () => {
+    vi.stubEnv('CEZ_HOME', join(repoRoot, 'fixture-home'));
+    const final = await settle(manager.startRun(templates.implementWorkflow(['true', 'echo report > checks.log', 'true']), { task: 'inspect', runner: 'codex' }).id);
+    expect(final.status, final.error).not.toBe('failed');
+    const { readTestedTrees } = await import('../factory/tested-trees.ts');
+    const entries = readTestedTrees(join(repoRoot, 'fixture-home', 'factory', 'tested-trees.json'));
+    // `true` ran on a clean tree; the second check left checks.log behind, so the third proves nothing.
+    expect(entries.map((entry) => entry.command)).toEqual(['true', 'echo report > checks.log']);
+    expect(new Set(entries.map((entry) => entry.tree)).size).toBe(1);
   }, 30_000);
 
   it('does not publish a branch whose only changes are check artifacts', async () => {

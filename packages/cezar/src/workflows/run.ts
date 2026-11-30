@@ -119,7 +119,8 @@ import {
 import { commentOnIssue, commentOnPr, fetchPrWatchFingerprint, findBranchPr, resolvePrTarget, updatePr } from '../server/forge/github.ts';
 import { baseDivergence, createOrSwitchBranch } from '../server/git-changes.ts';
 import { grantsFileWrites, hasPrPublishStep, isReadOnlyWorkflow, readOnlyWorkflowRefusal, workflowSupportsBackend } from './capabilities.ts';
-import { getHeadCommit, getRepoInfo } from '../server/git.ts';
+import { getCleanHeadTree, getHeadCommit, getRepoInfo } from '../server/git.ts';
+import { recordTestedTree } from '../factory/tested-trees.ts';
 import { runHarnessVersion } from '../self-update/run-version.ts';
 import { loadWorkflows, modelAlias, newerCatalogWorkflow, resolveWorkflowModelAlias } from './load.ts';
 import { chooseTaskAgent } from '../managers/task-agent-choice.ts';
@@ -8871,7 +8872,11 @@ export class RunManager {
         }
         const improvementCheck = node.id === IMPROVEMENT_CHECK && Boolean(this.store.getRun(runId)?.improvementId);
         const checkedHead = improvementCheck ? await getHeadCommit(state.cwd) : null;
-        let checkResult: { ok: boolean; output: string; exitCode: number; recordedTests: string };
+        // A project validation command about to run on a clean task worktree tests exactly HEAD's tree;
+        // its pass lets harness-release skip the same command on a release with that tree.
+        const testedTree = isImplement && node.literalCommand && !replay && checkpointSafe && state.cwd !== this.repoRoot
+          && !this.store.getRun(runId)?.untrustedHead ? await getCleanHeadTree(state.cwd) : null;
+        let checkResult: { ok: boolean; output: string; exitCode: number; recordedTests: string; ran?: string };
         state.checkInProgress = true;
         try {
           checkResult = await this.runCheckStep(runId, state, rendered, emit);
@@ -8888,6 +8893,10 @@ export class RunManager {
         const redacted = isImplement || !ok ? this.store.redactRunText(runId, output) : output;
         outputs.set(node.id, { exitCode, output: isImplement ? redacted : output, recordedTests, ...(ok && checkedHead ? { checkedHead } : {}) });
         if (ok) {
+          // Only the configured command itself: a check rewritten by global instructions proves less.
+          if (testedTree && rendered.command && checkResult.ran === rendered.command) {
+            recordTestedTree({ tree: testedTree, command: rendered.command });
+          }
           this.finishStep(runId, node.id, 'done', undefined, emit);
           port = 'pass';
         } else {
@@ -12352,7 +12361,7 @@ export class RunManager {
     state: ActiveRun,
     step: WorkflowStepDef,
     emit: (event: { type: string; stepId?: string; [k: string]: unknown }) => void,
-  ): Promise<{ ok: boolean; output: string; exitCode: number; recordedTests: string }> {
+  ): Promise<{ ok: boolean; output: string; exitCode: number; recordedTests: string; ran?: string }> {
     const run = this.store.getRun(runId);
     if (run?.improvementId) {
       // Improvement validation is fixed by the harness: global instructions never rewrite it.
@@ -12412,7 +12421,7 @@ export class RunManager {
       await sandbox?.close();
       return { ok: false, output: 'cancelled', exitCode: -1, recordedTests };
     }
-    return new Promise<{ ok: boolean; output: string; exitCode: number; recordedTests: string }>((resolve) => {
+    return new Promise<{ ok: boolean; output: string; exitCode: number; recordedTests: string; ran?: string }>((resolve) => {
       // Check steps run in the same cwd as the agent steps — the worktree, each in its own process group.
       const child = sandbox
         ? spawn(sandbox.file, sandbox.args, { cwd: state.cwd, env, detached: true })
@@ -12433,7 +12442,7 @@ export class RunManager {
         state.interrupt = () => undefined;
         const message = `failed to spawn: ${err.message}`;
         emit({ type: 'check-output', stepId: step.id, command, text: message, exitCode: -1 });
-        resolve({ ok: false, output: message, exitCode: -1, recordedTests });
+        resolve({ ok: false, output: message, exitCode: -1, recordedTests, ran: command });
       });
       child.on('close', (code) => {
         state.interrupt = () => undefined;
@@ -12443,7 +12452,7 @@ export class RunManager {
         // is a verdict on the diff, so neither buys the agent another attempt.
         const exitCode = code ?? -1;
         emit({ type: 'check-output', stepId: step.id, command, text: trimmed, exitCode });
-        resolve({ ok: code === 0, output: trimmed, exitCode, recordedTests });
+        resolve({ ok: code === 0, output: trimmed, exitCode, recordedTests, ran: command });
       });
     }).finally(() => sandbox?.close());
   }

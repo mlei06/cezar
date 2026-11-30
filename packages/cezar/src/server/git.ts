@@ -127,6 +127,19 @@ export async function getHeadCommit(root: string): Promise<string | null> {
   }
 }
 
+/**
+ * HEAD's tree when the worktree holds nothing else (no modified, staged or untracked file), so a
+ * command run now tests exactly that tree; null otherwise or on any git error.
+ */
+export async function getCleanHeadTree(root: string): Promise<string | null> {
+  try {
+    if ((await git(root, ['status', '--porcelain', '--untracked-files=normal'])).trim() !== '') return null;
+    return (await git(root, ['rev-parse', '--verify', 'HEAD^{tree}'])).trim() || null;
+  } catch {
+    return null;
+  }
+}
+
 /** Read a committed repository file without involving the current checkout. */
 export async function readFileAtCommit(root: string, commit: string, path: string): Promise<string | undefined> {
   if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(commit)) return undefined;

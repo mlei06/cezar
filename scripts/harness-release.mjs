@@ -6,15 +6,19 @@
 // automatic rollback, build pruning, and the release log.
 //
 //   node scripts/harness-release.mjs [<commit>]   build, link, wait for idle, switch, health-check
+//     The default is the short path: typecheck and tests run only for commands no task (or earlier
+//     release) already passed on this exact tree, then build, switch, health check, automatic rollback.
 //   node scripts/harness-release.mjs --rollback   switch back to the previous release and open a draft revert PR
 //   flags: --force (skip the idle wait)  --wait-minutes N (default 15)  --no-restart
 //          --health-url URL (default http://127.0.0.1:4321/api/v1/health)  --keep N (default 5)
 //          --health-seconds N (1-60, default 60; how long a restart has to answer with a new runtime id)
 //          --unit NAME (default cezar)  --skip-checks (build only; no typecheck/tests)
-//          --benchmark (stage and compare the harness smoke suite before switching)
-//          --require-real-replays (for the protected workflow, validate affected real runner paths)
+//          --benchmark (opt-in: stage and compare the harness smoke suite before switching, then a post-switch smoke task)
+//          --require-real-replays (opt-in, with --benchmark: validate affected real runner paths)
 //          --hold-new-tasks (lease admission while waiting and switching; needs a compatible live cockpit)
 //          --stage-only (build and check an isolated cockpit; leave the live version active)
+//          --retest (run typecheck and tests even when a task already passed them on this exact tree)
+//          --test-workers N (vitest workers for the release's own test run, via CEZ_TEST_WORKERS)
 //          --simulate-unhealthy (rollback drill; with --benchmark the post-switch smoke task fails after
 //            the candidate answers health, without it the health check is skipped and fails)
 // The health URL must be <origin>/api/v1/health and must answer it before anything switches.
@@ -30,6 +34,8 @@ const HOME = process.env.CEZ_HOME || join(homedir(), '.cezar');
 const FACTORY = join(HOME, 'factory');
 const BUILDS = join(FACTORY, 'builds');
 const LOG = join(FACTORY, 'release-log.ndjson');
+// Written by the cockpit (packages/cezar/src/factory/tested-trees.ts): { entries: [{ tree, command, node, at }] }.
+const TESTED_TREES = join(FACTORY, 'tested-trees.json');
 const FACTORY_REF = 'refs/remotes/origin/factory';
 
 const args = process.argv.slice(2);
@@ -38,7 +44,7 @@ const value = (name, fallback) => {
   const i = args.indexOf(`--${name}`);
   return i >= 0 && args[i + 1] ? args[i + 1] : fallback;
 };
-const positional = args.filter((a, i) => !a.startsWith('--') && !['--wait-minutes', '--health-url', '--health-seconds', '--keep', '--unit'].includes(args[i - 1]));
+const positional = args.filter((a, i) => !a.startsWith('--') && !['--wait-minutes', '--health-url', '--health-seconds', '--keep', '--unit', '--test-workers'].includes(args[i - 1]));
 const HEALTH_INPUT = value('health-url', 'http://127.0.0.1:4321/api/v1/health');
 let HEALTH;
 let API;
@@ -60,10 +66,37 @@ const seenRuntimes = new Set();
 
 const say = (line) => console.log(`harness-release: ${line}`);
 const run = (cmd, argv, cwd = REPO) => execFileSync(cmd, argv, { cwd, stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8' }).trim();
-const runLoud = (cmd, argv, cwd) => {
-  const res = spawnSync(cmd, argv, { cwd, stdio: 'inherit' });
+const runLoud = (cmd, argv, cwd, env = process.env) => {
+  const res = spawnSync(cmd, argv, { cwd, stdio: 'inherit', env });
   if (res.status !== 0) throw new Error(`${cmd} ${argv.join(' ')} failed (exit ${res.status})`);
 };
+/** A cezar task already ran `command` green on exactly this tree, under this Node version. */
+function testedOnTree(tree, command) {
+  try {
+    const doc = JSON.parse(readFileSync(TESTED_TREES, 'utf8'));
+    return Array.isArray(doc.entries) && doc.entries.some((entry) =>
+      entry && entry.tree === tree && entry.command === command && entry.node === process.version);
+  } catch {
+    return false;
+  }
+}
+
+/** Records a command the release itself ran green, so a retried release skips it (same file as the cockpit). */
+function recordTestedTree(tree, command) {
+  try {
+    const doc = existsSync(TESTED_TREES) ? JSON.parse(readFileSync(TESTED_TREES, 'utf8')) : {};
+    const entries = (Array.isArray(doc.entries) ? doc.entries : [])
+      .filter((entry) => !(entry && entry.tree === tree && entry.command === command && entry.node === process.version));
+    entries.push({ tree, command, node: process.version, at: new Date().toISOString() });
+    mkdirSync(FACTORY, { recursive: true });
+    const temp = `${TESTED_TREES}.${process.pid}.tmp`;
+    writeFileSync(temp, `${JSON.stringify({ entries: entries.slice(-500) }, null, 2)}\n`, { mode: 0o600 });
+    renameSync(temp, TESTED_TREES);
+  } catch {
+    // An optimisation only: the next release runs the command again.
+  }
+}
+
 function log(entry) {
   mkdirSync(FACTORY, { recursive: true });
   appendFileSync(LOG, `${JSON.stringify({ at: new Date().toISOString(), ...entry })}\n`);
@@ -412,7 +445,8 @@ async function release() {
   log({ action: 'build', sha, result: 'started' });
 
   const built = existsSync(join(packageRoot, 'dist', 'index.js')) && existsSync(join(packageRoot, 'web', 'dist'));
-  const validateRelease = !stageOnly && flag('benchmark') && !flag('skip-checks');
+  // Tests are part of every release, but only what this tree has not passed yet (see testedOnTree).
+  const validateRelease = !stageOnly && !flag('skip-checks');
   try {
     if (!built) {
       mkdirSync(BUILDS, { recursive: true });
@@ -421,10 +455,26 @@ async function release() {
     }
     // An existing build may have come from staging or from an interrupted validation.
     if (!built || validateRelease) {
-      if (!flag('skip-checks')) runLoud('npm', ['run', 'typecheck'], dir);
+      const workers = value('test-workers', '');
+      if (workers && !/^[1-9][0-9]?$/.test(workers)) throw new Error('--test-workers must be a whole number from 1 to 99');
+      // A held release has the machine to itself: more workers are safe there (vitest.config.ts caps at the core count).
+      const testEnv = workers ? { ...process.env, CEZ_TEST_WORKERS: workers } : process.env;
+      // A squash merge of an up-to-date PR has the tree its task already validated: skip what passed there.
+      const tree = run('git', ['rev-parse', '--verify', `${sha}^{tree}`]);
+      const check = (argv) => {
+        const command = ['npm', ...argv].join(' ');
+        if (!flag('retest') && testedOnTree(tree, command)) {
+          say(`skipping \`${command}\`: a task already passed it on tree ${tree.slice(0, 12)}`);
+          log({ action: 'check', sha, tree, command, result: 'skipped', reason: 'tree already tested' });
+          return;
+        }
+        runLoud('npm', argv, dir, testEnv);
+        recordTestedTree(tree, command);
+      };
+      if (!flag('skip-checks')) check(['run', 'typecheck']);
       if (validateRelease) {
-        runLoud('npm', ['test'], dir);
-        runLoud('npm', ['run', 'test:unit'], dir);
+        check(['test']);
+        check(['run', 'test:unit']);
       }
       runLoud('npm', ['run', 'build'], dir);
       if (validateRelease) runLoud('npm', ['run', 'test:package'], dir);

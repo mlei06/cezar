@@ -7,7 +7,7 @@ import { expect, it } from 'vitest';
 
 const exec = promisify(execFile);
 
-it.skipIf(process.platform === 'win32')('schedules only the merged, benchmarked release in a detached unit', async () => {
+it.skipIf(process.platform === 'win32')('schedules only the merged release, on the short path, in a detached unit', async () => {
   const root = await mkdtemp(join(tmpdir(), 'cez-release-workflow-'));
   try {
     const scripts = join(root, 'scripts');
@@ -36,8 +36,8 @@ it.skipIf(process.platform === 'win32')('schedules only the merged, benchmarked 
     await launch();
     const args = (await readFile(shim + '.argv', 'utf8')).trim().split('\n');
     expect(args).toContain('--unit=harness-release-' + sha.slice(0, 7));
-    expect(args.slice(-8)).toEqual([
-      process.execPath, release, sha, '--benchmark', '--hold-new-tasks', '--require-real-replays',
+    expect(args.slice(-6)).toEqual([
+      process.execPath, release, sha, '--hold-new-tasks',
       '--health-url', 'http://127.0.0.1:4999/api/v1/health',
     ]);
 
