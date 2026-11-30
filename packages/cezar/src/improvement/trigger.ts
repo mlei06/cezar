@@ -14,8 +14,9 @@ const DAY_MS = 86_400_000;
 
 /**
  * Whether a queue should start an improvement run now (spec D6). No model call: the hourly
- * `factory` event source and the manual starts both ask this. A manual start skips the
- * threshold and the failure pause, never the one-at-a-time guard or the cooldown.
+ * `factory` event source and the manual starts both ask this. A manual start is the owner (or a
+ * manager) asking for one now: it skips the threshold, the failure pause and the cooldown, never the
+ * one-at-a-time guard or an empty queue.
  */
 export function evaluateImprovementTrigger(input: {
   queue: readonly QueuedCause[];
@@ -39,7 +40,7 @@ export function evaluateImprovementTrigger(input: {
   const lastMerge = records
     .filter((record) => record.state === 'merged' && record.mergedAt)
     .sort((a, b) => (a.mergedAt! < b.mergedAt! ? 1 : -1))[0];
-  if (lastMerge?.mergedAt) {
+  if (lastMerge?.mergedAt && !input.manual) {
     const runsDone = input.scoredRunsSinceMerge >= settings.cooldownRuns;
     const daysDone = settings.cooldownDays !== undefined &&
       now.getTime() - Date.parse(lastMerge.mergedAt) >= settings.cooldownDays * DAY_MS;

@@ -40,13 +40,15 @@ describe('implement workflow: related tests before the full validation list', ()
     expect(graph.edges).toContainEqual({ from: 'work.done', to: 'pr' });
   });
 
-  it('keeps the improvement check first among the validation list', () => {
+  it('runs no agent-recorded command in an improvement: its scope check comes first', () => {
     const graph = improveFactoryWorkflow(['npm test']).graph!;
-    const ids = graph.nodes.map((node) => node.id);
-    expect(ids.indexOf('focused')).toBeLessThan(ids.indexOf(IMPROVEMENT_CHECK));
-    expect(graph.edges).toContainEqual({ from: 'focused.pass', to: IMPROVEMENT_CHECK });
+    expect(graph.nodes.map((node) => node.id)).not.toContain('focused');
+    expect(graph.edges).toEqual(expect.arrayContaining([
+      { from: 'work.done', to: IMPROVEMENT_CHECK },
+      { from: 'fix.done', to: IMPROVEMENT_CHECK },
+    ]));
     const work = graph.nodes.find((node) => node.id === 'work');
-    expect(work && 'prompt' in work ? work.prompt : '').toContain(RECORD_TESTS_PROMPT);
+    expect(work && 'prompt' in work ? work.prompt : '').not.toContain(RECORD_TESTS_PROMPT);
   });
 
   it('passes with a note when nothing is recorded, so the full list decides', () => {

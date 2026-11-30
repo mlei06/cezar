@@ -13,7 +13,9 @@ export function ensureFactoryAutomation(store: AutomationStore, now = Date.now()
   store.create({
     name: 'Improve the factory',
     kind: 'factory',
-    enabled: true,
+    // Improvement is on demand: scoring keeps collecting causes, and the owner, a manager or
+    // `cez improve` starts a run. Enabling this restores the hourly check.
+    enabled: false,
     intervalSeconds: FACTORY_INTERVAL_SECONDS,
     task: { workflow: IMPROVE_FACTORY, prompt: 'Improve this project from its scored cause queue.' },
   }, FACTORY_AUTOMATION, (definition) => {

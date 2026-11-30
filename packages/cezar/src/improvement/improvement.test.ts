@@ -60,12 +60,14 @@ describe('improvement trigger', () => {
     expect(result.fire && result.batch[0]!.at <= result.batch[1]!.at).toBe(true);
   });
 
-  it('keeps one run at a time and the cooldown, even for a manual start', () => {
+  it('keeps one run at a time for every start, and the cooldown for the scheduled one', () => {
     const queue = ['a', 'b', 'c', 'd', 'e'].map((id) => cause(id));
     expect(trigger({ queue, records: [record('i1', 'running')], manual: true })).toMatchObject({ fire: false, reason: expect.stringContaining('still running') });
     expect(trigger({ queue, records: [record('i1', 'pr-open')] })).toMatchObject({ fire: false, reason: expect.stringContaining('PR') });
     const merged = record('i1', 'merged', { mergedAt: daysAgo(1) });
-    expect(trigger({ queue, records: [merged], scoredRunsSinceMerge: 2, manual: true })).toMatchObject({ fire: false, reason: expect.stringContaining('cooldown') });
+    expect(trigger({ queue, records: [merged], scoredRunsSinceMerge: 2 })).toMatchObject({ fire: false, reason: expect.stringContaining('cooldown') });
+    // Asked for now: a manual start does not wait out the cooldown.
+    expect(trigger({ queue, records: [merged], scoredRunsSinceMerge: 2, manual: true })).toMatchObject({ fire: true });
     expect(trigger({ queue, records: [merged], scoredRunsSinceMerge: 5 })).toMatchObject({ fire: true });
     expect(trigger({ queue, records: [record('i1', 'merged', { mergedAt: daysAgo(4) })], scoredRunsSinceMerge: 0 })).toMatchObject({ fire: true });
     expect(trigger({ queue, records: [record('i1', 'merged', { mergedAt: daysAgo(30) })], settings: harness, scoredRunsSinceMerge: 9 }))

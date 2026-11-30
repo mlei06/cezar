@@ -325,16 +325,16 @@ export const FOCUSED_TESTS_COMMAND =
   '( set -eo pipefail; . "$f" ); ' +
   'else echo \'No related-tests command recorded in $CEZ_TEST_COMMAND_FILE: the full validation runs next.\'; fi';
 
-export function implementWorkflow(commands: readonly string[]): WorkflowDef {
+export function implementWorkflow(commands: readonly string[], options: { relatedTests?: boolean } = {}): WorkflowDef {
   const checks = commands.map((command, index) => ({
     id: `check-${index + 1}`, type: 'check' as const, literalCommand: true as const, name: command, command,
   }));
   // Only in front of a real validation list: with none, nothing would ever run the full suite.
-  const focused = checks.length ? [{ id: 'focused', type: 'check' as const, name: 'Related tests', command: FOCUSED_TESTS_COMMAND }] : [];
+  const focused = checks.length && options.relatedTests !== false ? [{ id: 'focused', type: 'check' as const, name: 'Related tests', command: FOCUSED_TESTS_COMMAND }] : [];
   const gates = [...focused, ...checks];
   const nodes: GraphNode[] = [
     { id: 'start', type: 'start' },
-    { id: 'work', type: 'agent', prompt: '{{task}}\n\nLeave your changes in the task worktree. Cezar runs validation and opens the PR itself. Use focused checks during implementation, and leave the full validation run to the workflow.' + (checks.length ? `\n\n${RECORD_TESTS_PROMPT}` : '') },
+    { id: 'work', type: 'agent', prompt: '{{task}}\n\nLeave your changes in the task worktree. Cezar runs validation and opens the PR itself. Use focused checks during implementation, and leave the full validation run to the workflow.' + (focused.length ? `\n\n${RECORD_TESTS_PROMPT}` : '') },
     ...gates,
     { id: 'pr', type: 'github.draft-pr' },
     { id: 'done', type: 'end', status: 'success' },
@@ -374,7 +374,8 @@ export function implementWorkflow(commands: readonly string[]): WorkflowDef {
 }
 
 export function improveFactoryWorkflow(commands: readonly string[]): WorkflowDef {
-  const workflow = implementWorkflow(['node "$CEZ_BIN" factory check', ...commands]);
+  // No related-tests gate: an improvement's scope check must run before any agent-supplied command.
+  const workflow = implementWorkflow(['node "$CEZ_BIN" factory check', ...commands], { relatedTests: false });
   const graph = workflow.graph!;
   const builtin = hasImprovementSkill();
   const rename = (edge: string) => edge.replace(/^check-1(?=\.|$)/, IMPROVEMENT_CHECK);
@@ -385,7 +386,7 @@ export function improveFactoryWorkflow(commands: readonly string[]): WorkflowDef
         if (node.type !== 'agent') return node;
         if (node.id === 'work') return {
           ...node, ...(builtin ? { skill: IMPROVE_FACTORY } : {}),
-          prompt: `{{task}}\n\nLeave proposed changes in the worktree. The workflow owns validation and PR publication.\n\n${RECORD_TESTS_PROMPT}`,
+          prompt: '{{task}}\n\nLeave proposed changes in the worktree. The workflow owns validation and PR publication.',
         };
         return { ...node, prompt: node.prompt?.replaceAll('nodes.check-1.', 'nodes.' + IMPROVEMENT_CHECK + '.') };
       }),
