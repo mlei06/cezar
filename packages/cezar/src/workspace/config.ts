@@ -310,6 +310,7 @@ export const workspaceConfigSchema = z
     /** Host-wide provider preferences; absent means every provider is enabled. */
     disabledProviders: disabledProvidersSchema,
     /** Machine-wide agent/model defaults for repos that set none of their own. */
+    operatorFullAccess: z.boolean().optional().catch(undefined),
     agentDefaults: agentDefaultsSchema.default(() => ({})).catch(() => ({})),
     /** Per-entry salvage: a corrupt entry is dropped, the rest of the registry
      *  survives (a whole-array `.catch([])` would evict every project over one

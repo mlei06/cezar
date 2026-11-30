@@ -131,7 +131,7 @@ function ProjectsPane({
         />
       </SettingsCard>
       <RegistryTable registry={registry} workspaceMax={config.resources.maxParallel} />
-      <WorkspaceOperatorCard />
+      <WorkspaceOperatorCard defaultFullAccess={config.operatorFullAccess === true} />
     </div>
   )
 }

@@ -1,8 +1,8 @@
-import { useMutation, useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { lazy, Suspense, useState } from 'react'
 import type { WorkspaceOperatorOpenInput } from '@open-mercato/cezar-api-client'
-import { ApiError, createOperatorTerminal, getOperatorTerminal, openWorkspaceOperator, operatorTerminalIo, stopOperatorTerminal } from '@/api/client'
-import { useAgentProfiles, useHealth } from '@/api/queries'
+import { ApiError, createOperatorTerminal, getOperatorTerminal, openWorkspaceOperator, operatorTerminalIo, putWorkspaceConfig, stopOperatorTerminal } from '@/api/client'
+import { useAgentProfiles, useHealth, workspaceQueryKeys } from '@/api/queries'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
@@ -14,16 +14,21 @@ const TerminalPane = lazy(() => import('../task-workspace/terminal-pane').then((
 
 const RUNNERS = { codex: 'Codex', claude: 'Claude Code', opencode: 'OpenCode' } as const
 
-export function WorkspaceOperatorCard() {
+export function WorkspaceOperatorCard({ defaultFullAccess = false }: { defaultFullAccess?: boolean }) {
   const caps = useHealth().data?.capabilities
   if (!caps?.terminal || caps.singleProject) return null
-  return <OperatorControls browser={!caps.localHandoff} />
+  return <OperatorControls browser={!caps.localHandoff} defaultFullAccess={defaultFullAccess} />
 }
 
-function OperatorControls({ browser }: { browser: boolean }) {
+function OperatorControls({ browser, defaultFullAccess }: { browser: boolean; defaultFullAccess: boolean }) {
   const [runner, setRunner] = useState<WorkspaceOperatorOpenInput['runner']>('codex')
   const [profile, setProfile] = useState('default')
-  const [fullAccess, setFullAccess] = useState(false)
+  const [fullAccess, setFullAccess] = useState<boolean>()
+  const queryClient = useQueryClient()
+  const saveDefault = useMutation({
+    mutationFn: (enabled: boolean) => putWorkspaceConfig({ operatorFullAccess: enabled }),
+    onSuccess: (config) => queryClient.setQueryData(workspaceQueryKeys.config, config),
+  })
   const [resume, setResume] = useState('')
   const accounts = useAgentProfiles().data?.profiles.filter((account) => account.provider === runner && !account.isDefault) ?? []
   const [selected, setSelected] = useState<string>()
@@ -42,6 +47,7 @@ function OperatorControls({ browser }: { browser: boolean }) {
       return undefined
     },
     onSuccess: (id) => {
+      setFullAccess(undefined)
       if (id) {
         setSelected(id)
         void terminal.refetch()
@@ -83,9 +89,13 @@ function OperatorControls({ browser }: { browser: boolean }) {
           </Select>
         </FormRow>
       )}
+      <FormRow label="Default permissions" description="Use Full access for future Codex and Claude operator launches.">
+        <Switch aria-label="Default to Full access" checked={defaultFullAccess} disabled={saveDefault.isPending}
+          onCheckedChange={(enabled) => saveDefault.mutate(enabled)} />
+      </FormRow>
       {runner !== 'opencode' && (
         <FormRow label="Full access" description="Apply to this launch. Otherwise use the harness’s configured permissions.">
-          <Switch aria-label="Operator Full access" checked={fullAccess} onCheckedChange={setFullAccess} />
+          <Switch aria-label="Operator Full access" checked={fullAccess ?? defaultFullAccess} onCheckedChange={setFullAccess} />
         </FormRow>
       )}
       <FormRow label="Native session ID" description="Optional. Use an operator session from this harness and account.">
@@ -95,7 +105,7 @@ function OperatorControls({ browser }: { browser: boolean }) {
         <Button disabled={launch.isPending || (browser && !terminal.data?.available)} onClick={() => launch.mutate({
           runner,
           ...(runner !== 'opencode' && profile !== 'default' ? { profile } : {}),
-          ...(runner !== 'opencode' && fullAccess ? { fullAccess: true } : {}),
+          ...(runner !== 'opencode' && fullAccess !== undefined ? { fullAccess } : {}),
           ...(resume.trim() ? { resume: resume.trim() } : {}),
         })}>
           {launch.isPending ? 'Opening…' : 'Open terminal'}
@@ -122,9 +132,9 @@ function OperatorControls({ browser }: { browser: boolean }) {
           </div>
         </>
       )}
-      {(launch.error || close.error || terminal.error) && (
+      {(launch.error || close.error || terminal.error || saveDefault.error) && (
         <div role="alert" className="space-y-2 px-4 pb-4 text-sm">
-          <p>{(launch.error ?? close.error ?? terminal.error)?.message}</p>
+          <p>{(launch.error ?? close.error ?? terminal.error ?? saveDefault.error)?.message}</p>
           {command && <code className="block wrap-anywhere select-all">{command}</code>}
         </div>
       )}

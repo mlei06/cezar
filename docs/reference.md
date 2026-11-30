@@ -199,8 +199,9 @@ cezar operator --runner claude --profile work
 cezar operator --runner codex --full-access --resume <native-session-id>
 ```
 
-The launcher uses the harness’s configured permissions by default.
-`--full-access` sets Codex or Claude to full access for that invocation. For
+The workspace operator uses the harness’s configured permissions unless you
+save Full access as the default. Use `--full-access` or `--harness-permissions`
+to override the saved default for one Codex or Claude launch. For
 OpenCode, configure permissions in OpenCode. Use the same harness, account
 and directory when resuming a native session.
 

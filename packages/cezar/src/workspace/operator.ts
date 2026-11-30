@@ -14,7 +14,7 @@ import { loadWorkspaceConfig } from './config.ts';
 const RUNNERS = ['codex', 'claude', 'opencode'] as const;
 type OperatorRunner = (typeof RUNNERS)[number];
 type OperatorOptions = { runner: OperatorRunner; profile?: string; fullAccess?: boolean; resume?: string };
-const HELP = 'Usage: cezar operator [--runner codex|claude|opencode] [--profile <id>] [--full-access] [--resume <session-id>]';
+const HELP = 'Usage: cezar operator [--runner codex|claude|opencode] [--profile <id>] [--full-access|--harness-permissions] [--resume <session-id>]';
 
 function localOrigin(value: string | undefined): string | undefined {
   try {
@@ -55,7 +55,8 @@ export async function prepareWorkspaceOperator(options: OperatorOptions, env: No
   const accountEnv = account ? profileEnv(options.runner, resolveStoredProfile(account).path) : {};
   if (account && Object.keys(accountEnv).length === 0) throw new Error(`Named profiles are unavailable for ${options.runner}.`);
   const origin = await operatorOrigin(env);
-  const { projects } = await loadWorkspaceConfig();
+  const { projects, operatorFullAccess } = await loadWorkspaceConfig();
+  const fullAccess = options.runner !== 'opencode' && (options.fullAccess ?? operatorFullAccess ?? false);
   const registry = projects.map(({ id, root }) => ({ id, root }));
   const context = [
     'You are the Cezar workspace operator in a native terminal started by the owner. Wait for the owner’s request before acting.',
@@ -68,11 +69,11 @@ export async function prepareWorkspaceOperator(options: OperatorOptions, env: No
   ].join('\n\n');
   const args: string[] = [];
   if (options.runner === 'codex') {
-    if (options.fullAccess) args.push('--sandbox', 'danger-full-access', '--ask-for-approval', 'never');
+    if (fullAccess) args.push('--sandbox', 'danger-full-access', '--ask-for-approval', 'never');
     if (options.resume) args.push('resume', options.resume);
     args.push(context);
   } else if (options.runner === 'claude') {
-    if (options.fullAccess) args.push('--permission-mode', 'bypassPermissions');
+    if (fullAccess) args.push('--permission-mode', 'bypassPermissions');
     if (options.resume) args.push('--resume', options.resume);
     args.push('--append-system-prompt', context);
   } else {
@@ -85,7 +86,7 @@ export async function prepareWorkspaceOperator(options: OperatorOptions, env: No
   if (origin) launchEnv.CEZ_API_URL = origin;
   const command = options.runner === 'claude' ? resolveClaudeExecutable()
     : options.runner === 'codex' ? resolveCodexExecutable() : resolveOpencodeExecutable();
-  return { command, args, env: launchEnv };
+  return { command, args, env: launchEnv, fullAccess };
 }
 
 export async function runWorkspaceOperator(argv: string[]): Promise<number> {
@@ -94,6 +95,7 @@ export async function runWorkspaceOperator(argv: string[]): Promise<number> {
       runner: { type: 'string', default: 'codex' },
       profile: { type: 'string' },
       'full-access': { type: 'boolean' },
+      'harness-permissions': { type: 'boolean' },
       resume: { type: 'string' },
       help: { type: 'boolean', short: 'h' },
     } });
@@ -101,11 +103,12 @@ export async function runWorkspaceOperator(argv: string[]): Promise<number> {
       console.log(HELP);
       return 0;
     }
+    if (values['full-access'] && values['harness-permissions']) throw new Error('Choose one permission mode.');
     const runner = RUNNERS.find((value) => value === values.runner);
     if (!runner) throw new Error('Choose codex, claude or opencode.');
     if (!process.stdin.isTTY) throw new Error('Open the workspace operator in an interactive terminal.');
     const { command, args, env } = await prepareWorkspaceOperator({
-      runner, profile: values.profile, fullAccess: values['full-access'], resume: values.resume,
+      runner, profile: values.profile, fullAccess: values['harness-permissions'] ? false : values['full-access'], resume: values.resume,
     });
     return await new Promise<number>((done, reject) => {
       const child = spawn(command, args, { env, stdio: 'inherit', shell: false });

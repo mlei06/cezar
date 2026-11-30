@@ -38,6 +38,7 @@ export type WorkspaceOperatorOpenInput = z.infer<typeof workspaceOperatorOpenInp
  * was wider than the server has ever been.
  */
 export const workspaceConfigResponseSchema = z.object({
+  operatorFullAccess: z.boolean().optional(),
   factory: z.object({ improvement: factoryImprovementOverridesSchema }).optional(),
   branding: z.object({
     name: z.string(),
@@ -103,6 +104,7 @@ export type WorkspaceConfigResponse = z.infer<typeof workspaceConfigResponseSche
  * the next load's `.catch`.
  */
 export const setWorkspaceConfigInputSchema = z.object({
+  operatorFullAccess: z.boolean().optional(),
   factory: z.strictObject({ improvement: factoryImprovementPatchSchema }).optional(),
   branding: z.object({
     name: z.string().trim().min(1).max(80).nullable().optional(),

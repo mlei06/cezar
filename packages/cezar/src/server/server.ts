@@ -4284,7 +4284,8 @@ export function createAppParts(deps: ServerDeps) {
       }
       const args = ['operator', '--runner', runner];
       if (profile) args.push('--profile', profile);
-      if (fullAccess) args.push('--full-access');
+      if (fullAccess === true) args.push('--full-access');
+      if (fullAccess === false) args.push('--harness-permissions');
       if (resume) args.push('--resume', resume);
       const node = quoteResumeBin(process.execPath);
       const entry = process.env.CEZ_BIN ? quoteResumeBin(process.env.CEZ_BIN) : null;
@@ -4326,6 +4327,10 @@ export function createAppParts(deps: ServerDeps) {
     )> => {
       const parsed = { data: c.req.valid('json') };
       const { browseRoot, projectsDir, skillsAutoUpdate, orgSkillsRepos, systemPrompt, composerDefaults, resources, agentDefaults, branding } = parsed.data;
+      if (parsed.data.operatorFullAccess !== undefined &&
+        (inRelayScope() || c.req.header(MANAGER_AGENT_HEADER) || capabilities().singleProject || !capabilities().terminal)) {
+        return c.json({ error: 'Operator permissions are managed by the workspace owner.' }, 403);
+      }
       // The browse containment reads `browseRoot`, so a phone could otherwise move its own boundary.
       if (parsed.data.factory && inRelayScope()) return c.json({ error: 'Factory settings are managed from the computer' }, 403);
       if (inRelayScope() && (browseRoot !== undefined || projectsDir !== undefined)) {
@@ -4371,6 +4376,8 @@ export function createAppParts(deps: ServerDeps) {
       let written: WorkspaceConfig;
       try {
         written = await mergeWriteWorkspaceConfig((config) => {
+          if (parsed.data.operatorFullAccess === true) config.operatorFullAccess = true;
+          if (parsed.data.operatorFullAccess === false) delete config.operatorFullAccess;
           if (branding?.name === null) delete config.branding.name;
           else if (branding?.name !== undefined) config.branding.name = branding.name;
           if (parsed.data.factory) {
@@ -9562,7 +9569,7 @@ export function createAppParts(deps: ServerDeps) {
       env.CEZ_API_URL = launch.env.CEZ_API_URL ?? '';
       env.CEZ_PROJECT_ID = '';
       const result = await terminalSessions.create({
-        runId: operatorOwner, cwd: homedir(), label: `Operator · ${input.runner}`,
+        runId: operatorOwner, cwd: homedir(), label: `Operator · ${input.runner} · ${launch.fullAccess ? 'Full access' : 'Harness permissions'}`,
         program: { file: launch.command, args: launch.args }, env,
       });
       if (!result.ok) return c.json({ error: result.reason }, 409);
@@ -10848,6 +10855,7 @@ export function createApp(deps: ServerDeps): ServerApp {
 
 // Deliberately UNannotated: contract-parity compares the schema to this inferred shape (#1234).
 const workspaceConfigBody = (config: WorkspaceConfig, computerName: string) => ({
+  ...(config.operatorFullAccess ? { operatorFullAccess: true } : {}),
   ...(config.factory?.improvement ? { factory: { improvement: factoryImprovementOverridesSchema.parse(config.factory.improvement) } } : {}),
   branding: {
     name: config.branding.name ?? 'cezar',

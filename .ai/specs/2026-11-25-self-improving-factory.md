@@ -1,6 +1,6 @@
 # The self-improving factory
 
-Status: draft v5.55, 2026-11-30. Fork: `mlei06/cezar`, trunk `factory`. Spec owner: the overseer (see the roadmap). Implementation plan: `2026-11-25-self-improving-factory-roadmap.md`. Findings during the build: `2026-11-25-self-improving-factory-observations.md`.
+Status: draft v5.56, 2026-11-30. Fork: `mlei06/cezar`, trunk `factory`. Spec owner: the overseer (see the roadmap). Implementation plan: `2026-11-25-self-improving-factory-roadmap.md`. Findings during the build: `2026-11-25-self-improving-factory-observations.md`.
 
 ## TLDR
 
@@ -647,9 +647,11 @@ The owner can open an agent at Cezar workspace level and ask it to perform the s
 
 **Entry point and continuity.** Offer an explicit workspace entry point in the cockpit and a shell launcher for the same role. Start on demand with the owner’s chosen harness and profile. Give it the workspace context, the current project registry and paths, and pointers to the existing CLI and API surfaces. Keep any saved operator conversation separate from project manager conversations. Native terminal access can reuse the on-demand terminal handoff design. An ordinary coding session can discover read-only Cezar context without acquiring the operator role.
 
-**Shell launcher.** The first D14 entry point is `cezar operator [--runner codex|claude|opencode] [--profile <id>] [--full-access] [--resume <native-session-id>]`. It opens the harness in the owner’s current terminal and directory with workspace context. A unique verified local cockpit is discovered automatically. An explicit local `CEZ_API_URL` selects a cockpit if more than one is running. Native permissions are inherited by default, with an explicit Full access launch option for Codex and Claude. OpenCode uses its own configuration. Native resume uses the selected account and directory.
+**Shell launcher.** The first D14 entry point is `cezar operator [--runner codex|claude|opencode] [--profile <id>] [--full-access|--harness-permissions] [--resume <native-session-id>]`. It opens the harness in the owner’s current terminal and directory with workspace context. A unique verified local cockpit is discovered automatically. An explicit local `CEZ_API_URL` selects a cockpit if more than one is running. Native permissions are inherited by default, with an explicit Full access launch option for Codex and Claude. OpenCode uses its own configuration. Native resume uses the selected account and directory.
 
 **Local cockpit launcher.** Settings → Projects → Workspace operator opens a native terminal on the cockpit host. The owner selects the harness, a supported account, a per-launch permission mode and optionally a previously recorded native operator session ID. Launches start in the host user’s home directory. If the OS handoff fails, the cockpit shows a command the owner can run. Hosted cockpits with the terminal enabled open the native harness in a workspace-owned browser terminal. Leaving Settings keeps the process running until the owner closes the session, the harness exits, or the server shuts down. Returning to Settings reattaches to the retained session.
+
+**Saved operator permissions.** The Workspace operator card saves Full access as a default for Codex and Claude. Each launch can override it in either direction. The shell launcher shares the saved default and accepts `--full-access` or `--harness-permissions`. A running operator terminal keeps the mode it launched with.
 
 **Terminal handoff and permissions.** The proposed manager and operator terminal entry points open the native CLI on demand. Allow the owner to save Full access as the default for owner-operated sessions within their role. Keep the saved default separate from a per-session override and display the effective mode. Apply overrides through the active cockpit or native terminal controller. If the harness requires a relaunch, resume the conversation under the selected policy. When tightening a policy, show when it will take effect and offer to interrupt a running turn if needed. Cezar pauses its own turns while the terminal owns the conversation and resumes them on return. Carry back native permission changes only when Cezar can verify them. Otherwise show the policy Cezar will apply. Project scope, Cezar approval cards, managed harness rules and restrictions on watch or review turns still apply. In the current runners Codex uses approval policy `never` independently of its sandbox, and eligible autonomous Claude manager turns use `--permission-mode bypassPermissions`. Treat approval policy and sandbox or tool access as separate controls.
 
@@ -946,6 +948,7 @@ Every route has its zod schema in `packages/contract` first, per AGENTS.md.
 
 ## Changelog
 
+- **v5.56:** D14 documents the saved operator permission default and per-launch overrides.
 - **v5.55:** D14 documents workspace-owned browser terminal sessions and hosted reattachment.
 - **v5.54:** D14 documents the local cockpit workspace operator launcher.
 - **v5.53:** D14 records the workspace operator shell launcher, account selection and native resume.

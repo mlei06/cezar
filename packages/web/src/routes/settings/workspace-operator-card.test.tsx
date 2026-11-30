@@ -10,10 +10,10 @@ vi.mock('../task-workspace/terminal-pane', () => ({
 
 afterEach(() => { cleanup(); vi.unstubAllGlobals() })
 
-function renderOperator(localHandoff: boolean, terminal = true) {
+function renderOperator(localHandoff: boolean, terminal = true, defaultFullAccess = false) {
   const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })
   client.setQueryData(queryKeys.health, { capabilities: { localHandoff, terminal, singleProject: false } })
-  render(<QueryClientProvider client={client}><WorkspaceOperatorCard /></QueryClientProvider>)
+  render(<QueryClientProvider client={client}><WorkspaceOperatorCard defaultFullAccess={defaultFullAccess} /></QueryClientProvider>)
 }
 
 it('hides the launcher when the host terminal is disabled', () => {
@@ -55,4 +55,20 @@ it('launches a hosted PTY and reattaches to it through the workspace session lis
   fireEvent.click(launch)
   expect(await screen.findByRole('combobox', { name: 'Operator session' })).toBeTruthy()
   expect(bodies).toEqual([{ runner: 'codex' }])
+})
+
+it('can override a saved Full access default for one launch', async () => {
+  const requests: unknown[] = []
+  vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+    if (url !== '/api/v1/workspace/operator/open') return Response.json({ profiles: [] })
+    requests.push(JSON.parse(String(init?.body)))
+    return Response.json({ opened: true })
+  }))
+  renderOperator(true, true, true)
+  const toggle = screen.getByRole('switch', { name: 'Operator Full access' })
+  expect(toggle.getAttribute('aria-checked')).toBe('true')
+  fireEvent.click(toggle)
+  fireEvent.click(screen.getByRole('button', { name: 'Open terminal' }))
+  await waitFor(() => expect(requests).toEqual([{ runner: 'codex', fullAccess: false }]))
+  await waitFor(() => expect(toggle.getAttribute('aria-checked')).toBe('true'))
 })

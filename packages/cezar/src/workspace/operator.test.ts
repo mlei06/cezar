@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { mergeWriteAgentAccounts } from './agent-accounts.ts';
+import { mergeWriteWorkspaceConfig } from './config.ts';
 import { prepareWorkspaceOperator } from './operator.ts';
 import { registerProject } from './projects.ts';
 
@@ -32,6 +33,10 @@ it('builds an owner-operated native session with the selected account and worksp
     expect(claude.args[0]).toBe('--append-system-prompt');
     expect(claude.args.join(' ')).not.toContain('user:secret');
     expect(claude.env).not.toHaveProperty('CEZ_API_URL');
+    await mergeWriteWorkspaceConfig((config) => { config.operatorFullAccess = true; });
+    expect((await prepareWorkspaceOperator({ runner: 'codex' }, { CEZ_HOME: home })).fullAccess).toBe(true);
+    expect((await prepareWorkspaceOperator({ runner: 'codex', fullAccess: false }, { CEZ_HOME: home })).args).not.toContain('--sandbox');
+    expect((await prepareWorkspaceOperator({ runner: 'opencode' }, { CEZ_HOME: home })).fullAccess).toBe(false);
     await expect(prepareWorkspaceOperator({ runner: 'claude', profile: 'work' }, { CEZ_HOME: home })).rejects.toThrow('Unknown claude profile');
   } finally {
     vi.unstubAllEnvs();
