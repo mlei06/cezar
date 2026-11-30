@@ -10438,7 +10438,8 @@ export function createAppParts(deps: ServerDeps) {
       if (refusal) return c.json(terminalStateSchema.parse({ available: false, reason: refusal, sessions: [] }));
       return c.json(await terminalStateFor(managerTerminalOwner(c.req.valid('param').id)));
     })
-    .post('/workspace/managers/:id/native-terminal', paramZodValidator(managerIdParamSchema), async (c) => {
+    .post('/workspace/managers/:id/native-terminal', paramZodValidator(managerIdParamSchema),
+      queryZodValidator(z.object({ fullAccess: z.literal('1').optional() })), async (c) => {
       const refusal = operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
       if (refusal) return c.json({ error: refusal }, 409);
       const { id } = c.req.valid('param');
@@ -10448,14 +10449,19 @@ export function createAppParts(deps: ServerDeps) {
       try {
         const profile = await handoffEnv(claim.runner, claim.profile);
         if ('error' in profile) return c.json({ error: profile.error }, 409);
+        const fullAccess = c.req.valid('query').fullAccess === '1';
         const program = claim.runner === 'codex'
-          ? { file: resolveCodexExecutable(), args: ['resume', claim.sessionId] }
-          : { file: resolveClaudeExecutable(), args: ['--resume', claim.sessionId] };
+          ? { file: resolveCodexExecutable(), args: [
+            ...(fullAccess ? ['--sandbox', 'danger-full-access', '--ask-for-approval', 'never'] : []), 'resume', claim.sessionId,
+          ] }
+          : { file: resolveClaudeExecutable(), args: [
+            ...(fullAccess ? ['--permission-mode', 'bypassPermissions'] : []), '--resume', claim.sessionId,
+          ] };
         const env = { ...profile.env, CEZ_MANAGER_ID: id, CEZ_MANAGER_TURN: 'chat', CEZ_PROJECT_ID: '',
           PATH: `${ensureManagerShim()}${delimiter}${process.env.PATH ?? ''}`,
         };
         const result = await terminalSessions.create({
-          runId: managerTerminalOwner(id), cwd: claim.cwd, label: `Manager · ${claim.runner}`,
+          runId: managerTerminalOwner(id), cwd: claim.cwd, label: `Manager · ${claim.runner} · ${fullAccess ? 'Full access' : 'Harness permissions'}`,
           program, env,
         });
         if (!result.ok) return c.json({ error: result.reason }, 409);

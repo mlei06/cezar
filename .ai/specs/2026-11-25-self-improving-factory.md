@@ -1,6 +1,6 @@
 # The self-improving factory
 
-Status: draft v5.58, 2026-11-30. Fork: `mlei06/cezar`, trunk `factory`. Spec owner: the overseer (see the roadmap). Implementation plan: `2026-11-25-self-improving-factory-roadmap.md`. Findings during the build: `2026-11-25-self-improving-factory-observations.md`.
+Status: draft v5.59, 2026-11-30. Fork: `mlei06/cezar`, trunk `factory`. Spec owner: the overseer (see the roadmap). Implementation plan: `2026-11-25-self-improving-factory-roadmap.md`. Findings during the build: `2026-11-25-self-improving-factory-observations.md`.
 
 ## TLDR
 
@@ -653,7 +653,7 @@ The owner can open an agent at Cezar workspace level and ask it to perform the s
 
 **Saved operator permissions.** The Workspace operator card saves Full access as a default for Codex and Claude. Each launch can override it in either direction. The shell launcher shares the saved default and accepts `--full-access` or `--harness-permissions`. A running operator terminal keeps the mode it launched with. For a hosted Codex or Claude terminal, copy its native session ID, exit the harness, then use **Resume with different permissions**. Cezar relaunches on the original harness and account with the selected mode and replaces the exited terminal only after the new PTY starts.
 
-**Manager chat handoff.** The manager chat header opens the saved Codex or Claude conversation in a browser terminal for an active autonomous manager with write access throughout its scope. The manager’s account and working directory stay the same. The native session holds the manager turn lease. Cockpit work waits until the harness exits, then the cockpit can resume the saved conversation under its normal session policy. Native messages stay in the harness transcript. The terminal applies the harness’s configured permissions.
+**Manager chat handoff.** The manager chat header opens the saved Codex or Claude conversation in a browser terminal for an active autonomous manager with write access throughout its scope. The manager’s account and working directory stay the same. The native session holds the manager turn lease. Cockpit work waits until the harness exits, then the cockpit can resume the saved conversation under its normal session policy. Native messages stay in the harness transcript. The terminal applies the harness’s configured permissions by default. The owner can request Full access for a launch. To change mode, exit and reopen the same saved chat.
 
 **Terminal handoff and permissions.** The proposed manager and operator terminal entry points open the native CLI on demand. Allow the owner to save Full access as the default for owner-operated sessions within their role. Keep the saved default separate from a per-session override and display the effective mode. Apply overrides through the active cockpit or native terminal controller. If the harness requires a relaunch, resume the conversation under the selected policy. When tightening a policy, show when it will take effect and offer to interrupt a running turn if needed. Cezar pauses its own turns while the terminal owns the conversation and resumes them on return. Carry back native permission changes only when Cezar can verify them. Otherwise show the policy Cezar will apply. Project scope, Cezar approval cards, managed harness rules and restrictions on watch or review turns still apply. In the current runners Codex uses approval policy `never` independently of its sandbox, and eligible autonomous Claude manager turns use `--permission-mode bypassPermissions`. Treat approval policy and sandbox or tool access as separate controls.
 
@@ -950,6 +950,7 @@ Every route has its zod schema in `packages/contract` first, per AGENTS.md.
 
 ## Changelog
 
+- **v5.59:** D14 documents per-launch native manager permissions.
 - **v5.58:** D14 documents manager chat terminal handoff and ownership.
 - **v5.57:** D14 documents permission changes through native operator resume.
 - **v5.56:** D14 documents the saved operator permission default and per-launch overrides.

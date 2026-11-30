@@ -2186,8 +2186,8 @@ export async function getManagerNativeTerminal(id: string): Promise<TerminalStat
   return unwrap(await managerNativeTerminal.$get({ param: { id } }), '/workspace/managers/native-terminal')
 }
 
-export async function openManagerNativeTerminal(id: string): Promise<TerminalSession> {
-  return unwrap(await managerNativeTerminal.$post({ param: { id } }), '/workspace/managers/native-terminal')
+export async function openManagerNativeTerminal(id: string, fullAccess: boolean): Promise<TerminalSession> {
+  return unwrap(await managerNativeTerminal.$post({ param: { id }, query: fullAccess ? { fullAccess: '1' } : {} }), '/workspace/managers/native-terminal')
 }
 
 export function managerNativeTerminalIo(id: string, sessionId: string) {

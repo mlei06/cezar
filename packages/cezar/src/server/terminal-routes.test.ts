@@ -192,6 +192,11 @@ describe('the workspace terminal routes', () => {
       expect((await apiRequest(app, `/api/v1/workspace/operator/terminal/${id}/output`)).status).toBe(404);
       ptys[0]?.exit();
       expect(engine.hasNativeChat(manager.id)).toBe(false);
+      const full = await apiRequest(app, `${path}?fullAccess=1`, { method: 'POST' });
+      expect(full.status).toBe(201);
+      expect(await full.json()).toMatchObject({ label: 'Manager · codex · Full access' });
+      expect(commands[1]?.args).toEqual(['--sandbox', 'danger-full-access', '--ask-for-approval', 'never', 'resume', 'chat-fixture']);
+      ptys[1]?.exit();
       await engine.shutdown();
     } finally {
       vi.unstubAllEnvs();

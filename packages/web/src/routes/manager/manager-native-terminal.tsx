@@ -3,6 +3,7 @@ import { lazy, Suspense, useState } from 'react'
 import { TerminalIcon } from 'lucide-react'
 import { getManagerNativeTerminal, managerNativeTerminalIo, openManagerNativeTerminal } from '@/api/client'
 import { useHealth } from '@/api/queries'
+import { Switch } from '@/components/ui/switch'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 
@@ -11,6 +12,7 @@ const TerminalPane = lazy(() => import('../task-workspace/terminal-pane').then((
 export function ManagerNativeTerminal({ id }: { id: string }) {
   const caps = useHealth().data?.capabilities
   const [open, setOpen] = useState(false)
+  const [fullAccess, setFullAccess] = useState(false)
   const state = useQuery({
     queryKey: ['manager', id, 'native-terminal'],
     queryFn: () => getManagerNativeTerminal(id),
@@ -18,8 +20,8 @@ export function ManagerNativeTerminal({ id }: { id: string }) {
     refetchInterval: open ? 2000 : false,
   })
   const launch = useMutation({
-    mutationFn: () => openManagerNativeTerminal(id),
-    onSuccess: () => { void state.refetch() },
+    mutationFn: () => openManagerNativeTerminal(id, fullAccess),
+    onSuccess: () => { setFullAccess(false); void state.refetch() },
   })
   if (!caps?.terminal || caps.singleProject) return null
   const session = state.data?.sessions.find((entry) => entry.exitCode === null) ?? state.data?.sessions.at(-1)
@@ -43,10 +45,16 @@ export function ManagerNativeTerminal({ id }: { id: string }) {
               </Suspense>
             </div>
           )}
+          {session?.exitCode === null && <p className="text-sm text-muted-foreground">{session.label}</p>}
           {session?.exitCode !== null && (
-            <Button disabled={!state.data?.available || launch.isPending} onClick={() => launch.mutate()}>
-              {launch.isPending ? 'Opening…' : 'Open native session'}
-            </Button>
+            <div className="flex flex-wrap items-center gap-3">
+              <label className="flex items-center gap-2 text-sm">
+                <Switch checked={fullAccess} onCheckedChange={setFullAccess} /> Full access for this launch
+              </label>
+              <Button disabled={!state.data?.available || launch.isPending} onClick={() => launch.mutate()}>
+                {launch.isPending ? 'Opening…' : 'Open native session'}
+              </Button>
+            </div>
           )}
           {(state.error || launch.error || state.data?.reason) && (
             <p role="alert">{(launch.error ?? state.error)?.message ?? state.data?.reason}</p>
