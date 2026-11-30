@@ -186,6 +186,8 @@ What is protected now: **the shape of each route under `/api/v1`**, the three-wa
 
 - Workspace operator terminal (factory D14). `GET/POST /api/v1/workspace/operator/terminal`, `DELETE /api/v1/workspace/operator/terminal/:sessionId` and `/api/v1/workspace/operator/terminal/:sessionId/{output,input,resize,permissions}` share the terminal wire shapes and use workspace-owned session IDs. The launch body is the same as the native window launch. Hosted mode requires the existing `CEZ_TERMINAL=1` opt-in.
 
+- Manager native terminal (factory D14). `GET/POST /api/v1/workspace/managers/:id/native-terminal` and `/api/v1/workspace/managers/:id/native-terminal/:sessionId/{output,input,resize}` expose the owner terminal for that manager’s saved chat. The lease returns to cockpit turns when the harness exits.
+
 - Manager project discovery (factory backlog B35). `GET /api/v1/workspace/managers/:id/projects` lists connected projects, and `?all=1` includes other registered projects. Entries include forge metadata, current manager access and supervising managers. The listing does not grant access to a project.
 - Factory reads (D5): `GET /api/v1/scores`, `GET /api/v1/workspace/scores`, `GET /api/v1/workspace/managers/:id/scores` aggregate recorded scores by scorer, category or target and include a summary of the project cause queue. `GET /api/v1/workspace/factory/harness-queue` lists the workspace harness queue. `GET /api/v1/factory/check` reports invalid workflows, referenced skills and scorer definitions.
 - Weekly factory report (D10): `GET /api/v1/factory/reports/:name` serves the project's HTML report with artifact content security headers, or 404 when the report is missing.

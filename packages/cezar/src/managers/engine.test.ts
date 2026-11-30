@@ -139,6 +139,27 @@ describe('ManagerEngine', () => {
     await vi.waitFor(() => expect(engine.inFlight()).toBe(0));
   };
 
+  it('parks cockpit turns while the native chat owns its lease and resumes after exit', async () => {
+    const engine = makeEngine();
+    const manager = await engine.create({ instructions: 'Lead', projects: ['alpha'], autonomous: true, cronMinutes: 0 });
+    if ('error' in manager) throw manager;
+    const { id } = manager;
+    expect(await engine.claimNativeChat(id)).toMatchObject({ status: 409 });
+    store.updateState(id, (state) => ({ ...state, sessionKey: 'claude|', sessionId: 'native-session' }));
+    const lease = await engine.claimNativeChat(id);
+    if ('error' in lease) throw lease;
+    expect(lease).toMatchObject({ runner: 'claude', sessionId: 'native-session', cwd: store.workdir(id) });
+    expect(await engine.claimNativeChat(id)).toMatchObject({ status: 409 });
+    expect(await engine.update(id, { access: 'read' })).toMatchObject({ status: 409 });
+    expect(engine.send(id, 'Continue in cockpit after terminal exit')).toBe(true);
+    expect(backend.specs).toHaveLength(0);
+    lease.release();
+    await vi.waitFor(() => expect(backend.specs).toHaveLength(1));
+    await settled(engine);
+    await engine.update(id, { access: 'read' });
+    expect(await engine.claimNativeChat(id)).toMatchObject({ status: 409 });
+  });
+
   const assistants = (id: string) => store.messages(id).filter((message): message is Extract<ManagerMessage, { kind: 'assistant' }> => message.kind === 'assistant');
   const actions = (id: string) => store.messages(id).filter((message): message is Extract<ManagerMessage, { kind: 'action' }> => message.kind === 'action');
 

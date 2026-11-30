@@ -65,6 +65,7 @@ import { ReconnectSurfaceContext, type ReconnectSurface } from '@/components/rec
 import { answersShownOnCard, ManagerChatActionsContext, ManagerMessageRow, PrTitlesContext, usePrTitles, type ManagerChatActions } from './manager-message'
 import { useManagerMyMessages } from './use-manager-my-messages'
 import type { ManagerPatch } from './manager-pickers'
+import { ManagerNativeTerminal } from './manager-native-terminal'
 import { ManagerSettings, useCheckNow, type ManagerSettingsHandle } from './manager-settings'
 import { ManagerListRail } from './manager-sidebar'
 import { startedTaskCount, WatchingPanel, WatchingSheet } from './manager-watching'
@@ -744,6 +745,7 @@ function ManagerChat({ manager }: { manager: ManagerSummary }) {
             </span>
           ) : null}
         </Button>}
+        {manager.autonomous && !manager.inactive && <ManagerNativeTerminal id={manager.id} />}
         <ManagerSettings ref={settings} manager={manager} onPatch={onPatch} />
       </header>
 

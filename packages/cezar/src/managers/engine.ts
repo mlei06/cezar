@@ -719,6 +719,7 @@ export class ManagerEngine {
   private readonly runtimes = new Map<string, Runtime>();
   private readonly charterStarts = new Set<string>();
   private readonly leases = new Map<string, () => void>();
+  private readonly nativeChats = new Set<string>();
   private readonly settling = new Set<Promise<unknown>>();
   private timer?: NodeJS.Timeout;
   private recoveryTimer?: NodeJS.Timeout;
@@ -1030,6 +1031,44 @@ export class ManagerEngine {
     }
   }
 
+  hasNativeChat(id: string): boolean { return this.nativeChats.has(id); }
+
+  /** Claim a saved native chat with the same lease used by cockpit turns. */
+  async claimNativeChat(id: string): Promise<ManagerRefusal | {
+    runner: 'claude' | 'codex';
+    profile?: string;
+    sessionId: string;
+    cwd: string;
+    release: () => void;
+  }> {
+    const manager = this.deps.store.get(id);
+    if (!manager) return { error: 'manager not found', status: 404 };
+    if (manager.inactive || manager.autonomous !== true || manager.access === 'read' ||
+      Object.entries(manager.projectAccess ?? {}).some(([projectId, access]) => connectedTo(manager, projectId) && access === 'read')) {
+      return { error: 'Native handoff requires an active autonomous manager with write access throughout its scope.', status: 409 };
+    }
+    const releaseLease = this.tryLease(id);
+    if (!releaseLease) return { error: 'Wait for the manager’s current turn or terminal to finish.', status: 409 };
+    this.nativeChats.add(id);
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      this.nativeChats.delete(id);
+      releaseLease();
+      this.emitChange(id);
+      outsideRelayScope(() => this.pump(id));
+    };
+    const { sessionId, sessionKey } = this.deps.store.state(id);
+    const [runner, profile] = sessionKey?.split('|') ?? [];
+    if ((runner !== 'claude' && runner !== 'codex') || !sessionId || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,199}$/.test(sessionId)) {
+      release();
+      return { error: 'Start a Codex or Claude manager conversation before opening its native terminal.', status: 409 };
+    }
+    this.emitChange(id);
+    return { runner, ...(profile ? { profile } : {}), sessionId, cwd: this.deps.store.workdir(id), release };
+  }
+
   // ---- reads -------------------------------------------------------------------------------
 
   private async sources(manager: Manager, known?: ManagerProjectSource[]): Promise<ManagerProjectSource[]> {
@@ -1250,6 +1289,7 @@ export class ManagerEngine {
   async update(id: string, input: UpdateManagerInput, ctx: ManagerTelemetryContext = {}): Promise<ManagerSummary | ManagerRefusal> {
     const current = this.deps.store.get(id);
     if (!current) return { error: 'manager not found', status: 404 };
+    if (this.hasNativeChat(id)) return { error: 'Exit the manager terminal before changing settings.', status: 409 };
     // A toggle alone writes nothing else, and one already in that state is a no-op.
     if (Object.keys(input).every((key) => key === 'active' || key === 'catchUp')) {
       if (input.active !== undefined) this.applyActivity(id, input.active, input.catchUp === true);
@@ -1655,7 +1695,7 @@ export class ManagerEngine {
 
   private pump(id: string): void {
     const runtime = this.runtime(id);
-    if (this.disposed || runtime.deleted || runtime.active || runtime.queue.length === 0 || this.deps.releaseHoldActive?.()) return;
+    if (this.disposed || runtime.deleted || runtime.active || this.nativeChats.has(id) || runtime.queue.length === 0 || this.deps.releaseHoldActive?.()) return;
     // A pending restart: only what the user just typed starts a turn (and the restart waits for it).
     if (this.deps.restartGate?.holding && !runtime.queue.some((item) => item.kind === 'chat')) return;
     // Queued before it was deactivated, by a path that skipped the gate's sweep (a lease retry).

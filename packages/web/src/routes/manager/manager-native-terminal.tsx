@@ -1,0 +1,58 @@
+import { useMutation, useQuery } from '@tanstack/react-query'
+import { lazy, Suspense, useState } from 'react'
+import { TerminalIcon } from 'lucide-react'
+import { getManagerNativeTerminal, managerNativeTerminalIo, openManagerNativeTerminal } from '@/api/client'
+import { useHealth } from '@/api/queries'
+import { Button } from '@/components/ui/button'
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
+
+const TerminalPane = lazy(() => import('../task-workspace/terminal-pane').then((module) => ({ default: module.TerminalPane })))
+
+export function ManagerNativeTerminal({ id }: { id: string }) {
+  const caps = useHealth().data?.capabilities
+  const [open, setOpen] = useState(false)
+  const state = useQuery({
+    queryKey: ['manager', id, 'native-terminal'],
+    queryFn: () => getManagerNativeTerminal(id),
+    enabled: open,
+    refetchInterval: open ? 2000 : false,
+  })
+  const launch = useMutation({
+    mutationFn: () => openManagerNativeTerminal(id),
+    onSuccess: () => { void state.refetch() },
+  })
+  if (!caps?.terminal || caps.singleProject) return null
+  const session = state.data?.sessions.find((entry) => entry.exitCode === null) ?? state.data?.sessions.at(-1)
+  return (
+    <>
+      <Button variant="ghost" size="icon" type="button" aria-label="Manager terminal" title="Manager terminal" onClick={() => setOpen(true)}>
+        <TerminalIcon />
+      </Button>
+      <Dialog open={open} onOpenChange={setOpen}>
+        <DialogContent className="max-w-3xl sm:max-w-3xl">
+          <DialogHeader>
+            <DialogTitle>Manager terminal</DialogTitle>
+            <DialogDescription>
+              Resume the manager’s saved chat in its native harness. Exit the harness to return control to the cockpit.
+            </DialogDescription>
+          </DialogHeader>
+          {open && session && (
+            <div className="relative h-96">
+              <Suspense fallback={<p>Loading terminal…</p>}>
+                <TerminalPane key={session.id} runId={session.id} session={session} active io={managerNativeTerminalIo(id, session.id)} />
+              </Suspense>
+            </div>
+          )}
+          {session?.exitCode !== null && (
+            <Button disabled={!state.data?.available || launch.isPending} onClick={() => launch.mutate()}>
+              {launch.isPending ? 'Opening…' : 'Open native session'}
+            </Button>
+          )}
+          {(state.error || launch.error || state.data?.reason) && (
+            <p role="alert">{(launch.error ?? state.error)?.message ?? state.data?.reason}</p>
+          )}
+        </DialogContent>
+      </Dialog>
+    </>
+  )
+}

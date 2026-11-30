@@ -3,6 +3,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import type { ManagerEngine } from '../managers/engine.ts';
+import { ManagerStore } from '../managers/store.ts';
 import { RunStore } from '../runs/store.ts';
 import type { RunManager } from '../workflows/run.ts';
 import { createApp, type ServerDeps } from './server.ts';
@@ -165,6 +167,35 @@ describe('the workspace terminal routes', () => {
     expect(await resumed.json()).toMatchObject({ label: 'Operator · codex · Harness permissions' });
     expect(commands[1]?.args.slice(0, 2)).toEqual(['resume', 'native-1']);
     expect((await resume()).status).toBe(404);
+  });
+
+  it('opens the saved manager chat in its own terminal and releases it on native exit', async () => {
+    vi.stubEnv('CEZ_HOME', join(repoRoot, 'home'));
+    try {
+      let engine!: ManagerEngine;
+      const app = makeApp({ onManagerEngine: (created) => { engine = created; } });
+      const manager = await engine.create({ instructions: 'Lead', projects: 'all', autonomous: true, cronMinutes: 0 });
+      if ('error' in manager) throw manager;
+      const managers = new ManagerStore();
+      managers.updateState(manager.id, (state) => ({ ...state, sessionId: 'chat-fixture', sessionKey: 'codex|' }));
+      const path = `/api/v1/workspace/managers/${manager.id}/native-terminal`;
+      const opened = await apiRequest(app, path, { method: 'POST' });
+      expect(opened.status).toBe(201);
+      const { id } = await opened.json() as { id: string };
+      expect(commands[0]?.args).toEqual(['resume', 'chat-fixture']);
+      expect(spawned[0]?.cwd).toBe(managers.workdir(manager.id));
+      expect(spawned[0]?.env.CEZ_MANAGER_ID).toBe(manager.id);
+      expect(engine.hasNativeChat(manager.id)).toBe(true);
+      expect((await apiRequest(app, path, { method: 'POST' })).status).toBe(409);
+      ptys[0]?.emit('native chat output');
+      expect(await (await apiRequest(app, `${path}/${id}/output`)).json()).toMatchObject({ data: 'native chat output' });
+      expect((await apiRequest(app, `/api/v1/workspace/operator/terminal/${id}/output`)).status).toBe(404);
+      ptys[0]?.exit();
+      expect(engine.hasNativeChat(manager.id)).toBe(false);
+      await engine.shutdown();
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   /** A run with a worktree the terminal is allowed to open. */

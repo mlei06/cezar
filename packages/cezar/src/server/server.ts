@@ -66,7 +66,7 @@ import {
   workspaceLayoutsResponseSchema,
   workspaceLayoutsSchema,
 } from '@open-mercato/cezar-contract';
-import { describeAction, ManagerEngine, MANAGER_INACTIVE, type ManagerEngineDeps } from '../managers/engine.ts';
+import { describeAction, ensureManagerShim, ManagerEngine, MANAGER_INACTIVE, type ManagerEngineDeps } from '../managers/engine.ts';
 import { readColdRuns, type ManagerProjectSource } from '../managers/snapshot.ts';
 import { ManagerStore } from '../managers/store.ts';
 import { watchAutomationReports } from '../managers/automation-reports.ts';
@@ -115,7 +115,7 @@ import { trackerAutomationOptionsSchema, trackerAutomationOptionsQuerySchema, sc
 import type { IncomingMessage } from 'node:http';
 import { access, constants as fsConstants, lstat, mkdir, readdir, readFile, realpath, stat, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, dirname, extname, join, posix, resolve, sep } from 'node:path';
+import { basename, delimiter, dirname, extname, join, posix, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Hono, type Context } from 'hono';
 import type { TypedResponse } from 'hono';
@@ -500,6 +500,8 @@ import { ensureFactoryAutomation, FACTORY_AUTOMATION, runFactoryAutomation } fro
 import { ensureDataGitignore } from '../data-gitignore.ts';
 import { fetchGithub, fetchGithubChecks, fetchGithubComments, fetchGithubPrDiff, fetchGithubRefStatus, forgetRefStatus, readCachedPrEnds, readCachedRefStatuses, refNumberFromUrl, searchGithubItems, GithubPrNotFoundError, GH_CHECKS_MAX, GH_SEARCH_MAX, GH_REF_STATUS_MAX, forgetGithubListCache } from './github.ts';
 import { ensureLaunchKey } from './launch-key.ts';
+import { resolveClaudeExecutable } from '../core/claude-cli-runner.ts';
+import { resolveCodexExecutable } from '../core/codex-app-server-transport.ts';
 import { prepareWorkspaceOperator } from '../workspace/operator.ts';
 import { openInTerminal } from './open-in-terminal.ts';
 import { AGENT_SETUP_OWNER, agentSetupRoutes, withoutHostPaths } from './agent-setup-routes.ts';
@@ -10423,11 +10425,82 @@ export function createAppParts(deps: ServerDeps) {
   };
   const MANAGER_NOT_FOUND = { error: 'manager not found' } as const;
 
+  const managerTerminalOwner = (id: string) => `manager-native:${id}`;
+  const managerTerminalParams = managerIdParamSchema.extend({ sessionId: projectTerminalSessionParamsSchema.shape.sessionId });
+  const managerTerminalFor = (id: string, sessionId: string) =>
+    terminalSessions.get(sessionId)?.runId === managerTerminalOwner(id);
   const managersRoutes = new Hono()
     .use('/workspace/managers', requireManagers)
     .use('/workspace/managers/*', requireManagers)
-    // `needsYou`: what Now still lists per manager (not dismissed, snoozed or probably done; a muted
-    // manager's included), so the notch and the heads show what Now shows.
+    .get('/workspace/managers/:id/native-terminal', paramZodValidator(managerIdParamSchema), async (c) => {
+      c.header('Cache-Control', 'no-store');
+      const refusal = operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
+      if (refusal) return c.json(terminalStateSchema.parse({ available: false, reason: refusal, sessions: [] }));
+      return c.json(await terminalStateFor(managerTerminalOwner(c.req.valid('param').id)));
+    })
+    .post('/workspace/managers/:id/native-terminal', paramZodValidator(managerIdParamSchema), async (c) => {
+      const refusal = operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
+      if (refusal) return c.json({ error: refusal }, 409);
+      const { id } = c.req.valid('param');
+      const claim = await managerEngine.claimNativeChat(id);
+      if ('error' in claim) return c.json({ error: claim.error }, claim.status);
+      let sessionId: string | undefined;
+      try {
+        const profile = await handoffEnv(claim.runner, claim.profile);
+        if ('error' in profile) return c.json({ error: profile.error }, 409);
+        const program = claim.runner === 'codex'
+          ? { file: resolveCodexExecutable(), args: ['resume', claim.sessionId] }
+          : { file: resolveClaudeExecutable(), args: ['--resume', claim.sessionId] };
+        const env = { ...profile.env, CEZ_MANAGER_ID: id, CEZ_MANAGER_TURN: 'chat', CEZ_PROJECT_ID: '',
+          PATH: `${ensureManagerShim()}${delimiter}${process.env.PATH ?? ''}`,
+        };
+        const result = await terminalSessions.create({
+          runId: managerTerminalOwner(id), cwd: claim.cwd, label: `Manager · ${claim.runner}`,
+          program, env,
+        });
+        if (!result.ok) return c.json({ error: result.reason }, 409);
+        sessionId = result.session.id;
+        terminalSessions.subscribe(sessionId, () => {
+          const current = terminalSessions.get(result.session.id);
+          if (!current || current.exitCode !== null) claim.release();
+        });
+        if (result.session.exitCode !== null) claim.release();
+        registerTerminalTopic(sessionId);
+        return c.json(terminalSessionSchema.parse(withTopic(result.session)), 201);
+      } catch (error) {
+        return c.json({ error: error instanceof Error ? error.message : String(error) }, 409);
+      } finally {
+        if (!sessionId) claim.release();
+      }
+    })
+    .get('/workspace/managers/:id/native-terminal/:sessionId/output', paramZodValidator(managerTerminalParams),
+      queryZodValidator(terminalOutputQuerySchema), (c) => {
+        const refusal = operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
+        if (refusal) return c.json({ error: refusal }, 409);
+        const { id, sessionId } = c.req.valid('param');
+        const result = managerTerminalFor(id, sessionId) ? terminalSessions.read(sessionId, c.req.valid('query').cursor ?? 0) : null;
+        if (!result) return c.json({ error: 'terminal session not found' }, 404);
+        c.header('Cache-Control', 'no-store');
+        return c.json(terminalOutputSchema.parse(result));
+      })
+    .post('/workspace/managers/:id/native-terminal/:sessionId/input', paramZodValidator(managerTerminalParams),
+      jsonZodValidator(terminalInputSchema), (c) => {
+        const refusal = operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
+        if (refusal) return c.json({ error: refusal }, 409);
+        const { id, sessionId } = c.req.valid('param');
+        if (!managerTerminalFor(id, sessionId)) return c.json({ error: 'terminal session not found' }, 404);
+        return c.json({ delivered: terminalSessions.write(sessionId, c.req.valid('json').data) });
+      })
+    .post('/workspace/managers/:id/native-terminal/:sessionId/resize', paramZodValidator(managerTerminalParams),
+      jsonZodValidator(terminalResizeSchema), (c) => {
+        const refusal = operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
+        if (refusal) return c.json({ error: refusal }, 409);
+        const { id, sessionId } = c.req.valid('param');
+        if (!managerTerminalFor(id, sessionId)) return c.json({ error: 'terminal session not found' }, 404);
+        const { cols, rows } = c.req.valid('json');
+        return c.json({ resized: terminalSessions.resize(sessionId, cols, rows) });
+      })
+    // The manager list also includes its attention counts.
     .get('/workspace/managers', async (c) => {
       const [managers, list] = await Promise.all([managerEngine.list(), attention.list().catch(() => undefined)]);
       const items: typeof managers = list ? managers.map((manager) => ({ ...manager, needsYou: managerNeedsYou(list.items, manager.id) })) : managers;
@@ -10448,8 +10521,11 @@ export function createAppParts(deps: ServerDeps) {
       const updated = await managerEngine.update(c.req.valid('param').id, c.req.valid('json'), { sid: deviceSid(c.req.header('x-cezar-sid')) });
       return 'error' in updated ? c.json({ error: updated.error }, updated.status) : c.json(updated);
     })
-    .delete('/workspace/managers/:id', paramZodValidator(managerIdParamSchema), async (c) =>
-      (await managerEngine.remove(c.req.valid('param').id, { sid: deviceSid(c.req.header('x-cezar-sid')) })) ? c.json({ ok: true as const }) : c.json(MANAGER_NOT_FOUND, 404))
+    .delete('/workspace/managers/:id', paramZodValidator(managerIdParamSchema), async (c) => {
+      const { id } = c.req.valid('param');
+      if (managerEngine.hasNativeChat(id)) return c.json({ error: 'Exit the manager terminal before removing the manager.' }, 409);
+      return (await managerEngine.remove(id, { sid: deviceSid(c.req.header('x-cezar-sid')) })) ? c.json({ ok: true as const }) : c.json(MANAGER_NOT_FOUND, 404);
+    })
     .get('/workspace/managers/:id/messages', paramZodValidator(managerIdParamSchema), queryZodValidator(managerMessagesQuerySchema), (c) => {
       const { id } = c.req.valid('param');
       return managerStore.get(id) ? c.json(managerEngine.messages(id, c.req.valid('query'))) : c.json(MANAGER_NOT_FOUND, 404);

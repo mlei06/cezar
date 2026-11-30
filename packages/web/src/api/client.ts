@@ -2180,6 +2180,31 @@ export async function openWorkspaceOperator(input: import('@open-mercato/cezar-a
   return unwrap(await cez.api.v1.workspace.operator.open.$post({ json: input }), '/workspace/operator/open')
 }
 
+const managerNativeTerminal = cez.api.v1.workspace.managers[':id']['native-terminal']
+
+export async function getManagerNativeTerminal(id: string): Promise<TerminalState> {
+  return unwrap(await managerNativeTerminal.$get({ param: { id } }), '/workspace/managers/native-terminal')
+}
+
+export async function openManagerNativeTerminal(id: string): Promise<TerminalSession> {
+  return unwrap(await managerNativeTerminal.$post({ param: { id } }), '/workspace/managers/native-terminal')
+}
+
+export function managerNativeTerminalIo(id: string, sessionId: string) {
+  const route = managerNativeTerminal[':sessionId']
+  const param = { id, sessionId }
+  return {
+    read: async (cursor: number): Promise<TerminalOutput> => unwrap(
+      await route.output.$get({ param, query: { cursor: String(cursor) } }), '/workspace/managers/native-terminal/output'),
+    write: async (data: string): Promise<void> => {
+      await unwrap(await route.input.$post({ param, json: { data } }), '/workspace/managers/native-terminal/input')
+    },
+    resize: async (cols: number, rows: number): Promise<void> => {
+      await unwrap(await route.resize.$post({ param, json: { cols, rows } }), '/workspace/managers/native-terminal/resize')
+    },
+  }
+}
+
 const operatorTerminal = cez.api.v1.workspace.operator.terminal
 
 export async function getOperatorTerminal(): Promise<TerminalState> {
