@@ -6,6 +6,8 @@ import lockfile from 'proper-lockfile';
 import {
   isImageMediaType,
   managerAccessOf,
+  managerProjectsResponseSchema,
+  projectsResponseSchema,
   managerConnectorToolMode,
   MAX_ATTACHMENTS_PER_MESSAGE,
   MAX_ATTACHMENTS_TOTAL_BASE64,
@@ -35,6 +37,7 @@ import {
   type ManagerRetryTaskInput,
   type ManagerSwitchTaskInput,
   type ManagerSnapshot,
+  type ManagerProjectsResponse,
   type ManagerSummary,
   type ManagerTaskDetail,
   type ManagerTaskAgent,
@@ -1101,6 +1104,29 @@ export class ManagerEngine {
       (query.before === undefined || message.seq < query.before) && (query.pending === undefined || pendingAction(message))
       && (query.kind === undefined || message.kind === query.kind));
     return { messages: all.slice(-limit), hasMore: all.length > limit };
+  }
+
+  async projectListing(id: string, all: boolean): Promise<ManagerProjectsResponse | ManagerRefusal> {
+    const scope = await this.toolScope(id, undefined, false);
+    if ('error' in scope) return scope;
+    const response = await this.forward('/projects');
+    if (!response.ok) return ManagerEngine.refusalOf(response);
+    const listing = projectsResponseSchema.safeParse(await response.json().catch(() => undefined));
+    if (!listing.success) return { error: 'Could not read the workspace project registry.', status: 502 };
+    const managers = this.deps.store.list();
+    return managerProjectsResponseSchema.parse({
+      projects: listing.data.projects.flatMap((project) => {
+        const connected = connectedTo(scope.manager, project.id);
+        if (!connected && (!all || project.unregistered)) return [];
+        return [{
+          ...project,
+          access: connected ? managerAccessOf(scope.manager, project.id) : null,
+          supervisors: managers.filter((manager) => connectedTo(manager, project.id)).map((manager) => ({
+            id: manager.id, name: manager.name, access: managerAccessOf(manager, project.id),
+          })),
+        }];
+      }),
+    });
   }
 
   async snapshot(id: string): Promise<ManagerSnapshot | undefined> {

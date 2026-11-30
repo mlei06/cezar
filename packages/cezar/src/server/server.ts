@@ -10373,6 +10373,12 @@ export function createAppParts(deps: ServerDeps) {
       return 'error' in outcome ? c.json({ error: outcome.error }, outcome.status) : c.json(outcome);
     })
     // The agent's tools (`cez manager`): scope and the watch refusal live in the engine.
+    .get('/workspace/managers/:id/projects', paramZodValidator(managerIdParamSchema), queryZodValidator(z.object({
+      all: z.literal('1').optional(),
+    })), async (c) => {
+      const listing = await managerEngine.projectListing(c.req.valid('param').id, c.req.valid('query').all === '1');
+      return 'error' in listing ? c.json({ error: listing.error }, listing.status) : c.json(listing);
+    })
     .get('/workspace/managers/:id/snapshot', paramZodValidator(managerIdParamSchema), async (c) => {
       const snapshot = await managerEngine.snapshot(c.req.valid('param').id);
       return snapshot ? c.json(snapshot) : c.json(MANAGER_NOT_FOUND, 404);

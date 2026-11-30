@@ -1,6 +1,6 @@
 # The self-improving factory
 
-Status: draft v5.48, 2026-11-30. Fork: `mlei06/cezar`, trunk `factory`. Spec owner: the overseer (see the roadmap). Implementation plan: `2026-11-25-self-improving-factory-roadmap.md`. Findings during the build: `2026-11-25-self-improving-factory-observations.md`.
+Status: draft v5.49, 2026-11-30. Fork: `mlei06/cezar`, trunk `factory`. Spec owner: the overseer (see the roadmap). Implementation plan: `2026-11-25-self-improving-factory-roadmap.md`. Findings during the build: `2026-11-25-self-improving-factory-observations.md`.
 
 ## TLDR
 
@@ -219,6 +219,8 @@ The manager picks the workflow with `--workflow`. `--model`, `--skill`, `--secre
 | `cez-manager scores [--since 7d]` | pass rates per scorer, open causes and queue state |
 
 `manage-project` starts with this rule: before planning, and before telling the owner something is missing, run the relevant list command.
+
+**Project discovery.** `cez-manager projects [--all] [--json]` lists the manager’s connected projects by default. With `--all`, it also lists other registered projects. Rows show the repository or checkout, forge, current manager access and supervising managers. An unconnected project has no access grant. This discovery command leaves scope changes to B35’s separate actions.
 
 **Task skill selection.** The composer selects one primary skill, and a workflow can name a skill per step. The step's skill, a leading skill invocation, and additional catalog skills named in the task brief can all be provisioned for the same task. A manager can request both ponytail and graphify in plain language when delegating. A runner can also discover and use a skill on its own if it can read the skill in its session. Native discovery depends on the harness and isolation policy. Use an explicit skill name in the brief when following it is part of the task's acceptance. The manager lists the project task catalog with `cez-manager skills --project <id>`. Its own manager-only playbooks are provisioned separately.
 
@@ -935,6 +937,8 @@ Every route has its zod schema in `packages/contract` first, per AGENTS.md.
 4. **Scoring the managers:** apply the same metrics, scorers and improvement to manager turns, after D6.
 
 ## Changelog
+
+- **v5.49:** D3 documents manager discovery of connected and registered projects, including project access and supervisors.
 
 - **v5.48:** D9 specifies waking the harness manager once per release report through its existing follow-up policy.
 

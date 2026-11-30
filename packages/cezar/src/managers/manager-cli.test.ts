@@ -20,6 +20,10 @@ function harness(env: Record<string, string> = {}, manager: Record<string, unkno
     fetch: vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
       const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
       calls.push({ url: String(url), method: init?.method ?? 'GET', ...(body !== undefined ? { body } : {}) });
+      if (String(url).endsWith('/projects?all=1')) return Response.json({
+        projects: [{ id: 'alpha', name: 'Alpha', root: '/projects/alpha', status: 'ok', forge: 'github',
+          access: 'write', supervisors: [{ id: 'm1', name: 'Lead', access: 'write' }] }],
+      });
       if (String(url).endsWith('/snapshot')) return Response.json(snapshot);
       if (String(url).endsWith('/managers/m1')) return Response.json({ id: 'm1', ...manager });
       if (String(url).includes('/messages?pending=1')) return Response.json({ messages: pending, hasMore: false });
@@ -54,6 +58,13 @@ describe('cez manager', () => {
     const { run, calls } = harness();
     expect(await run('task', 'create', '--project', 'alpha', '--runner', 'claude', '--account', 'claude-second', 'Review it')).toBe(0);
     expect(calls.at(-1)?.body).toMatchObject({ runner: 'claude', agentProfile: 'claude-second', task: 'Review it' });
+  });
+
+  it('lists registered projects through the read-only manager endpoint', async () => {
+    const { run, calls, logs } = harness();
+    expect(await run('projects', '--all', '--json')).toBe(0);
+    expect(calls).toEqual([{ url: 'http://x/api/v1/workspace/managers/m1/projects?all=1', method: 'GET' }]);
+    expect(JSON.parse(logs.join(''))).toMatchObject({ projects: [{ id: 'alpha', access: 'write' }] });
   });
 
   it('prints attention and tasks', async () => {
@@ -496,7 +507,7 @@ describe('cez manager', () => {
     it('an unknown command or flag names what is valid', async () => {
       const { run, errors } = harness();
       expect(await run('frobnicate')).toBe(2);
-      expect(errors.at(-1)).toContain("unknown command 'frobnicate'. Valid: status, attention, tasks");
+      expect(errors.at(-1)).toContain("unknown command 'frobnicate'. Valid: status, attention, projects, tasks");
       expect(await run('task', 'cancel', '--project', 'alpha', 'r1', '--force')).toBe(1);
       expect(errors.at(-1)).toContain("unknown flag '--force' for 'task cancel'. Flags: --project, --reason. See: cez manager task cancel --help");
     });

@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { MAX_SELECTED_ARTIFACTS, publishedArtifactIdSchema } from './artifacts.ts';
 import { attachmentListSchema, runBudgetSchema } from './runs.ts';
 import { agentStepSecretsSchema } from './workflows.ts';
+import { projectListEntrySchema } from './projects.ts';
 import { runnerSchema } from './runners.ts';
 import { questionAboutSchema, questionCardReplaces, questionClosedSchema, questionStaleSchema } from './questions.ts';
 
@@ -67,6 +68,16 @@ export function managerAccessOf(
 ): ManagerAccess {
   return manager.projectAccess?.[projectId] ?? manager.access ?? 'write';
 }
+
+export const managerProjectsResponseSchema = z.object({
+  projects: z.array(projectListEntrySchema.pick({
+    id: true, name: true, root: true, status: true, forge: true, repoUrl: true, unregistered: true,
+  }).extend({
+    access: managerAccessSchema.nullable(),
+    supervisors: z.array(z.object({ id: z.string(), name: z.string(), access: managerAccessSchema })),
+  })),
+});
+export type ManagerProjectsResponse = z.infer<typeof managerProjectsResponseSchema>;
 
 export const managerEffortSchema = z.enum(['low', 'medium', 'high']);
 export type ManagerEffort = z.infer<typeof managerEffortSchema>;

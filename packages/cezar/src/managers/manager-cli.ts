@@ -8,7 +8,7 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 import { cezarHomeDir } from '../paths.ts';
 import { parseArgs } from 'node:util';
 import type { ManagerAgentsResponse, ManagerCancelTaskResponse, ManagerCreateTaskResponse, ManagerFollowTaskResponse, ManagerForwarded, ManagerMemoryResponse, ManagerMessage, ManagerSnapshot, ManagerSnapshotProject, ManagerTaskMessageResponse, WorkflowCatalogEntry } from '@open-mercato/cezar-contract';
-import { agentStepSecretsSchema, RUNNER_IDS, runnerSchema, runnerDiscoversModels, runnerModelCatalogResponseSchema, runBudgetSchema, secretsListSchema, skillSchema, managerAccessOf, managerMemoryKeySchema, managerMemoryKindSchema, managerTaskEffortSchema, MANAGER_MEMORY_LIMITS, type Manager } from '@open-mercato/cezar-contract';
+import { managerProjectsResponseSchema, agentStepSecretsSchema, RUNNER_IDS, runnerSchema, runnerDiscoversModels, runnerModelCatalogResponseSchema, runBudgetSchema, secretsListSchema, skillSchema, managerAccessOf, managerMemoryKeySchema, managerMemoryKindSchema, managerTaskEffortSchema, MANAGER_MEMORY_LIMITS, type Manager } from '@open-mercato/cezar-contract';
 import { runAutomationCommand } from '../automations/automation-cli.ts';
 import { missingCockpitMessage } from '../cockpit-address.ts';
 import { parseConnectorTool } from './connectors.ts';
@@ -145,6 +145,7 @@ Starts a task.
   --effort <e>       ${EFFORTS.join(' | ')}; refused when the runner or model has no such level
   --dispatch         start it as the root of a dispatch tree, only for work worth splitting;
                      ignored in a trunk-based project, whose tasks work in its checkout${CONTENT_HELP}`,
+  projects: 'cez manager projects [--all] [--json] — list connected or registered projects and their managers.',
   artifacts: 'cez manager artifacts --project <id>',
   'remove-artifact': 'cez manager remove-artifact --project <id> <artifact-id> [--reason "…"]',
   scores: 'cez manager scores [--project <id>] [--since <date|7d>] [--group-by scorer|category|target]',
@@ -524,6 +525,22 @@ export async function runManagerCommand(
 
   try {
     switch (command) {
+      case 'projects': {
+        const { values } = parse('projects', rest, { all: { type: 'boolean' }, json: { type: 'boolean' } });
+        const listing = managerProjectsResponseSchema.parse(await call(values.all ? '/projects?all=1' : '/projects'));
+        if (values.json) {
+          printJson(listing);
+        } else if (!listing.projects.length) {
+          io.log(values.all ? 'No registered projects.' : 'No connected projects.');
+        } else {
+          for (const { id, name, root, repoUrl, forge, status, access, supervisors } of listing.projects) {
+            const leads = supervisors.map((manager) => `${manager.name} [${manager.access}]`).join(', ');
+            io.log(`${id} (${name}) · ${access ?? 'not connected'} · ${forge ?? 'local'} · ${status} · ${repoUrl ?? root} · managers: ${leads || 'none'}`);
+          }
+        }
+        return 0;
+      }
+
       case 'status':
       case 'attention':
       case 'tasks':

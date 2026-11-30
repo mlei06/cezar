@@ -1344,6 +1344,37 @@ describe('ManagerEngine', () => {
       expect(managerAccessOf({ access: 'read', projectAccess: { alpha: 'write' } }, 'alpha')).toBe('write');
     });
 
+    it('lists explicitly connected projects by default and can discover other registered projects', async () => {
+      const row = (id: string) => ({ id, name: id, root: `/projects/${id}`, addedAt: '', lastOpenedAt: '', status: 'ok', source: 'local' });
+      const engine = makeEngine({
+        projects: async () => [connected, { ...connected, id: 'beta', name: 'Beta', root: '/projects/beta' }],
+        request: async () => Response.json({
+          projectsDir: '/projects', bootProject: 'alpha',
+          projects: [
+            { ...row('alpha'), forge: 'github', repoUrl: 'https://github.com/example/alpha' },
+            { ...row('beta'), forge: 'azure-devops' },
+            { ...row('synthetic'), unregistered: true },
+          ],
+        }),
+      });
+      const id = await readOnly(engine);
+      const other = await engine.create({ instructions: '', name: 'Beta lead', projects: ['beta'] });
+      if ('error' in other) throw other;
+      expect(await engine.projectListing(id, false)).toEqual({
+        projects: [expect.objectContaining({
+          id: 'alpha', access: 'read', forge: 'github', supervisors: [expect.objectContaining({ id, access: 'read' })],
+        })],
+      });
+      expect(await engine.projectListing(id, true)).toEqual({
+        projects: [expect.objectContaining({ id: 'alpha' }),
+          expect.objectContaining({
+            id: 'beta', access: null, forge: 'azure-devops',
+            supervisors: [expect.objectContaining({ id: other.id, name: 'Beta lead', access: 'write' })],
+          })],
+      });
+      expect(await engine.createTask(id, { projectId: 'beta', task: 'Out of scope' })).toMatchObject({ status: 403 });
+    });
+
     it('starts only a read-only task, on whichever agent was asked for', async () => {
       const engine = makeEngine();
       const id = await readOnly(engine);
