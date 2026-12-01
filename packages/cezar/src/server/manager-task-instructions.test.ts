@@ -397,6 +397,8 @@ describe('manager task instruction propagation through the HTTP API and workflow
     expect(spec.systemPrompt?.split(project)).toHaveLength(2);
     expect(spec.systemPrompt?.split(GUARD)).toHaveLength(2);
     expect(spec.systemPrompt).toContain('take precedence over repository, project, workflow and skill instructions');
+    expect(spec.systemPrompt?.split('Drive the relevant flow in a real browser')).toHaveLength(2);
+    expect(spec.systemPrompt).toContain('attach screenshots of the resulting states');
   }
 
   it('preserves global, project and skill instructions across workflow backend changes and manager Continue', async () => {

@@ -2,11 +2,19 @@
 
 The overseer's resume point for the self-improving factory build. Updated and pushed at every milestone step and every overseer decision, so the work survives a crashed machine or a new session. Read this first, then the roadmap's Progress table and the observation log.
 
-Last updated: 2026-11-30 16:50 UTC.
+Last updated: 2026-12-01 05:02 UTC.
 
 ## Browser verification
 
 The owner requested browser-driven verification and screenshots from this checkpoint onward. For cockpit changes, exercise the changed flow in a real browser against the built application, capture the resulting screens, and report where the evidence is stored. Continue to record any remaining live environment checks.
+
+## Engineering quality guidance
+
+- The manager prompt asks for observable acceptance criteria, project checks and browser evidence on user-facing changes. The task prompt applies to new sessions and sessions opened through Continue. It asks for a real browser run against the task checkout, an assertion on the outcome and screenshots in task artifacts.
+- Prefer an API or structure that prevents a recurring mistake, then an actionable lint rule, type constraint or regression test. Use existing reviews and the on-demand improvement queue for work outside the task. Keep comments for required notices, tool directives, public contracts and constraints the code cannot express. Keep standalone plans, reports and screenshots in task artifacts.
+- The first deterministic guard covers key ownership in the project Browser view. Removing the existing propagation guard makes the test fail because typing reaches cockpit listeners. Restoring the guard passes. A Chromium smoke drove a loopback form from the built cockpit and verified keyboard, mouse, session handoff and tabs. The four PNGs are local verification artifacts.
+- The 84 focused tests cover the actual agent prompt at workflow start, Continue, the CLI adapter and manager prompt generation. The untouched baseline reproduces failures in the relay capability boundary, config bundle classification and runner allowlist source checks. An OpenCode interruption failure passed its focused suite rerun. Typecheck, 54 core unit tests, build and 35 package tests passed. The full run also showed vault and project-switcher timeouts. The vault assertion passed with a longer timeout and all 22 project-switcher tests passed in isolation. Keep the baseline failures as separate follow-ups before release.
+- Next candidate for a pilot: pick an observed, narrowly detectable review finding and add a project-owned check to the existing workflow. For cockpit feature discovery, start with user paths and expected outcomes for Browser and Assets when a second agent needs to verify those flows. A mandatory browser evidence gate would need to bind the evidence to the candidate and let a project describe an applicable flow. Prompt guidance is in place now.
 
 ## Resume here: on-demand factory and project artifacts
 

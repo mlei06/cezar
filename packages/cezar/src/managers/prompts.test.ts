@@ -33,6 +33,12 @@ describe('watchPrompt and the manager goal', () => {
 });
 
 describe('managerSystemPrompt and the manager goal', () => {
+  it('asks for browser evidence and converts repeatable mistakes into checks', () => {
+    const prompt = managerSystemPrompt(manager(''), []);
+    expect(prompt).toContain('assert the result, and attach screenshots to the task');
+    expect(prompt).toContain('the check rejects the old behavior and passes with the fix');
+  });
+
   it('routes agent changes and retries in place to the agent selection commands', () => {
     const prompt = managerSystemPrompt(manager(''), []);
     expect(prompt).toContain('use `cez-manager task switch`. Do not cancel and recreate it.');

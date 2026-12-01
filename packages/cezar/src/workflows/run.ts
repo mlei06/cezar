@@ -1363,6 +1363,11 @@ export const PROJECT_INSTRUCTIONS_HEADING =
 const browserCliHint = (env: Record<string, string>) => env.CEZ_BROWSER_CAPABILITY
   ? 'This task can control a browser on the cockpit host. Run node "$CEZ_BIN" browser --help for project sessions and screenshot commands.'
   : undefined;
+export const CODE_QUALITY_GUIDANCE = `When changing code:
+- Reuse current patterns and fix the cause of a failure. Prefer clear names, APIs and tests that express the contract. Keep comments exceptional: required notices, tool directives, public API contracts and constraints the code cannot express. Only add repository documentation when the task requires it. Put standalone deliverables in task artifacts.
+- Run applicable lint, type and test checks. For an objective regression, prefer a narrow check that fails on the old behavior and passes with the fix. If the preventive fix falls outside the task, report the evidence and proposed check for review.
+- For user-facing web changes, run the app from this task's checkout. Drive the relevant flow in a real browser, assert the result and attach screenshots of the resulting states as task artifacts. Use the project browser CLI when available or the project's browser tooling. Report the flow, checks, evidence paths and any blocker honestly.`;
+
 const MANAGER_TASK_SYSTEM_PROMPT = 'A cezar manager started this task. Do not merge pull requests or enable automations: leave that to the user.';
 
 const REPLAY_EXTERNAL_NODE_PORTS: Readonly<Partial<Record<ExecutableNode['type'], string>>> = {
@@ -7746,6 +7751,7 @@ export class RunManager {
             recordedPrompt,
             siblings,
             capability,
+            CODE_QUALITY_GUIDANCE,
             artifactsPromptPart(artifactsDir(this.dataDir, runId)),
             generateFollowups ? HANDOFF_INSTRUCTIONS : HANDOFF_ONLY_INSTRUCTIONS,
           ),
@@ -10629,6 +10635,7 @@ export class RunManager {
             siblings,
             capability,
             prPrompt,
+            CODE_QUALITY_GUIDANCE,
             artifactsPromptPart(artifactsDir(this.dataDir, runId)),
             followupsEnabled() && input.generateFollowups !== false
               ? HANDOFF_INSTRUCTIONS
