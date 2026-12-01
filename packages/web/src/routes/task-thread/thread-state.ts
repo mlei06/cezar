@@ -2,6 +2,7 @@ import type { RunEvent, RunStatus, Runner } from '@open-mercato/cezar-api-client
 import { runItemKey } from '@/api/run-events'
 import { isOutdatedBackendError } from '@/lib/agent-errors'
 import {
+  questionClosedSchema,
   runnerSchema,
   toolDisplay,
   type PlanEntry,
@@ -69,7 +70,7 @@ export interface ThreadAsk {
   resolved: boolean
   answer?: string
   /** Why it closed, from `ask.closed`. Absent on a recording made before that event existed. */
-  closed?: Pick<QuestionClosed, 'reason' | 'detail' | 'replacedBy' | 'answer' | 'answeredIn'> & { at?: string }
+  closed?: Omit<QuestionClosed, 'at'> & { at?: string }
   /** A workflow gate/question rather than the agent (spec 2026-09-30-workflow-node-editor). */
   fromWorkflow?: boolean
 }
@@ -859,6 +860,7 @@ export function reduceThread(events: RunEvent[], options: ThreadReduceOptions = 
         const ask = requestId === undefined ? undefined : asksById.get(requestId)
         if (!ask || !isCloseReason(reason)) break
         const answer = str(event.answer)
+        const manager = questionClosedSchema.shape.answeredByManager.safeParse(event.answeredByManager)
         ask.resolved = true
         ask.closed = {
           reason,
@@ -866,6 +868,7 @@ export function reduceThread(events: RunEvent[], options: ThreadReduceOptions = 
           ...(str(event.replacedBy) !== undefined ? { replacedBy: str(event.replacedBy) } : {}),
           ...(answer !== undefined ? { answer } : {}),
           ...(str(event.answeredIn) !== undefined ? { answeredIn: str(event.answeredIn) } : {}),
+          ...(manager.success && manager.data ? { answeredByManager: manager.data } : {}),
           ...(stamp(event.ts) !== undefined ? { at: stamp(event.ts) } : {}),
         }
         if (reason === 'answered' && answer !== undefined && answer !== '') ask.answer = answer

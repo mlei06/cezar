@@ -1,4 +1,4 @@
-import { replayRunInputSchema, type ReplayRunInput, type HarnessVersion, type StepToolPolicy, type SwitchRunAgentInput } from '@open-mercato/cezar-contract';
+import { replayRunInputSchema, type QuestionClosed, type ReplayRunInput, type HarnessVersion, type StepToolPolicy, type SwitchRunAgentInput } from '@open-mercato/cezar-contract';
 import { readOnlyEnv } from '../core/read-only-env.ts';
 import { GIT_SHOW_AT_REF } from '../core/read-grants.ts';
 import { AgentUsageHolds } from '../workspace/agent-usage-holds.ts';
@@ -250,9 +250,9 @@ import { PLAN } from './templates.ts';
 import { resolveContinuationModel } from './run-continuation-model.ts';
 
 /** Backends whose runner honors `resume` (AgentRunSpec) — graph `session.continue` and the
- *  verdict nudge need it. OpenCode always starts a new session; Cursor has no resume yet; omp resumes
- *  its RPC session (#1139); Gemini resumes through ACP `session/load` (#581). */
-const RESUMABLE_BACKENDS: ReadonlySet<RunnerId> = new Set<RunnerId>(['claude', 'codex', 'pi', 'omp', 'gemini']);
+ *  verdict nudge need it. Cursor has no resume yet; omp resumes its RPC session (#1139); Gemini
+ *  resumes through ACP `session/load` (#581); OpenCode reopens its server-side session (#2543). */
+const RESUMABLE_BACKENDS: ReadonlySet<RunnerId> = new Set<RunnerId>(['claude', 'codex', 'pi', 'omp', 'gemini', 'opencode']);
 /**
  * The reply to a one-question ask card without the card's own framing: a click on an option
  * sends `<header>: <label>` (`web/src/routes/task-thread/ask-card.tsx` `formatAnswer`), a typed
@@ -609,6 +609,7 @@ const CONTINUABLE_STATUSES: readonly string[] = ['done', 'failed', 'cancelled', 
 interface SendMessageOptions {
   /** Sent from an ask card: answers that card (Questions inbox spec). */
   askRequestId?: string;
+  answeredByManager?: QuestionClosed['answeredByManager'];
   /** The reply was already recorded when the message was accepted (a deferred flush). */
   replyNoted?: boolean;
   /** Typed by the user: a buffered message flags open cards replied-in-chat; an engine one never does. */
@@ -617,7 +618,7 @@ interface SendMessageOptions {
 
 interface ContinueRunOptions {
   /** The user's own Continue (the route): it answers `askRequestId`, or flags open cards as replied-in-chat. */
-  reply?: { askRequestId?: string };
+  reply?: Pick<SendMessageOptions, 'askRequestId' | 'answeredByManager'>;
   text?: string;
   images?: PastedContent[];
   runner?: RunnerId;
@@ -4009,6 +4010,7 @@ export class RunManager {
     this.store.recordTaskAsk(runId, {
       requestId,
       askedAt: attention.askedAt,
+      ...(this.dispatchOf(runId) ? {} : { managerMayAnswer: true }),
       ...(ask.id ? { cardId: ask.id } : {}),
       ...(ask.about ? { about: ask.about } : {}),
       questions: ask.questions.map((question) => ({
@@ -4083,11 +4085,13 @@ export class RunManager {
    * card; typed in the composer it closes nothing and flags every open card `replied-in-chat`.
    * Public for the Continue route, which delivers through `continueRun`.
    */
-  noteAskReply(runId: string, text: string, askRequestId?: string): void {
+  noteAskReply(runId: string, text: string, askRequestId?: string, answeredByManager?: QuestionClosed['answeredByManager']): void {
     const at = new Date().toISOString();
     if (askRequestId) {
       const answer = text.trim();
-      this.store.closeTaskAsks(runId, (ask) => ask.requestId === askRequestId, { reason: 'answered', at, ...(answer ? { answer } : {}) });
+      this.store.closeTaskAsks(runId, (ask) => ask.requestId === askRequestId, {
+        reason: 'answered', at, ...(answer ? { answer } : {}), ...(answeredByManager ? { answeredByManager } : {}),
+      });
       return;
     }
     this.store.flagTaskAsks(runId, () => true, { why: 'replied-in-chat', detail: 'you replied in the chat after it was asked', since: at });
@@ -6258,7 +6262,7 @@ export class RunManager {
     if (!startingUp && !sessionGap && !switching) return false;
     this.setDeferred(runId, [...(this.deferredMessages.get(runId) ?? []), content]);
     // Accepted is the reply's moment; the later flush must not count it twice.
-    if (!options.replyNoted && (options.userReply || options.askRequestId)) this.noteAskReply(runId, messageText(content), options.askRequestId);
+    if (!options.replyNoted && (options.userReply || options.askRequestId)) this.noteAskReply(runId, messageText(content), options.askRequestId, options.answeredByManager);
     return true;
   }
 
@@ -6280,9 +6284,9 @@ export class RunManager {
    * then offers "Continue" instead.
    */
   sendMessage(runId: string, content: PastedContent[], options: SendMessageOptions = {}): boolean {
-    const delivered = this.deliverMessage(runId, content, true, undefined, options.askRequestId) || this.reopenIdleParked(runId, content, options.askRequestId);
+    const delivered = this.deliverMessage(runId, content, true, undefined, options.askRequestId) || this.reopenIdleParked(runId, content, options);
     if (delivered) {
-      if (!options.replyNoted) this.noteAskReply(runId, messageText(content), options.askRequestId);
+      if (!options.replyNoted) this.noteAskReply(runId, messageText(content), options.askRequestId, options.answeredByManager);
       const state = this.active.get(runId);
       if (state) {
         state.monitoringWakeups = 0;
@@ -6300,14 +6304,15 @@ export class RunManager {
    * A message to an idle park reopens its session exactly as Continue does: to the user the
    * session never closed (spec 2026-11-04-idle-closed-attention-state § Revision).
    */
-  private reopenIdleParked(runId: string, content: PastedContent[], askRequestId?: string): boolean {
+  private reopenIdleParked(runId: string, content: PastedContent[], reply: SendMessageOptions): boolean {
     const run = this.store.getRun(runId);
     if (!run || !isIdleParked(run) || this.active.has(runId) || this.starting.has(runId)) return false;
     const text = messageText(content);
     if (continuePromptRefusal(text, content)) return false;
-    // Close the answered card BEFORE the continuation lists the open ones in its opening prompt.
-    if (askRequestId) this.noteAskReply(runId, text, askRequestId);
-    return this.continueRun(runId, { text, images: content.filter((block) => block.type !== 'text') }).ok;
+    return this.continueRun(runId, {
+      text, images: content.filter((block) => block.type !== 'text'),
+      ...(reply.askRequestId ? { reply } : {}),
+    }).ok;
   }
 
   /** Shared live-session delivery. Synthetic scheduler prompts reuse lifecycle
@@ -6732,7 +6737,7 @@ export class RunManager {
     const result = this.startContinuation(runId, opts, deferForCapacity, internal);
     // Recorded only once accepted (a refused Continue answers nothing), and still before the
     // continuation's opening prompt lists the open cards: that prompt is built after its awaits.
-    if (result.ok && opts.reply) this.noteAskReply(runId, opts.text ?? '', opts.reply.askRequestId);
+    if (result.ok && opts.reply) this.noteAskReply(runId, opts.text ?? '', opts.reply.askRequestId, opts.reply.answeredByManager);
     return result;
   }
 
@@ -10805,11 +10810,17 @@ export class RunManager {
     }
     sink.handle(event);
     if (event.type !== 'ask.requested' || state.cancelled) return;
+    const attention = this.recordAttention(event.requestId, event.questions);
+    if (event.managerMayAnswer === true) {
+      this.store.recordTaskAsk(runId, {
+        requestId: event.requestId, askedAt: attention.askedAt, questions: event.questions, managerMayAnswer: true,
+      });
+    }
     this.clearIdleTimer(state);
     this.leaveMonitoring(runId);
     this.clearMonitoringWakeTimer(state, runId);
     this.waiting.add(runId);
-    this.store.updateRun(runId, { status: 'waiting', activity: undefined, attentionRequest: this.recordAttention(event.requestId, event.questions) });
+    this.store.updateRun(runId, { status: 'waiting', activity: undefined, attentionRequest: attention });
     if (state.currentStepId) this.store.updateStep(runId, state.currentStepId, { status: 'waiting' });
     this.releaseSlot();
   }

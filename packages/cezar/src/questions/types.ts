@@ -28,6 +28,7 @@ export interface QuestionProvider {
 
 export interface AnswerOptions {
   reactivate?: boolean;
+  manager?: NonNullable<QuestionClosed['answeredByManager']>;
 }
 
 export type QuestionResult =

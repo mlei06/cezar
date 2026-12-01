@@ -508,7 +508,7 @@ describe('cez manager', () => {
     it('an unknown subcommand fails instead of being read as a run id', async () => {
       const { run, calls, errors } = harness();
       expect(await run('task', 'foo')).toBe(1);
-      expect(errors.at(-1)).toContain("unknown subcommand 'foo' for 'task'. Valid: create, say, switch, cancel, retry, budget, follow, unfollow, or a run id");
+      expect(errors.at(-1)).toContain("unknown subcommand 'foo' for 'task'. Valid: create, say, answer, switch, cancel, retry, budget, follow, unfollow, or a run id");
       expect(await run('job', 'frob')).toBe(1);
       expect(errors.at(-1)).toContain("unknown subcommand 'frob' for 'job'. Valid: add, list, remove");
       expect(calls).toEqual([]);

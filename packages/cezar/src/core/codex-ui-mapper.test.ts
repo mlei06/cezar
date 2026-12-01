@@ -939,7 +939,7 @@ describe('CodexAppServerRunner v2 wiring (against the bundled mock app-server)',
     );
     await asked;
     expect(v2).toContainEqual({
-      type: 'ask.requested', requestId: 'codex-ask-1', questions: [{
+      type: 'ask.requested', requestId: 'codex-ask-1', managerMayAnswer: true, questions: [{
         id: 'library', header: 'Library', question: 'Which test library?', multiSelect: false,
         options: [{ label: 'Vitest', description: 'Use the existing test runner.' },
           { label: 'Node test', description: 'Use node:test.' }],

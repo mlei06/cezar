@@ -16,10 +16,12 @@ import { loadWorkspaceConfig } from '../workspace/config.ts';
 import type { QuestionChange, QuestionProvider, QuestionResult } from '../questions/types.ts';
 import { readRunIndexFromDisk } from './run-index.ts';
 import type { RunRecord, RunStore } from './store.ts';
-import { ASK_ENDING_STATUSES, isAboutPr, isAboutTask, isOpenAsk, QUESTION_ALREADY_CLOSED } from './task-asks.ts';
+import { activeTaskRequestId, ASK_ENDING_STATUSES, isAboutPr, isAboutTask, isOpenAsk, QUESTION_ALREADY_CLOSED } from './task-asks.ts';
 
 export interface TaskQuestionDeps {
   contexts: ProjectContexts;
+  /** The server routes the boot project directly, outside the lazy context map. */
+  boot?: { context: ProjectContext; projectId: () => Promise<string> };
   /** Registered projects (id, root). Default: the workspace registry, read without probing. */
   listProjects?: () => Promise<ReadonlyArray<{ id: string; root: string }>>;
   /** A cold project's runs, read-only. Default: `readRunIndexFromDisk`. */
@@ -61,6 +63,8 @@ export function createTaskQuestionProvider(deps: TaskQuestionDeps): QuestionProv
   const wasFinal = new Map<string, boolean>();
   let projectsCache: { at: number; list: ReadonlyArray<{ id: string; root: string }> } | undefined;
   const coldCache = new Map<string, { mtimeMs: number; runs: RunRecord[] }>();
+  let boot: ProjectContext | undefined;
+  let disposed = false;
 
   const fire = (change: QuestionChange) => {
     for (const listener of [...listeners]) {
@@ -75,8 +79,10 @@ export function createTaskQuestionProvider(deps: TaskQuestionDeps): QuestionProv
   const notFound: QuestionResult = { ok: false, status: 404, error: 'question not found' };
   const alreadyClosed: QuestionResult = { ok: false, status: 409, error: QUESTION_ALREADY_CLOSED };
 
-  const builtContexts = (): ProjectContext[] =>
-    contexts.ids().map((id) => contexts.peek(id)).filter((ctx): ctx is ProjectContext => ctx !== undefined);
+  const builtContexts = (): ProjectContext[] => [
+    ...(boot ? [boot] : []),
+    ...contexts.ids().map((id) => contexts.peek(id)).filter((ctx): ctx is ProjectContext => ctx !== undefined && ctx.store !== boot?.store),
+  ];
 
   const item = (projectId: string, run: RunRecord, ask: TaskAskRecord): QuestionItem => ({
     key: questionKey({ kind: 'task', projectId, runId: run.id, requestId: ask.requestId }),
@@ -166,6 +172,13 @@ export function createTaskQuestionProvider(deps: TaskQuestionDeps): QuestionProv
     coldCache.delete(ctx.id);
   };
 
+  const bootSource = deps.boot;
+  const registerBoot = bootSource?.projectId().then((id) => {
+    if (disposed) return;
+    boot = { ...bootSource.context, id };
+    attach(boot);
+    fire({});
+  }).catch(() => undefined);
   for (const ctx of builtContexts()) attach(ctx);
   cleanups.push(contexts.onContextBuilt((ctx) => {
     attach(ctx);
@@ -209,7 +222,8 @@ export function createTaskQuestionProvider(deps: TaskQuestionDeps): QuestionProv
   /** The project's live context, built if needed: acting on a question is a reason to open it. */
   const contextFor = async (projectId: string): Promise<ProjectContext | QuestionResult> => {
     try {
-      const ctx = await contexts.context(projectId);
+      await registerBoot;
+      const ctx = boot && (projectId === boot.id || projectId === 'default') ? boot : await contexts.context(projectId);
       attach(ctx);
       return ctx;
     } catch (err) {
@@ -238,6 +252,7 @@ export function createTaskQuestionProvider(deps: TaskQuestionDeps): QuestionProv
 
   return {
     async list() {
+      await registerBoot;
       const built = builtContexts();
       const builtIds = new Set(built.map((ctx) => ctx.id));
       const out = built.flatMap((ctx) => itemsOf(ctx.id, ctx.store.listRuns()));
@@ -250,19 +265,33 @@ export function createTaskQuestionProvider(deps: TaskQuestionDeps): QuestionProv
 
     owns: (key) => parseQuestionKey(key)?.kind === 'task',
 
-    async answer(key, text) {
+    async answer(key, text, options) {
       const found = await resolve(key);
       if ('ok' in found) return found;
-      if (found.ask.closed) return alreadyClosed;
       const { ctx, runId, requestId } = found;
+      const manager = options?.manager;
+      if (manager && (found.run.startedByManager?.id !== manager.id || !found.ask.managerMayAnswer)) {
+        return { ok: false, status: 409, error: 'this question requires the owner' };
+      }
+      if (found.ask.closed) return manager ? current(ctx, runId, requestId) : alreadyClosed;
       const blocked = await deps.providerBlocked?.(ctx, found.run);
       if (blocked) return { ok: false, status: 409, error: blocked };
+      // Another answer may have landed while the provider check was in flight.
+      const live = ctx.store.getRun(runId);
+      const open = live?.asks?.find((ask) => ask.requestId === requestId);
+      if (!open) return notFound;
+      if (open.closed) return manager ? current(ctx, runId, requestId) : alreadyClosed;
+      if (manager && (activeTaskRequestId(live) !== requestId || !open.managerMayAnswer)) {
+        return { ok: false, status: 409, error: 'this question is no longer the task’s active request' };
+      }
+      const reply = { askRequestId: requestId, ...(manager ? { answeredByManager: manager } : {}) };
       const content = [{ type: 'text' as const, text }];
       // The composer's ladder (live session → between sessions), then the Continue an awaiting-answer run needs.
-      const delivered = ctx.manager.sendMessage(runId, content, { askRequestId: requestId })
-        || ctx.manager.deferMessage(runId, content, { askRequestId: requestId })
-        || ctx.manager.continueRun(runId, { text, reply: { askRequestId: requestId } }).ok;
+      const delivered = ctx.manager.sendMessage(runId, content, reply)
+        || ctx.manager.deferMessage(runId, content, reply)
+        || ctx.manager.continueRun(runId, { text, reply }).ok;
       if (!delivered) return { ok: false, status: 409, error: 'the task cannot take an answer now' };
+      if (manager) ctx.store.flush();
       return current(ctx, runId, requestId);
     },
 
@@ -289,6 +318,7 @@ export function createTaskQuestionProvider(deps: TaskQuestionDeps): QuestionProv
     },
 
     dispose() {
+      disposed = true;
       for (const cleanup of cleanups.splice(0)) cleanup();
       listeners.clear();
     },

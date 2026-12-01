@@ -1,0 +1,62 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { managerPlanSchema, managerRecordCommandSchema } from '@open-mercato/cezar-contract';
+
+import { managerRecordsContext, ProjectManagerRecords } from './records.ts';
+
+const manager = { type: 'manager', managerId: 'manager-a' } as const;
+const owner = { type: 'owner' } as const;
+let directory: string;
+let store: ProjectManagerRecords;
+const apply = (input: unknown, actor = manager as typeof manager | typeof owner) =>
+  store.apply(manager.managerId, managerRecordCommandSchema.parse(input), actor, (id) => id === 'task-1');
+
+beforeEach(() => {
+  directory = mkdtempSync(join(tmpdir(), 'cezar-manager-records-'));
+  store = new ProjectManagerRecords(directory);
+});
+afterEach(() => rmSync(directory, { recursive: true, force: true }));
+
+describe('project manager records', () => {
+  it('reopens a multi-step plan with linked tasks and keeps it in context until explicit completion', async () => {
+    const plan = await apply({
+      action: 'create-plan', objective: 'Rehearse the release', acceptance: 'Record browser evidence', nextAction: 'Verify',
+      steps: [{ id: 'verify', title: 'Verify', taskIds: ['task-1'] }, { id: 'review', title: 'Review', dependsOn: ['verify'] }],
+    });
+    await expect(apply({ action: 'update-step', id: plan.id, revision: 1, stepId: 'review', state: 'done', evidence: 'Approved' })).rejects.toMatchObject({ status: 409 });
+    await apply({ action: 'update-step', id: plan.id, revision: 1, stepId: 'verify', state: 'done', evidence: 'Screenshots attached' });
+    store = new ProjectManagerRecords(directory);
+    expect(store.list('manager-a').plans[0]?.steps[0]?.taskIds).toEqual(['task-1']);
+    expect(store.list('manager-b').plans).toEqual([]);
+    await apply({ action: 'update-step', id: plan.id, revision: 2, stepId: 'review', state: 'done', evidence: 'Approved' });
+    expect(managerRecordsContext('project', store.list())).toContain('2/2');
+    await apply({ action: 'complete-plan', id: plan.id, revision: 3, evidence: 'Acceptance checks verified' });
+    expect(managerRecordsContext('project', store.list())).toBe('');
+    expect(store.list().plans[0]?.history).toHaveLength(4);
+  });
+
+  it('rejects cycles and serializes concurrent writes against the expected revision', async () => {
+    const input = { action: 'create-plan', objective: 'Rehearse', acceptance: 'Verify', nextAction: 'Verify' };
+    await expect(apply({ ...input, steps: [{ id: 'verify', title: 'Verify', dependsOn: ['verify'] }] })).rejects.toMatchObject({ status: 400 });
+    const plan = managerPlanSchema.parse(await apply({ ...input, steps: [{ id: 'verify', title: 'Verify' }] }));
+    const writes = await Promise.allSettled(['Inspect', 'Rehearse'].map((decision) =>
+      apply({ action: 'update-plan', id: plan.id, revision: plan.revision, decision })));
+    expect(writes.filter((write) => write.status === 'fulfilled')).toHaveLength(1);
+    expect(store.list().plans[0]?.decisions).toHaveLength(1);
+  });
+
+  it('keeps acknowledged notes in context until resolution and deduplicates acknowledgements', async () => {
+    const note = await apply({ action: 'create-note', title: 'Rehearsal verified', body: 'Browser screenshots saved' });
+    const command = { action: 'acknowledge-note', id: note.id, revision: 1 };
+    await apply(command, owner);
+    const duplicate = await apply(command, owner);
+    expect(duplicate.revision).toBe(2);
+    expect(duplicate.history).toHaveLength(2);
+    expect(managerRecordsContext('project', store.list())).toContain('"acknowledged":true');
+    await apply({ action: 'resolve-note', id: note.id, revision: 2 });
+    expect(managerRecordsContext('project', store.list())).toBe('');
+    expect(store.list().notes).toHaveLength(1);
+  });
+});

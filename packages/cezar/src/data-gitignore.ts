@@ -27,6 +27,7 @@ export const DATA_GITIGNORE_ENTRIES = [
   // `skills/` alongside it are meant to be committable), which means a new state directory that
   // is not named here is covered by nothing at all. `data-gitignore.test.ts` guards that rule.
   'attachments/',
+  'manager-records/',
   'worktrees/',
   'artifacts/', // agent-published pages per run (spec 2026-10-22-html-artifacts-and-impact)
   'published-artifacts/', // project-owned files (factory spec D13)

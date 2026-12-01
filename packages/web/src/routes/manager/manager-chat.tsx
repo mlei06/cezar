@@ -1,3 +1,4 @@
+import { ManagerReturnCards } from './manager-records'
 import { useQueryClient } from '@tanstack/react-query'
 import { ArrowDownIcon, ArrowLeftIcon, BotIcon, ListChecksIcon, LoaderCircleIcon, PanelRightIcon, PauseIcon, PlayIcon, RefreshCwIcon } from 'lucide-react'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
@@ -760,6 +761,8 @@ function ManagerChat({ manager }: { manager: ManagerSummary }) {
           </Button>
         </div>
       ) : null}
+
+      <ManagerReturnCards managerId={id} />
 
       {waiting > 0 ? (
         // Replaces the floating "N approvals waiting" pill (design, Proposal 10).

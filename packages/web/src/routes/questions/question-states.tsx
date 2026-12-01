@@ -13,9 +13,10 @@ import type { QuestionClosed } from '@open-mercato/cezar-api-client'
 type Asker = 'manager' | 'agent'
 
 /** "Closed: replaced", as text: reasons are never colour alone (design § E). */
-export function closedHeadline(closed: Pick<QuestionClosed, 'reason' | 'answeredIn'>, asker: Asker): string {
+export function closedHeadline(closed: Pick<QuestionClosed, 'reason' | 'answeredIn' | 'answeredByManager'>, asker: Asker): string {
   switch (closed.reason) {
     case 'answered':
+      if (closed.answeredByManager) return `Answered by ${closed.answeredByManager.name ?? 'the manager'}`
       if (closed.answeredIn?.startsWith('task:')) return 'Answered in the task'
       if (closed.answeredIn?.startsWith('manager:')) return 'Answered in the manager’s chat'
       return 'Answered'
@@ -28,7 +29,7 @@ export function closedHeadline(closed: Pick<QuestionClosed, 'reason' | 'answered
 }
 
 export function QuietClosedAsk({ closed, questions, asker, id, link, className }: {
-  closed: Pick<QuestionClosed, 'reason' | 'detail' | 'answer' | 'answeredIn'> & { at?: string | undefined }
+  closed: Pick<QuestionClosed, 'reason' | 'detail' | 'answer' | 'answeredIn' | 'answeredByManager'> & { at?: string | undefined }
   questions: readonly { header: string; question: string }[]
   asker: Asker
   /** The `#decision-<id>` anchor a "Go to the newer question" link from another card lands on. */

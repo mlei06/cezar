@@ -8,7 +8,7 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 import { cezarHomeDir } from '../paths.ts';
 import { parseArgs } from 'node:util';
 import type { ManagerAgentsResponse, ManagerCancelTaskResponse, ManagerCreateTaskResponse, ManagerFollowTaskResponse, ManagerForwarded, ManagerMemoryResponse, ManagerMessage, ManagerSnapshot, ManagerSnapshotProject, ManagerTaskMessageResponse, WorkflowCatalogEntry } from '@open-mercato/cezar-contract';
-import { managerProjectsResponseSchema, agentStepSecretsSchema, RUNNER_IDS, runnerSchema, runnerDiscoversModels, runnerModelCatalogResponseSchema, runBudgetSchema, secretsListSchema, skillSchema, managerAccessOf, managerMemoryKeySchema, managerMemoryKindSchema, managerTaskEffortSchema, MANAGER_MEMORY_LIMITS, type Manager } from '@open-mercato/cezar-contract';
+import { managerRecordCommandSchema, managerProjectsResponseSchema, agentStepSecretsSchema, RUNNER_IDS, runnerSchema, runnerDiscoversModels, runnerModelCatalogResponseSchema, runBudgetSchema, secretsListSchema, skillSchema, managerAccessOf, managerMemoryKeySchema, managerMemoryKindSchema, managerTaskEffortSchema, MANAGER_MEMORY_LIMITS, type Manager } from '@open-mercato/cezar-contract';
 import { runAutomationCommand } from '../automations/automation-cli.ts';
 import { missingCockpitMessage } from '../cockpit-address.ts';
 import { parseConnectorTool } from './connectors.ts';
@@ -42,7 +42,8 @@ const USAGE = `cez manager — the tools of a cezar manager's agent (CEZ_MANAGER
   cez manager status | attention | tasks | prs   what is going on (add --json for data)
   cez manager task <run> [--project <id>]        one task, its model, PR, last message and children
   cez manager task create --project <id> [--title t] [--workflow w] [--skill s] [--runner r] [--account id] [--model m] [--effort e] [--dispatch] "<objective>"
-  cez manager task say --project <id> <run> [--model m] [--effort e] [--fresh] "<text>"
+  cez manager task say --project <id> <run> [--model m] [--effort e] [--fresh] [--skill name] "<text>"
+  cez manager task answer --project <id> <run> --question <id> [--reason "<why>"] "<answer>"
                                                  --model/--effort/--fresh only when it continues a finished task;
                                                  --fresh starts a new session with no prior conversation
   cez manager task switch --project <id> <run> [--runner r] [--account id] [--model m] [--effort e]
@@ -73,6 +74,10 @@ const USAGE = `cez manager — the tools of a cezar manager's agent (CEZ_MANAGER
                                                  proposes one connector call (--tool may also be the full
                                                  mcp__<key>__<tool>); the user approves it in the chat and
                                                  cezar runs exactly that call
+  cez manager guide                            show the manage-project skill
+  cez manager skills --project <id>             list the project skills
+  cez manager records --project <id> [--id <plan-or-note-id>]
+  cez manager records --project <id> --apply '<JSON command>'
   cez manager rename "<role>"                    a short role the user recognizes it by
 
   Every command and subcommand takes --help.`;
@@ -151,6 +156,17 @@ Starts a task.
   scores: 'cez manager scores [--project <id>] [--since <date|7d>] [--group-by scorer|category|target]',
   improve: 'cez manager improve [--project <id>]',
   'task budget': 'cez manager task budget <run> [--project <id>] [--tokens N] [--minutes N] [--usd N] — raise a task budget.',
+  records: `cez manager records --project <id> [--id <record>]
+cez manager records --project <id> --apply '<JSON>'
+  create-plan: objective, acceptance, nextAction, steps [{id, title, dependsOn?, taskIds?}], prerequisites?, decisions?
+  update-plan: id, revision, nextAction?, status?, blocker?, decision?, addSteps?
+  update-step: id, revision, stepId, state?, taskIds?, evidence?
+  complete-plan: id, revision, evidence
+  create-note: title, body, planId?, evidence?
+  acknowledge-note: id, revision, ownerRequestMessageId (owner's current /ack-note <id> message)
+  resolve-note: id, revision
+
+Put the action name in the JSON's action field. Read the current revision before changing a record.`,
   'task say': `cez manager task say --project <id> <run> [flags] "<text>"
 
 Messages a running task, or continues a finished one with the text.
@@ -160,6 +176,7 @@ Messages a running task, or continues a finished one with the text.
   --fresh            continue in a new agent session with no prior conversation (a finished task only):
                      same task id, worktree, branch and PR, but nothing anchors it on earlier verdicts.
                      The text is all it is told, so make it self-contained, e.g. the PR and what to check${CONTENT_HELP}`,
+  'task answer': 'cez manager task answer --project <id> <run> --question <id> [--reason "<why>"] "<answer>"\n\nAnswers an eligible question on your task. The task records the manager as the actor.',
   'task switch': `cez manager task switch --project <id> <run> [--runner r] [--account id] [--model m] [--effort e]
 
 Choose at least one agent flag. Switches a queued task before it starts, interrupts a live agent turn,
@@ -687,7 +704,7 @@ export async function runManagerCommand(
           return 0;
         }
         if (sub === 'say') {
-          const { values, positionals } = parse('task say', taskArgs, { project: { type: 'string' }, model: { type: 'string' }, effort: { type: 'string' }, fresh: { type: 'boolean' }, ...CONTENT_OPTIONS }, true);
+          const { values, positionals } = parse('task say', taskArgs, { project: { type: 'string' }, model: { type: 'string' }, effort: { type: 'string' }, fresh: { type: 'boolean' }, skill: { type: 'string' }, ...CONTENT_OPTIONS }, true);
           const effort = effortOf(values.effort);
           const [runId, ...words] = positionals;
           const { text, ...content } = runId ? await contentOf(words, values, io, env) : { text: '' };
@@ -695,11 +712,27 @@ export async function runManagerCommand(
           const project = await projectOf(values.project);
           const sent = await call<ManagerTaskMessageResponse>('/task-message', {
             method: 'POST',
-            body: { projectId: project.projectId, runId, ...(text ? { text } : {}), ...content, ...(values.model ? { model: values.model } : {}), ...(effort ? { effort } : {}), ...(values.fresh ? { freshContext: true } : {}) },
+            body: { projectId: project.projectId, runId, ...(text ? { text } : {}), ...content, ...(values.model ? { model: values.model } : {}), ...(effort ? { effort } : {}), ...(values.fresh ? { freshContext: true } : {}), ...(values.skill ? { skill: values.skill } : {}) },
           });
           io.log(values.fresh ? `continued ${runId} in a fresh session` : `sent to ${runId}`);
           if (sent.forwarded) io.log(forwardedLine(sent.forwarded));
           if (sent.notice) io.log(sent.notice);
+          return 0;
+        }
+        if (sub === 'answer') {
+          const { values, positionals } = parse('task answer', taskArgs, {
+            project: { type: 'string' }, question: { type: 'string' }, reason: { type: 'string' },
+          }, true);
+          const [runId, ...words] = positionals;
+          const text = words.join(' ').trim();
+          if (!runId || !values.question || !text) fail(HELP['task answer']!);
+          if (env.CEZ_MANAGER_TURN === 'watch') fail('a watch check is read-only');
+          const project = await projectOf(values.project);
+          const result = await call<{ item: { closed?: { answeredByManager?: { id: string } } } }>('/task-answer', {
+            method: 'POST',
+            body: { projectId: project.projectId, runId, requestId: values.question, text, ...(values.reason ? { reason: values.reason } : {}) },
+          });
+          io.log(result.item.closed?.answeredByManager ? `manager answer recorded for ${values.question}` : `question ${values.question} was already closed`);
           return 0;
         }
         if (sub === 'cancel') {
@@ -964,6 +997,34 @@ export async function runManagerCommand(
           : `unknown subcommand '${sub}' for 'job'. Valid: ${JOB_SUBCOMMANDS.join(', ')}. See: cez manager job --help`);
       }
       // falls through: `fail` never returns
+
+      case 'guide': {
+        parse('guide', rest, {});
+        const guide = managerSkillSources().get('manage-project');
+        if (!guide) fail('manage-project is unavailable');
+        io.log(await readFile(join(guide, 'SKILL.md'), 'utf8'));
+        return 0;
+      }
+      case 'records': {
+        const { values } = parse('records', rest, { project: { type: 'string' }, id: { type: 'string' }, apply: { type: 'string' } });
+        if (!values.project) fail('records requires --project <id>');
+        if (values.apply !== undefined) {
+          if (env.CEZ_MANAGER_TURN === 'watch') fail('a watch check is read-only');
+          if (values.id) fail('put the record ID in the command when using --apply');
+          const command = managerRecordCommandSchema.parse(JSON.parse(values.apply));
+          printJson(await call('/records', { method: 'POST', body: { projectId: values.project, command } }));
+        } else {
+          const { projects } = await call<{ projects: Array<{ plans: Array<{ id: string }>; notes: Array<{ id: string }> }> }>(
+            `/records?projectId=${encodeURIComponent(values.project)}`,
+          );
+          if (values.id) {
+            const record = projects.flatMap((project) => [...project.plans, ...project.notes]).find((item) => item.id === values.id);
+            if (!record) fail(`unknown plan or note ${values.id}`);
+            printJson(record);
+          } else printJson(projects);
+        }
+        return 0;
+      }
 
       case 'memory': {
         const [sub, ...memoryArgs] = rest;

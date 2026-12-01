@@ -180,7 +180,11 @@ export function createQuestionInbox(deps: QuestionInboxDeps): QuestionInbox {
       const answeredIn = `task:${projectId}/${runId}`;
       for (const m of copies) {
         const next: QuestionClosed = closed.reason === 'answered'
-          ? { reason: 'answered', at: new Date(now()).toISOString(), answeredIn, ...(closed.answer !== undefined ? { answer: closed.answer } : {}) }
+          ? {
+              reason: 'answered', at: new Date(now()).toISOString(), answeredIn,
+              ...(closed.answer !== undefined ? { answer: closed.answer } : {}),
+              ...(closed.answeredByManager ? { answeredByManager: closed.answeredByManager } : {}),
+            }
           : { reason: closed.reason, at: new Date(now()).toISOString(), ...(closed.detail !== undefined ? { detail: closed.detail } : {}) };
         await manager.close(m.key, next).catch(() => undefined);
       }

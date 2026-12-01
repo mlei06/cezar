@@ -133,6 +133,27 @@ describe('createTaskQuestionProvider', () => {
     expect(contextSpy).not.toHaveBeenCalled();
   });
 
+  it('uses the boot project’s actual store and registry ID outside the lazy map', async () => {
+    const boot = project('default');
+    const runId = newRun(boot);
+    boot.store.recordTaskAsk(runId, ask('routine'));
+    const manager = boot.manager as unknown as ReturnType<typeof fakeManager>;
+    manager.sendMessage.mockImplementation(() => {
+      boot.store.closeTaskAsks(runId, () => true, { reason: 'answered', at: new Date().toISOString(), answer: 'A' });
+      return true;
+    });
+    const result = createTaskQuestionProvider({
+      contexts,
+      boot: { context: boot, projectId: async () => 'primary' },
+      listProjects: async () => [{ id: 'primary', root: boot.root }],
+    });
+    disposers.push(() => { result.dispose(); boot.store.flush(); });
+    const key = questionKey({ kind: 'task', projectId: 'primary', runId, requestId: 'routine' });
+    expect((await result.list()).map((item) => item.key)).toEqual([key]);
+    expect(await result.answer(key, 'A')).toMatchObject({ ok: true, item: { key, closed: { answer: 'A' } } });
+    expect(manager.sendMessage).toHaveBeenCalledTimes(1);
+  });
+
   it('answer() delivers with askRequestId, falling back to Continue; a closed question is 409', async () => {
     const ctx = project('alpha');
     build(ctx);
@@ -161,6 +182,39 @@ describe('createTaskQuestionProvider', () => {
     expect(await provider().answer(missing, 'A')).toEqual({ ok: false, status: 409, error: 'project folder not found: gone' });
     expect(await provider().dismiss(missing)).toMatchObject({ ok: false, status: 409 });
     expect(await provider().answer(questionKey({ kind: 'task', projectId: 'nope', runId: 'run1', requestId: 'r1' }), 'A')).toMatchObject({ ok: false, status: 404 });
+  });
+
+  it('delivers an eligible answer once and attributes it to the manager that started the task', async () => {
+    const ctx = project('alpha');
+    build(ctx);
+    const runId = newRun(ctx);
+    ctx.store.updateRun(runId, {
+      startedByManager: { id: 'manager-one', name: 'Manager One' },
+      attentionRequest: { requestId: 'routine', askedAt: new Date().toISOString(), questions: [{ question: 'Which scope?' }] },
+    });
+    ctx.store.recordTaskAsk(runId, ask('owner'));
+    ctx.store.recordTaskAsk(runId, ask('routine', { managerMayAnswer: true, questions: [{ header: 'Different', question: 'Which scope?', options: [] }] }));
+    const manager = ctx.manager as unknown as ReturnType<typeof fakeManager>;
+    const actor = { id: 'manager-one', reason: 'Within the approved scope' };
+    manager.sendMessage.mockImplementation(() => {
+      ctx.store.closeTaskAsks(runId, (question) => question.requestId === 'routine', {
+        reason: 'answered', at: new Date().toISOString(), answer: 'Use A', answeredByManager: actor,
+      });
+      return true;
+    });
+    const questions = provider();
+    const key = (requestId: string) => questionKey({ kind: 'task', projectId: 'alpha', runId, requestId });
+    expect(await questions.answer(key('owner'), 'Yes', { manager: actor })).toMatchObject({ ok: false, status: 409 });
+    expect(await questions.answer(key('routine'), 'Yes', { manager: { id: 'other-manager' } })).toMatchObject({ ok: false, status: 409 });
+    const answers = await Promise.all([
+      questions.answer(key('routine'), 'Use A', { manager: actor }),
+      questions.answer(key('routine'), 'Use A', { manager: actor }),
+    ]);
+    for (const answer of answers) expect(answer).toMatchObject({ ok: true, item: { closed: { answeredByManager: actor } } });
+    expect(manager.sendMessage).toHaveBeenCalledTimes(1);
+    expect(manager.sendMessage).toHaveBeenCalledWith(runId, [{ type: 'text', text: 'Use A' }], {
+      askRequestId: 'routine', answeredByManager: actor,
+    });
   });
 
   it('answer() answers 409 when no rung can take the message', async () => {

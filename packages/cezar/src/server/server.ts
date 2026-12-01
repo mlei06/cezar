@@ -44,6 +44,8 @@ import {
   managerActionParamSchema,
   managerAgentsQuerySchema,
   managerCreateTaskInputSchema,
+  managerProjectRecordCommandSchema,
+  managerRecordCommandSchema,
   managerIdParamSchema,
   managerMemoryParamSchema,
   putManagerMemoryInputSchema,
@@ -52,6 +54,7 @@ import {
   managerProposeActionInputSchema,
   managerTaskDetailQuerySchema,
   managerTaskMessageInputSchema,
+  managerTaskAnswerInputSchema,
   managerFollowTaskInputSchema,
   managerCancelTaskInputSchema,
   managerRetryTaskInputSchema,
@@ -67,13 +70,14 @@ import {
   workspaceLayoutsSchema,
 } from '@open-mercato/cezar-contract';
 import { describeAction, ensureManagerShim, ManagerEngine, MANAGER_INACTIVE, type ManagerEngineDeps } from '../managers/engine.ts';
+import { ManagerRecordError, ProjectManagerRecords } from '../managers/records.ts';
 import { readColdRuns, type ManagerProjectSource } from '../managers/snapshot.ts';
 import { ManagerStore } from '../managers/store.ts';
 import { watchAutomationReports } from '../managers/automation-reports.ts';
 import { watchTaskReports } from '../managers/task-reports.ts';
 import { createManagerQuestionProvider, openAsk } from '../managers/questions.ts';
 import { createTaskQuestionProvider } from '../runs/questions.ts';
-import { askAlreadyClosed, QUESTION_ALREADY_CLOSED } from '../runs/task-asks.ts';
+import { askAlreadyClosed, managerMessageNeedsOwner, QUESTION_ALREADY_CLOSED } from '../runs/task-asks.ts';
 import { createQuestionInbox } from '../questions/inbox.ts';
 import { questionsTopic } from '../questions/topic.ts';
 import type { QuestionProvider } from '../questions/types.ts';
@@ -6329,7 +6333,7 @@ export function createAppParts(deps: ServerDeps) {
       let answered: MessageResponse | undefined;
       try {
         // A card answered from a stale tab (Questions inbox spec); inside the try so the receipt settles.
-        if (askAlreadyClosed(run, parsed.data.askRequestId)) return c.json({ error: QUESTION_ALREADY_CLOSED }, 409);
+        if (askAlreadyClosed(store.getRun(id) ?? run, parsed.data.askRequestId)) return c.json({ error: QUESTION_ALREADY_CLOSED }, 409);
         // Stacking onto a queued prompt mutates an existing task and invokes no provider.
         // Provider availability still gates live delivery after the record leaves `queued`, but
         // must not strand prompt authoring just because an unrelated fallback provider is
@@ -6342,6 +6346,11 @@ export function createAppParts(deps: ServerDeps) {
           });
           if (blocked) return c.json({ error: blocked }, 409);
         }
+        if (managerAgentTokenMatches(c.req.header(MANAGER_AGENT_HEADER))
+          && managerMessageNeedsOwner(store.getRun(id), c.req.header('x-cezar-manager-id'))) {
+          return c.json({ error: 'Use task answer for the active request or ask its owner to decide' }, 403);
+        }
+        if (askAlreadyClosed(store.getRun(id) ?? run, parsed.data.askRequestId)) return c.json({ error: QUESTION_ALREADY_CLOSED }, 409);
         const attachments = resolveAttachments(parsed.data.images);
         if (typeof attachments === 'string') return c.json({ error: attachments }, 400);
         const content: PastedContent[] = [
@@ -6508,7 +6517,7 @@ export function createAppParts(deps: ServerDeps) {
       if (receipt && 'prior' in receipt) return c.json(receipt.prior);
       let answered: ContinueResponse | undefined;
       try {
-        if (askAlreadyClosed(run, parsed.data.askRequestId)) return c.json({ error: QUESTION_ALREADY_CLOSED }, 409);
+        if (askAlreadyClosed(store.getRun(id) ?? run, parsed.data.askRequestId)) return c.json({ error: QUESTION_ALREADY_CLOSED }, 409);
         if (agentModelsLocked(repoRoot) && (parsed.data.model?.trim() || parsed.data.reasoningEffort?.trim())) {
           return c.json({ error: AGENT_MODELS_LOCKED_ERROR }, 409);
         }
@@ -6528,6 +6537,11 @@ export function createAppParts(deps: ServerDeps) {
           const account = await resolveWorkspaceProfile(provider, parsed.data.agentProfile);
           if ('error' in account) return c.json({ error: account.error }, 400);
         }
+        if (managerAgentTokenMatches(c.req.header(MANAGER_AGENT_HEADER))
+          && managerMessageNeedsOwner(store.getRun(id), c.req.header('x-cezar-manager-id'))) {
+          return c.json({ error: 'Use task answer for the active request or ask its owner to decide' }, 403);
+        }
+        if (askAlreadyClosed(store.getRun(id) ?? run, parsed.data.askRequestId)) return c.json({ error: QUESTION_ALREADY_CLOSED }, 409);
         const images = resolveAttachments(parsed.data.images);
         if (typeof images === 'string') return c.json({ error: images }, 400);
         const result = manager.continueRun(id, {
@@ -7751,6 +7765,24 @@ export function createAppParts(deps: ServerDeps) {
 
   // ---- chained family: follow-up inbox / todos (project-scoped) ----
   const todosRoutes = new Hono<ProjectApiEnv>()
+    .get('/manager-records', (c) => c.json(new ProjectManagerRecords(c.get('project').dataDir).list()))
+    .post('/manager-records/:id', paramZodValidator(managerIdParamSchema), jsonZodValidator(managerRecordCommandSchema), async (c) => {
+      const command = c.req.valid('json');
+      if (command.action !== 'acknowledge-note' && command.action !== 'resolve-note') {
+        return c.json({ error: 'Use the manager to edit plans or create notes' }, 403);
+      }
+      if (command.action === 'acknowledge-note' && command.ownerRequestMessageId) {
+        return c.json({ error: 'An owner action does not take a message ID' }, 400);
+      }
+      try {
+        return c.json({ record: await new ProjectManagerRecords(c.get('project').dataDir).apply(
+          c.req.valid('param').id, command, { type: 'owner' }, () => false,
+        ) });
+      } catch (error) {
+        if (error instanceof ManagerRecordError) return c.json({ error: error.message }, error.status);
+        throw error;
+      }
+    })
     .get('/todos', async (c) => c.json(capabilities().followups ? await readTodos(c.get('project').dataDir) : []))
 
     // Check off = delete the entry.
@@ -10135,6 +10167,7 @@ export function createAppParts(deps: ServerDeps) {
         id: project.id,
         name: project.name || basename(project.root),
         root: project.root,
+        dataDir: owned?.dataDir,
         available: existsSync(project.root),
         runs: () => {
           if (owned) return owned.store.listRuns();
@@ -10201,6 +10234,7 @@ export function createAppParts(deps: ServerDeps) {
       headers.set(MANAGER_AGENT_HEADER, MANAGER_AGENT_TOKEN);
       return managerLoopback.request(path, { ...init, headers });
     },
+    answerTaskQuestion: (key, text, options) => taskQuestions.answer(key, text, options),
     costVisible: () => capabilities().costMetrics,
     autoResume: () => deps.semaphore?.autoResumeOnUsageLimit() ?? true,
     releaseHoldActive: () => deps.semaphore?.releaseHold?.current() !== undefined,
@@ -10244,6 +10278,7 @@ export function createAppParts(deps: ServerDeps) {
   // managers off the manager provider is gated out and the inbox serves task questions only.
   const taskQuestions = createTaskQuestionProvider({
     contexts,
+    boot: { context: bootContext, projectId: resolveBootProject },
     // The gate the messages and Continue routes meet before an answer reaches the agent.
     providerBlocked: (ctx, run) => {
       const live = ['running', 'waiting'].includes(run.status) && run.idleClosedAt === undefined && run.awaitingAnswerSince === undefined;
@@ -10590,6 +10625,15 @@ export function createAppParts(deps: ServerDeps) {
       const created = await managerEngine.create(c.req.valid('json'), { sid: deviceSid(c.req.header('x-cezar-sid')) });
       return 'error' in created ? c.json({ error: created.error }, created.status) : c.json(created, 201);
     })
+    .get('/workspace/managers/:id/records', paramZodValidator(managerIdParamSchema), async (c) => {
+      const result = await managerEngine.records(c.req.valid('param').id, c.req.query('projectId'));
+      return 'error' in result ? c.json({ error: result.error }, result.status) : c.json(result);
+    })
+    .post('/workspace/managers/:id/records', paramZodValidator(managerIdParamSchema), jsonZodValidator(managerProjectRecordCommandSchema), async (c) => {
+      const { projectId, command } = c.req.valid('json');
+      const result = await managerEngine.changeRecord(c.req.valid('param').id, projectId, command);
+      return 'error' in result ? c.json({ error: result.error }, result.status) : c.json(result);
+    })
     .get('/workspace/managers/:id', paramZodValidator(managerIdParamSchema), async (c) => {
       const manager = await managerEngine.summary(c.req.valid('param').id);
       return manager ? c.json(manager) : c.json(MANAGER_NOT_FOUND, 404);
@@ -10724,6 +10768,10 @@ export function createAppParts(deps: ServerDeps) {
     .post('/workspace/managers/:id/task-message', paramZodValidator(managerIdParamSchema), jsonZodValidator(managerTaskMessageInputSchema), async (c) => {
       const sent = await managerEngine.taskMessage(c.req.valid('param').id, c.req.valid('json'));
       return 'error' in sent ? c.json({ error: sent.error }, sent.status) : c.json(sent);
+    })
+    .post('/workspace/managers/:id/task-answer', paramZodValidator(managerIdParamSchema), jsonZodValidator(managerTaskAnswerInputSchema), async (c) => {
+      const result = await managerEngine.answerTask(c.req.valid('param').id, c.req.valid('json'));
+      return 'error' in result ? c.json({ error: result.error }, result.status) : c.json(result);
     })
     .post('/workspace/managers/:id/follows', paramZodValidator(managerIdParamSchema), jsonZodValidator(managerFollowTaskInputSchema), async (c) => {
       const followed = await managerEngine.followTask(c.req.valid('param').id, c.req.valid('json'));

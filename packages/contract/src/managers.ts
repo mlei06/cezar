@@ -905,12 +905,22 @@ export const managerTaskMessageInputSchema = z.object({
   effort: managerTaskEffortSchema.optional(),
   /** Only for a finished task: continue it in a new session with no prior conversation. */
   freshContext: z.boolean().optional(),
+  skill: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,99}$/).optional(),
   ...forwardFields,
 }).refine((input) => Boolean(input.text) || input.fromMessage !== undefined, {
   message: 'write a message or forward one (fromMessage)',
   path: ['text'],
 });
 export type ManagerTaskMessageInput = z.infer<typeof managerTaskMessageInputSchema>;
+
+export const managerTaskAnswerInputSchema = z.strictObject({
+  projectId: boundedId,
+  runId: boundedId,
+  requestId: boundedId,
+  text: z.string().trim().min(1).max(4000),
+  reason: z.string().trim().min(1).max(300).optional(),
+});
+export type ManagerTaskAnswerInput = z.infer<typeof managerTaskAnswerInputSchema>;
 
 /** `follow: false` unfollows. A manager hears about the tasks it created without this. */
 export const managerFollowTaskInputSchema = z.object({
@@ -993,6 +1003,7 @@ export const managerTaskDetailSchema = z.object({
   task: managerSnapshotTaskSchema,
   /** The tail of the task's assistant text — what the manager quotes back. */
   lastMessage: z.string().optional(),
+  openQuestion: z.object({ requestId: z.string(), managerMayAnswer: z.boolean() }).optional(),
   children: z.array(managerSnapshotTaskSchema),
 });
 export type ManagerTaskDetail = z.infer<typeof managerTaskDetailSchema>;
