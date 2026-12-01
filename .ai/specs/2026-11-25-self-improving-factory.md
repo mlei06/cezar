@@ -1,6 +1,6 @@
 # The self-improving factory
 
-Status: draft v5.64, 2026-12-01. Fork: `mlei06/cezar`, trunk `factory`. Spec owner: the overseer (see the roadmap). Implementation plan: `2026-11-25-self-improving-factory-roadmap.md`. Findings during the build: `2026-11-25-self-improving-factory-observations.md`.
+Status: draft v5.65, 2026-12-01. Fork: `mlei06/cezar`, trunk `factory`. Spec owner: the overseer (see the roadmap). Implementation plan: `2026-11-25-self-improving-factory-roadmap.md`. Findings during the build: `2026-11-25-self-improving-factory-observations.md`.
 
 ## TLDR
 
@@ -672,6 +672,10 @@ The owner can open an agent at Cezar workspace level and ask it to perform the s
 
 **Cockpit access.** The laptop opens an authenticated HTTPS URL in front of Cezar on the VM. The front end handles sign-in and TLS. The cockpit streams artifact downloads to the laptop browser through that origin (D13).
 
+**VM selection and operations.** Compare both candidate VMs for private network reachability, disk and memory headroom, and active Jenkins services and dependencies. Keep live Jenkins intact. Prefer an independent Cezar service account and data directory. Reuse the managed installer and version selector for upgrades and rollback, with a service restart and health check tied to the selected version. Use Jenkins for delivery only if it simplifies release ownership or supplies a needed build artifact. Keep the VM login credential in the Cezar project's managed secrets under the required audience.
+
+**Migration and acceptance.** Transfer the Open WebUI, PATH, TMS, and QDTS projects, their repository locations and their existing project credential grants. Scope credentials to their original projects and verify access on the target without printing values. Preserve the source workspace until HTTPS, project access, browser interaction and artifact download pass. Exercise a pinned upgrade and rollback on the VM. Then ask the migrated Open WebUI manager to deploy v0.13.5 and verify the resulting deployment record, reported version, health and browser behavior.
+
 **VM development baseline.** Provision Git, GitHub CLI (`gh`), Azure CLI (`az`) with the `azure-devops` extension, Node/npm, Python/`uv`, `rg`, `jq`, `curl`, and Docker Engine with Compose for the containerized projects. Install Graphify and expose the Graphify and ponytail skills to the task catalog. Provision Playwright Chromium and its host dependencies for browser verification. Install the harness CLIs the workspace uses. Verify tool discovery from the Cezar service account and its actual `PATH`. Configure project-specific tools and MCP servers as needed.
 
 **Forge access.** Install the Azure extension under the Cezar service account with `az extension add --name azure-devops`. Verify GitHub and Azure reads with `gh pr view` and `az repos pr show` against the appropriate repos. When using PAT credentials, Azure CLI reads `AZURE_DEVOPS_EXT_PAT` and Cezar’s built-in Azure PR publishing reads the project’s `AZURE_DEVOPS_PAT`. Verify both paths separately for Azure projects. Keep credentials outside the installation image and supply them through the intended account or project scope.
@@ -955,6 +959,8 @@ Every route has its zod schema in `packages/contract` first, per AGENTS.md.
 4. **Scoring the managers:** apply the same metrics, scorers and improvement to manager turns, after D6.
 
 ## Changelog
+
+- **v5.65:** D15 records VM selection, version switching, project migration and Open WebUI deployment acceptance.
 
 - **v5.64:** D14 records that operator Full access is an installation-local preference. D3 records the prompt-only comment policy.
 
