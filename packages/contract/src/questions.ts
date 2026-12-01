@@ -41,7 +41,7 @@ export const questionClosedSchema = z.object({
   /** Answered on the linked copy: `task:<projectId>/<runId>` or `manager:<managerId>`. */
   answeredIn: z.string().optional(),
   /** The manager that answered on behalf of the user. */
-  answeredByManager: z.object({ id: z.string(), reason: z.string().max(300).optional() }).optional(),
+  answeredByManager: z.object({ id: z.string(), name: z.string().optional(), reason: z.string().max(300).optional() }).optional(),
 });
 export type QuestionClosed = z.infer<typeof questionClosedSchema>;
 

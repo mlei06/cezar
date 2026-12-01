@@ -133,6 +133,27 @@ describe('createTaskQuestionProvider', () => {
     expect(contextSpy).not.toHaveBeenCalled();
   });
 
+  it('uses the boot project’s actual store and registry ID outside the lazy map', async () => {
+    const boot = project('default');
+    const runId = newRun(boot);
+    boot.store.recordTaskAsk(runId, ask('routine'));
+    const manager = boot.manager as unknown as ReturnType<typeof fakeManager>;
+    manager.sendMessage.mockImplementation(() => {
+      boot.store.closeTaskAsks(runId, () => true, { reason: 'answered', at: new Date().toISOString(), answer: 'A' });
+      return true;
+    });
+    const result = createTaskQuestionProvider({
+      contexts,
+      boot: { context: boot, projectId: async () => 'primary' },
+      listProjects: async () => [{ id: 'primary', root: boot.root }],
+    });
+    disposers.push(() => { result.dispose(); boot.store.flush(); });
+    const key = questionKey({ kind: 'task', projectId: 'primary', runId, requestId: 'routine' });
+    expect((await result.list()).map((item) => item.key)).toEqual([key]);
+    expect(await result.answer(key, 'A')).toMatchObject({ ok: true, item: { key, closed: { answer: 'A' } } });
+    expect(manager.sendMessage).toHaveBeenCalledTimes(1);
+  });
+
   it('answer() delivers with askRequestId, falling back to Continue; a closed question is 409', async () => {
     const ctx = project('alpha');
     build(ctx);

@@ -28,6 +28,7 @@ export interface ManagerProjectSource {
   name: string;
   root: string;
   available: boolean;
+  dataDir?: string;
   runs(): RunRecord[];
   /** Enabled automations whose newest log line is an error. Empty for a project not open here. */
   automationFailures(): Array<{ id: string; name: string; reason?: string; at: string }>;

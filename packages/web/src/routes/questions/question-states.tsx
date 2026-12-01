@@ -16,7 +16,7 @@ type Asker = 'manager' | 'agent'
 export function closedHeadline(closed: Pick<QuestionClosed, 'reason' | 'answeredIn' | 'answeredByManager'>, asker: Asker): string {
   switch (closed.reason) {
     case 'answered':
-      if (closed.answeredByManager) return 'Answered by the manager'
+      if (closed.answeredByManager) return `Answered by ${closed.answeredByManager.name ?? 'the manager'}`
       if (closed.answeredIn?.startsWith('task:')) return 'Answered in the task'
       if (closed.answeredIn?.startsWith('manager:')) return 'Answered in the manager’s chat'
       return 'Answered'

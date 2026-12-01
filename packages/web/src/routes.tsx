@@ -23,6 +23,7 @@ import { ScreenLoading } from './components/loading-state'
 import { AutomationsLoading } from './routes/automations/automations-loading'
 import { CompareLoading } from './routes/compare-loading'
 import { GithubLoading } from './routes/github/github-loading'
+import { ProjectManagerRecordsRoute } from './routes/manager/manager-records'
 import { AssetsRoute } from './routes/assets/assets-route'
 import { InboxRoute } from './routes/inbox'
 import { ManagerChatLoading, ManagerIndexLoading } from './routes/manager/manager-loading'
@@ -419,6 +420,7 @@ const PAGE_TITLE_ROUTES = [
   { pattern: '/git/*', pageLabel: 'Git' },
   { pattern: '/github/*', pageLabel: 'GitHub' },
   { pattern: '/tracker/*', pageLabel: 'Tracker' },
+  { pattern: '/plans-and-notes', pageLabel: 'Plans and notes' },
   { pattern: '/assets', pageLabel: 'Assets' },
   { pattern: '/terminal', pageLabel: 'Terminal' },
   { pattern: '/workspace', pageLabel: 'Workspace' },
@@ -753,6 +755,7 @@ export const AppRoutes = memo(function AppRoutes() {
 
         {/* The project Assets page (spec 2026-10-22-html-artifacts-and-impact, Phase 3): a table, no
             preview — light enough to ride the main bundle like the inbox. */}
+        <Route path="plans-and-notes" element={<ProjectManagerRecordsRoute />} />
         <Route path="assets" element={<AssetsRoute />} />
         {/* #1608: preview + project terminal before any task; `cezar --preview-url` lands here. */}
         <Route path="workspace" element={<Suspense fallback={<ScopeResolving />}><ProjectWorkspaceRoute /></Suspense>} />

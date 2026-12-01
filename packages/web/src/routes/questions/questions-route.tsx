@@ -160,7 +160,7 @@ const REASON_LABEL: Record<QuestionClosed['reason'], string> = {
 /** The Closed row's pill, as text (reasons are never colour alone, design § E). */
 export function closedLabel(closed: QuestionClosed, managerName?: (id: string) => string | undefined): string {
   if (closed.reason === 'answered' && closed.answeredByManager) {
-    const name = managerName?.(closed.answeredByManager.id)
+    const name = closed.answeredByManager.name ?? managerName?.(closed.answeredByManager.id)
     return name ? `Answered by ${name}` : 'Answered by the manager'
   }
   if (closed.reason === 'answered' && closed.answeredIn) {

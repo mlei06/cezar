@@ -370,7 +370,7 @@ export interface UiAskClosedEvent {
   detail?: string;
   replacedBy?: string;
   answer?: string;
-  answeredByManager?: { id: string; reason?: string };
+  answeredByManager?: { id: string; name?: string; reason?: string };
 }
 
 /** Build the `ask.closed` event for a closed task question; the answer is bounded like the record's. */

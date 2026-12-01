@@ -861,6 +861,7 @@ export const managerTaskMessageInputSchema = z.object({
   effort: managerTaskEffortSchema.optional(),
   /** Only for a finished task: continue it in a new session with no prior conversation. */
   freshContext: z.boolean().optional(),
+  skill: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,99}$/).optional(),
   ...forwardFields,
 }).refine((input) => Boolean(input.text) || input.fromMessage !== undefined, {
   message: 'write a message or forward one (fromMessage)',
@@ -953,6 +954,7 @@ export const managerTaskDetailSchema = z.object({
   task: managerSnapshotTaskSchema,
   /** The tail of the task's assistant text — what the manager quotes back. */
   lastMessage: z.string().optional(),
+  openQuestion: z.object({ requestId: z.string(), managerMayAnswer: z.boolean() }).optional(),
   children: z.array(managerSnapshotTaskSchema),
 });
 export type ManagerTaskDetail = z.infer<typeof managerTaskDetailSchema>;

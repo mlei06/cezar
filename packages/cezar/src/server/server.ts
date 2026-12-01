@@ -42,6 +42,8 @@ import {
   managerActionDecisionInputSchema,
   managerActionParamSchema,
   managerCreateTaskInputSchema,
+  managerProjectRecordCommandSchema,
+  managerRecordCommandSchema,
   managerIdParamSchema,
   managerMemoryParamSchema,
   putManagerMemoryInputSchema,
@@ -65,13 +67,14 @@ import {
   workspaceLayoutsSchema,
 } from '@open-mercato/cezar-contract';
 import { describeAction, ManagerEngine, MANAGER_INACTIVE, type ManagerEngineDeps } from '../managers/engine.ts';
+import { ManagerRecordError, ProjectManagerRecords } from '../managers/records.ts';
 import { readColdRuns, type ManagerProjectSource } from '../managers/snapshot.ts';
 import { ManagerStore } from '../managers/store.ts';
 import { watchAutomationReports } from '../managers/automation-reports.ts';
 import { watchTaskReports } from '../managers/task-reports.ts';
 import { createManagerQuestionProvider, openAsk } from '../managers/questions.ts';
 import { createTaskQuestionProvider } from '../runs/questions.ts';
-import { askAlreadyClosed, QUESTION_ALREADY_CLOSED } from '../runs/task-asks.ts';
+import { activeTaskRequestId, askAlreadyClosed, QUESTION_ALREADY_CLOSED } from '../runs/task-asks.ts';
 import { createQuestionInbox } from '../questions/inbox.ts';
 import { questionsTopic } from '../questions/topic.ts';
 import type { QuestionProvider } from '../questions/types.ts';
@@ -6012,7 +6015,7 @@ export function createAppParts(deps: ServerDeps) {
           });
           if (blocked) return c.json({ error: blocked }, 409);
         }
-        const pendingRequest = store.getRun(id)?.attentionRequest;
+        const pendingRequest = activeTaskRequestId(store.getRun(id));
         if (pendingRequest && managerAgentTokenMatches(c.req.header(MANAGER_AGENT_HEADER))) {
           return c.json({ error: 'Use task answer for the active request or ask its owner to decide' }, 403);
         }
@@ -6198,7 +6201,7 @@ export function createAppParts(deps: ServerDeps) {
           const account = await resolveWorkspaceProfile(provider, parsed.data.agentProfile);
           if ('error' in account) return c.json({ error: account.error }, 400);
         }
-        const pendingRequest = store.getRun(id)?.attentionRequest;
+        const pendingRequest = activeTaskRequestId(store.getRun(id));
         if (pendingRequest && managerAgentTokenMatches(c.req.header(MANAGER_AGENT_HEADER))) {
           return c.json({ error: 'Use task answer for the active request or ask its owner to decide' }, 403);
         }
@@ -7309,6 +7312,24 @@ export function createAppParts(deps: ServerDeps) {
 
   // ---- chained family: follow-up inbox / todos (project-scoped) ----
   const todosRoutes = new Hono<ProjectApiEnv>()
+    .get('/manager-records', (c) => c.json(new ProjectManagerRecords(c.get('project').dataDir).list()))
+    .post('/manager-records/:id', paramZodValidator(managerIdParamSchema), jsonZodValidator(managerRecordCommandSchema), async (c) => {
+      const command = c.req.valid('json');
+      if (command.action !== 'acknowledge-note' && command.action !== 'resolve-note') {
+        return c.json({ error: 'Use the manager to edit plans or create notes' }, 403);
+      }
+      if (command.action === 'acknowledge-note' && command.ownerRequestMessageId) {
+        return c.json({ error: 'An owner action does not take a message ID' }, 400);
+      }
+      try {
+        return c.json({ record: await new ProjectManagerRecords(c.get('project').dataDir).apply(
+          c.req.valid('param').id, command, { type: 'owner' }, () => false,
+        ) });
+      } catch (error) {
+        if (error instanceof ManagerRecordError) return c.json({ error: error.message }, error.status);
+        throw error;
+      }
+    })
     .get('/todos', async (c) => c.json(capabilities().followups ? await readTodos(c.get('project').dataDir) : []))
 
     // Check off = delete the entry.
@@ -9436,6 +9457,7 @@ export function createAppParts(deps: ServerDeps) {
         id: project.id,
         name: project.name || basename(project.root),
         root: project.root,
+        dataDir: owned?.dataDir,
         available: existsSync(project.root),
         runs: () => {
           if (owned) return owned.store.listRuns();
@@ -9519,6 +9541,7 @@ export function createAppParts(deps: ServerDeps) {
   // managers off the manager provider is gated out and the inbox serves task questions only.
   const taskQuestions = createTaskQuestionProvider({
     contexts,
+    boot: { context: bootContext, projectId: resolveBootProject },
     // The gate the messages and Continue routes meet before an answer reaches the agent.
     providerBlocked: (ctx, run) => {
       const live = ['running', 'waiting'].includes(run.status) && run.idleClosedAt === undefined && run.awaitingAnswerSince === undefined;
@@ -9740,6 +9763,21 @@ export function createAppParts(deps: ServerDeps) {
     .post('/workspace/managers', jsonZodValidator(createManagerInputSchema), async (c) => {
       const created = await managerEngine.create(c.req.valid('json'), { sid: deviceSid(c.req.header('x-cezar-sid')) });
       return 'error' in created ? c.json({ error: created.error }, created.status) : c.json(created, 201);
+    })
+    .get('/workspace/managers/:id/project-skills', paramZodValidator(managerIdParamSchema), async (c) => {
+      const projectId = c.req.query('projectId');
+      if (!projectId) return c.json({ error: 'projectId is required' }, 400);
+      const result = await managerEngine.projectSkills(c.req.valid('param').id, projectId);
+      return 'error' in result ? c.json({ error: result.error }, result.status) : c.json(result);
+    })
+    .get('/workspace/managers/:id/records', paramZodValidator(managerIdParamSchema), async (c) => {
+      const result = await managerEngine.records(c.req.valid('param').id, c.req.query('projectId'));
+      return 'error' in result ? c.json({ error: result.error }, result.status) : c.json(result);
+    })
+    .post('/workspace/managers/:id/records', paramZodValidator(managerIdParamSchema), jsonZodValidator(managerProjectRecordCommandSchema), async (c) => {
+      const { projectId, command } = c.req.valid('json');
+      const result = await managerEngine.changeRecord(c.req.valid('param').id, projectId, command);
+      return 'error' in result ? c.json({ error: result.error }, result.status) : c.json(result);
     })
     .get('/workspace/managers/:id', paramZodValidator(managerIdParamSchema), async (c) => {
       const manager = await managerEngine.summary(c.req.valid('param').id);

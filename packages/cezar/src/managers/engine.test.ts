@@ -4,7 +4,7 @@ import { delimiter, join } from 'node:path';
 import lockfile from 'proper-lockfile';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mergeWriteAgentAccounts } from '../workspace/agent-accounts.ts';
-import { managerAccessOf, type GithubData, type ManagerAsk, type ManagerMessage } from '@open-mercato/cezar-contract';
+import { managerAccessOf, managerRecordCommandSchema, type GithubData, type ManagerAsk, type ManagerMessage } from '@open-mercato/cezar-contract';
 import type { AgentEvent, AgentRunner, AgentRunSpec, AgentSession, RunnerId } from '../core/agent-runner.ts';
 import { inRelayScope, runInRelayScope } from '../relay/scope.ts';
 import { buildClaudeArgs, ClaudeCliRunner } from '../core/claude-cli-runner.ts';
@@ -153,6 +153,38 @@ describe('ManagerEngine', () => {
     await Promise.all(engines.map((engine) => engine.shutdown()));
     process.env.CEZ_HOME = previous;
     rmSync(home, { recursive: true, force: true });
+  });
+
+  it('prepends manager-owned plan and note records to fresh and resumed chat', async () => {
+    const engine = makeEngine({ projects: async () => [{ ...connected, dataDir: join(home, 'project-data') }] });
+    const id = await create(engine, 0);
+    const other = await create(engine, 0);
+    const apply = (command: unknown) => engine.changeRecord(id, 'alpha', managerRecordCommandSchema.parse(command));
+    const created = await apply({
+      action: 'create-plan', objective: 'Verify fake release', acceptance: 'Check image digest',
+      nextAction: 'Collect screenshots', steps: [{ id: 'browser', title: 'Check sign-in' }],
+    });
+    const noted = await apply({ action: 'create-note', title: 'Synthetic receipts recorded', body: 'Detailed links' });
+    if ('error' in created || 'error' in noted) throw new Error('fixture could not create records');
+    expect(await engine.records(other)).toEqual({ projects: [{ projectId: 'alpha', plans: [], notes: [] }] });
+
+    engine.send(id, 'Begin the rehearsal.');
+    await settled(engine);
+    expect(backend.specs.at(-1)?.userPrompt).toMatch(/^Project plan and note records/);
+    expect(backend.specs.at(-1)?.userPrompt).toContain('Collect screenshots');
+    expect(backend.specs.at(-1)?.userPrompt).toContain('Synthetic receipts recorded');
+    expect(backend.specs.at(-1)?.userPrompt).not.toContain('Detailed links');
+    await apply({ action: 'update-step', id: created.record.id, revision: 1, stepId: 'browser', state: 'done', evidence: 'sign-in screenshot' });
+    await apply({ action: 'resolve-note', id: noted.record.id, revision: 1 });
+    engine.send(id, 'Continue.');
+    await settled(engine);
+    expect(backend.specs.at(-1)?.sessionId).toBeDefined();
+    expect(backend.specs.at(-1)?.userPrompt).toContain('"progress":"1/1"');
+    expect(backend.specs.at(-1)?.userPrompt).not.toContain('Synthetic receipts recorded');
+    await apply({ action: 'complete-plan', id: created.record.id, revision: 2, evidence: 'digest and sign-in verified' });
+    engine.send(id, 'Finish.');
+    await settled(engine);
+    expect(backend.specs.at(-1)?.userPrompt).not.toContain('Project plan and note records');
   });
 
   it('has no quick prompts until the user saves some, and an emptied list removes the key', async () => {
@@ -3346,6 +3378,33 @@ describe('ManagerEngine', () => {
       expect(requests[0]).toMatchObject({ path: '/api/v1/p/alpha/runs', method: 'POST', body: { workflow: 'quick-task', task: 'Fix it' } });
       expect(requests[0]?.body).not.toHaveProperty('systemPrompt');
       expect(requests[1]).toMatchObject({ path: '/api/v1/p/alpha/runs/new-run', method: 'PATCH', body: { title: 'Fix' } });
+    });
+
+    it('uses the selected skill from the task checkout for live messages and continuation', async () => {
+      const checkout = join(home, 'task-checkout');
+      const directory = join(checkout, '.ai', 'cezar', 'skills', 'check-release');
+      mkdirSync(directory, { recursive: true });
+      writeFileSync(join(directory, 'SKILL.md'), '---\nname: check-release\ndescription: Verify the candidate\n---\nCheck the isolated image digest.\n');
+      let status: RunRecord['status'] = 'running';
+      const engine = makeEngine({
+        projects: async () => [{ ...connected, runs: () => [{ id: 'r', status, worktreePath: checkout } as RunRecord] }],
+        request: async (path, init) => {
+          requests.push({ path, method: init?.method ?? 'GET', body: JSON.parse(String(init?.body)) });
+          return path.endsWith('/messages') && status === 'done'
+            ? Response.json({ error: 'session closed' }, { status: 409 })
+            : Response.json({ ok: true });
+        },
+      });
+      const id = await create(engine, 0);
+      const input = { projectId: 'alpha', runId: 'r', text: 'Verify it', skill: 'check-release' };
+      expect(await engine.taskMessage(id, input)).toMatchObject({ ok: true, notice: expect.stringContaining('Selected skill check-release') });
+      expect(requests.at(-1)).toMatchObject({ path: '/api/v1/p/alpha/runs/r/messages', body: { text: expect.stringContaining('Check the isolated image digest.') } });
+      status = 'done';
+      await engine.taskMessage(id, input);
+      expect(requests.at(-1)).toMatchObject({ path: '/api/v1/p/alpha/runs/r/continue', body: { text: expect.stringContaining(directory) } });
+      const before = requests.length;
+      expect(await engine.taskMessage(id, { ...input, skill: 'out-of-date' })).toMatchObject({ status: 400 });
+      expect(requests).toHaveLength(before);
     });
 
     it('a message to a finished task continues it', async () => {
