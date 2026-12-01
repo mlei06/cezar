@@ -40,6 +40,9 @@ export const managerNoteSchema = record.extend(noteFields.shape).extend({
   resolved: z.object({ at: z.string(), actor }).optional(),
 });
 export const managerRecordsSchema = z.object({ plans: z.array(managerPlanSchema), notes: z.array(managerNoteSchema) });
+export const managerWorkspaceRecordsSchema = z.object({
+  projects: z.array(managerRecordsSchema.extend({ projectId: id })),
+});
 export const managerRecordCommandSchema = z.discriminatedUnion('action', [
   planFields.extend({ action: z.literal('create-plan') }),
   z.object({

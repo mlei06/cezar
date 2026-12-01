@@ -19,7 +19,7 @@ import { ManagerNewRoute, applySetupPatch, MANAGER_PRESETS, managerNameFrom } fr
 import { ManagerSidebar } from './manager-sidebar'
 
 interface Page { messages: ManagerMessage[]; hasMore: boolean }
-let server: { managers: ManagerSummary[]; messages: ManagerMessage[]; hasMore: boolean; pending: Page; pages?: (path: string) => Page }
+let server: { managers: ManagerSummary[]; messages: ManagerMessage[]; hasMore: boolean; pending: Page; pages?: (path: string) => Page; recordsPayload?: unknown }
 const calls: Array<{ method: string; path: string; body?: unknown }> = []
 
 const json = (body: unknown, status = 200) =>
@@ -32,6 +32,7 @@ function route(path: string, method: string, body: unknown): Response {
     server.managers = [created]
     return json(created)
   }
+  if (path.endsWith('/records') && method === 'GET') return json(server.recordsPayload ?? { projects: [] })
   if (/\/messages\?.*pending=1/.test(path)) return json(server.pending)
   if (/\/messages\?/.test(path)) return json(server.pages?.(path) ?? { messages: server.messages, hasMore: server.hasMore })
   if (method === 'PATCH') return json({ ...server.managers[0], ...(body as object) })
@@ -358,6 +359,14 @@ describe('/manager/:id', () => {
     expect(screen.queryByRole('region', { name: 'Needs you' })).toBeNull()
     expect((screen.getByRole('button', { name: 'Attach files' }) as HTMLButtonElement).disabled).toBe(false)
     expect(composer().getAttribute('placeholder')).toBe('Message Global Manager, or / for commands')
+  })
+
+  it('keeps the chat usable when the records response has an unexpected shape', async () => {
+    server.recordsPayload = { ok: true }
+    const client = renderAt('/manager/global')
+    await waitFor(() => expect(client.getQueryState(['manager-records', 'manager', 'global'])?.status).toBe('error'))
+    expect(screen.getByRole('heading', { name: 'Global Manager' })).toBeTruthy()
+    expect(composer().disabled).toBe(false)
   })
 
   it('puts the manager list in a rail beside the chat, with the open one marked', async () => {

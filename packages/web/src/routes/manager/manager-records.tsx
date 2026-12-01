@@ -1,4 +1,4 @@
-import type { ManagerNote, ManagerRecords } from '@open-mercato/cezar-api-client'
+import { managerRecordsSchema, managerWorkspaceRecordsSchema, type ManagerNote, type ManagerRecords } from '@open-mercato/cezar-api-client'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { cez, unwrap } from '@/api/client'
@@ -80,7 +80,9 @@ export function ProjectManagerRecordsRoute() {
   const id = projectId ?? 'default'
   const records = useQuery({
     queryKey: [...recordKeys, 'project', id],
-    queryFn: async ({ signal }) => unwrap(await projectRecords().$get({ param: { projectId: encodeURIComponent(id) } }, { init: { signal } }), '/manager-records'),
+    queryFn: async ({ signal }) => managerRecordsSchema.parse(await unwrap(await projectRecords().$get({
+      param: { projectId: encodeURIComponent(id) },
+    }, { init: { signal } }), '/manager-records')),
     refetchInterval: 10_000,
   })
   return (
@@ -100,7 +102,9 @@ export function ProjectManagerRecordsRoute() {
 export function ManagerReturnCards({ managerId }: { managerId: string }) {
   const records = useQuery({
     queryKey: [...recordKeys, 'manager', managerId],
-    queryFn: async ({ signal }) => unwrap(await managerRecords().$get({ param: { id: encodeURIComponent(managerId) } }, { init: { signal } }), '/workspace/managers/records'),
+    queryFn: async ({ signal }) => managerWorkspaceRecordsSchema.parse(await unwrap(await managerRecords().$get({
+      param: { id: encodeURIComponent(managerId) },
+    }, { init: { signal } }), '/workspace/managers/records')),
     refetchInterval: 10_000,
   })
   const projects = records.data?.projects.filter((project) =>
