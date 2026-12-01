@@ -2037,6 +2037,9 @@ export class RunStore extends EventEmitter {
       ...closed,
       ...(closed.detail ? { detail: this.redactText(closed.detail, runId).slice(0, 300) } : {}),
       ...(closed.answer ? { answer: this.redactText(closed.answer, runId).slice(0, 4000) } : {}),
+      ...(closed.answeredByManager?.reason ? {
+        answeredByManager: { ...closed.answeredByManager, reason: this.redactText(closed.answeredByManager.reason, runId).slice(0, 300) },
+      } : {}),
     };
     const done: TaskAskRecord[] = [];
     run.asks = run.asks.map((ask) => {

@@ -50,6 +50,7 @@ import {
   managerProposeActionInputSchema,
   managerTaskDetailQuerySchema,
   managerTaskMessageInputSchema,
+  managerTaskAnswerInputSchema,
   managerFollowTaskInputSchema,
   managerCancelTaskInputSchema,
   managerRetryTaskInputSchema,
@@ -5998,7 +5999,7 @@ export function createAppParts(deps: ServerDeps) {
       let answered: MessageResponse | undefined;
       try {
         // A card answered from a stale tab (Questions inbox spec); inside the try so the receipt settles.
-        if (askAlreadyClosed(run, parsed.data.askRequestId)) return c.json({ error: QUESTION_ALREADY_CLOSED }, 409);
+        if (askAlreadyClosed(store.getRun(id) ?? run, parsed.data.askRequestId)) return c.json({ error: QUESTION_ALREADY_CLOSED }, 409);
         // Stacking onto a queued prompt mutates an existing task and invokes no provider.
         // Provider availability still gates live delivery after the record leaves `queued`, but
         // must not strand prompt authoring just because an unrelated fallback provider is
@@ -6011,6 +6012,11 @@ export function createAppParts(deps: ServerDeps) {
           });
           if (blocked) return c.json({ error: blocked }, 409);
         }
+        const pendingRequest = store.getRun(id)?.attentionRequest;
+        if (pendingRequest && managerAgentTokenMatches(c.req.header(MANAGER_AGENT_HEADER))) {
+          return c.json({ error: 'Use task answer for the active request or ask its owner to decide' }, 403);
+        }
+        if (askAlreadyClosed(store.getRun(id) ?? run, parsed.data.askRequestId)) return c.json({ error: QUESTION_ALREADY_CLOSED }, 409);
         const attachments = resolveAttachments(parsed.data.images);
         if (typeof attachments === 'string') return c.json({ error: attachments }, 400);
         const content: PastedContent[] = [
@@ -6172,7 +6178,7 @@ export function createAppParts(deps: ServerDeps) {
       if (receipt && 'prior' in receipt) return c.json(receipt.prior);
       let answered: ContinueResponse | undefined;
       try {
-        if (askAlreadyClosed(run, parsed.data.askRequestId)) return c.json({ error: QUESTION_ALREADY_CLOSED }, 409);
+        if (askAlreadyClosed(store.getRun(id) ?? run, parsed.data.askRequestId)) return c.json({ error: QUESTION_ALREADY_CLOSED }, 409);
         if (agentModelsLocked(repoRoot) && (parsed.data.model?.trim() || parsed.data.reasoningEffort?.trim())) {
           return c.json({ error: AGENT_MODELS_LOCKED_ERROR }, 409);
         }
@@ -6192,6 +6198,11 @@ export function createAppParts(deps: ServerDeps) {
           const account = await resolveWorkspaceProfile(provider, parsed.data.agentProfile);
           if ('error' in account) return c.json({ error: account.error }, 400);
         }
+        const pendingRequest = store.getRun(id)?.attentionRequest;
+        if (pendingRequest && managerAgentTokenMatches(c.req.header(MANAGER_AGENT_HEADER))) {
+          return c.json({ error: 'Use task answer for the active request or ask its owner to decide' }, 403);
+        }
+        if (askAlreadyClosed(store.getRun(id) ?? run, parsed.data.askRequestId)) return c.json({ error: QUESTION_ALREADY_CLOSED }, 409);
         const images = resolveAttachments(parsed.data.images);
         if (typeof images === 'string') return c.json({ error: images }, 400);
         const result = manager.continueRun(id, {
@@ -9467,6 +9478,7 @@ export function createAppParts(deps: ServerDeps) {
       headers.set(MANAGER_AGENT_HEADER, MANAGER_AGENT_TOKEN);
       return managerLoopback.request(path, { ...init, headers });
     },
+    answerTaskQuestion: (key, text, options) => taskQuestions.answer(key, text, options),
     costVisible: () => capabilities().costMetrics,
     autoResume: () => deps.semaphore?.autoResumeOnUsageLimit() ?? true,
     notifySystem: (title, body) => {
@@ -9835,6 +9847,10 @@ export function createAppParts(deps: ServerDeps) {
     .post('/workspace/managers/:id/task-message', paramZodValidator(managerIdParamSchema), jsonZodValidator(managerTaskMessageInputSchema), async (c) => {
       const sent = await managerEngine.taskMessage(c.req.valid('param').id, c.req.valid('json'));
       return 'error' in sent ? c.json({ error: sent.error }, sent.status) : c.json(sent);
+    })
+    .post('/workspace/managers/:id/task-answer', paramZodValidator(managerIdParamSchema), jsonZodValidator(managerTaskAnswerInputSchema), async (c) => {
+      const result = await managerEngine.answerTask(c.req.valid('param').id, c.req.valid('json'));
+      return 'error' in result ? c.json({ error: result.error }, result.status) : c.json(result);
     })
     .post('/workspace/managers/:id/follows', paramZodValidator(managerIdParamSchema), jsonZodValidator(managerFollowTaskInputSchema), async (c) => {
       const followed = await managerEngine.followTask(c.req.valid('param').id, c.req.valid('json'));

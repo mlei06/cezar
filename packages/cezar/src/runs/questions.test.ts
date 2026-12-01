@@ -163,6 +163,39 @@ describe('createTaskQuestionProvider', () => {
     expect(await provider().answer(questionKey({ kind: 'task', projectId: 'nope', runId: 'run1', requestId: 'r1' }), 'A')).toMatchObject({ ok: false, status: 404 });
   });
 
+  it('delivers an eligible answer once and attributes it to the manager that started the task', async () => {
+    const ctx = project('alpha');
+    build(ctx);
+    const runId = newRun(ctx);
+    ctx.store.updateRun(runId, {
+      startedByManager: { id: 'manager-one', name: 'Manager One' },
+      attentionRequest: { requestId: 'routine', askedAt: new Date().toISOString(), questions: [{ question: 'Which scope?' }] },
+    });
+    ctx.store.recordTaskAsk(runId, ask('owner'));
+    ctx.store.recordTaskAsk(runId, ask('routine', { managerMayAnswer: true, questions: [{ header: 'Different', question: 'Which scope?', options: [] }] }));
+    const manager = ctx.manager as unknown as ReturnType<typeof fakeManager>;
+    const actor = { id: 'manager-one', reason: 'Within the approved scope' };
+    manager.sendMessage.mockImplementation(() => {
+      ctx.store.closeTaskAsks(runId, (question) => question.requestId === 'routine', {
+        reason: 'answered', at: new Date().toISOString(), answer: 'Use A', answeredByManager: actor,
+      });
+      return true;
+    });
+    const questions = provider();
+    const key = (requestId: string) => questionKey({ kind: 'task', projectId: 'alpha', runId, requestId });
+    expect(await questions.answer(key('owner'), 'Yes', { manager: actor })).toMatchObject({ ok: false, status: 409 });
+    expect(await questions.answer(key('routine'), 'Yes', { manager: { id: 'other-manager' } })).toMatchObject({ ok: false, status: 409 });
+    const answers = await Promise.all([
+      questions.answer(key('routine'), 'Use A', { manager: actor }),
+      questions.answer(key('routine'), 'Use A', { manager: actor }),
+    ]);
+    for (const answer of answers) expect(answer).toMatchObject({ ok: true, item: { closed: { answeredByManager: actor } } });
+    expect(manager.sendMessage).toHaveBeenCalledTimes(1);
+    expect(manager.sendMessage).toHaveBeenCalledWith(runId, [{ type: 'text', text: 'Use A' }], {
+      askRequestId: 'routine', answeredByManager: actor,
+    });
+  });
+
   it('answer() answers 409 when no rung can take the message', async () => {
     const ctx = project('alpha');
     build(ctx);

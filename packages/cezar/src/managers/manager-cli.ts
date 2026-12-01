@@ -40,6 +40,7 @@ const USAGE = `cez manager — the tools of a cezar manager's agent (CEZ_MANAGER
   cez manager task <run> [--project <id>]        one task, its model, PR, last message and children
   cez manager task create --project <id> [--title t] [--workflow w] [--runner r] [--account id] [--model m] [--effort e] [--dispatch] "<objective>"
   cez manager task say --project <id> <run> [--model m] [--effort e] [--fresh] "<text>"
+  cez manager task answer --project <id> <run> --question <id> [--reason "<why>"] "<answer>"
                                                  --model/--effort/--fresh only when it continues a finished task;
                                                  --fresh starts a new session with no prior conversation
   cez manager task switch --project <id> <run> [--runner r] [--account id] [--model m] [--effort e]
@@ -145,6 +146,7 @@ Messages a running task, or continues a finished one with the text.
   --fresh            continue in a new agent session with no prior conversation (a finished task only):
                      same task id, worktree, branch and PR, but nothing anchors it on earlier verdicts.
                      The text is all it is told, so make it self-contained, e.g. the PR and what to check${CONTENT_HELP}`,
+  'task answer': 'cez manager task answer --project <id> <run> --question <id> [--reason "<why>"] "<answer>"\n\nAnswers an eligible question on your task. The task records the manager as the actor.',
   'task switch': `cez manager task switch --project <id> <run> [--runner r] [--account id] [--model m] [--effort e]
 
 Choose at least one agent flag. Switches a queued task before it starts, interrupts a live agent turn,
@@ -601,6 +603,22 @@ export async function runManagerCommand(
           io.log(values.fresh ? `continued ${runId} in a fresh session` : `sent to ${runId}`);
           if (sent.forwarded) io.log(forwardedLine(sent.forwarded));
           if (sent.notice) io.log(sent.notice);
+          return 0;
+        }
+        if (sub === 'answer') {
+          const { values, positionals } = parse('task answer', taskArgs, {
+            project: { type: 'string' }, question: { type: 'string' }, reason: { type: 'string' },
+          }, true);
+          const [runId, ...words] = positionals;
+          const text = words.join(' ').trim();
+          if (!runId || !values.question || !text) fail(HELP['task answer']!);
+          if (env.CEZ_MANAGER_TURN === 'watch') fail('a watch check is read-only');
+          const project = await projectOf(values.project);
+          const result = await call<{ item: { closed?: { answeredByManager?: { id: string } } } }>('/task-answer', {
+            method: 'POST',
+            body: { projectId: project.projectId, runId, requestId: values.question, text, ...(values.reason ? { reason: values.reason } : {}) },
+          });
+          io.log(result.item.closed?.answeredByManager ? `manager answer recorded for ${values.question}` : `question ${values.question} was already closed`);
           return 0;
         }
         if (sub === 'cancel') {

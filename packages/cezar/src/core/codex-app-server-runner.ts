@@ -706,7 +706,7 @@ class CodexSession implements AgentSession {
     // A native ask IS the user owning the next action, whatever happened before it (#955).
     this.compactionEndedTurn = false;
     this.pendingUserInput = { rpcId, questions };
-    this.opts.onUiEvent?.({ type: 'ask.requested', requestId: `codex-${String(rpcId)}`, questions });
+    this.opts.onUiEvent?.({ type: 'ask.requested', requestId: `codex-${String(rpcId)}`, questions, managerMayAnswer: true });
   }
 
   private rejectPendingUserInput(message: string): void {

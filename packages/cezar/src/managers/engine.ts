@@ -42,6 +42,7 @@ import {
   type ManagerBackupAgent,
   type ManagerAccountState,
   type ManagerTaskMessageInput,
+  type ManagerTaskAnswerInput,
   type ManagerTaskMessageResponse,
   type ManagerTurnKind,
   type SwitchRunAgentResponse,
@@ -56,6 +57,8 @@ import {
   questionCardSharedHeaders,
 } from '@open-mercato/cezar-contract';
 import type { AttentionKind, AutomationDefinition, AutomationReportMode, ManagerBashDenial } from '@open-mercato/cezar-contract';
+import { questionKey } from '@open-mercato/cezar-contract';
+import type { AnswerOptions, QuestionResult } from '../questions/types.ts';
 import { DEFAULT_AGENT_ACCOUNT_ID } from '../workspace/agent-accounts.ts';
 import { taskAgentSelection } from '../runs/agent-selection.ts';
 import { loadConfig } from '../config.ts';
@@ -192,6 +195,7 @@ export interface ManagerEngineDeps {
   accountLoad?: () => ReadonlyMap<string, number>;
   /** The cockpit's own routes, in process: POST /runs, merge, enable have exactly one implementation. */
   request: LoopbackRequest;
+  answerTaskQuestion?: (key: string, text: string, options: AnswerOptions) => Promise<QuestionResult>;
   costVisible: () => boolean;
   /** Settings → Resources' auto-resume switch; off keeps a usage limit a plain failure. Absent = on. */
   autoResume?: () => boolean;
@@ -3665,6 +3669,20 @@ export class ManagerEngine {
     if (delivered.status !== 409) return ManagerEngine.refusalOf(delivered);
     const continued = await this.forward(`${path}/continue`, { method: 'POST', body });
     return continued.ok ? sent() : ManagerEngine.refusalOf(continued);
+  }
+
+  async answerTask(id: string, input: ManagerTaskAnswerInput): Promise<QuestionResult | ManagerRefusal> {
+    const scope = await this.toolScope(id, input.projectId, true);
+    if ('error' in scope) return scope;
+    if (scope.manager.inactive || managerAccessOf(scope.manager, input.projectId) !== 'write') {
+      return { error: 'answering a task requires an active manager with project write access', status: 403 };
+    }
+    if (!this.deps.answerTaskQuestion) return { error: 'task questions are unavailable', status: 409 };
+    return this.deps.answerTaskQuestion(
+      questionKey({ kind: 'task', projectId: input.projectId, runId: input.runId, requestId: input.requestId }),
+      input.text,
+      { manager: { id, ...(input.reason ? { reason: input.reason } : {}) } },
+    );
   }
 
   /** `--effort` on antigravity as the model variant that carries it (core/antigravity-effort.ts); a 400 naming the valid ones. */

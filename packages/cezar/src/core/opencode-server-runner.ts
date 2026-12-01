@@ -1106,7 +1106,7 @@ class OpencodeSession implements AgentSession {
       return;
     }
     this.pendingQuestion = { id, questions };
-    this.opts.onUiEvent?.({ type: 'ask.requested', requestId: `opencode-${id}`, questions });
+    this.opts.onUiEvent?.({ type: 'ask.requested', requestId: `opencode-${id}`, questions, managerMayAnswer: true });
   }
 
   private async replyQuestion(pending: { id: string; questions: AskQuestion[] }, text: string): Promise<void> {

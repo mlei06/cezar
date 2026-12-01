@@ -40,6 +40,8 @@ export const questionClosedSchema = z.object({
   answer: z.string().max(4000).optional(),
   /** Answered on the linked copy: `task:<projectId>/<runId>` or `manager:<managerId>`. */
   answeredIn: z.string().optional(),
+  /** The manager that answered on behalf of the user. */
+  answeredByManager: z.object({ id: z.string(), reason: z.string().max(300).optional() }).optional(),
 });
 export type QuestionClosed = z.infer<typeof questionClosedSchema>;
 
@@ -128,6 +130,8 @@ export type QuestionMutationResponse = z.infer<typeof questionMutationResponseSc
 /** The run record's own copy of a task's question (`RunRecord.asks`). Bodies are bounded like the card. */
 export const taskAskRecordSchema = z.object({
   requestId: z.string(),
+  /** Set by the run engine for ordinary questions, never by a task's question text. */
+  managerMayAnswer: z.literal(true).optional(),
   askedAt: z.string(),
   cardId: z.string().optional(),
   about: questionAboutSchema.optional(),

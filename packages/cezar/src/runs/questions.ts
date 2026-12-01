@@ -250,19 +250,33 @@ export function createTaskQuestionProvider(deps: TaskQuestionDeps): QuestionProv
 
     owns: (key) => parseQuestionKey(key)?.kind === 'task',
 
-    async answer(key, text) {
+    async answer(key, text, options) {
       const found = await resolve(key);
       if ('ok' in found) return found;
-      if (found.ask.closed) return alreadyClosed;
       const { ctx, runId, requestId } = found;
+      const manager = options?.manager;
+      if (manager && (found.run.startedByManager?.id !== manager.id || !found.ask.managerMayAnswer)) {
+        return { ok: false, status: 409, error: 'this question requires the owner' };
+      }
+      if (found.ask.closed) return manager ? current(ctx, runId, requestId) : alreadyClosed;
       const blocked = await deps.providerBlocked?.(ctx, found.run);
       if (blocked) return { ok: false, status: 409, error: blocked };
+      // Another answer may have landed while the provider check was in flight.
+      const live = ctx.store.getRun(runId);
+      const open = live?.asks?.find((ask) => ask.requestId === requestId);
+      if (!open) return notFound;
+      if (open.closed) return manager ? current(ctx, runId, requestId) : alreadyClosed;
+      if (manager && (live?.attentionRequest?.requestId !== requestId || !open.managerMayAnswer)) {
+        return { ok: false, status: 409, error: 'this question is no longer the task’s active request' };
+      }
+      const reply = { askRequestId: requestId, ...(manager ? { answeredByManager: manager } : {}) };
       const content = [{ type: 'text' as const, text }];
       // The composer's ladder (live session → between sessions), then the Continue an awaiting-answer run needs.
-      const delivered = ctx.manager.sendMessage(runId, content, { askRequestId: requestId })
-        || ctx.manager.deferMessage(runId, content, { askRequestId: requestId })
-        || ctx.manager.continueRun(runId, { text, reply: { askRequestId: requestId } }).ok;
+      const delivered = ctx.manager.sendMessage(runId, content, reply)
+        || ctx.manager.deferMessage(runId, content, reply)
+        || ctx.manager.continueRun(runId, { text, reply }).ok;
       if (!delivered) return { ok: false, status: 409, error: 'the task cannot take an answer now' };
+      if (manager) ctx.store.flush();
       return current(ctx, runId, requestId);
     },
 

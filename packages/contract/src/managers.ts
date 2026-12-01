@@ -868,6 +868,15 @@ export const managerTaskMessageInputSchema = z.object({
 });
 export type ManagerTaskMessageInput = z.infer<typeof managerTaskMessageInputSchema>;
 
+export const managerTaskAnswerInputSchema = z.strictObject({
+  projectId: boundedId,
+  runId: boundedId,
+  requestId: boundedId,
+  text: z.string().trim().min(1).max(4000),
+  reason: z.string().trim().min(1).max(300).optional(),
+});
+export type ManagerTaskAnswerInput = z.infer<typeof managerTaskAnswerInputSchema>;
+
 /** `follow: false` unfollows. A manager hears about the tasks it created without this. */
 export const managerFollowTaskInputSchema = z.object({
   projectId: boundedId,
