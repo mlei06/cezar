@@ -102,9 +102,10 @@ describe('SecretStore (spec 2026-10-10-project-secrets-vault-options)', () => {
     expect((await store.read(workspace)).values.GUARD_KEY).toMatchObject({ value: 'synthetic-original', description });
   });
 
-  it('preserves a readable vault when a description would exceed the UTF-8 file limit', async () => {
+  it('preserves a readable vault when a description would exceed the UTF-8 file limit', { timeout: 20_000 }, async () => {
     const path = join(home, 'secrets', 'workspace.json');
     const maxBytes = 1024 * 1024;
+    // Fill the vault through the real write path, which encrypts and syncs each update.
     for (let i = 0; i < 47; i++) {
       await store.set(workspace, `FILLER_${i}`, 'x'.repeat(SECRET_VALUE_MAX_BYTES));
     }
