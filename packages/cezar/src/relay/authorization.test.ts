@@ -329,35 +329,40 @@ describe('a relay request is a hosted request', () => {
   });
 
   describe('the scope does not leak', () => {
-    const readFrames = async (response: Response, until: (text: string) => boolean): Promise<string> => {
-      const reader = response.body!.getReader();
+    const readFrames = async (reader: ReadableStreamDefaultReader<Uint8Array>, marker: string): Promise<string> => {
       let text = '';
-      for (let i = 0; i < 50 && !until(text); i += 1) {
+      for (let i = 0; i < 50 && !text.includes(marker); i += 1) {
         const { value, done } = await reader.read();
         if (done) break;
         text += new TextDecoder().decode(value);
       }
-      await reader.cancel();
+      expect(text).toContain(marker);
       return text;
     };
 
     it('phone-pairing events reach a desktop stream and never a relay stream', async () => {
       const workspaceEvents = new WorkspaceEventBus();
       const app = makeApp({ workspaceEvents });
-      const desktop = await apiRequest(app, '/api/v1/workspace/events');
-      const phone = await asPhone(app, '/api/v1/workspace/events');
-      await new Promise((resolve) => setTimeout(resolve, 20));
-      // Emitted from inside a scope, so the listener would read the emitter's scope if it asked.
-      runInRelayScope({ deviceId: DEVICE }, () => {
-        workspaceEvents.emit('phone-pairing', { pairing: null });
-        workspaceEvents.emit('tracker-changed', { project: 'marker' });
-      });
-      outsideRelayScope(() => workspaceEvents.emit('phone-pairing', { pairing: null }));
-      const seenByDesktop = await readFrames(desktop, (text) => text.includes('tracker-changed'));
-      const seenByPhone = await readFrames(phone, (text) => text.includes('tracker-changed'));
-      expect(seenByDesktop).toContain('phone-pairing');
-      expect(seenByPhone).toContain('tracker-changed');
-      expect(seenByPhone).not.toContain('phone-pairing');
+      const desktop = (await apiRequest(app, '/api/v1/workspace/events')).body!.getReader();
+      const phone = (await asPhone(app, '/api/v1/workspace/events')).body!.getReader();
+      try {
+        // The first heartbeat is sent once the stream has subscribed to the workspace bus.
+        await Promise.all([readFrames(desktop, 'event: ping'), readFrames(phone, 'event: ping')]);
+        // Emitted from inside a scope, so the listener would read the emitter's scope if it asked.
+        runInRelayScope({ deviceId: DEVICE }, () => {
+          workspaceEvents.emit('phone-pairing', { pairing: null });
+          workspaceEvents.emit('tracker-changed', { project: 'marker' });
+        });
+        outsideRelayScope(() => workspaceEvents.emit('phone-pairing', { pairing: null }));
+        const [seenByDesktop, seenByPhone] = await Promise.all([
+          readFrames(desktop, 'event: tracker-changed'),
+          readFrames(phone, 'event: tracker-changed'),
+        ]);
+        expect(seenByDesktop).toContain('phone-pairing');
+        expect(seenByPhone).not.toContain('phone-pairing');
+      } finally {
+        await Promise.all([desktop.cancel(), phone.cancel()]);
+      }
     });
 
     it('an SSE handler captures capabilities at open', () => {
