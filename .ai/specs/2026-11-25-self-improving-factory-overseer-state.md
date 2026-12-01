@@ -2,7 +2,7 @@
 
 The overseer's resume point for the self-improving factory build. Updated and pushed at every milestone step and every overseer decision, so the work survives a crashed machine or a new session. Read this first, then the roadmap's Progress table and the observation log.
 
-Last updated: 2026-12-01 05:20 UTC.
+Last updated: 2026-12-01 05:40 UTC.
 
 ## Browser verification
 
@@ -10,9 +10,12 @@ The owner requested browser-driven verification and screenshots from this checkp
 
 ## VM rollout
 
-- D15 records one rollout for VM selection, Cezar hosting, project migration, upgrade and rollback, and the Open WebUI manager's v0.13.5 deployment trial. The owner will identify the two VM candidates. Keep live Jenkins services intact.
+- The owner supplied both candidate VMs. The selected development host had greater free disk space and runs Cezar and its authenticated HTTPS proxy as separate services. A protected system service was automatically restarted by the host package manager during dependency installation. Its service and connection recovered, and existing containers remained healthy. Use list-only restart handling for additional package installs.
+- The four repository checkouts and three scoped manager definitions are registered on the VM. The target managers are paused during cutover. Existing scoped credentials were transferred and compared without printing values. Two source projects had no stored credentials. The Open WebUI repository read and authenticated Jenkins identity check passed from the host after configuring the existing internal CA for the Cezar service.
+- The installed release helper stages a local package, switches with the managed version launcher, restarts only Cezar, and restores the prior selection on health-check failure. A switch to the previous release and back both reached healthy status. Browser verification through the VM HTTPS origin drove a loopback page in sandboxed Chromium, and a settings bundle downloaded with all four projects. A separate rootless Docker daemon ran a smoke container under the cockpit user. The existing system daemon and containers stayed in place.
+- The Open WebUI deployment acceptance is pending the target Codex account's device sign-in. Development data snapshots are transferring separately from Git. Keep the source workspace available until the VM checks and deployment trial finish.
 - Reuse the managed version commands and existing server deployment lifecycle. The archived bundle intentionally excludes local permission grants and stored credential values. Transfer credentials through the managed store under their original project and audience.
-- The relay source guard now accounts for the single-project check that suppresses manager sibling context. The 51 focused relay and project charter tests passed. Re-run the full suite together with the other branch validation.
+- The relay source guard now accounts for the single-project check that suppresses manager sibling context. The 51 focused relay and project charter tests passed. The fixed-head full suite passed 19,659 tests with 11 skips.
 
 ## Engineering quality guidance
 
