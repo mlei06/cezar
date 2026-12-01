@@ -49,6 +49,7 @@ export const WORKSPACE_EXCLUDED: Record<string, string> = {
   versionRetention: 'per-install cleanup of installed cezar versions',
   cezarId: 'install identity',
   telemetry: 'consent is per machine and never granted by a file',
+  operatorFullAccess: 'operator permissions are granted on the machine that runs the agent',
   lastActiveOn: 'telemetry bookkeeping',
   projects: 'absolute repo paths',
   relayAddress: 'phones are paired through this machine\'s relay',

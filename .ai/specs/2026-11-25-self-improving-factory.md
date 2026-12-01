@@ -1,6 +1,6 @@
 # The self-improving factory
 
-Status: draft v5.63, 2026-11-30. Fork: `mlei06/cezar`, trunk `factory`. Spec owner: the overseer (see the roadmap). Implementation plan: `2026-11-25-self-improving-factory-roadmap.md`. Findings during the build: `2026-11-25-self-improving-factory-observations.md`.
+Status: draft v5.64, 2026-12-01. Fork: `mlei06/cezar`, trunk `factory`. Spec owner: the overseer (see the roadmap). Implementation plan: `2026-11-25-self-improving-factory-roadmap.md`. Findings during the build: `2026-11-25-self-improving-factory-observations.md`.
 
 ## TLDR
 
@@ -244,6 +244,8 @@ Attached skill: deploy (scripts in its folder)
 Over the cap, Cezar trims in this order: other workflows' names, then secret descriptions. Secret names are never dropped, and the cap doesn't apply to them. If the names alone would exceed 2k, they're listed compactly, comma-separated on one line, and the block may run over the cap by that much. It also reports how many entries it omitted, on one short line. That omission line, like the secret names, is mandatory and exempt from the cap: the cap governs only the optional content (descriptions and other workflows). (v5.3, v5.5, both after the manager flagged boundary conflicts.)
 
 **Secret descriptions.** A secret gains an optional `description` (at most 200 characters, never secret, never redacted). A description is user-written metadata: printable text, one line. At write time, a description containing control characters (NUL included) or its own secret's value is refused. There is no scanning of descriptions against other secrets or host credentials. Prompts render descriptions as stored, except that a description failing either write-time check (its own secret's value, or control characters) is omitted. That covers descriptions written before the checks existed, and no runner ever needs to escape a description (v5.7, v5.10). (v5.6, settled after review rounds kept extending description scrubbing.) It's set with `cezar secrets set NAME --description "…"`, `cezar secrets describe NAME "…"`, in Settings, or by a manager.
+
+**Code comments.** The task prompt reserves comments for required notices, tool directives, public API contracts, and constraints the code cannot express. This policy is prompt guidance.
 
 ### D4. One run budget, for every run
 
@@ -651,7 +653,7 @@ The owner can open an agent at Cezar workspace level and ask it to perform the s
 
 **Local cockpit launcher.** Settings → Projects → Workspace operator opens a native terminal on the cockpit host. The owner selects the harness, a supported account, a per-launch permission mode and optionally a previously recorded native operator session ID. Launches start in the host user’s home directory. If the OS handoff fails, the cockpit shows a command the owner can run. Hosted cockpits with the terminal enabled open the native harness in a workspace-owned browser terminal. Leaving Settings keeps the process running until the owner closes the session, the harness exits, or the server shuts down. Returning to Settings reattaches to the retained session.
 
-**Saved operator permissions.** The Workspace operator card saves Full access as a default for Codex and Claude. Each launch can override it in either direction. The shell launcher shares the saved default and accepts `--full-access` or `--harness-permissions`. A running operator terminal keeps the mode it launched with. For a hosted Codex or Claude terminal, copy its native session ID, exit the harness, then use **Resume with different permissions**. Cezar relaunches on the original harness and account with the selected mode and replaces the exited terminal only after the new PTY starts.
+**Saved operator permissions.** The Workspace operator card saves Full access as a default for Codex and Claude. Each launch can override it in either direction. The default is local to the installation and is excluded from configuration bundles. The shell launcher shares the saved default and accepts `--full-access` or `--harness-permissions`. A running operator terminal keeps the mode it launched with. For a hosted Codex or Claude terminal, copy its native session ID, exit the harness, then use **Resume with different permissions**. Cezar relaunches on the original harness and account with the selected mode and replaces the exited terminal only after the new PTY starts.
 
 **Manager chat handoff.** The manager chat header opens the saved Codex or Claude conversation in a browser terminal for an active autonomous manager with write access throughout its scope. The manager’s account and working directory stay the same. The native session holds the manager turn lease. Cockpit work waits until the harness exits, then the cockpit can resume the saved conversation under its normal session policy. Native messages stay in the harness transcript. The terminal applies the harness’s configured permissions by default. The owner can request Full access for a launch. To change mode, exit and reopen the same saved chat.
 
@@ -953,6 +955,8 @@ Every route has its zod schema in `packages/contract` first, per AGENTS.md.
 4. **Scoring the managers:** apply the same metrics, scorers and improvement to manager turns, after D6.
 
 ## Changelog
+
+- **v5.64:** D14 records that operator Full access is an installation-local preference. D3 records the prompt-only comment policy.
 
 - **v5.63:** D15 documents the cockpit browser view and owner input.
 - **v5.62:** D15 documents tab selection and exclusive owner-task control at the browser API.

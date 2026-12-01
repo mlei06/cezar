@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { readdir } from 'node:fs/promises';
 import { parseArgs } from 'node:util';
+import { workspaceOperatorOpenInputSchema, type WorkspaceOperatorOpenInput } from '@open-mercato/cezar-contract';
 import { profileEnv } from '../core/agent-profiles.ts';
 import { resolveClaudeExecutable } from '../core/claude-cli-runner.ts';
 import { resolveCodexExecutable } from '../core/codex-app-server-transport.ts';
@@ -11,9 +12,7 @@ import { DEFAULT_AGENT_ACCOUNT_ID, loadAgentAccounts } from './agent-accounts.ts
 import { resolveStoredProfile } from './agent-profiles.ts';
 import { loadWorkspaceConfig } from './config.ts';
 
-const RUNNERS = ['codex', 'claude', 'opencode'] as const;
-type OperatorRunner = (typeof RUNNERS)[number];
-type OperatorOptions = { runner: OperatorRunner; profile?: string; fullAccess?: boolean; resume?: string };
+type OperatorOptions = WorkspaceOperatorOpenInput;
 const HELP = 'Usage: cezar operator [--runner codex|claude|opencode] [--profile <id>] [--full-access|--harness-permissions] [--resume <session-id>]';
 
 function localOrigin(value: string | undefined): string | undefined {
@@ -104,11 +103,11 @@ export async function runWorkspaceOperator(argv: string[]): Promise<number> {
       return 0;
     }
     if (values['full-access'] && values['harness-permissions']) throw new Error('Choose one permission mode.');
-    const runner = RUNNERS.find((value) => value === values.runner);
-    if (!runner) throw new Error('Choose codex, claude or opencode.');
+    const runner = workspaceOperatorOpenInputSchema.shape.runner.safeParse(values.runner);
+    if (!runner.success) throw new Error('Choose codex, claude or opencode.');
     if (!process.stdin.isTTY) throw new Error('Open the workspace operator in an interactive terminal.');
     const { command, args, env } = await prepareWorkspaceOperator({
-      runner, profile: values.profile, fullAccess: values['harness-permissions'] ? false : values['full-access'], resume: values.resume,
+      runner: runner.data, profile: values.profile, fullAccess: values['harness-permissions'] ? false : values['full-access'], resume: values.resume,
     });
     return await new Promise<number>((done, reject) => {
       const child = spawn(command, args, { env, stdio: 'inherit', shell: false });

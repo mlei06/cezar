@@ -257,6 +257,7 @@ describe('configuration bundle', () => {
     const base = { format: 'cezar-config-bundle', version: 1, exportedAt: 'x', projects: [], reminders: { workspaceSecretNames: [] } };
     expect(configBundleSchema.safeParse({ ...base, version: 3 }).error!.issues[0]!.message).toMatch(/newer cezar \(version 3\)/);
     expect(configBundleSchema.safeParse({ ...base, workspace: { browseRoot: '/x' } }).success).toBe(false);
+    expect(configBundleSchema.safeParse({ ...base, workspace: { operatorFullAccess: true } }).success).toBe(false);
     expect(configBundleSchema.safeParse({ ...base, secrets: {} }).success).toBe(false);
   });
 });
