@@ -26,6 +26,15 @@ export function activeTaskRequestId(run: RunRecord | undefined): string | undefi
   return undefined;
 }
 
+/** The bundled PR workflow already delegates its review gate to the manager that started it. */
+export function managerMessageNeedsOwner(run: RunRecord | undefined, managerId: string | undefined): boolean {
+  if (!activeTaskRequestId(run)) return false;
+  return !(
+    managerId && run?.startedByManager?.id === managerId && run.workflowDef?.source === 'built-in'
+    && run.workflowDef.name === 'implement-review-pr' && run.graphState?.cursor === 'gate'
+  );
+}
+
 /** The one refusal text for acting on a question that already closed (inbox, card, stale tab). */
 export const QUESTION_ALREADY_CLOSED = 'question already closed';
 

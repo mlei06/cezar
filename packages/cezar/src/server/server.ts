@@ -74,7 +74,7 @@ import { watchAutomationReports } from '../managers/automation-reports.ts';
 import { watchTaskReports } from '../managers/task-reports.ts';
 import { createManagerQuestionProvider, openAsk } from '../managers/questions.ts';
 import { createTaskQuestionProvider } from '../runs/questions.ts';
-import { activeTaskRequestId, askAlreadyClosed, QUESTION_ALREADY_CLOSED } from '../runs/task-asks.ts';
+import { askAlreadyClosed, managerMessageNeedsOwner, QUESTION_ALREADY_CLOSED } from '../runs/task-asks.ts';
 import { createQuestionInbox } from '../questions/inbox.ts';
 import { questionsTopic } from '../questions/topic.ts';
 import type { QuestionProvider } from '../questions/types.ts';
@@ -6015,8 +6015,8 @@ export function createAppParts(deps: ServerDeps) {
           });
           if (blocked) return c.json({ error: blocked }, 409);
         }
-        const pendingRequest = activeTaskRequestId(store.getRun(id));
-        if (pendingRequest && managerAgentTokenMatches(c.req.header(MANAGER_AGENT_HEADER))) {
+        if (managerAgentTokenMatches(c.req.header(MANAGER_AGENT_HEADER))
+          && managerMessageNeedsOwner(store.getRun(id), c.req.header('x-cezar-manager-id'))) {
           return c.json({ error: 'Use task answer for the active request or ask its owner to decide' }, 403);
         }
         if (askAlreadyClosed(store.getRun(id) ?? run, parsed.data.askRequestId)) return c.json({ error: QUESTION_ALREADY_CLOSED }, 409);
@@ -6201,8 +6201,8 @@ export function createAppParts(deps: ServerDeps) {
           const account = await resolveWorkspaceProfile(provider, parsed.data.agentProfile);
           if ('error' in account) return c.json({ error: account.error }, 400);
         }
-        const pendingRequest = activeTaskRequestId(store.getRun(id));
-        if (pendingRequest && managerAgentTokenMatches(c.req.header(MANAGER_AGENT_HEADER))) {
+        if (managerAgentTokenMatches(c.req.header(MANAGER_AGENT_HEADER))
+          && managerMessageNeedsOwner(store.getRun(id), c.req.header('x-cezar-manager-id'))) {
           return c.json({ error: 'Use task answer for the active request or ask its owner to decide' }, 403);
         }
         if (askAlreadyClosed(store.getRun(id) ?? run, parsed.data.askRequestId)) return c.json({ error: QUESTION_ALREADY_CLOSED }, 409);

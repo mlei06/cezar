@@ -3341,10 +3341,14 @@ ${records.join('\n')}
     }
   }
 
-  private async forward(path: string, init?: { method: string; body?: unknown }): Promise<Response> {
+  private async forward(path: string, init?: { method: string; body?: unknown; managerId?: string }): Promise<Response> {
     return this.deps.request(`/api/v1${path}`, {
       method: init?.method ?? 'GET',
-      headers: { host: '127.0.0.1', ...(init?.body !== undefined ? { 'content-type': 'application/json' } : {}) },
+      headers: {
+        host: '127.0.0.1',
+        ...(init?.managerId ? { 'x-cezar-manager-id': init.managerId } : {}),
+        ...(init?.body !== undefined ? { 'content-type': 'application/json' } : {}),
+      },
       ...(init?.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
     });
   }
@@ -3742,6 +3746,7 @@ ${records.join('\n')}
       if (issue) return issue;
       const continued = await this.forward(`${path}/continue`, {
         method: 'POST',
+        managerId: id,
         body: {
           ...body,
           ...(model ? { model } : {}),
@@ -3751,10 +3756,10 @@ ${records.join('\n')}
       });
       return continued.ok ? { ...sent(), ...(notice ? { notice: [skillNotice, notice].filter(Boolean).join('\n') } : {}) } : ManagerEngine.refusalOf(continued);
     }
-    const delivered = await this.forward(`${path}/messages`, { method: 'POST', body });
+    const delivered = await this.forward(`${path}/messages`, { method: 'POST', body, managerId: id });
     if (delivered.ok) return sent();
     if (delivered.status !== 409) return ManagerEngine.refusalOf(delivered);
-    const continued = await this.forward(`${path}/continue`, { method: 'POST', body });
+    const continued = await this.forward(`${path}/continue`, { method: 'POST', body, managerId: id });
     return continued.ok ? sent() : ManagerEngine.refusalOf(continued);
   }
 
