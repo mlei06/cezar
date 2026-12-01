@@ -361,6 +361,26 @@ describe('/manager/:id', () => {
     expect(composer().getAttribute('placeholder')).toBe('Message Global Manager, or / for commands')
   })
 
+  it('keeps unread notes collapsed beside the usable conversation', async () => {
+    seedChat()
+    server.recordsPayload = {
+      projects: [{ projectId: 'alpha', plans: [], notes: [{
+        id: 'note-1', managerId: 'global', revision: 1, history: [],
+        title: 'Release verified', body: 'The exact candidate passed.', evidence: ['Browser recording'],
+      }] }],
+    }
+    renderAt('/manager/global')
+    const heading = await screen.findByText('Unread notes')
+    const disclosure = heading.closest('details')!
+    expect(disclosure.open).toBe(false)
+    expect(heading.textContent).toContain('Release verified')
+    expect(composer().disabled).toBe(false)
+    fireEvent.click(heading)
+    expect(disclosure.open).toBe(true)
+    expect(screen.getByRole('button', { name: 'Mark as read' })).toBeTruthy()
+    expect(screen.queryByRole('region', { name: 'Needs you' })).toBeNull()
+  })
+
   it('keeps the chat usable when the records response has an unexpected shape', async () => {
     server.recordsPayload = { ok: true }
     const client = renderAt('/manager/global')

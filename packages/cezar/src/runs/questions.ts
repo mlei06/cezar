@@ -284,13 +284,19 @@ export function createTaskQuestionProvider(deps: TaskQuestionDeps): QuestionProv
       if (manager && (activeTaskRequestId(live) !== requestId || !open.managerMayAnswer)) {
         return { ok: false, status: 409, error: 'this question is no longer the task’s active request' };
       }
+      if (manager && !ctx.store.reserveManagerAnswer(runId, requestId, text, manager)) {
+        return { ok: false, status: 409, error: 'a manager answer is already pending or contains a secret value' };
+      }
       const reply = { askRequestId: requestId, ...(manager ? { answeredByManager: manager } : {}) };
       const content = [{ type: 'text' as const, text }];
       // The composer's ladder (live session → between sessions), then the Continue an awaiting-answer run needs.
       const delivered = ctx.manager.sendMessage(runId, content, reply)
         || ctx.manager.deferMessage(runId, content, reply)
         || ctx.manager.continueRun(runId, { text, reply }).ok;
-      if (!delivered) return { ok: false, status: 409, error: 'the task cannot take an answer now' };
+      if (!delivered) {
+        if (manager) ctx.store.settleManagerAnswer(runId, requestId);
+        return { ok: false, status: 409, error: 'the task cannot take an answer now' };
+      }
       if (manager) ctx.store.flush();
       return current(ctx, runId, requestId);
     },

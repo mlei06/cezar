@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { managerPlanSchema, managerRecordCommandSchema } from '@open-mercato/cezar-contract';
 
-import { managerRecordsContext, ProjectManagerRecords } from './records.ts';
+import { managerRecordPointers, ProjectManagerRecords } from './records.ts';
 
 const manager = { type: 'manager', managerId: 'manager-a' } as const;
 const owner = { type: 'owner' } as const;
@@ -31,9 +31,9 @@ describe('project manager records', () => {
     expect(store.list('manager-a').plans[0]?.steps[0]?.taskIds).toEqual(['task-1']);
     expect(store.list('manager-b').plans).toEqual([]);
     await apply({ action: 'update-step', id: plan.id, revision: 2, stepId: 'review', state: 'done', evidence: 'Approved' });
-    expect(managerRecordsContext('project', store.list())).toContain('2/2');
+    expect(managerRecordPointers('project', store.list()).join('\n')).toContain('2/2');
     await apply({ action: 'complete-plan', id: plan.id, revision: 3, evidence: 'Acceptance checks verified' });
-    expect(managerRecordsContext('project', store.list())).toBe('');
+    expect(managerRecordPointers('project', store.list())).toEqual([]);
     expect(store.list().plans[0]?.history).toHaveLength(4);
   });
 
@@ -54,9 +54,9 @@ describe('project manager records', () => {
     const duplicate = await apply(command, owner);
     expect(duplicate.revision).toBe(2);
     expect(duplicate.history).toHaveLength(2);
-    expect(managerRecordsContext('project', store.list())).toContain('"acknowledged":true');
+    expect(managerRecordPointers('project', store.list()).join('\n')).toContain('"acknowledged":true');
     await apply({ action: 'resolve-note', id: note.id, revision: 2 });
-    expect(managerRecordsContext('project', store.list())).toBe('');
+    expect(managerRecordPointers('project', store.list())).toEqual([]);
     expect(store.list().notes).toHaveLength(1);
   });
 });

@@ -1,4 +1,4 @@
-import { RUN_PR_REF_RANK, runRecordSchema as runRecordContract, sessionSecretPolicySchema, stepToolPolicySchema, runIdParamSchema, deferredBindingSchema, modelUsageSchema, queueWaitReasonSchema, runAgentSwitchSchema, taskAskRecordSchema, trackerAccessSchema, type QuestionClosed, type QuestionStale, type TaskAskRecord } from '@open-mercato/cezar-contract';
+import { RUN_PR_REF_RANK, runRecordSchema as runRecordContract, sessionSecretPolicySchema, stepToolPolicySchema, runIdParamSchema, deferredBindingSchema, modelUsageSchema, queueWaitReasonSchema, runAgentSwitchSchema, taskAskRecordSchema, trackerAccessSchema, questionClosedSchema, type QuestionClosed, type QuestionStale, type TaskAskRecord } from '@open-mercato/cezar-contract';
 import { EventEmitter } from 'node:events';
 import { runLifecycleSnapshot, type RunLifecycleObserver, type RunLifecycleSnapshot } from './lifecycle.ts';
 import { summarizeRunMetrics } from './task-metrics.ts';
@@ -1393,6 +1393,14 @@ export function readRunEvents(filePath: string): RunEvent[] {
  * emits `('run', RunRecord)`, `('event', { runId, event: RunEvent })` and
  * `('artifacts', { runId, artifacts, truncated })`.
  */
+const managerAnswerReceiptSchema = z.object({
+  requestId: z.string(),
+  text: z.string().max(4000),
+  actor: questionClosedSchema.shape.answeredByManager.unwrap(),
+});
+
+type ManagerAnswerReceipt = z.infer<typeof managerAnswerReceiptSchema>;
+
 export class RunStore extends EventEmitter {
   private runs = new Map<string, RunRecord>();
   private activeWorkSince = new Map<string, number>();
@@ -2116,6 +2124,46 @@ export class RunStore extends EventEmitter {
     return flagged;
   }
 
+  private managerAnswerPath(runId: string): string {
+    return join(this.dataDir, 'runs', `${runId}.manager-answer.json`);
+  }
+
+  pendingManagerAnswer(runId: string): ManagerAnswerReceipt | undefined {
+    if (!this.runs.has(runId)) return undefined;
+    try {
+      return managerAnswerReceiptSchema.parse(JSON.parse(readFileSync(this.managerAnswerPath(runId), 'utf8')));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      throw error;
+    }
+  }
+
+  reserveManagerAnswer(runId: string, requestId: string, text: string, actor: ManagerAnswerReceipt['actor']): boolean {
+    if (!this.runs.has(runId) || this.pendingManagerAnswer(runId)?.requestId === requestId) return false;
+    const clean = this.redactText(text, runId);
+    if (clean !== text) return false;
+    const receipt = managerAnswerReceiptSchema.parse({
+      requestId, text, actor: { ...actor, ...(actor.reason ? { reason: this.redactText(actor.reason, runId) } : {}) },
+    });
+    atomicWriteJsonSync(this.managerAnswerPath(runId), receipt);
+    return true;
+  }
+
+  settleManagerAnswer(runId: string, requestId: string): void {
+    if (this.pendingManagerAnswer(runId)?.requestId === requestId) rmSync(this.managerAnswerPath(runId), { force: true });
+  }
+
+  runsWithManagerAnswerReceipts(): string[] {
+    try {
+      const suffix = '.manager-answer.json';
+      return readdirSync(join(this.dataDir, 'runs')).filter((name) => name.endsWith(suffix))
+        .map((name) => name.slice(0, -suffix.length)).filter((id) => this.runs.has(id));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+      throw error;
+    }
+  }
+
   /** Queue a note for the next Continue, or take (and clear) every queued one. */
   pushAskNote(runId: string, note: string): void {
     const run = this.runs.get(runId);
@@ -2136,9 +2184,11 @@ export class RunStore extends EventEmitter {
   /** A run that reached done, review or cancelled, or was archived, ends its open asks. `failed`
    *  does not: idle-closed and awaiting-answer runs can still be answered (#2286). */
   private endTaskAsks(run: RunRecord): void {
-    if (!run.asks?.some(isOpenAsk)) return;
     const how = run.archived ? 'archived' : ASK_ENDING_STATUSES.has(run.status) ? run.status : undefined;
-    if (!how) return;
+    if (!how || !run.asks?.length) return;
+    const answerPath = this.managerAnswerPath(run.id);
+    if (existsSync(answerPath)) rmSync(answerPath, { force: true });
+    if (!run.asks.some(isOpenAsk)) return;
     this.closeTaskAsks(run.id, () => true, { reason: 'ended', at: new Date().toISOString(), detail: `Task ${how === 'review' ? 'ready for review' : how}` });
   }
 
@@ -2718,6 +2768,7 @@ export class RunStore extends EventEmitter {
         rmSync(join(this.dataDir, 'dispatch', tree), { recursive: true, force: true });
       }
       rmSync(this.eventsPath(id), { force: true });
+      rmSync(this.managerAnswerPath(id), { force: true });
       if (runIdParamSchema.safeParse({ id }).success) {
         rmSync(this.metricsPath(id), { force: true });
         rmSync(join(this.dataDir, 'runs', `${id}.scores.json`), { force: true });

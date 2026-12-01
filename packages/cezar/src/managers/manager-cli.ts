@@ -183,6 +183,7 @@ Choose at least one agent flag. Switches a queued task before it starts, interru
 or continues a settled task with its conversation. Keeps the run id, worktree, branch, and history.
 The choice applies to unfinished agent steps that use the replaced runner.
 Only a task this manager started, unless the user allowed "Cancel or switch any task" in its settings.`,
+  'task finish': 'cez manager task finish --project <id> <run> — close a supervised idle session after verifying its work.',
   'task cancel': `cez manager task cancel --project <id> <run> [--reason "…"]
 
 Stops the task and every task it dispatched, and marks them cancelled. Their worktree and branch stay.
@@ -733,6 +734,16 @@ export async function runManagerCommand(
             body: { projectId: project.projectId, runId, requestId: values.question, text, ...(values.reason ? { reason: values.reason } : {}) },
           });
           io.log(result.item.closed?.answeredByManager ? `manager answer recorded for ${values.question}` : `question ${values.question} was already closed`);
+          return 0;
+        }
+        if (sub === 'finish') {
+          const { values, positionals } = parse('task finish', taskArgs, { project: { type: 'string' } }, true);
+          const [runId, ...extra] = positionals;
+          if (!runId || extra.length > 0) fail('usage: cez manager task finish --project <id> <run>');
+          if (env.CEZ_MANAGER_TURN === 'watch') fail('a watch check is read-only');
+          const projectId = await projectForRun(values.project, runId);
+          await call('/task-finish', { method: 'POST', body: { projectId, runId } });
+          io.log(`Closed the idle session for ${runId}.`);
           return 0;
         }
         if (sub === 'cancel') {

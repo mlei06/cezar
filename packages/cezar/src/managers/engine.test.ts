@@ -180,7 +180,7 @@ describe('ManagerEngine', () => {
     rmSync(home, { recursive: true, force: true });
   });
 
-  it('prepends manager-owned plan and note records to fresh and resumed chat', async () => {
+  it('delivers manager-owned plan and note pointers on fresh and changed turns', async () => {
     const engine = makeEngine({ projects: async () => [{ ...connected, dataDir: join(home, 'project-data') }] });
     const id = await create(engine, 0);
     const other = await create(engine, 0);
@@ -193,12 +193,18 @@ describe('ManagerEngine', () => {
     if ('error' in created || 'error' in noted) throw new Error('fixture could not create records');
     expect(await engine.records(other)).toEqual({ projects: [{ projectId: 'alpha', plans: [], notes: [] }] });
 
+    const acknowledge = { play: (emit: (event: AgentEvent) => void) => { emit({ type: 'session', sessionId: 'records-session' }); emit({ type: 'text', text: 'On it.' }); } };
+    backend.scripts.push(acknowledge, acknowledge, acknowledge, acknowledge);
     engine.send(id, 'Begin the rehearsal.');
     await settled(engine);
     expect(backend.specs.at(-1)?.userPrompt).toMatch(/^Project plan and note records/);
     expect(backend.specs.at(-1)?.userPrompt).toContain('Collect screenshots');
     expect(backend.specs.at(-1)?.userPrompt).toContain('Synthetic receipts recorded');
     expect(backend.specs.at(-1)?.userPrompt).not.toContain('Detailed links');
+    engine.send(id, 'Any progress?');
+    await settled(engine);
+    expect(backend.specs.at(-1)?.resume).toBe(true);
+    expect(backend.specs.at(-1)?.userPrompt).not.toContain('Project plan and note records');
     await apply({ action: 'update-step', id: created.record.id, revision: 1, stepId: 'browser', state: 'done', evidence: 'sign-in screenshot' });
     await apply({ action: 'resolve-note', id: noted.record.id, revision: 1 });
     engine.send(id, 'Continue.');
@@ -210,6 +216,24 @@ describe('ManagerEngine', () => {
     engine.send(id, 'Finish.');
     await settled(engine);
     expect(backend.specs.at(-1)?.userPrompt).not.toContain('Project plan and note records');
+  });
+
+  it('omits unchanged Codex guidance on resume and refreshes changed owner instructions', async () => {
+    const engine = makeEngine({ defaultRunner: async () => 'codex' });
+    const id = await create(engine, 0);
+    const reply = { play: (emit: (event: AgentEvent) => void) => { emit({ type: 'session', sessionId: 'codex-thread' }); emit({ type: 'text', text: 'On it.' }); } };
+    backend.scripts.push(reply, reply, reply);
+    engine.send(id, 'First turn');
+    await settled(engine);
+    expect(backend.specs.at(-1)?.systemPrompt).toContain('most serious execution failure');
+    engine.send(id, 'Next turn');
+    await settled(engine);
+    expect(backend.specs.at(-1)).toMatchObject({ sessionId: 'codex-thread', resume: true, globalInstructions: false });
+    expect(backend.specs.at(-1)?.systemPrompt).toBeUndefined();
+    await engine.update(id, { instructions: 'Check release readiness' });
+    engine.send(id, 'Check now');
+    await settled(engine);
+    expect(backend.specs.at(-1)?.systemPrompt).toContain('Check release readiness');
   });
 
   it('has no quick prompts until the user saves some, and an emptied list removes the key', async () => {
@@ -1206,10 +1230,13 @@ describe('ManagerEngine', () => {
       const prompt = backend.specs[0]?.userPrompt ?? '';
       expect(prompt).toContain('New attention items: 150');
       expect(prompt).toContain('it takes precedence over the default role of watching pull requests and proposing merges:\nWatch\n');
-      expect(prompt).toContain('"newItemsNotShown":50');
+      expect(prompt).toMatch(/"newItemsNotShown":[1-9][0-9]*/);
       expect(prompt).toContain('Nightly 149');
       expect(prompt).not.toContain('Nightly 10"');
-      expect(Object.keys(store.state(id).reported)).toHaveLength(150);
+      const attention = JSON.parse(prompt.split('\n').find((line) => line.startsWith('{'))!);
+      expect(Buffer.byteLength(JSON.stringify(attention))).toBeLessThanOrEqual(4 * 1024);
+      expect(Object.keys(store.state(id).reported)).toEqual(attention.newItems.map((item: { key: string }) => item.key));
+      expect(attention.newItems.length + attention.newItemsNotShown).toBe(150);
     });
 
     it('an unwritable home costs a lease, not a throw from the timer or the boot', async () => {
@@ -2531,7 +2558,7 @@ describe('ManagerEngine', () => {
       await vi.waitFor(() => expect(backend.specs).toHaveLength(2));
       expect(engine.inFlight()).toBe(2);
       const first = backend.specs.find((spec) => spec.cwd === store.workdir(harnessId))!;
-      expect(first.userPrompt).toMatch(/^At the start of this session, first read \.ai\/project\.md/);
+      expect(first.userPrompt).toMatch(/At the start of this session, first read \.ai\/project\.md/);
       expect(first.userPrompt).toContain('harness backlog');
       expect(first.userPrompt).toContain('Progress from a merged PR.');
       expect(first.userPrompt).not.toMatch(/ordinary backlog|Uncommitted draft|Work in progress|Read this in the repo|Read these in the repo|end of backlog/);
@@ -2617,19 +2644,19 @@ describe('ManagerEngine', () => {
       expect(after.userPrompt).not.toContain('unchanged since your last turn');
     });
 
-    it('gives a watch only unfinished and recent tasks, and finished items only when they are new', () => {
-      const done = (i: number) => ({ runId: `d${i}`, title: `Done ${i}`, status: 'done', workflow: 'w', childCount: 0, startedBy: 'user' as const, lastActivityAt: `2026-11-${String(i + 1).padStart(2, '0')}T00:00:00Z` });
-      const finished = (i: number) => ({ key: `f${i}`, kind: 'task-finished' as const, projectId: 'alpha', title: `Done ${i}`, runId: `d${i}` });
+    it('gives a watch compact attention without the bulk task snapshot', () => {
+      const finished = { key: 'f', kind: 'task-finished' as const, projectId: 'alpha', title: 'New completion', runId: 'done' };
+      const blocker = { key: 'b', kind: 'task-needs-you' as const, projectId: 'alpha', title: 'Waiting decision', runId: 'waiting' };
       const prompt = watchPrompt({
         generatedAt: '',
-        attention: [finished(0), finished(1)],
-        projects: [{ projectId: 'alpha', name: 'alpha', available: true, prs: [], tasks: [{ ...done(0), runId: 'live', status: 'running' }, ...Array.from({ length: 25 }, (_, i) => done(i))] }],
-      }, [finished(1)]);
-      const data = JSON.parse(prompt.split('\n').find((line) => line.startsWith('{'))!) as { newItems: Array<{ key: string }>; snapshot: { attention: unknown[]; projects: Array<{ tasks: Array<{ runId: string }> }> } };
-      expect(data.newItems.map((item) => item.key)).toEqual(['f1']);
-      expect(data.snapshot.attention).toEqual([]);
-      expect(data.snapshot.projects[0]!.tasks.map((task) => task.runId)).toContain('live');
-      expect(data.snapshot.projects[0]!.tasks).toHaveLength(21);
+        attention: [finished, blocker, { ...finished, key: 'old', title: 'Old completion' }],
+        projects: [],
+      }, [finished], '', [{ task: 'alpha/waiting', ask: 'exact-request' }]);
+      expect(prompt).toContain('New completion');
+      expect(prompt).toContain('Waiting decision');
+      expect(prompt).toContain('exact-request');
+      expect(prompt).not.toContain('Old completion');
+      expect(prompt).not.toContain('"projects"');
     });
 
     it('starts over once the context passes 100k tokens, and the first turn after an upgrade starts over too', async () => {
@@ -2985,7 +3012,7 @@ describe('ManagerEngine', () => {
       expect(chat?.bashAllowlist).toBeUndefined();
       expect(chat?.bashHookCommand).toBeUndefined();
       expect(chat?.systemPrompt).toContain('AUTONOMOUS mode');
-      expect(chat?.systemPrompt).toContain('MERGES now');
+      expect(chat?.systemPrompt).toContain('Merges, automation enables and saved jobs act immediately when authorized');
       expect(chat?.systemPrompt).not.toContain('only happens when the user approves the card');
       expect(buildClaudeArgs(chat!, {})).toEqual(expect.arrayContaining(['--permission-mode', 'bypassPermissions']));
       expect(watch?.allowedTools).toEqual(['Read', 'Grep', 'Glob', 'Bash']);
@@ -3896,10 +3923,10 @@ describe('ManagerEngine', () => {
       const id = await create(engine, 0);
       const input = { projectId: 'alpha', runId: 'r', text: 'Verify it', skill: 'check-release' };
       expect(await engine.taskMessage(id, input)).toMatchObject({ ok: true, notice: expect.stringContaining('Selected skill check-release') });
-      expect(requests.at(-1)).toMatchObject({ path: '/api/v1/p/alpha/runs/r/messages', body: { text: expect.stringContaining('Check the isolated image digest.') } });
+      expect(requests.at(-1)).toMatchObject({ path: '/api/v1/p/alpha/runs/r/messages', body: { text: expect.stringMatching(/^\/check-release Verify it/) } });
       status = 'done';
       await engine.taskMessage(id, input);
-      expect(requests.at(-1)).toMatchObject({ path: '/api/v1/p/alpha/runs/r/continue', body: { text: expect.stringContaining(directory) } });
+      expect(requests.at(-1)).toMatchObject({ path: '/api/v1/p/alpha/runs/r/continue', body: { text: expect.stringMatching(/^\/check-release Verify it/) } });
       const before = requests.length;
       expect(await engine.taskMessage(id, { ...input, skill: 'out-of-date' })).toMatchObject({ status: 400 });
       expect(requests).toHaveLength(before);
@@ -3922,9 +3949,9 @@ describe('ManagerEngine', () => {
     const created = await makeEngine().create({ instructions: '', projects: 'all', cronMinutes: 0 });
     if ('error' in created) throw created;
     const prompt = managerSystemPrompt(created, [{ id: 'alpha', name: 'Alpha', access: 'write' }]);
-    expect(prompt).toContain('Inside the question, labels and descriptions, write every pull request as [[pr:<projectId>/<number>]], every issue as [[issue:<projectId>/<number>]] and every task as [[task:<projectId>/<runId>]]');
-    expect(prompt).toContain('never a bare number, "#123" or "<project>/123"');
-    expect(prompt).toContain('The header is a short plain label: no markers in it.');
+    expect(prompt).toContain('Add task, PR and issue links using the markers below');
+    expect(prompt).toContain('[[pr:<projectId>/<number>]]');
+    expect(prompt).toContain('Use a short plain header');
   });
 
   describe('task agent selection', () => {

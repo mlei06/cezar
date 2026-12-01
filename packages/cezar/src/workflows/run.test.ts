@@ -1848,6 +1848,32 @@ describe('CEZ:ASK parks as waiting and emits ask.requested (#473)', () => {
     vi.useRealTimers();
   });
 
+  it('lets the supervising manager close an idle session without accepting a gate', () => {
+    const run = store.createRun({
+      title: 'Verified task', workflow: 'quick-task', task: 'Verify',
+      steps: [{ id: 'task', name: 'Task', kind: 'agent' }],
+    });
+    store.updateRun(run.id, { status: 'waiting', startedByManager: { id: 'manager', name: 'Manager' } });
+    const end = vi.fn();
+    const state = { cancelled: false, session: { open: true, end }, autoLand: false };
+    const { active, waiting } = manager as unknown as { active: Map<string, typeof state>; waiting: Set<string> };
+    active.set(run.id, state);
+    try {
+      expect(manager.finish(run.id, 'manager')).toBe(false);
+      waiting.add(run.id);
+      expect(manager.finish(run.id, 'different-manager')).toBe(false);
+      state.autoLand = true;
+      expect(manager.finish(run.id, 'manager')).toBe(false);
+      state.autoLand = false;
+      expect(end).not.toHaveBeenCalled();
+      expect(manager.finish(run.id, 'manager')).toBe(true);
+      expect(end).toHaveBeenCalledOnce();
+    } finally {
+      waiting.delete(run.id);
+      active.delete(run.id);
+    }
+  });
+
   it('explicit Finish wins when ordinary inactivity already fired', () => {
     vi.useFakeTimers();
     const record = store.createRun({
@@ -4241,6 +4267,24 @@ describe("registry /skill expansion on a fresh run's opening prompt (#278)", () 
     expect(seen[0]).toBe('claude');
     // The install trails delivery; let its `skill_used` land here, not in the next test's count.
     await waitFor(() => vi.mocked(track).mock.calls.some(([event]) => event === 'skill_used'));
+  }, 40_000);
+
+  it('uses a skill added in the task worktree for live steering and Continue', async () => {
+    const record = manager.startRun(SINGLE_STEP, { task: 'Prepare verification', worktree: true });
+    runId = record.id;
+    await waitFor(() => store.getRun(record.id)?.status === 'waiting');
+    const wt = store.getRun(record.id)!.worktreePath!;
+    const skillDir = join(wt, '.agents', 'skills', 'verify-local');
+    mkdirSync(skillDir, { recursive: true });
+    writeFileSync(join(skillDir, 'SKILL.md'), '---\nname: verify-local\ndescription: Verify the worktree\n---\nUse this checkout-specific evidence.\n');
+    expect(manager.sendMessage(record.id, [{ type: 'text', text: '/verify-local live' }])).toBe(true);
+    await waitFor(() => eventsOf(record.id).some((event) => event.type === 'text' && event.text?.includes('Selected skill: /verify-local')));
+    await waitFor(() => store.getRun(record.id)?.status === 'waiting');
+    expect(manager.finish(record.id)).toBe(true);
+    await waitFor(() => ['done', 'review'].includes(store.getRun(record.id)?.status ?? ''));
+    expect(manager.continueRun(record.id, { text: '/verify-local continued' })).toEqual({ ok: true });
+    await waitFor(() => eventsOf(record.id).some((event) => event.stepId === 'continue-1'
+      && event.type === 'text' && event.text?.includes('Selected skill: /verify-local')));
   }, 40_000);
 
   it("installs the slash skill and the companion it names into the task's worktree", async () => {

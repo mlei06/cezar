@@ -949,6 +949,9 @@ export const managerCancelTaskInputSchema = z.object({
 });
 export type ManagerCancelTaskInput = z.infer<typeof managerCancelTaskInputSchema>;
 
+export const managerFinishTaskInputSchema = managerCancelTaskInputSchema.pick({ projectId: true, runId: true });
+export type ManagerFinishTaskInput = z.infer<typeof managerFinishTaskInputSchema>;
+
 export const managerCancelTaskResponseSchema = z.object({
   runId: z.string(),
   /** Whether the run itself was stopped; a task that already settled is left as it was. */

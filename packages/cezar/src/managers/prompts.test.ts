@@ -33,32 +33,18 @@ describe('watchPrompt and the manager goal', () => {
 });
 
 describe('managerSystemPrompt and the manager goal', () => {
-  it('asks for browser evidence and converts repeatable mistakes into checks', () => {
-    const prompt = managerSystemPrompt(manager(''), []);
-    expect(prompt).toContain('assert the result, and attach screenshots to the task');
-    expect(prompt).toContain('the check rejects the old behavior and passes with the fix');
+  it('keeps standing guidance compact and points to procedures', () => {
+    const prompt = managerSystemPrompt(manager(''), [{ id: 'alpha', name: 'Alpha', access: 'write' }], '', { full: true });
+    expect(Buffer.byteLength(prompt)).toBeLessThan(8 * 1024);
+    expect(prompt).toContain('most serious execution failure');
+    expect(prompt).toContain('default Quick Task workflow');
+    expect(prompt).toContain('cez-manager guide');
+    expect(prompt).toContain('Owner-only gates still apply');
   });
 
-  it('routes agent changes and retries in place to the agent selection commands', () => {
-    const prompt = managerSystemPrompt(manager(''), []);
-    expect(prompt).toContain('use `cez-manager task switch`. Do not cancel and recreate it.');
-    expect(prompt).toContain('including unpinned steps that use it');
-    expect(prompt).toContain('Cancel or switch any task');
-    expect(prompt).toContain('use `task retry` with the agent flags. This keeps the task id.');
-  });
-
-  it('frames watching and merges as the default and puts the goal above it', () => {
-    const prompt = managerSystemPrompt(manager(GOAL), []);
-    expect(prompt).toContain('Unless the user\'s goal near the end of this prompt says otherwise, you watch the repositories below');
-    expect(prompt).toContain(`What the user wants from you (your goal, which takes precedence over the default role above):\n${GOAL}`);
-  });
-
-  it('without a goal keeps the watching role and adds no goal section', () => {
-    const prompt = managerSystemPrompt(manager(' '), []);
-    expect(prompt).toContain('you watch the repositories below, tell the user what needs them');
-    expect(prompt).toContain('and propose merges.');
-    expect(prompt).not.toContain('What the user wants from you');
-    expect(prompt).not.toContain('near the end of this prompt');
+  it('includes the owner goal when set and leaves it out when blank', () => {
+    expect(managerSystemPrompt(manager(GOAL), [])).toContain(`What the user wants from you (your goal, which takes precedence over the default role above):\n${GOAL}`);
+    expect(managerSystemPrompt(manager(' '), [])).not.toContain('What the user wants from you');
   });
 
   it('carries the global instructions after the goal, and nothing when they are blank', () => {

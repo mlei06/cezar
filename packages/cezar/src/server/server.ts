@@ -57,6 +57,7 @@ import {
   managerTaskAnswerInputSchema,
   managerFollowTaskInputSchema,
   managerCancelTaskInputSchema,
+  managerFinishTaskInputSchema,
   managerRetryTaskInputSchema,
   managerSwitchTaskInputSchema,
   managerTaskBudgetInputSchema,
@@ -6459,8 +6460,13 @@ export function createAppParts(deps: ServerDeps) {
       const id = c.req.param('id');
       const before = store.getRun(id);
       if (!before) return c.json({ error: 'not found' }, 404);
-      const finished = manager.finish(id);
-      if (!finished) return c.json({ error: 'no open session' }, 409);
+      const delegated = managerAgentTokenMatches(c.req.header(MANAGER_AGENT_HEADER));
+      const managerId = delegated ? c.req.header('x-cezar-manager-id') : undefined;
+      if (delegated && (!managerId || before.startedByManager?.id !== managerId)) {
+        return c.json({ error: 'only the manager that started the task may close its session' }, 403);
+      }
+      const finished = manager.finish(id, managerId);
+      if (!finished) return c.json({ error: delegated ? 'the task has no idle session that can be closed without accepting a gate' : 'no open session' }, 409);
       if (before.status === 'review') track('review_decided', { label: 'accepted' }, { sid: deviceSid(c.req.header('x-cezar-sid')) });
       return c.json({ finished: true });
     })
@@ -10768,6 +10774,10 @@ export function createAppParts(deps: ServerDeps) {
     .post('/workspace/managers/:id/task-message', paramZodValidator(managerIdParamSchema), jsonZodValidator(managerTaskMessageInputSchema), async (c) => {
       const sent = await managerEngine.taskMessage(c.req.valid('param').id, c.req.valid('json'));
       return 'error' in sent ? c.json({ error: sent.error }, sent.status) : c.json(sent);
+    })
+    .post('/workspace/managers/:id/task-finish', paramZodValidator(managerIdParamSchema), jsonZodValidator(managerFinishTaskInputSchema), async (c) => {
+      const result = await managerEngine.finishTask(c.req.valid('param').id, c.req.valid('json'));
+      return 'error' in result ? c.json({ error: result.error }, result.status) : c.json(result);
     })
     .post('/workspace/managers/:id/task-answer', paramZodValidator(managerIdParamSchema), jsonZodValidator(managerTaskAnswerInputSchema), async (c) => {
       const result = await managerEngine.answerTask(c.req.valid('param').id, c.req.valid('json'));

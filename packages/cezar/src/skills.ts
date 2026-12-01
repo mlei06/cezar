@@ -132,6 +132,18 @@ export async function discoverSkills(
   return merged;
 }
 
+/** A steering command can select a revision that exists only in the task checkout. */
+export async function discoverSteeringSkills(repoRoot: string, checkout: string, skillName: string): Promise<Skill[]> {
+  const project = await discoverSkills(repoRoot);
+  if (resolve(repoRoot) === resolve(checkout)) return project;
+  const local = await discoverLocalSkills(checkout);
+  const selected = local.find((skill) => skill.name === skillName && !skill.kind && !skill.missingShared);
+  if (!selected) return project;
+  const shared = project.find((skill) => skill.name === skillName && !skill.kind);
+  if (shared?.body === selected.body && shared.extension?.path === selected.extension?.path) return project;
+  return [selected, ...project.filter((skill) => skill.name !== skillName)];
+}
+
 /** The repo's and the user's own skill files, read from disk only: unlike `discoverSkills`, it
  *  never starts a team-repo clone or fetch (the daily `feature_inventory` reads every project). */
 export async function discoverLocalSkills(repoRoot: string): Promise<Skill[]> {

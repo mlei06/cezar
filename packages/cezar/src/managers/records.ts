@@ -160,13 +160,15 @@ function applyRecord(
   return plan;
 }
 
-export function managerRecordsContext(projectId: string, data: ManagerRecords): string {
+export function managerRecordPointers(projectId: string, data: ManagerRecords): string[] {
   const plans = data.plans.filter((plan) => plan.status !== 'done').map((plan) => ({
-    id: plan.id, objective: plan.objective, status: plan.status, nextAction: plan.nextAction, blocker: plan.blocker,
+    projectId, plan: plan.id, revision: plan.revision, objective: plan.objective.slice(0, 160), status: plan.status,
+    nextAction: plan.nextAction?.slice(0, 200), blocker: plan.blocker?.slice(0, 160),
     progress: `${plan.steps.filter((step) => step.state === 'done').length}/${plan.steps.length}`,
   }));
   const notes = data.notes.filter((note) => !note.resolved).map((note) => ({
-    id: note.id, title: note.title, acknowledged: Boolean(note.acknowledged),
+    projectId, note: note.id, revision: note.revision, title: note.title.slice(0, 160),
+    acknowledged: Boolean(note.acknowledged),
   }));
-  return plans.length || notes.length ? JSON.stringify({ projectId, plans, notes }) : '';
+  return [...plans, ...notes].map((record) => JSON.stringify(record));
 }

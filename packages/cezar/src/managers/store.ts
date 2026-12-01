@@ -45,6 +45,9 @@ const sessionMetaSchema = z
     contextTokens: z.number().int().min(0).optional(),
     /** The open cards this transcript was last shown in full (`openCardsDigest`). */
     cardsDigest: z.string().optional(),
+    guidanceDigest: z.string().optional(),
+    recordsDigest: z.string().optional(),
+    recoverAfterNative: z.boolean().optional(),
   })
   .optional()
   .catch(undefined);

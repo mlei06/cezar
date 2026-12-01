@@ -35,7 +35,7 @@ import {
   type AskMarkerParseResult,
   type AskRequest,
 } from '../core/ask.ts';
-import { askSkippedMessage, asksNamedBy, QUESTION_ALREADY_CLOSED, hasCommitsSince, openAsksBlock, openTaskAsks } from '../runs/task-asks.ts';
+import { activeTaskRequestId, askSkippedMessage, asksNamedBy, QUESTION_ALREADY_CLOSED, hasCommitsSince, openAsksBlock, openTaskAsks } from '../runs/task-asks.ts';
 import { AUTO_END_DELAY_MS, type AgentSession } from '../core/claude-cli-runner.ts';
 import { interruptAfterGrace, MISSING_SESSION_NOTE, ResumeFallback, trackFallbackOutcome } from './resume-fallback.ts';
 import {
@@ -85,7 +85,7 @@ import {
   storedAttachmentExtension,
 } from '@open-mercato/cezar-contract';
 import type { AgentEvent, AgentRunResult, AgentRunSpec, ContentBlock } from '../core/agent-runner.ts';
-import { discoverLocalSkills, discoverSkills, parseFrontmatter, type Skill } from '../skills.ts';
+import { discoverLocalSkills, discoverSkills, discoverSteeringSkills, parseFrontmatter, type Skill } from '../skills.ts';
 import { automationsReachable } from '../automations/builtin-skill.ts';
 import { AUTOMATIONS_PROMPT } from '../automations/prompts.ts';
 import { pausedAutomationHold } from '../automations/paused-work.ts';
@@ -647,6 +647,7 @@ interface ActiveRun {
   trackedSkills?: Set<string>;
   /** Live user messages wait in order while a requested shared skill is prepared. */
   skillMessageDelivery?: Promise<void>;
+  managerAnswerFlight?: string;
   /** Identity of this async owner; stale promises must not mutate a replacement owner. */
   ownerToken: symbol;
   cancelled: boolean;
@@ -3364,7 +3365,7 @@ export class RunManager {
         // that decision on the user's behalf. A monitor handed to the user
         // (`parkMonitorAsWaiting`) carries the same marker for the same reason:
         // the agent said its work was still pending.
-        if (run.askParked || run.attentionRequest) {
+        if (run.askParked || run.attentionRequest || this.recoverableManagerAnswer(run)) {
           const interruptedAt = new Date().toISOString();
           for (const step of run.steps) {
             if (step.status === 'waiting' || step.status === 'running') {
@@ -3448,6 +3449,15 @@ export class RunManager {
           ? 'cezar restarted — resuming the interrupted task from its last session'
           : `cezar restarted — could not resume the interrupted task (${resumed.error ?? 'unknown'})`,
       });
+    }
+    for (const id of this.store.runsWithManagerAnswerReceipts()) {
+      const run = this.store.getRun(id);
+      if (!run || this.lifecycle.isBlocked(id) || this.isActive(id)
+        || (!(run.status === 'failed' && run.awaitingAnswerSince) && !isIdleParked(run))) continue;
+      const receipt = this.recoverableManagerAnswer(run);
+      if (!receipt) continue;
+      const resumed = this.continueRun(id, { text: 'Resume from the accepted manager answer below.' }, true);
+      if (resumed.ok) this.store.appendEvent(id, { type: 'lifecycle', message: 'cezar restarted — recovering an accepted manager answer' });
     }
     // Re-arm usage-limit resumes (spec 2026-08-03-auto-resume-after-usage-limit): the wait is
     // routinely longer than a cezar session, so the deadline is durable and the timer is rebuilt
@@ -6403,7 +6413,7 @@ export class RunManager {
     const slash = leadingSlashSkillName(text);
     const catalog = prepared ? [...(state.skills ?? []), ...getTeamSkillsCached(this.repoRoot)] : [];
     const needsSkills = prepared !== undefined && !prepared.skills && (
-      requestedOpenMercatoSkills(slash ? [slash] : [], text).length > 0 ||
+      Boolean(slash) || requestedOpenMercatoSkills(slash ? [slash] : [], text).length > 0 ||
       catalog.some((skill) => skill.name === slash || (skill.kind !== 'command' && mentionsSkill(text, skill.name)))
     );
     const runRecord = prepared !== undefined ? this.store.getRun(runId) : undefined;
@@ -6453,6 +6463,9 @@ export class RunManager {
     const deliverable = asksBlock ? [...withAttachments, { type: 'text' as const, text: asksBlock }] : withAttachments;
     const delivered = state.session.sendMessage(deliverable);
     if (delivered) {
+      const run = userAuthored && prepared ? this.store.getRun(runId) : undefined;
+      const receipt = run && this.recoverableManagerAnswer(run);
+      if (receipt && (answering === receipt.requestId || prepared?.text === receipt.text)) state.managerAnswerFlight = receipt.requestId;
       if (prepared?.skills?.missingShared.length) {
         this.store.appendEvent(runId, missingSharedSkillsEvent(state.currentStepId, prepared.skills.missingShared));
       }
@@ -6486,8 +6499,14 @@ export class RunManager {
    *  On a run already resting at `review` (no session — the engine loop is
    *  over), "Finish" is the third review exit: accept the changes without a
    *  PR and flip straight to `done`. */
-  finish(runId: string): boolean {
+  finish(runId: string, managerId?: string): boolean {
     const state = this.active.get(runId);
+    if (managerId) {
+      const run = this.store.getRun(runId);
+      if (run?.status !== 'waiting' || run.startedByManager?.id !== managerId
+        || !state?.session?.open || state.cancelled || !this.waiting.has(runId)
+        || activeTaskRequestId(run) || state.graphFinish || state.autoLand || this.lifecycle.isBlocked(runId)) return false;
+    }
     if (state?.graphFinish && !state.session?.open) {
       this.store.appendEvent(runId, { type: 'lifecycle', message: 'finished by user at a workflow wait' });
       state.finishedAtWait = true;
@@ -6525,7 +6544,7 @@ export class RunManager {
       // instead of the `failed` an abandoned live park would settle as.
       if (state.askPark === 'waiting') state.askPark = 'abandoned';
       state.finishRequested = true;
-      this.store.appendEvent(runId, { type: 'lifecycle', message: 'session closed by user' });
+      this.store.appendEvent(runId, { type: 'lifecycle', message: managerId ? `session closed by manager ${managerId}` : 'session closed by user' });
       state.session.end();
       return true;
     }
@@ -6987,6 +7006,36 @@ export class RunManager {
     });
   }
 
+  private recoverableManagerAnswer(run: RunRecord): ReturnType<RunStore['pendingManagerAnswer']> {
+    if (run.archived || !run.startedByManager || !run.asks?.length) return undefined;
+    try {
+      const receipt = this.store.pendingManagerAnswer(run.id);
+      if (!receipt || run.startedByManager.id !== receipt.actor.id) return undefined;
+      const activeRequest = activeTaskRequestId(run);
+      if (activeRequest && activeRequest !== receipt.requestId) return undefined;
+      const ask = run.asks?.find((entry) => entry.requestId === receipt.requestId);
+      if (!ask?.managerMayAnswer || (ask.closed && ask.closed.answeredByManager?.id !== receipt.actor.id)) return undefined;
+      return receipt;
+    } catch (error) {
+      console.warn(`[cezar] cannot read the manager answer receipt for ${run.id}:`, error);
+      return undefined;
+    }
+  }
+
+  private managerAnswerContext(runId: string, state: ActiveRun, prompt: string): string | undefined {
+    const run = this.store.getRun(runId);
+    const receipt = run && this.recoverableManagerAnswer(run);
+    if (!receipt) return undefined;
+    state.managerAnswerFlight = receipt.requestId;
+    if (prompt === receipt.text) return undefined;
+    this.noteAskReply(runId, receipt.text, receipt.requestId, receipt.actor);
+    this.store.flush();
+    return `Accepted manager answer for request ${receipt.requestId}:
+${receipt.text}
+
+This answer may have reached your previous session. Check the existing work and verify any externally visible action before repeating it.`;
+  }
+
   private launchWithSecretPolicy(
     runId: string, state: ActiveRun, stepId: string,
     binding: Pick<StepState, 'sessionId' | 'backend' | 'profileId'>,
@@ -7012,7 +7061,13 @@ export class RunManager {
     const started = launch((event) => {
       if (this.active.get(runId) === state) {
         stats.event(event);
-        if (event.type === 'turn-end') saveStats();
+        if (event.type === 'turn-end') {
+          saveStats();
+          if (state.managerAnswerFlight) {
+            this.store.settleManagerAnswer(runId, state.managerAnswerFlight);
+            state.managerAnswerFlight = undefined;
+          }
+        }
       }
       if (event.type === 'error') {
         // A usage limit or a transient provider error is the live session answering: keep its id,
@@ -7721,8 +7776,9 @@ export class RunManager {
     const treeInbox = this.flushInbox(runId);
     // Questions the user skipped while the session was closed, then the ones still open (Questions inbox spec).
     const askNotes = this.store.takeAskNotes(runId);
+    const managerAnswer = this.managerAnswerContext(runId, state, prompt);
     const asksBlock = openAsksBlock(this.store.getRun(runId)?.asks);
-    const treeBlocks = [treeReports, treeInbox, ...askNotes, asksBlock].filter((block): block is string => Boolean(block));
+    const treeBlocks = [treeReports, treeInbox, ...askNotes, managerAnswer, asksBlock].filter((block): block is string => Boolean(block));
     // A fresh read must not be anchored on earlier verdicts, the handoff's included (#2513).
     const freshPrompt = freshContext ? `${FRESH_CONTEXT_NOTE}\n\n${expandedPrompt}` : expandedPrompt;
     const openingPrompt = treeBlocks.length ? `${treeBlocks.join('\n\n')}\n\n---\n\n${freshPrompt}` : freshPrompt;
@@ -9950,6 +10006,9 @@ export class RunManager {
       ])];
     };
     try {
+      const discover = () => wantedSkills.slash
+        ? discoverSteeringSkills(this.repoRoot, state.cwd, wantedSkills.slash)
+        : discoverSkills(this.repoRoot);
       // Companions resolve against the ungated team list too: curating a skill out of the
       // picker must not break a skill that runs it.
       const catalogOf = (skills: readonly Skill[]): Skill[] => {
@@ -9980,7 +10039,7 @@ export class RunManager {
         ]);
         clearTimeout(timer);
       };
-      state.skills = await discoverSkills(this.repoRoot);
+      state.skills = await discover();
       let catalog = catalogOf(state.skills);
       let roots = rootsIn(catalog);
       // An unknown `/name` may be a backend command (`/compact`). An explicitly requested
@@ -9990,14 +10049,14 @@ export class RunManager {
       if (!inPlace || !roots.length) {
         // A companion (or the step skill itself) often lives only in the team repo: wait, bounded.
         await waitBounded(waitForTeamSkills(this.repoRoot), TEAM_SKILLS_WAIT_MS);
-        state.skills = await discoverSkills(this.repoRoot);
+        state.skills = await discover();
         catalog = catalogOf(state.skills);
         roots = rootsIn(catalog);
       }
       if (missingFrom(roots, catalog).length) {
         // Retry once even if there is no project extension, such as a fresh VPS with an empty cache.
         await waitBounded(refreshTeamSkills(this.repoRoot), TEAM_SKILLS_REPAIR_MS);
-        state.skills = await discoverSkills(this.repoRoot);
+        state.skills = await discover();
         catalog = catalogOf(state.skills);
         roots = rootsIn(catalog);
       }
@@ -10174,8 +10233,9 @@ export class RunManager {
     const treeInbox = this.flushInbox(runId);
     // Questions the user skipped while the session was closed, then the ones still open (Questions inbox spec).
     const askNotes = this.store.takeAskNotes(runId);
+    const managerAnswer = this.managerAnswerContext(runId, state, userPrompt);
     const asksBlock = openAsksBlock(this.store.getRun(runId)?.asks);
-    const treeBlocks = [treeReports, treeInbox, ...askNotes, asksBlock].filter((block): block is string => Boolean(block));
+    const treeBlocks = [treeReports, treeInbox, ...askNotes, managerAnswer, asksBlock].filter((block): block is string => Boolean(block));
     if (treeBlocks.length) userPrompt = `${treeBlocks.join('\n\n')}\n\n---\n\n${userPrompt}`;
     if (checkFailure) {
       userPrompt += `\n\nA verification command failed after the previous attempt. Fix the cause. Failing output:\n\n${checkFailure}`;
