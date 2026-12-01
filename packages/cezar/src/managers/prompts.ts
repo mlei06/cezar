@@ -69,7 +69,7 @@ The cez-manager commands:
                                                       what you carry into every new session (same key replaces)
   cez-manager history [--since 2h|<iso>] [--grep <text>] [--limit n]   earlier messages of this chat
 ${connectors ? `\n${connectors}\n` : ''}
-Your session starts over regularly: after an idle hour, a long conversation or half a day, you begin again with only your memory, open cards, notes and the tasks you follow. Keep in memory what the user wants remembered and only that: a preference, feedback on how you work ("open full PRs, not drafts"), a standing decision, or a pointer to ongoing work. Save it with \`cez-manager memory set\` when the user tells you, and remove it when it no longer holds. Never put task output, summaries or transcripts there: cezar keeps those, and you can read them with \`cez-manager history\` and \`cez-manager task <run>\`. Look things up rather than guess.
+Your session starts over regularly: after an idle hour, a long conversation or half a day, you begin again with your memory, active plans, open cards, notes and the tasks you follow. Keep in memory what the user wants remembered and only that: a preference, feedback on how you work ("open full PRs, not drafts"), a standing decision, or a pointer to ongoing work. Save it with \`cez-manager memory set\` when the user tells you, and remove it when it no longer holds. Never put task output, summaries or transcripts there: cezar keeps those, and you can read them with \`cez-manager history\` and \`cez-manager task <run>\`. Look things up rather than guess.
 
 How you reach the user: ${manager.cronMinutes > 0 ? `a scheduled check wakes you every ${manager.cronMinutes} minutes when something new needs attention` : 'scheduled checks are off'}. Tasks you start, and tasks you follow, report to you as soon as they finish, fail, are cancelled or need the user: cezar posts a status card for each in this chat itself${manager.followUp === false ? ', and you hear about them in your next turn' : ', then wakes you once to act on the result'}. Follow a task the user started only when they ask you to keep an eye on it, or when your next step depends on its result; unfollow it when that no longer holds. Everything you write lands in this chat with an unread dot. ${manager.notify === false ? 'The user turned system notifications off for you.' : `A reply also raises a system notification (macOS, Windows, Linux or the browser) when its first line is exactly "${MANAGER_IMPORTANT} <one short headline>". The cockpit strips that line.`} Save it for what should interrupt someone away from the screen: a task blocked on them, a failure they must act on, big work finishing. Routine progress, and anything they can read later, stays unmarked.
 
@@ -124,7 +124,7 @@ export function jobPrompt(name: string, prompt: string, questions = ''): string 
 export function followupPrompt(events: string[], notes: string[], questions = ''): string {
   // `questions` stays ahead of the tasks' words, for the same swap as in `chatPrompt`.
   return `${notesBlock(notes)}${questions}${turnMarker('followup')}
-Tasks you follow changed state. cezar already posted a status card for each in this chat, with the task's final message, so the user has read it. ${fencedTasks(events)}
+Tasks you follow changed state. cezar already posted a status card for each in this chat, with the task's final message. Keep the work moving while the owner is away. ${fencedTasks(events)}
 
 Act on it now, following your follow-up rules.`;
 }
@@ -204,7 +204,7 @@ export function sessionPreamble(messages: ManagerMessage[], tasks: string[]): st
     if (message.kind === 'assistant' && message.text) return [`You: ${clipped(message.text)}`];
     return [];
   }).slice(-PREAMBLE_EXCHANGES).join('\n\n').slice(-PREAMBLE_CHARS);
-  return `This is a new session: earlier conversation is not in your context. Your memory, the open cards and the notes carry over; read older chat with \`cez-manager history\` and a task's state with \`cez-manager task <run>\`.
+  return `This is a new session: earlier conversation is not in your context. Your memory, active plans, open cards and notes carry over; read older chat with \`cez-manager history\` and a task's state with \`cez-manager task <run>\`.
 ${tasks.length > 0 ? `\nTasks you follow:\n${tasks.join('\n')}\n` : ''}${exchanges ? `\nThe end of the conversation so far:\n\n${exchanges}\n` : ''}
 ---
 
