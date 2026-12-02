@@ -434,6 +434,7 @@ interface ActiveTurn {
   session?: AgentSession;
   stopTimer?: NodeJS.Timeout;
   limit?: NodeJS.Timeout;
+  yieldToChat?: NodeJS.Timeout;
   /** Interrupted by `TURN_LIMIT_MS`, not by the user. */
   timedOut?: boolean;
   /** The whole turn, gate and setup included: a delete waits for it before removing the files. */
@@ -468,6 +469,7 @@ const STREAM_THROTTLE_MS = 100;
 /** A full frame whenever the reply doubles past this, so the wire stays linear and a lost delta heals. */
 const KEYFRAME_FLOOR = 4_096;
 const STOP_GRACE_MS = 5_000;
+const CHAT_WAIT_MS = 15_000;
 /** A hung agent must not hold a manager forever: watch and job turns have nobody to press Stop. */
 const TURN_LIMIT_MS = 30 * 60_000;
 const TURN_LIMIT_ERROR = 'Stopped: this turn ran for 30 minutes without finishing.';
@@ -1677,6 +1679,13 @@ export class ManagerEngine {
     if (this.inactive(id)) return;
     const runtime = this.runtime(id);
     runtime.queue.push(item);
+    const active = runtime.active;
+    if (item.kind === 'chat' && active && !active.stopped && !active.yieldToChat) {
+      // Let a short turn finish, then give queued owner messages the existing Stop-and-drain path.
+      active.yieldToChat = setTimeout(() => {
+        if (runtime.active === active) this.interrupt(runtime);
+      }, CHAT_WAIT_MS).unref?.();
+    }
     this.emitChange(id);
     outsideRelayScope(() => this.pump(id));
   }
@@ -1770,6 +1779,7 @@ export class ManagerEngine {
       .catch((error) => console.warn(`[cezar] manager ${id}: ${error instanceof Error ? error.message : String(error)}`))
       .finally(() => {
         if (turn.stopTimer) clearTimeout(turn.stopTimer);
+        clearTimeout(turn.yieldToChat);
         clearTimeout(turn.limit);
         release();
         if (runtime.active === turn) runtime.active = undefined;

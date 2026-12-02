@@ -473,6 +473,29 @@ describe('ManagerEngine', () => {
       expect(assistants(id)[1]).toMatchObject({ text: 'next' });
     });
 
+    it('gives queued owner messages the turn when the active manager takes too long', async () => {
+      const engine = makeEngine();
+      const id = await create(engine);
+      backend.scripts.push({ hold: true }, say('answered'));
+      engine.send(id, 'long task');
+      await vi.waitFor(() => expect(backend.open).toHaveLength(1));
+
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        engine.send(id, 'status?');
+        await vi.advanceTimersByTimeAsync(14_000);
+        engine.send(id, 'what is blocking it?');
+        expect(backend.open[0]?.interrupted).toBe(false);
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(backend.open[0]?.interrupted).toBe(true);
+      } finally {
+        vi.useRealTimers();
+      }
+      await settled(engine);
+      expect(backend.specs[1]?.userPrompt).toContain('status?\n\nwhat is blocking it?');
+      expect(assistants(id).at(-1)?.text).toBe('answered');
+    });
+
     it('a failed resume restarts fresh with a recap rather than wedging the chat', async () => {
       const engine = makeEngine();
       const id = await create(engine);
