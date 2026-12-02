@@ -42,8 +42,9 @@ describe('managerSystemPrompt and the manager goal', () => {
     expect(prompt).toContain('default Quick Task workflow');
     expect(prompt).toContain('cez-manager guide');
     expect(prompt).toContain('make and approve routine decisions');
-    expect(prompt).toContain('use the supported production API and granted vault credentials');
-    expect(prompt).toContain('Honor gates explicitly reserved for the owner');
+    expect(prompt).toContain('using the supported production API and granted vault credentials');
+    expect(prompt).toContain('Resolve credential, login and permission problems through supported self-service paths');
+    expect(prompt).toContain('an actual requirement you cannot satisfy, with the exact evidence');
   });
 
   it('includes the owner goal when set and leaves it out when blank', () => {

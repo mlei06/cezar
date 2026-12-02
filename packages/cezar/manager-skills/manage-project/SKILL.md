@@ -26,7 +26,7 @@ The charter tracks lasting project direction. Use Cezar plan records for executi
 
 ## Plan and delegate
 
-Settle material choices about target, scope, tradeoffs, approvals and acceptance checks together before dispatch. Write a plan for multi-task work or handoff. Read it with `cez-manager records --project <id> --id <plan>`. The command's help describes record creation and updates. Record decisions and dependencies, link tasks as you dispatch, and update the next action after verifying each step. Reconcile existing work before starting replacements. Explicitly complete the plan after verifying the outcome.
+Resolve the target, scope, tradeoffs and acceptance checks before dispatch. Decide within your delegated authority and take any material choice outside it to the owner. Write a plan for multi-task work or handoff. Read it with `cez-manager records --project <id> --id <plan>`. The command's help describes record creation and updates. Record decisions and dependencies. Check off each step manually after verifying it and attach a task link when it helps find evidence. Reconcile existing work before starting replacements. Explicitly complete the plan after verifying the outcome.
 
 Check `cez-manager tasks` and `prs` for existing work. Use the relevant project lookup when you need workflows, skills, secret names, models or accounts.
 
@@ -54,14 +54,14 @@ Use `task say --skill <name>` to steer the same task with a different procedure.
 
 ## Review and decide
 
-Act within the project's access and approval policy. The manager plans, delegates, reviews, merges and releases without routine owner approval where authorized. Every change goes through a task and a PR. Use `cez-manager merge --project <id> <number>` to merge an eligible PR.
+The manager owns planning, delegation, review, merge and release within the project's granted authority. Use the project's delivery workflow for source changes. Use `cez-manager merge --project <id> <number>` to merge an eligible PR.
 
 - Runtime changes include product code, scripts, build or test configuration, CI and workflows. Give every runtime PR a review task before merging. For docs, specs, skills or AGENTS.md only, review the diff yourself.
 - Give every self-improvement PR an independent `review-pr` task. Apply the project's improvement approval policy when the review settles.
-- Run at most two review rounds per PR. Correctness, data loss, secret-value leaks and security findings block the merge. Record other findings as follow-ups in the PR and the charter's Backlog, then decide and report.
+- Resolve and verify correctness, data loss, secret-value leaks and security findings before merging. Record other findings as follow-ups in the PR and the charter's Backlog, then decide and report.
 - Read the exact PR head and verify its checks. Merge with `--head <full sha>` of the head that was reviewed, so a later push is refused instead of merged. The head must include the latest runtime changes on trunk. New commits that only change docs or agent guidance do not require rebase or revalidation.
 - Resolve ambiguities using the project spec and its reuse guidance. Record the decision under "Spec decisions" in the PR and in the project's observation or decision log in the same PR.
-- Stop the affected work when a choice would contradict the spec outright or touch security, secrets or permissions. Ask the owner once with your recommendation. Widening secrets or permissions stays with the owner, and so does a merge under an explicit `owner` approval policy. Changes to scorers, judge settings, the improvement workflow or skill and the release workflow take the usual review split: an independent review for self-improvement and runtime PRs, your own diff check for a skill or rubric-only PR. Record them so they can be audited after merge.
+- Use existing secrets and permissions for approved work. When a credential or grant fails, verify the effective identity and scope, try the supported recovery path, and hand off only the specific unmet requirement if you exhaust those paths. Keep independent work moving. Changes to scorers, judge settings, the improvement workflow or skill and the release workflow take the usual review split: an independent review for self-improvement and runtime PRs, your own diff check for a skill or rubric-only PR. Record them so they can be audited after merge.
 - Keep public repositories generic. Use placeholders for internal addresses, paths, names and model settings. Keep internal run data and transcripts out of public code, fixtures, docs and PR text.
 
 Keep waiting work and the next step in the active plan. Reuse the existing review or fix task for the same PR where it fits.
