@@ -162,7 +162,9 @@ Merge the release and retained DevOps changes locally. Build and run the exact c
 
 - Read-only checks on December 2 confirmed healthy HTTPS and v0.13.4. Jenkins CD #33 is the latest successful deployment. Its record names release `34-33` and revision `99dd6a1f361ddfb2fec0a8bc8fd5fc001fc6408d`. The latest build, CD #34, failed at its baseline guard and the job had no queued run.
 - The migrated Open WebUI manager accepted the follow-up on the existing v0.13.5 release plan. Its brief requires fresh evidence for the actual protected candidate if it has changed, the existing guarded workflow, recovery and QA prerequisites, and matching production browser evidence. The earlier isolated image and browser receipt is for `9556240da7e7047a466ada0beb243c39635448c7`.
-- The pilot remains open until the guarded production deployment and browser checks pass.
+- The manager verified protected Azure main at `85076a554e05188acc50d244d58f9cc08907fe10` and reopened exact-candidate verification. Node3 rehearsal task `06a362d7-f2dc-4dbf-a68b-a59bc2c2de37` confirmed matching image and frontend identity, OAuth sign-in, and MCP discovery. The full desktop and phone matrix and seeded rollback are in progress. The manager queued the existing `openwebui-deploy` workflow in read-only mode against CD #34 as task `f4c96b28-d806-46fe-8573-bd3aa492626f`. Production QA account lifecycle passed in task `fb448f42-af19-490f-a02b-c445c5fe5ee1`.
+- The production observer identified both volumes and received permission denials at their mountpoints. The manager’s open owner decision asks for an approved private backup destination or provisioning workflow and confirmation of the immutable runtime-key version and the designated account’s restore access. The release still requires a checksum-verified scratch restore against `34-33` and separate owner approval. The backup tooling and candidate checks continue independently.
+- The live rollout has not been submitted. The pilot remains open until the guarded production deployment and browser checks pass.
 
 ## Release checks and decision log
 
