@@ -484,7 +484,8 @@ describe('an asynchronous turn/start or turn/steer rejection (#955)', () => {
     );
     await firstText;
 
-    expect(session.sendMessage([{ type: 'text', text: 'Continue' }])).toBe(true);
+    const receipt = vi.fn();
+    expect(session.sendMessageWithReceipt?.([{ type: 'text', text: 'Continue' }], receipt)).toBe(true);
     await expect
       .poll(() => events.some((e) => e.type === 'note' && e.message.includes('did not reach the model')), {
         timeout: 10_000,
@@ -493,6 +494,7 @@ describe('an asynchronous turn/start or turn/steer rejection (#955)', () => {
     expect(events.find((e) => e.type === 'note' && e.message.includes('did not reach the model'))).toMatchObject({
       message: expect.stringContaining('expectedTurnId'),
     });
+    expect(receipt).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('expectedTurnId'));
     expect(events.some((e) => e.type === 'error')).toBe(false);
     expect(session.open).toBe(true); // the live turn was NOT torn down
     session.end();

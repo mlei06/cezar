@@ -331,11 +331,12 @@ describe('graph system nodes', () => {
       graphState: { loops: {}, taken: [], cursor: 'work', outputs: {} },
     });
     store.updateStep(id, 'work', { status: 'running', sessionId: 'sess-1', backend: 'claude' });
-    expect(manager.deferMessage(id, [{ type: 'text', text: 'Check the new result.' }], {
-      steer: { id: 'steer-restart', managerId: 'manager-1' },
-    })).toBe(false);
+    const createdAt = new Date().toISOString();
     store.updateRun(id, {
-      deferredManagerSteers: [{ id: 'steer-restart', managerId: 'manager-1', text: 'Check the new result.', createdAt: new Date().toISOString() }],
+      deferredManagerSteers: [
+        { id: 'steer-restart', managerId: 'manager-1', text: 'Check the new result.', createdAt },
+        { id: 'steer-unknown', managerId: 'manager-1', text: 'Do not replay a possibly accepted steer.', createdAt, submitting: true },
+      ],
     });
 
     manager.dispose();
@@ -348,9 +349,14 @@ describe('graph system nodes', () => {
     expect(final.status).not.toBe('failed');
     expect(final.steps.find((st) => st.id === 'verify')?.status).toBe('done');
     expect(store.listRuns().map((task) => task.id)).toEqual([id]);
-    expect(final.managerSteerReceipts).toEqual([expect.objectContaining({ id: 'steer-restart', status: 'delivered' })]);
+    expect(final.managerSteerReceipts).toEqual([
+      expect.objectContaining({ id: 'steer-unknown', status: 'failed', reason: expect.stringContaining('acceptance was interrupted') }),
+      expect.objectContaining({ id: 'steer-restart', status: 'delivered' }),
+    ]);
     expect(final.deferredManagerSteers).toEqual([]);
-    expect(store.readEvents(id).filter((event) => event.type === 'user-message' && event.text === 'Check the new result.')).toHaveLength(1);
+    const messages = store.readEvents(id).filter((event) => event.type === 'user-message');
+    expect(messages.filter((event) => event.text === 'Check the new result.')).toHaveLength(1);
+    expect(messages.some((event) => event.text === 'Do not replay a possibly accepted steer.')).toBe(false);
   }, 40_000);
 
   it('ask-user feeds the answer into later nodes', async () => {
