@@ -4233,7 +4233,7 @@ export class ManagerEngine {
     };
   }
 
-  /** Infrastructure findings go to the owner through a connected manager's chat. */
+  /** Infrastructure findings go first to the autonomous manager responsible for the work. */
   reportInfrastructureCause(entry: QueuedCause, startedByManager?: string): void {
     if (this.disposed) return;
     const connected = this.deps.store.list().filter((manager) => connectedTo(manager, entry.projectId));
@@ -4243,17 +4243,27 @@ export class ManagerEngine {
     const messageId = `factory-infra:${entry.id}`;
     if (this.deps.store.message(manager.id, messageId)) return;
     const guidance = firstLine(entry.cause.fix, REPORT_REASON_LIMIT);
+    const delegated = !manager.inactive && manager.autonomous === true && managerAccessOf(manager, entry.projectId) === 'write';
+    const text = `[[task:${entry.projectId}/${entry.runId}]]\n\n${delegated
+      ? 'Scoring flagged an infrastructure issue. Investigate it and resolve it within your project scope.'
+      : "Scoring found an infrastructure issue that needs the owner's attention."}${guidance ? `\n\n${guidance}` : ''}`;
     this.postDirect(manager.id, {
       messageId, turn: 'watch',
-      text: `[[task:${entry.projectId}/${entry.runId}]]
-
-Scoring found an infrastructure issue that needs the owner's attention.${guidance ? `
-
-${guidance}` : ''}`,
-      headline: 'Infrastructure issue from task scoring',
+      text,
+      ...(delegated ? {} : { headline: 'Infrastructure issue from task scoring' }),
       fields: {},
       attentionKeys: [],
     });
+    if (!delegated) return;
+    if (manager.followUp === false) {
+      this.addNote(manager.id, text);
+      return;
+    }
+    this.deps.store.updateState(manager.id, (state) => ({
+      ...state,
+      followups: [...state.followups, { ledger: messageId, line: text }].slice(-PENDING_FOLLOWUP_LIMIT),
+    }));
+    this.scheduleFollowup(manager.id);
   }
 
   reportHarnessRelease(projectId: string, report: HarnessReleaseReport): boolean {

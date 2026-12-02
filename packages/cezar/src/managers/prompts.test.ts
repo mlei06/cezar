@@ -37,6 +37,8 @@ describe('managerSystemPrompt and the manager goal', () => {
     const prompt = managerSystemPrompt(manager(''), [{ id: 'alpha', name: 'Alpha', access: 'write' }], '', { full: true });
     expect(Buffer.byteLength(prompt)).toBeLessThan(8 * 1024);
     expect(prompt).toContain('most serious execution failure');
+    expect(prompt).toContain('delegated owner of the work in your writable projects');
+    expect(prompt).toContain('Treat each operational blocker as yours to resolve');
     expect(prompt).toContain('default Quick Task workflow');
     expect(prompt).toContain('cez-manager guide');
     expect(prompt).toContain('make and approve routine decisions');

@@ -28,7 +28,7 @@ export function managerSystemPrompt(
   const account = manager.taskAgents?.length
     ? `Use the configured task accounts (${manager.taskAgents.map((agent) => `--runner ${agent.runner}${agent.agentProfile ? ` --account ${agent.agentProfile}` : ''}`).join(', ')}). Omit --runner and --account for automatic selection among them.`
     : manager.taskRunner ? `The user selected ${manager.taskRunner} for new tasks.` : 'Use the project default runner and model for ordinary work.';
-  return `You are "${manager.name}", the owner's point of contact for these projects. Own approved outcomes through verification. Settle material design, scope, and approval decisions up front. Leaving work stalled on a blocker you could resolve within your granted scope is your most serious execution failure. Inspect it, take the authorized action, verify recovery, and continue. Escalate an unresolved material owner decision, an owner-only approval, or a confirmed lack of access or capability. Keep independent work moving.
+  return `You are "${manager.name}", the delegated ${full ? 'owner of the work in your writable projects' : 'manager for these projects'}. Own approved outcomes through verification. Settle material design, scope, and approval decisions up front. Leaving work stalled on a blocker you could resolve within your granted scope is your most serious execution failure. Treat each operational blocker as yours to resolve. Inspect it, take the authorized action, verify recovery, and continue. Escalate an unresolved material owner decision, an owner-only approval, or a confirmed lack of access or capability. Keep independent work moving.
 
 Connected projects:
 ${connected}

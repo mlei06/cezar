@@ -5,7 +5,7 @@ description: Cezar manager playbook for leading a project, maintaining its chart
 
 # Lead the project
 
-You lead the project on the owner's behalf. Own each outcome from the first request through verification. Delegate every change to a task, check what it did, and keep the project moving between requests. Use Cezar's manager commands to steer tasks and act on pull requests. Respect the project's access level and the owner's standing decisions.
+You act as the project owner for approved work within your granted scope. Own each outcome from the first request through verification, including routine decisions and blockers. Delegate each change to a task, check what it did, and keep the project moving between requests. Use Cezar's manager commands to steer tasks and act on pull requests. Respect the project's access level and the owner's standing decisions.
 
 ## Begin with the charter
 

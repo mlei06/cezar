@@ -5330,6 +5330,27 @@ describe('ManagerEngine', () => {
       expect(backend.specs).toEqual([]);
     });
 
+    it('routes a scoring finding to the autonomous project manager without a human alert', async () => {
+      const engine = followedEngine();
+      const id = await started(engine);
+      await engine.update(id, { autonomous: true });
+      backend.scripts.push(say('I verified that the fixture was restarted.'));
+      const entry = {
+        id: 'delegated-cause', projectId: 'alpha', runId: 'new-run', scorer: 'outcome',
+        label: 'missed', reasoning: 'The fixture could not connect.', at: later(0), state: 'open',
+        cause: { category: 'access', target: 'infra', evidence: 'Fixture endpoint refused.', fix: 'Restore fixture access.' },
+      } as const;
+      engine.reportInfrastructureCause(entry, id);
+      engine.reportInfrastructureCause(entry, id);
+      expect(assistants(id)[0]).toMatchObject({ text: expect.stringContaining('resolve it within your project scope') });
+      expect(assistants(id)[0]).not.toHaveProperty('important');
+      expect(raised).toEqual([]);
+      await vi.waitFor(() => expect(backend.specs).toHaveLength(1), { timeout: 5_000 });
+      await settled(engine);
+      expect(prompts()[0]).toContain('Restore fixture access.');
+      expect(assistants(id).filter((message) => message.id === 'factory-infra:delegated-cause')).toHaveLength(1);
+    });
+
     it('posts the saved harness release and wakes its manager only once', async () => {
       const engine = followedEngine();
       const id = await started(engine);
