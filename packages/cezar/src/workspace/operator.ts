@@ -26,7 +26,7 @@ function localOrigin(value: string | undefined): string | undefined {
   }
 }
 
-async function operatorOrigin(env: NodeJS.ProcessEnv): Promise<string | undefined> {
+export async function localCockpitOrigin(env: NodeJS.ProcessEnv): Promise<string | undefined> {
   if (env.CEZ_API_URL) return localOrigin(env.CEZ_API_URL);
   const slots = await readdir(cockpitRuntimeRoot(env)).catch(() => []);
   const origins = new Set<string>();
@@ -53,7 +53,7 @@ export async function prepareWorkspaceOperator(options: OperatorOptions, env: No
   }
   const accountEnv = account ? profileEnv(options.runner, resolveStoredProfile(account).path) : {};
   if (account && Object.keys(accountEnv).length === 0) throw new Error(`Named profiles are unavailable for ${options.runner}.`);
-  const origin = await operatorOrigin(env);
+  const origin = await localCockpitOrigin(env);
   const { projects, operatorFullAccess } = await loadWorkspaceConfig();
   const fullAccess = options.runner !== 'opencode' && (options.fullAccess ?? operatorFullAccess ?? false);
   const registry = projects.map(({ id, root }) => ({ id, root }));

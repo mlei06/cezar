@@ -57,6 +57,7 @@ import { reportUncleanExits, startLiveMarker, supervisorGoneError } from './uncl
 import { collectFeatureInventory } from './feature-telemetry.ts';
 import { runTaskCommand } from './dispatch/task-cli.ts';
 import { runAutomationCommand } from './automations/automation-cli.ts';
+import { attachManager } from './managers/attach.ts';
 import { runManagerCommand } from './managers/manager-cli.ts';
 import { runHandoffCommand } from './handoff-cli.ts';
 import { apiOrigin } from './api-origin.ts';
@@ -99,6 +100,7 @@ Usage:
   cezar run "<task>"        run a task headless in the terminal
   cezar task <create|report|list>  dispatch or report from inside a running task (CEZ_DISPATCH=0 turns it off)
   cezar automation <add|create|check|run|list|…>  create and manage automations (GitHub polls, schedules) on a running cockpit
+  cezar manager attach <name-or-id>    open the live manager conversation in your terminal
   cezar manager <status|tasks|merge|…>  the tools a manager's agent calls on a running cockpit (needs CEZ_MANAGER_ID)
   cezar browser <command>   control project browser sessions from an authorized task
   cezar operator [--runner <id>]  open a native workspace operator session
@@ -213,7 +215,9 @@ async function main(): Promise<void> {
   }
   // `cez manager …` (spec 2026-10-31-managers): the tools of a manager's agent, same shape again.
   if (process.argv[2] === 'manager') {
-    process.exitCode = await runManagerCommand(process.argv.slice(3));
+    process.exitCode = process.argv[3] === 'attach'
+      ? await attachManager(process.argv.slice(4))
+      : await runManagerCommand(process.argv.slice(3));
     return;
   }
   if (process.argv[2] === 'operator') {

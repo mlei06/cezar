@@ -96,6 +96,20 @@ describe('OpenCode V2 native events', () => {
     expect(events).toContainEqual(expect.objectContaining({ type: 'turn.completed', stopReason: 'error' }));
   });
 
+  it('carries only this session’s native question form and its cancellation', () => {
+    const { adapter } = record();
+    const fields = [{ key: 'q0', title: 'Style', type: 'string', options: [{ label: 'Brief', value: 'short' }] }];
+    const form = { id: 'frm_1', sessionID: 'ses_1', metadata: { kind: 'question' }, fields };
+    expect(adapter.normalize(native('form.created', { form }))).toEqual([
+      { type: 'question.asked', properties: { id: 'frm_1', sessionID: 'ses_1', fields } },
+    ]);
+    expect(adapter.normalize(native('form.created', { form: { ...form, sessionID: 'ses_2' } }))).toEqual([]);
+    expect(adapter.normalize(native('form.created', { form: { ...form, metadata: {} } }))).toEqual([]);
+    expect(adapter.normalize(native('form.cancelled', { id: 'frm_1' }))).toEqual([
+      { type: 'question.cancelled', properties: { id: 'frm_1' } },
+    ]);
+  });
+
   it('ignores malformed, unknown and foreign-session events', () => {
     const { adapter } = record();
     for (const value of [null, {}, { type: 'session.text.delta', data: null },

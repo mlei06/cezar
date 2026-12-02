@@ -394,12 +394,7 @@ class CodexSession implements AgentSession {
     }
     const text = textOf(content);
     if (!text) return true;
-    if (this.pendingUserInput) {
-      const pending = this.pendingUserInput;
-      this.pendingUserInput = undefined;
-      this.rpc.respond({ id: pending.rpcId, result: { answers: userInputAnswers(pending.questions, text) } });
-      return true;
-    }
+    if (this.pendingUserInput && this.answerNativeQuestion(`codex-${String(this.pendingUserInput.rpcId)}`, text)) return true;
     // Wait for the thread to exist, then steer the live turn or start a new one.
     void this.ready
       .then(() => this.startOrSteerTurn(text))
@@ -408,6 +403,14 @@ class CodexSession implements AgentSession {
           this.emit(this.asyncTurnFailure(err instanceof Error ? err.message : String(err)));
         }
       });
+    return true;
+  }
+
+  answerNativeQuestion(requestId: string, text: string): boolean {
+    const pending = this.pendingUserInput;
+    if (!this.stdinOpen || !pending || requestId !== `codex-${String(pending.rpcId)}`) return false;
+    this.pendingUserInput = undefined;
+    this.rpc.respond({ id: pending.rpcId, result: { answers: userInputAnswers(pending.questions, text) } });
     return true;
   }
 

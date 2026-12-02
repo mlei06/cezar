@@ -214,7 +214,7 @@ class OpencodeSession implements AgentSession {
   /** Permission prompts waiting on the user, oldest first; the head is the one on the card (#2042). */
   private readonly pendingPermissions: Array<{ id: string; props: Record<string, unknown> }> = [];
   /** The native `question` tool call the session is blocked on; the next user message answers it (#1652). */
-  private pendingQuestion: { id: string; questions: AskQuestion[] } | undefined;
+  private pendingQuestion: { id: string; questions: AskQuestion[]; values?: Map<string, Map<string, string>> } | undefined;
   private readonly usageSamples = new Set<string>();
   private readonly v1UsageByMessage = new Map<string, { tokens: number; cost: number }>();
   private readonly v2UsageByMessage = new Map<string, { tokens: number; cost: number }>();
@@ -346,12 +346,7 @@ class OpencodeSession implements AgentSession {
       void this.replyPermission(permission.id, permission.props, permissionAnswer(text)).then(() => this.askNextPermission());
       return true;
     }
-    if (this.pendingQuestion) {
-      const pending = this.pendingQuestion;
-      this.pendingQuestion = undefined;
-      void this.replyQuestion(pending, text);
-      return true;
-    }
+    if (this.pendingQuestion && this.answerNativeQuestion(`opencode-${this.pendingQuestion.id}`, text)) return true;
     void this.ready
       .then(() => this.prompt(text))
       .catch((err: unknown) => {
@@ -359,6 +354,14 @@ class OpencodeSession implements AgentSession {
         const message = err instanceof Error ? err.message : String(err);
         this.emit({ type: 'note', message: `opencode: prompt failed: ${message}` });
       });
+    return true;
+  }
+
+  answerNativeQuestion(requestId: string, text: string): boolean {
+    const pending = this.pendingQuestion;
+    if (!this.serverOpen || this.spec.noTools || !pending || requestId !== `opencode-${pending.id}`) return false;
+    this.pendingQuestion = undefined;
+    void this.replyQuestion(pending, text);
     return true;
   }
 
@@ -1020,6 +1023,9 @@ class OpencodeSession implements AgentSession {
       void this.answerPermission(props);
     } else if (type === 'question.asked') {
       this.handleQuestion(props);
+    } else if (type === 'question.cancelled' && this.pendingQuestion && props.id === this.pendingQuestion.id) {
+      this.opts.onUiEvent?.({ type: 'ask.closed', requestId: `opencode-${this.pendingQuestion.id}`, reason: 'expired' });
+      this.pendingQuestion = undefined;
     } else if (type === 'session.idle') {
       // The turn boundary (#897). A subtask session going idle closes only its
       // own scope, exactly as the v2 mapper reads it.
@@ -1112,13 +1118,19 @@ class OpencodeSession implements AgentSession {
     if (!id) return;
     const sid = stringField(props, 'sessionID');
     if (sid !== undefined && sid !== this.sessionId) return;
-    const raw = Array.isArray(props.questions) ? props.questions : [];
+    const fields = Array.isArray(props.fields) ? props.fields.filter(isRecord) : [];
+    const form = this.apiVersion === 2;
+    const raw = form ? fields.map((field) => ({
+      id: field.key, header: field.title, question: field.description ?? field.title,
+      options: field.options, multiple: field.type === 'multiselect',
+    })) : Array.isArray(props.questions) ? props.questions : [];
+    const formPath = `/api/session/${encodeURIComponent(this.sessionId ?? '')}/form/${encodeURIComponent(id)}`;
     const questions = parseAskRequest({
       questions: raw.map((q, i) => {
         const r = isRecord(q) ? q : {};
         const text = stringField(r, 'question') ?? '';
         return {
-          id: String(i),
+          id: stringField(r, 'id') ?? String(i),
           header: (stringField(r, 'header') ?? text).slice(0, 12),
           question: text,
           options: (Array.isArray(r.options) ? r.options : []).filter(isRecord).map((o) => ({
@@ -1129,21 +1141,38 @@ class OpencodeSession implements AgentSession {
         };
       }),
     })?.questions;
-    if (!questions) {
+    if (!questions || (form && (questions.length !== fields.length || fields.some((field) =>
+      (field.type !== 'string' && field.type !== 'multiselect') || typeof field.key !== 'string' || field.hidden || field.when)))) {
       // A card needs 2+ options; refuse rather than leave the session blocked.
       this.emit({ type: 'note', message: 'opencode: declined a question the cockpit cannot render' });
-      void this.http('POST', `/question/${encodeURIComponent(id)}/reject`, undefined).catch(() => undefined);
+      void (form ? this.http('DELETE', formPath, undefined)
+        : this.http('POST', `/question/${encodeURIComponent(id)}/reject`, undefined)).catch(() => undefined);
       return;
     }
-    this.pendingQuestion = { id, questions };
+    const values = form ? new Map(fields.map((field) => [
+      String(field.key),
+      new Map((Array.isArray(field.options) ? field.options : []).filter(isRecord).flatMap((option) =>
+        typeof option.label === 'string' && typeof option.value === 'string' ? [[option.label, option.value]] : [])),
+    ])) : undefined;
+    this.pendingQuestion = { id, questions, values };
     this.opts.onUiEvent?.({ type: 'ask.requested', requestId: `opencode-${id}`, questions, managerMayAnswer: true });
   }
 
-  private async replyQuestion(pending: { id: string; questions: AskQuestion[] }, text: string): Promise<void> {
+  private async replyQuestion(pending: NonNullable<OpencodeSession['pendingQuestion']>, text: string): Promise<void> {
     const byId = userInputAnswers(pending.questions, text);
     const answers = pending.questions.map((q, i) => byId[q.id ?? String(i)]?.answers ?? []);
     try {
-      await this.http('POST', `/question/${encodeURIComponent(pending.id)}/reply`, { answers });
+      if (pending.values) {
+        const answer = Object.fromEntries(pending.questions.flatMap<[string, string | string[]]>((question, index) => {
+          const key = question.id ?? String(index);
+          const options = pending.values?.get(key);
+          const selected = (answers[index] ?? []).map((label) => options?.get(label) ?? label);
+          return question.multiSelect ? [[key, selected]] : selected[0] === undefined ? [] : [[key, selected[0]]];
+        }));
+        await this.http('POST', `/api/session/${encodeURIComponent(this.sessionId ?? '')}/form/${encodeURIComponent(pending.id)}/reply`, { answer });
+      } else {
+        await this.http('POST', `/question/${encodeURIComponent(pending.id)}/reply`, { answers });
+      }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       this.emit({ type: 'note', message: `opencode: question reply failed: ${message}` });

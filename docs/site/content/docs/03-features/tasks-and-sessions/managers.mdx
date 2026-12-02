@@ -63,6 +63,12 @@ sources:
 ---
 A manager is a global, long-lived agent you chat with instead of visiting each repository. It watches the projects connected to it, tells you what needs you, starts and steers tasks, sets up automations, and proposes merges. Tasks stay where they are, and the manager is your point of contact above them. No project owns a manager, and you can create several.
 
+## Talk to a manager from the terminal
+
+Run `cezar manager attach <name-or-id>` on the cockpit host. The terminal and cockpit share the same manager conversation. Type a message and press Enter. Use `/answer <id> <text>` for a question, or `/approve <id>` and `/reject <id>` for an action card. For a question with several fields, use `Header: answer` for each field and separate them with a literal `\n`.
+
+Use `/quit` or Ctrl+C to detach. The manager keeps following its tasks and running its watches and jobs. Use `/stop` to interrupt the current manager turn. Open the manager's native terminal in the cockpit when you need direct access to the harness. Exit the native harness to return control to Cezar.
+
 ## Where to find it
 
 Sidebar → Tasks | Manager switch → Manager

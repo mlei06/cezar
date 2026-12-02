@@ -35,9 +35,10 @@ export function ManagerNativeTerminal({ id }: { id: string }) {
           <DialogHeader>
             <DialogTitle>Manager terminal</DialogTitle>
             <DialogDescription>
-              Resume the manager’s saved chat in its native harness. Exit the harness to return control to the cockpit.
+              Attach from a shell on the cockpit host to share this conversation. Open a native session for direct harness control and exit it to return control to Cezar.
             </DialogDescription>
           </DialogHeader>
+          <code className="select-all overflow-x-auto rounded bg-muted p-2 text-sm">cezar manager attach {id}</code>
           {open && session && (
             <div className="relative h-96">
               <Suspense fallback={<p>Loading terminal…</p>}>

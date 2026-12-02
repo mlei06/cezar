@@ -10,7 +10,8 @@ import { FACTORY_REPORT_JOB } from '../factory/report.ts';
 import { projectImprovementRecordsPath } from '../improvement/bookkeeping.ts';
 import { appendLedger } from '../usage-ledger/store.ts';
 import { managerAccessOf, managerRecordCommandSchema, type GithubData, type ManagerAsk, type ManagerMessage } from '@open-mercato/cezar-contract';
-import type { AgentEvent, AgentRunner, AgentRunSpec, AgentSession, RunnerId } from '../core/agent-runner.ts';
+import type { AgentEvent, AgentRunner, AgentRunSpec, AgentSession, RunnerId, SessionOptions } from '../core/agent-runner.ts';
+import type { UiEvent } from '../core/ui-events.ts';
 import { inRelayScope, runInRelayScope } from '../relay/scope.ts';
 import { buildClaudeArgs, ClaudeCliRunner } from '../core/claude-cli-runner.ts';
 import { fileURLToPath } from 'node:url';
@@ -30,6 +31,8 @@ interface Script {
   play?: (emit: (event: AgentEvent) => void, spec: AgentRunSpec) => void;
   /** Keep the turn open until `finish()`. */
   hold?: boolean;
+  ui?: UiEvent;
+  answer?: (requestId: string, text: string) => boolean;
   fail?: string;
 }
 
@@ -39,7 +42,7 @@ function fakeBackend() {
   const open: Array<{ finish: () => void; interrupted: boolean }> = [];
   const runner = {
     backend: 'claude',
-    startSession(spec: AgentRunSpec, onEvent?: (event: AgentEvent) => void): AgentSession {
+    startSession(spec: AgentRunSpec, onEvent?: (event: AgentEvent) => void, opts?: SessionOptions): AgentSession {
       specs.push(spec);
       const script = scripts.shift() ?? {};
       let settle!: () => void;
@@ -51,6 +54,7 @@ function fakeBackend() {
       const handle = { finish: settle, interrupted: false };
       open.push(handle);
       queueMicrotask(() => {
+        if (script.ui) opts?.onUiEvent?.(script.ui);
         script.play?.((event) => onEvent?.(event), spec);
         if (script.fail) {
           onEvent?.({ type: 'error', message: script.fail });
@@ -60,6 +64,7 @@ function fakeBackend() {
       return {
         result,
         sendMessage: () => false,
+        answerNativeQuestion: script.answer,
         end: () => settle(),
         interrupt: () => { handle.interrupted = true; settle(); },
         open: true,
@@ -178,6 +183,51 @@ describe('ManagerEngine', () => {
     await Promise.all(engines.map((engine) => engine.shutdown()));
     process.env.CEZ_HOME = previous;
     rmSync(home, { recursive: true, force: true });
+  });
+
+  const nativeAsk: UiEvent = {
+    type: 'ask.requested', requestId: 'native-42', managerMayAnswer: true,
+    questions: [{ header: 'Scope', question: 'Which scope?', options: [{ label: 'Small' }, { label: 'Large' }] }],
+  };
+
+  it('uses the original provider request once and runs queued chat after the provider turn', async () => {
+    const engine = makeEngine();
+    const id = await create(engine, 0);
+    const answer = vi.fn(() => true);
+    backend.scripts.push({ hold: true, ui: nativeAsk, answer });
+    engine.send(id, 'Start native question');
+    await vi.waitFor(() => expect(engine.askCards()).toHaveLength(1));
+    const card = engine.askCards()[0]!.message;
+    expect(card.ask?.questions[0]?.question).toBe('Which scope?');
+    expect(engine.dismissAsk(id, card.id)).toMatchObject({ status: 409 });
+    engine.send(id, 'Queued independent input');
+    expect(backend.specs).toHaveLength(1);
+    expect(answer).not.toHaveBeenCalled();
+    expect(engine.answerAsk(id, card.id, 'Scope: Small').ok).toBe(true);
+    expect(engine.answerAsk(id, card.id, 'Scope: Large')).toMatchObject({ status: 409 });
+    expect(answer).toHaveBeenCalledExactlyOnceWith('native-42', 'Scope: Small');
+    expect(backend.specs).toHaveLength(1);
+    backend.open[0]!.finish();
+    await settled(engine);
+    expect(backend.specs).toHaveLength(2);
+    expect(assistants(id).find((message) => message.id === card.id)?.askAnswer).toBe('Scope: Small');
+  });
+
+  it('expires the card when its provider request ends or cannot survive restart', async () => {
+    const engine = makeEngine();
+    const id = await create(engine, 0);
+    backend.scripts.push({ hold: true, ui: nativeAsk });
+    engine.send(id, 'Ask and exit');
+    await vi.waitFor(() => expect(engine.askCards()).toHaveLength(1));
+    const card = engine.askCards()[0]!.message;
+    backend.open[0]!.finish();
+    await settled(engine);
+    expect(store.message(id, card.id)).toMatchObject({ askClosed: { reason: 'expired' } });
+    store.persistMessage(id, { ...card, id: 'orphaned-native-card', seq: store.nextSeq(id) });
+    const restarted = makeEngine();
+    expect(restarted.recover()).toBe(true);
+    expect(restarted.answerAsk(id, 'orphaned-native-card', 'Scope: Small')).toMatchObject({ status: 409 });
+    expect(store.message(id, 'orphaned-native-card')).toMatchObject({ askClosed: { reason: 'expired' } });
   });
 
   it('delivers manager-owned plan and note pointers on fresh and changed turns', async () => {
@@ -3035,7 +3085,7 @@ describe('ManagerEngine', () => {
       expect(chat?.bashAllowlist).toBeUndefined();
       expect(chat?.bashHookCommand).toBeUndefined();
       expect(chat?.systemPrompt).toContain('AUTONOMOUS mode');
-      expect(chat?.systemPrompt).toContain('Merges, automation enables and saved jobs act immediately when authorized');
+      expect(chat?.systemPrompt).toContain('make and approve routine decisions within the approved outcome and granted project scope');
       expect(chat?.systemPrompt).not.toContain('only happens when the user approves the card');
       expect(buildClaudeArgs(chat!, {})).toEqual(expect.arrayContaining(['--permission-mode', 'bypassPermissions']));
       expect(watch?.allowedTools).toEqual(['Read', 'Grep', 'Glob', 'Bash']);

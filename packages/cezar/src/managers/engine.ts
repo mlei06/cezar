@@ -432,6 +432,7 @@ interface ActiveTurn {
   started: boolean;
   stopped: boolean;
   session?: AgentSession;
+  nativeQuestion?: { requestId: string; card: AskMessage };
   stopTimer?: NodeJS.Timeout;
   limit?: NodeJS.Timeout;
   yieldToChat?: NodeJS.Timeout;
@@ -954,6 +955,8 @@ export class ManagerEngine {
       if (message.kind === 'assistant' && message.streaming) {
         this.publish(id, { ...message, streaming: false, stopped: true }, true);
         this.addNotice(id, 'cezar restarted during this reply.');
+      } else if (openAsk(message) && message.nativeQuestion) {
+        this.expireNativeQuestion(id, message);
       } else if (message.kind === 'action' && message.status === 'running') {
         this.publish(id, { ...message, status: 'failed', result: 'cezar restarted before this finished. Check it before trying again.' }, true);
       }
@@ -1512,10 +1515,20 @@ export class ManagerEngine {
     const superseded = supersededAskIds(messages);
     const open = messages.filter(openAsk);
     const answered = askId === undefined ? [] : open.filter((message) => message.id === askId);
+    const native = answered.find((message) => message.nativeQuestion);
+    if (native) {
+      const turn = this.runtime(id).active;
+      const request = turn?.nativeQuestion;
+      if (request?.card.id !== native.id || !turn?.session?.answerNativeQuestion?.(request.requestId, text)) {
+        this.expireNativeQuestion(id, native);
+        return true;
+      }
+      delete turn.nativeQuestion;
+    }
     for (const message of answered) {
       const written = this.publish(id, { ...message, askAnswer: text || 'Sent attachments' }, true);
       // Asked from a session the chat never saw: `Header: choice` alone answers nothing.
-      if (message.turn !== 'chat') this.addNote(id, askNote(message));
+      if (!message.nativeQuestion && message.turn !== 'chat') this.addNote(id, askNote(message));
       // The inbox hands this answer to the task question it copies (`about.ask`); a relay would send it twice.
       const relayed = (message.ask.about ?? []).flatMap((ref) => ('task' in ref && ref.ask ? [`[[task:${ref.task}]]`] : []));
       if (relayed.length > 0) this.addNote(id, `cezar already delivers the user's answer to «${cardHeaders(message.ask)}» to ${relayed.join(', ')}: do not pass it on with \`cez-manager task say\`.`.slice(0, 2_000));
@@ -1537,6 +1550,7 @@ export class ManagerEngine {
       text,
       ...(files.length > 0 ? { attachments: files.map((file) => file.saved) } : {}),
     }, true);
+    if (native) return true;
     const images: ContentBlock[] = attachments.flatMap((attachment) => (isImageMediaType(attachment.mediaType)
       ? [{ type: 'image' as const, source: { type: 'base64' as const, media_type: attachment.mediaType, data: attachment.data } }]
       : []));
@@ -2188,6 +2202,7 @@ export class ManagerEngine {
     if (!('card' in found)) return found;
     const { message } = found.card;
     if (!openAsk(message)) return { ok: false, status: 409, error: 'question already closed' };
+    if (message.nativeQuestion) return { ok: false, status: 409, error: 'Answer the question or stop the manager turn.' };
     const headers = cardHeaders(message.ask);
     this.closeCard(id, message, { reason: 'dismissed', at: this.iso(), detail: `You skipped «${headers}»`.slice(0, 300) });
     this.addNote(id, `The user skipped your question «${headers}». Don't wait for an answer; decide yourself, or ask again later only if it still blocks you.`);
@@ -2207,6 +2222,10 @@ export class ManagerEngine {
       this.addNote(id, `${actor} answered your question «${cardHeaders(message.ask)}» in the task ${closed.answeredIn.startsWith('task:') ? `[[task:${where}]]` : where}: ${closed.answer ?? ''}`.slice(0, 2_000));
     }
     return this.refreshed(id, messageId);
+  }
+
+  private expireNativeQuestion(id: string, message: AskMessage): void {
+    this.closeCard(id, message, { reason: 'expired', at: this.iso(), detail: 'The provider request is no longer available.' });
   }
 
   private closeCard(id: string, message: AskMessage, closed: QuestionClosed): void {
@@ -3032,6 +3051,23 @@ export class ManagerEngine {
       if (event.type === 'item.delta' && event.field === 'text') {
         draft += event.delta;
         progress();
+      } else if (event.type === 'ask.closed' && turn.nativeQuestion?.requestId === event.requestId) {
+        this.expireNativeQuestion(id, turn.nativeQuestion.card);
+        delete turn.nativeQuestion;
+      } else if (event.type === 'ask.requested' && event.managerMayAnswer && !event.source && !turn.stopped) {
+        const prior = turn.nativeQuestion;
+        if (prior?.requestId === event.requestId) return;
+        if (prior) this.expireNativeQuestion(id, prior.card);
+        const cardId = randomUUID();
+        const card: AskMessage = {
+          id: cardId, seq: store.nextSeq(id), at: this.iso(),
+          kind: 'assistant', turn: turn.kind, text: '', streaming: false, commands: [],
+          ask: { id: cardId, questions: event.questions }, nativeQuestion: true,
+        };
+        turn.nativeQuestion = { requestId: event.requestId, card };
+        const written = this.publish(id, card, true);
+        if (written.kind === 'assistant') this.askChanged(id, written, false);
+        this.emitChange(id);
       }
     };
     if (turn.stopped) return { text: '', commands, costUsd };
@@ -3052,6 +3088,10 @@ export class ManagerEngine {
       await session.result;
     } catch (cause) {
       error ??= cause instanceof Error ? cause.message : String(cause);
+    }
+    if (turn.nativeQuestion) {
+      this.expireNativeQuestion(id, turn.nativeQuestion.card);
+      delete turn.nativeQuestion;
     }
     const sessionTurn = (priorSession?.turns ?? 0) + 1;
     const stats = turnStats.stats({

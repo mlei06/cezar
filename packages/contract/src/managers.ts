@@ -578,6 +578,7 @@ export const managerMessageSchema = z.discriminatedUnion('kind', [
     important: z.boolean().optional(),
     headline: z.string().optional(),
     ask: managerAskSchema.optional(),
+    nativeQuestion: z.literal(true).optional(),
     /** What the user answered; the next message they send answers an open card. */
     askAnswer: z.string().optional(),
     /** Closed without a card answer: dismissed, replaced, withdrawn, expired, or answered on its linked copy. */
