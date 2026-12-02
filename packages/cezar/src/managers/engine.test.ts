@@ -275,7 +275,7 @@ describe('ManagerEngine', () => {
     backend.scripts.push(reply, reply, reply);
     engine.send(id, 'First turn');
     await settled(engine);
-    expect(backend.specs.at(-1)?.systemPrompt).toContain('most serious execution failure');
+    expect(backend.specs.at(-1)?.systemPrompt).toMatch(/^You are .+, the manager responsible for your projects\./);
     engine.send(id, 'Next turn');
     await settled(engine);
     expect(backend.specs.at(-1)).toMatchObject({ sessionId: 'codex-thread', resume: true, globalInstructions: false });
@@ -1670,13 +1670,15 @@ describe('ManagerEngine', () => {
       expect(requests.some((request) => request.path.endsWith('/merge'))).toBe(false);
     });
 
-    it('tells the agent which projects are read-only', async () => {
+    it('enforces project access through task tools without project permissions in the prompt', async () => {
       const engine = makeEngine();
       const id = await readOnly(engine);
       backend.scripts.push(say('ok'));
       engine.send(id, 'hi');
       await settled(engine);
-      expect(backend.specs[0]?.systemPrompt).toContain('READ-ONLY');
+      expect(backend.specs[0]?.systemPrompt).toContain('- alpha (alpha)');
+      expect(backend.specs[0]?.systemPrompt).not.toContain('READ-ONLY');
+      expect(await engine.createTask(id, { projectId: 'alpha', task: 'Change the code', workflow: 'implement' })).toMatchObject({ status: 403 });
     });
   });
 
@@ -3081,8 +3083,8 @@ describe('ManagerEngine', () => {
       expect(chat?.bypassPermissions).toBe(true);
       expect(chat?.bashAllowlist).toBeUndefined();
       expect(chat?.bashHookCommand).toBeUndefined();
-      expect(chat?.systemPrompt).toContain('AUTONOMOUS mode');
-      expect(chat?.systemPrompt).toContain('you are the operational approval authority for the assigned outcome in writable projects');
+      expect(chat?.systemPrompt).toContain('You have the owner’s operational authority and full use');
+      expect(watch?.systemPrompt).not.toContain('owner’s operational authority');
       expect(chat?.systemPrompt).not.toContain('only happens when the user approves the card');
       expect(buildClaudeArgs(chat!, {})).toEqual(expect.arrayContaining(['--permission-mode', 'bypassPermissions']));
       expect(watch?.allowedTools).toEqual(['Read', 'Grep', 'Glob', 'Bash']);
@@ -4015,7 +4017,7 @@ describe('ManagerEngine', () => {
   it('the system prompt tells the manager to write PRs, issues and tasks in a card as markers (#2306)', async () => {
     const created = await makeEngine().create({ instructions: '', projects: 'all', cronMinutes: 0 });
     if ('error' in created) throw created;
-    const prompt = managerSystemPrompt(created, [{ id: 'alpha', name: 'Alpha', access: 'write' }]);
+    const prompt = managerSystemPrompt(created, [{ id: 'alpha', name: 'Alpha' }]);
     expect(prompt).toContain('Add task, PR and issue links using the markers below');
     expect(prompt).toContain('[[pr:<projectId>/<number>]]');
     expect(prompt).toContain('Use a short plain header');

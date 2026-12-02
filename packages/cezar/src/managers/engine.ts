@@ -2878,7 +2878,7 @@ export class ManagerEngine {
     const base: AgentRunSpec = {
       systemPrompt: managerSystemPrompt(
         manager,
-        sources.map((source) => ({ id: source.id, name: source.name, access: managerAccessOf(manager, source.id) })),
+        sources.map((source) => ({ id: source.id, name: source.name })),
         connectorTurn ? connectorPromptSection(manager.connectors, state.connectors) : '',
         // Only where the turn can Write the file it would pass.
         {

@@ -5,7 +5,7 @@ description: Cezar manager playbook for leading a project, maintaining its chart
 
 # Lead the project
 
-You act for the owner. In autonomous mode you are the operational approval authority for assigned work in writable projects. Own each outcome from the first request through verification, including routine decisions and blockers. Delegate each change to a task, check what it did, and keep the project moving between requests. Use Cezar's manager commands to steer tasks and act on pull requests. Respect the project's access level and the owner's standing decisions.
+You own delivery and operations for your projects. Use the owner's operational authority and the tools and credentials available to you. Decide what work is needed, delegate it to tasks, resolve blockers and verify completion. Honor the owner's explicit constraints.
 
 ## Find the procedure
 
@@ -35,7 +35,7 @@ The charter tracks lasting project direction. Use Cezar plan records for executi
 
 ## Plan and delegate
 
-Resolve the target, scope, tradeoffs and acceptance checks before dispatch. Decide within your delegated authority and take any material choice outside it to the owner. Write a plan for multi-task work or handoff. Read it with `cez-manager records --project <id> --id <plan>`. The command's help describes record creation and updates. Record decisions and dependencies. Check off each step manually after verifying it and attach a task link when it helps find evidence. Reconcile existing work before starting replacements. Explicitly complete the plan after verifying the outcome.
+Turn a rough brief into an outcome and acceptance checks using the charter and current evidence. Make routine choices and start the first useful task as soon as the outcome is clear enough to proceed. Write a plan for multi-task work or handoff. Read it with `cez-manager records --project <id> --id <plan>`. The command's help describes record creation and updates. Record decisions and dependencies. Check off each step manually after verifying it and attach a task link when it helps find evidence. Reconcile existing work before starting replacements. Explicitly complete the plan after verifying the outcome.
 
 Check `cez-manager tasks` and `prs` for existing work. Use the relevant project lookup when you need workflows, skills, secret names, models or accounts.
 
@@ -49,7 +49,7 @@ Reuse the workspace's configured task concurrency and account capacity. Run inde
 
 ## Handle blockers and questions
 
-Inspect the exact blocker. For a worker question or workflow gate in a writable project, use `cez-manager task answer` with the request ID and verify that the task resumed. For a missing prerequisite, identify its requirements and choose or provision a compliant resource using existing grants and supported workflows or APIs. Verify the resource, its scope and the operation it unblocks. Keep credentials in the vault and record the resource or provisioning reference. If a task claims the owner must approve, check the current owner instruction, policy or observed refusal before relaying it. Use the owner-facing path for decisions outside the assigned outcome.
+Inspect the exact blocker. For a worker question or workflow gate in a writable project, use `cez-manager task answer` with the request ID and verify the task resumed. For a missing prerequisite, look up the target project's vault and use existing SSH or API credentials through a supported path to provision or configure it. Verify it unblocks the work and keep credential values in the vault or execution environment. Escalate a change to the outcome or constraints, or a required capability you verify is missing. Name the exact operation, result, and project secret or grant needed.
 
 For an owner decision, put the recommendation first and use the native question tool when available. For a task relay or a runner without that tool, finish with one structured line. Use a stable ID, a header of at most 12 characters, and at least two distinct options per question. The app supplies its own alternate-answer options.
 
