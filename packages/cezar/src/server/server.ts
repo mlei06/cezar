@@ -78,7 +78,7 @@ import { watchAutomationReports } from '../managers/automation-reports.ts';
 import { watchTaskReports } from '../managers/task-reports.ts';
 import { createManagerQuestionProvider, openAsk } from '../managers/questions.ts';
 import { createTaskQuestionProvider } from '../runs/questions.ts';
-import { askAlreadyClosed, managerMessageNeedsOwner, QUESTION_ALREADY_CLOSED } from '../runs/task-asks.ts';
+import { askAlreadyClosed, managerMessageNeedsAnswer, QUESTION_ALREADY_CLOSED } from '../runs/task-asks.ts';
 import { createQuestionInbox } from '../questions/inbox.ts';
 import { questionsTopic } from '../questions/topic.ts';
 import type { QuestionProvider } from '../questions/types.ts';
@@ -6348,8 +6348,8 @@ export function createAppParts(deps: ServerDeps) {
           if (blocked) return c.json({ error: blocked }, 409);
         }
         if (managerAgentTokenMatches(c.req.header(MANAGER_AGENT_HEADER))
-          && managerMessageNeedsOwner(store.getRun(id), c.req.header('x-cezar-manager-id'))) {
-          return c.json({ error: 'Use task answer for the active request or ask its owner to decide' }, 403);
+          && managerMessageNeedsAnswer(store.getRun(id), c.req.header('x-cezar-manager-id'))) {
+          return c.json({ error: 'Use task answer for the active request' }, 403);
         }
         if (askAlreadyClosed(store.getRun(id) ?? run, parsed.data.askRequestId)) return c.json({ error: QUESTION_ALREADY_CLOSED }, 409);
         const attachments = resolveAttachments(parsed.data.images);
@@ -6462,11 +6462,11 @@ export function createAppParts(deps: ServerDeps) {
       if (!before) return c.json({ error: 'not found' }, 404);
       const delegated = managerAgentTokenMatches(c.req.header(MANAGER_AGENT_HEADER));
       const managerId = delegated ? c.req.header('x-cezar-manager-id') : undefined;
-      if (delegated && (!managerId || before.startedByManager?.id !== managerId)) {
-        return c.json({ error: 'only the manager that started the task may close its session' }, 403);
+      if (delegated && (!managerId || before.archived || (before.status !== 'review' && before.startedByManager?.id !== managerId))) {
+        return c.json({ error: 'a manager may accept an active review or close an idle session it started' }, 403);
       }
       const finished = manager.finish(id, managerId);
-      if (!finished) return c.json({ error: delegated ? 'the task has no idle session that can be closed without accepting a gate' : 'no open session' }, 409);
+      if (!finished) return c.json({ error: delegated ? 'the task has no active review or idle session to close' : 'no open session' }, 409);
       if (before.status === 'review') track('review_decided', { label: 'accepted' }, { sid: deviceSid(c.req.header('x-cezar-sid')) });
       return c.json({ finished: true });
     })
@@ -6544,8 +6544,8 @@ export function createAppParts(deps: ServerDeps) {
           if ('error' in account) return c.json({ error: account.error }, 400);
         }
         if (managerAgentTokenMatches(c.req.header(MANAGER_AGENT_HEADER))
-          && managerMessageNeedsOwner(store.getRun(id), c.req.header('x-cezar-manager-id'))) {
-          return c.json({ error: 'Use task answer for the active request or ask its owner to decide' }, 403);
+          && managerMessageNeedsAnswer(store.getRun(id), c.req.header('x-cezar-manager-id'))) {
+          return c.json({ error: 'Use task answer for the active request' }, 403);
         }
         if (askAlreadyClosed(store.getRun(id) ?? run, parsed.data.askRequestId)) return c.json({ error: QUESTION_ALREADY_CLOSED }, 409);
         const images = resolveAttachments(parsed.data.images);

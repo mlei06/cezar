@@ -1848,6 +1848,16 @@ describe('CEZ:ASK parks as waiting and emits ask.requested (#473)', () => {
     vi.useRealTimers();
   });
 
+  it('lets a manager accept the review of an owner-created task', () => {
+    const run = store.createRun({
+      title: 'Verified task', workflow: 'quick-task', task: 'Verify',
+      steps: [{ id: 'task', name: 'Task', kind: 'agent' }],
+    });
+    store.updateRun(run.id, { status: 'review' });
+    expect(manager.finish(run.id, 'project-manager')).toBe(true);
+    expect(store.getRun(run.id)).toMatchObject({ status: 'done', completionReason: 'accepted' });
+  });
+
   it('lets the supervising manager close an idle session without accepting a gate', () => {
     const run = store.createRun({
       title: 'Verified task', workflow: 'quick-task', task: 'Verify',

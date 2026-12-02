@@ -239,8 +239,19 @@ export function createTaskQuestionProvider(deps: TaskQuestionDeps): QuestionProv
     const ctx = await contextFor(parsed.projectId);
     if ('ok' in ctx) return ctx;
     const run = ctx.store.getRun(parsed.runId);
-    const ask = run?.asks?.find((candidate) => candidate.requestId === parsed.requestId);
-    return run && ask ? { ctx, run, ask, runId: parsed.runId, requestId: parsed.requestId } : notFound;
+    if (!run) return notFound;
+    let ask = run.asks?.find((candidate) => candidate.requestId === parsed.requestId);
+    if (!ask && run.status === 'waiting' && run.attentionRequest?.requestId === parsed.requestId) {
+      const { askedAt, questions } = run.attentionRequest;
+      const node = run.workflowDef?.graph?.nodes.find((node) => node.id === run.graphState?.cursor);
+      ask = {
+        requestId: parsed.requestId, askedAt,
+        ...(node && (node.type === 'gate.human' || node.type === 'ask-user') ? { workflowNodeId: node.id } : {}),
+        questions: questions.map((question) => ({ ...question, header: 'Question', options: question.options ?? [] })),
+      };
+      ctx.store.recordTaskAsk(run.id, ask);
+    }
+    return ask ? { ctx, run, ask, runId: parsed.runId, requestId: parsed.requestId } : notFound;
   };
 
   const current = (ctx: ProjectContext, runId: string, requestId: string): QuestionResult => {
@@ -270,18 +281,16 @@ export function createTaskQuestionProvider(deps: TaskQuestionDeps): QuestionProv
       if ('ok' in found) return found;
       const { ctx, runId, requestId } = found;
       const manager = options?.manager;
-      if (manager && (found.run.startedByManager?.id !== manager.id || !found.ask.managerMayAnswer)) {
-        return { ok: false, status: 409, error: 'this question requires the owner' };
-      }
+      if (manager && found.run.archived) return notFound;
       if (found.ask.closed) return manager ? current(ctx, runId, requestId) : alreadyClosed;
-      const blocked = await deps.providerBlocked?.(ctx, found.run);
+      const blocked = found.ask.workflowNodeId ? undefined : await deps.providerBlocked?.(ctx, found.run);
       if (blocked) return { ok: false, status: 409, error: blocked };
       // Another answer may have landed while the provider check was in flight.
       const live = ctx.store.getRun(runId);
       const open = live?.asks?.find((ask) => ask.requestId === requestId);
-      if (!open) return notFound;
+      if (!open || (manager && live?.archived)) return notFound;
       if (open.closed) return manager ? current(ctx, runId, requestId) : alreadyClosed;
-      if (manager && (activeTaskRequestId(live) !== requestId || !open.managerMayAnswer)) {
+      if (manager && activeTaskRequestId(live) !== requestId) {
         return { ok: false, status: 409, error: 'this question is no longer the task’s active request' };
       }
       if (manager && !ctx.store.reserveManagerAnswer(runId, requestId, text, manager)) {

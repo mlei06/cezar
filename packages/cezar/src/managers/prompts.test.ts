@@ -41,9 +41,12 @@ describe('managerSystemPrompt and the manager goal', () => {
     expect(prompt).toContain('Treat each operational blocker as yours to resolve');
     expect(prompt).toContain('default Quick Task workflow');
     expect(prompt).toContain('cez-manager guide');
-    expect(prompt).toContain('make and approve routine decisions');
-    expect(prompt).toContain('using the supported production API and granted vault credentials');
-    expect(prompt).toContain('Resolve credential, login and permission problems through supported self-service paths');
+    expect(prompt).toContain('you are the operational approval authority');
+    expect(prompt).toContain('The owner sets the outcome and any explicit constraints');
+    expect(prompt).toContain('authorize in-scope actions yourself');
+    expect(prompt).toContain('obtain, provision or restore missing prerequisites');
+    expect(prompt).toContain('the exact decision outside your authority or essential capability');
+    expect(managerSystemPrompt(manager(''), [{ id: 'alpha', name: 'Alpha', access: 'read' }])).not.toContain('operational approval authority');
     expect(prompt).toContain('an actual requirement you cannot satisfy, with the exact evidence');
   });
 

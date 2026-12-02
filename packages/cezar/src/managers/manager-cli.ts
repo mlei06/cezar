@@ -176,14 +176,14 @@ Messages a running task, or continues a finished one with the text.
   --fresh            continue in a new agent session with no prior conversation (a finished task only):
                      same task id, worktree, branch and PR, but nothing anchors it on earlier verdicts.
                      The text is all it is told, so make it self-contained, e.g. the PR and what to check${CONTENT_HELP}`,
-  'task answer': 'cez manager task answer --project <id> <run> --question <id> [--reason "<why>"] "<answer>"\n\nAnswers an eligible question on your task. The task records the manager as the actor.',
+  'task answer': 'cez manager task answer --project <id> <run> --question <id> [--reason "<why>"] "<answer>"\n\nAnswers the active worker question or workflow gate in a writable project. The task records the manager as the actor.',
   'task switch': `cez manager task switch --project <id> <run> [--runner r] [--account id] [--model m] [--effort e]
 
 Choose at least one agent flag. Switches a queued task before it starts, interrupts a live agent turn,
 or continues a settled task with its conversation. Keeps the run id, worktree, branch, and history.
 The choice applies to unfinished agent steps that use the replaced runner.
 Only a task this manager started, unless the user allowed "Cancel or switch any task" in its settings.`,
-  'task finish': 'cez manager task finish --project <id> <run> — close a supervised idle session after verifying its work.',
+  'task finish': 'cez manager task finish --project <id> <run> — accept a task in review or close a supervised idle session after verifying its work.',
   'task cancel': `cez manager task cancel --project <id> <run> [--reason "…"]
 
 Stops the task and every task it dispatched, and marks them cancelled. Their worktree and branch stay.
@@ -743,7 +743,7 @@ export async function runManagerCommand(
           if (env.CEZ_MANAGER_TURN === 'watch') fail('a watch check is read-only');
           const projectId = await projectForRun(values.project, runId);
           await call('/task-finish', { method: 'POST', body: { projectId, runId } });
-          io.log(`Closed the idle session for ${runId}.`);
+          io.log(`Finish requested for ${runId}.`);
           return 0;
         }
         if (sub === 'cancel') {

@@ -27,7 +27,7 @@ export function activeTaskRequestId(run: RunRecord | undefined): string | undefi
 }
 
 /** The bundled PR workflow already delegates its review gate to the manager that started it. */
-export function managerMessageNeedsOwner(run: RunRecord | undefined, managerId: string | undefined): boolean {
+export function managerMessageNeedsAnswer(run: RunRecord | undefined, managerId: string | undefined): boolean {
   if (!activeTaskRequestId(run)) return false;
   return !(
     managerId && run?.startedByManager?.id === managerId && run.workflowDef?.source === 'built-in'

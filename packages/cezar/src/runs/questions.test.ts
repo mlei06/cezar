@@ -184,7 +184,7 @@ describe('createTaskQuestionProvider', () => {
     expect(await provider().answer(questionKey({ kind: 'task', projectId: 'nope', runId: 'run1', requestId: 'r1' }), 'A')).toMatchObject({ ok: false, status: 404 });
   });
 
-  it('delivers an eligible answer once and attributes it to the manager that started the task', async () => {
+  it('delivers a scoped manager answer once with attribution even without a legacy eligibility flag', async () => {
     const ctx = project('alpha');
     build(ctx);
     const runId = newRun(ctx);
@@ -193,9 +193,9 @@ describe('createTaskQuestionProvider', () => {
       attentionRequest: { requestId: 'routine', askedAt: new Date().toISOString(), questions: [{ question: 'Which scope?' }] },
     });
     ctx.store.recordTaskAsk(runId, ask('owner'));
-    ctx.store.recordTaskAsk(runId, ask('routine', { managerMayAnswer: true, questions: [{ header: 'Different', question: 'Which scope?', options: [] }] }));
+    ctx.store.recordTaskAsk(runId, ask('routine', { questions: [{ header: 'Different', question: 'Which scope?', options: [] }] }));
     const manager = ctx.manager as unknown as ReturnType<typeof fakeManager>;
-    const actor = { id: 'manager-one', reason: 'Within the approved scope' };
+    const actor = { id: 'other-manager', reason: 'Within the assigned scope' };
     manager.sendMessage.mockImplementation(() => {
       ctx.store.closeTaskAsks(runId, (question) => question.requestId === 'routine', {
         reason: 'answered', at: new Date().toISOString(), answer: 'Use A', answeredByManager: actor,
@@ -205,7 +205,6 @@ describe('createTaskQuestionProvider', () => {
     const questions = provider();
     const key = (requestId: string) => questionKey({ kind: 'task', projectId: 'alpha', runId, requestId });
     expect(await questions.answer(key('owner'), 'Yes', { manager: actor })).toMatchObject({ ok: false, status: 409 });
-    expect(await questions.answer(key('routine'), 'Yes', { manager: { id: 'other-manager' } })).toMatchObject({ ok: false, status: 409 });
     const answers = await Promise.all([
       questions.answer(key('routine'), 'Use A', { manager: actor }),
       questions.answer(key('routine'), 'Use A', { manager: actor }),

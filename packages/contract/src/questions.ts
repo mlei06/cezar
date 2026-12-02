@@ -132,6 +132,7 @@ export const taskAskRecordSchema = z.object({
   requestId: z.string(),
   /** Set by the run engine for ordinary questions, never by a task's question text. */
   managerMayAnswer: z.literal(true).optional(),
+  workflowNodeId: z.string().optional(),
   askedAt: z.string(),
   cardId: z.string().optional(),
   about: questionAboutSchema.optional(),

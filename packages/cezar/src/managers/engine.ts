@@ -192,9 +192,6 @@ import { ledgerAccountRef } from '../usage-ledger/identity.ts';
 import { readLedger } from '../usage-ledger/store.ts';
 import { managerConsumerId } from '../usage-ledger/report.ts';
 import { FACTORY_REPORT_JOB } from '../factory/report.ts';
-import { harnessImprovementRecordsPath, projectImprovementRecordsPath, readImprovementRecords } from '../improvement/bookkeeping.ts';
-import { CREDENTIAL_HEALTH } from '../factory/credential-health.ts';
-import { resolveImprovementSettings } from '../improvement/settings.ts';
 import { automationRunResponseSchema, FACTORY_IMPROVEMENT_AUTOMATION_ID, type AutomationRunResponse } from '@open-mercato/cezar-contract';
 import type { RestartGate } from '../workspace/restart-gate.ts';
 
@@ -202,9 +199,6 @@ import type { RestartGate } from '../workspace/restart-gate.ts';
  * The manager turn engine (spec 2026-10-31-managers § Turns, § Watching, § Safety). One turn per
  * manager at a time, each a single resumed agent session, so a manager costs nothing while idle.
  */
-
-/** An automatic merge needs the head the caller reviewed; a forge-stamped head is not review evidence. */
-const NO_REVIEWED_HEAD = 'no reviewed head SHA was passed';
 
 export type ManagerRefusal = { error: string; status: 400 | 403 | 404 | 409 | 502 };
 
@@ -3764,8 +3758,8 @@ export class ManagerEngine {
     const run = runs.find((candidate) => candidate.id === rows.task.runId);
     const requestId = activeTaskRequestId(run);
     const managerMayAnswer = Boolean(
-      run?.startedByManager?.id === id && managerAccessOf(scope.manager, projectId) === 'write'
-      && run.asks?.some((ask) => ask.requestId === requestId && !ask.closed && ask.managerMayAnswer),
+      scope.manager.autonomous && !scope.manager.inactive && requestId && managerAccessOf(scope.manager, projectId) === 'write'
+      && !run?.asks?.some((ask) => ask.requestId === requestId && ask.closed),
     );
     return { ...rows, ...(lastMessage ? { lastMessage } : {}), ...(requestId ? { openQuestion: { requestId, managerMayAnswer } } : {}) };
   }
@@ -4230,7 +4224,9 @@ export class ManagerEngine {
     }
     const run = scope.source?.runs().find((candidate) => candidate.id === input.runId);
     if (!run) return { error: 'task not found', status: 404 };
-    if (run.startedByManager?.id !== id) return { error: 'this manager did not start the task', status: 403 };
+    if (run.archived || (run.status !== 'review' && run.startedByManager?.id !== id)) {
+      return { error: 'this manager can accept an active review or close an idle task it started', status: 403 };
+    }
     const path = `/p/${encodeURIComponent(input.projectId)}/runs/${encodeURIComponent(input.runId)}/finish`;
     const response = await this.forward(path, { method: 'POST', managerId: id });
     return response.ok ? { finished: true } : ManagerEngine.refusalOf(response);
@@ -4566,23 +4562,18 @@ export class ManagerEngine {
     }
     const action = await this.stampAction(id, input.action);
     if ('error' in action) return action;
-    // Only a caller-supplied head is review evidence; stampAction has checked it against the live forge.
-    const reviewedHead = input.action.type === 'merge-pr' ? input.action.headSha : undefined;
     const stillAutonomous = () => this.deps.store.get(id)?.autonomous === true;
+    if (stillAutonomous() && input.action.type === 'merge-pr' && !input.action.headSha) {
+      return { error: 'No reviewed head SHA was passed. Retry with --head <full sha> of the reviewed head.', status: 409 };
+    }
     // From here to `publish` nothing awaits, so two racing proposals see each other's card.
     const same = (other: ManagerActionRequest) => actionKey(other) === actionKey(action) && sameMethod(other, action);
     const pending = this.deps.store.messages(id).find((message) => message.kind === 'action' && message.status === 'pending' && same(message.action));
-    if (action.type === 'add-project') {
-      const running = this.deps.store.messages(id).find((message) =>
-        message.kind === 'action' && message.status === 'running' && same(message.action));
-      if (running) return { actionId: running.id, status: 'running' };
-    }
+    const running = this.deps.store.messages(id).find((message) =>
+      message.kind === 'action' && message.status === 'running' && same(message.action));
+    if (running) return { actionId: running.id, status: 'running' };
     if (pending?.kind === 'action') {
-      // A retry re-checks a card held by an older policy (the v5.31 path and size holds) against today's.
-      if (scope.manager.autonomous === true && pending.action.type === 'merge-pr' && !(await this.autonomousHold(pending.action, scope.source, reviewedHead))) {
-        const current = this.deps.store.message(id, pending.id);
-        if (stillAutonomous() && current?.kind === 'action' && current.status === 'pending') return this.runAutonomous(id, current.id, []);
-      }
+      if (stillAutonomous()) return this.runAutonomous(id, pending.id, []);
       return { actionId: pending.id, status: 'pending' };
     }
     // One waiting card per PR or automation: a new head, method or revision replaces the older card.
@@ -4607,42 +4598,10 @@ export class ManagerEngine {
     if (action.type === 'merge-pr') this.managerActed(id, { prs: [{ projectId: action.projectId, number: action.number }] }, `you proposed merging #${action.number} since`);
     this.deps.telemetry?.track('manager_action_proposed', managerActionLabel(action));
     this.emitChange(id);
-    // Explicit owner approval policy and credential checks (factory D6): these wait even for an autonomous manager.
-    const ownerOnly = scope.manager.autonomous === true ? await this.autonomousHold(action, scope.source, reviewedHead, scope.manager) : undefined;
-    // Autonomy is re-read after the policy check: switched off meanwhile, the card waits like any approval.
-    if (ownerOnly && stillAutonomous()) {
-      this.alert(id, message, `Needs your approval: ${describeAction(action)} (${ownerOnly})`, 'approval');
-      const result = ownerOnly === NO_REVIEWED_HEAD
-        ? `Not merged automatically: ${NO_REVIEWED_HEAD}. Retry with --head <full sha> of the head that was reviewed, or the user approves the card.`
-        : `Waiting for the owner: ${ownerOnly}.`;
-      return { actionId: message.id, status: 'pending', result, ...(replaced.length ? { replaced } : {}) };
-    }
-    // Autonomous: the card is the record, not a question — it runs now, as an approval would.
-    if (scope.manager.autonomous === true && stillAutonomous()) return this.runAutonomous(id, message.id, replaced);
+    if (stillAutonomous()) return this.runAutonomous(id, message.id, replaced);
     // An approval always waits on the user, so it never needs the agent's judgement.
     this.alert(id, message, `Needs your approval: ${describeAction(action)}`, 'approval');
     return { actionId: message.id, status: 'pending', ...(replaced.length ? { replaced } : {}), ...(alsoWaitingIn.length ? { alsoWaitingIn } : {}) };
-  }
-
-  /** Why an autonomous manager's card still waits for the user, if it does. */
-  private async autonomousHold(action: ManagerActionRequest, source?: ManagerProjectSource, reviewedHead?: string, manager?: Manager): Promise<string | undefined> {
-    if (action.type === 'add-project' && manager) {
-      if (manager.access === 'read') return 'adding a project with write access requires owner approval';
-      const listing = await this.projectListing(manager.id, true);
-      if ('error' in listing) return listing.error;
-      const ref = checkoutRef(action.target);
-      let folder: string | undefined;
-      if (!ref) {
-        try { folder = realpathSync(expandTilde(action.target)); } catch { /* The registration route reports absent folders. */ }
-      }
-      const project = ref ? this.findCheckout(listing, ref.cloneUrl)
-        : listing.projects.find((row) => !row.unregistered && row.root === folder);
-      if (project && managerAccessOf(manager, project.id) === 'read') return 'changing an existing read-only grant requires owner approval';
-    }
-    if (isProjectScopeAction(action) && manager && scopeChangeNeedsOwner(manager, action)) return 'changing an existing read-only grant requires owner approval';
-    if (action.type === 'remove-artifact') return 'removing a published file requires owner approval';
-    if (action.type === 'merge-pr') return reviewedHead === undefined ? NO_REVIEWED_HEAD : this.improvementApprovalHold(action, source);
-    if (action.type === 'enable-automation' && action.automationId === CREDENTIAL_HEALTH) return 'credential checks use project secrets';
   }
 
   /** Autonomous: the card is the record, not a question — it runs now, as an approval would. */
@@ -4702,7 +4661,7 @@ export class ManagerEngine {
     }
   }
 
-  /** The only path to a merge or an enabled automation; the agent's tools cannot reach it. */
+  /** Apply a decision from the cockpit or the autonomous action path. */
   async decide(
     id: string,
     actionId: string,
@@ -4749,7 +4708,10 @@ export class ManagerEngine {
       const connected = projectId === undefined || (await this.sources(manager)).some((source) => source.id === projectId);
       // Read fresh: access may have been lowered while the card waited.
       const refused = accessRefusal(this.deps.store.get(id) ?? manager, message.action);
-      outcome = !connected
+      const revoked = autonomous && this.deps.store.get(id)?.autonomous !== true;
+      outcome = revoked
+        ? { ok: false, result: 'Autonomous mode was disabled before the action ran.' }
+        : !connected
         ? { ok: false, result: `This manager is no longer connected to ${projectId}.` }
         : refused
           ? { ok: false, result: refused }
@@ -4883,7 +4845,7 @@ export class ManagerEngine {
     const { id: projectId, root } = project;
     const current = this.deps.store.get(id);
     if (!current || !canAdd(current) || (autonomous && managerAccessOf(current, projectId) === 'read')) {
-      return { ok: false, result: `Registered ${projectId} at ${root}. Attaching with write access requires owner approval.` };
+      return { ok: false, result: `Registered ${projectId} at ${root}. This manager does not have write access there.` };
     }
     if (!connectedTo(current, projectId) || managerAccessOf(current, projectId) === 'read') {
       this.deps.store.update(id, (manager) => ({
@@ -4912,7 +4874,7 @@ export class ManagerEngine {
     if (existing) return { ok: true, result: `Attached ${projectId}. Charter task: [[task:${projectId}/${existing.id}]].` };
     const task = await this.createTask(id, {
       projectId, title, secrets: [],
-      task: 'Draft .ai/project.md using this repository’s README, AGENTS.md, planning docs and recent history. Include Vision, Goals, Non-goals, Backlog, Progress and Open questions. Link existing roadmaps and flag decisions the owner must make. Change only the charter and leave it for owner review.',
+      task: 'Draft .ai/project.md using this repository’s README, AGENTS.md, planning docs and recent history. Include Vision, Goals, Non-goals, Backlog, Progress and Open questions. Link existing roadmaps and flag decisions the owner must make. Change only the charter and return it to the supervising manager for review.',
     });
     return 'error' in task
       ? { ok: false, result: `Attached ${projectId} at ${root}. Charter task could not start: ${task.error}. Retry using this folder path.` }
@@ -4925,8 +4887,8 @@ export class ManagerEngine {
       const checked = await this.checkScopeAction(id, action);
       if ('error' in checked) return { ok: false, result: checked.error };
       const { manager, projects } = checked;
-      if (autonomous && (manager.autonomous !== true || scopeChangeNeedsOwner(manager, action))) {
-        return { ok: false, result: 'Manager permissions changed. Propose the scope change again.' };
+      if (autonomous && scopeChangeExceedsGrant(manager, action)) {
+        return { ok: false, result: 'This manager cannot change its own read-only project grant.' };
       }
       const projectAccess = action.type === 'attach-project'
         ? { ...manager.projectAccess, [action.projectId]: action.access }
@@ -4978,33 +4940,6 @@ export class ManagerEngine {
     });
     if (merged.ok) return { ok: true, result: `Merged #${action.number}` };
     return { ok: false, result: (await ManagerEngine.refusalOf(merged)).error };
-  }
-
-  /** Why a merge waits for the user: only an explicit `approval: 'owner'` improvement policy (factory D6, v5.39). */
-  private async improvementApprovalHold(
-    action: Extract<ManagerActionRequest, { type: 'merge-pr' }>,
-    source?: ManagerProjectSource,
-  ): Promise<string | undefined> {
-    const project = source ?? (await this.deps.projects().catch(() => [])).find(({ id }) => id === action.projectId);
-    if (!project) return;
-    const openedByImprovement = project.runs().some((run) => run.improvementId && prTie(run, action.number) === 0);
-    let recordedImprovement;
-    if (project.root) {
-      try {
-        const projectPath = projectImprovementRecordsPath(join(project.root, '.ai/cezar'));
-        recordedImprovement = [projectPath, harnessImprovementRecordsPath()].flatMap(readImprovementRecords)
-          .find((record) => record.projectId === action.projectId && record.pr?.number === action.number);
-      } catch {
-        if (openedByImprovement) return 'its improvement policy could not be checked';
-      }
-    }
-    if (!recordedImprovement && !openedByImprovement) return;
-    const [config, workspace] = await Promise.all([loadConfig(project.root), loadWorkspaceConfig()]);
-    const settings = resolveImprovementSettings({
-      harness: recordedImprovement?.queue === 'harness', workspace: workspace.factory?.improvement,
-      project: config.factory?.improvement,
-    });
-    if (settings.approval === 'owner') return 'the project requires owner approval for improvement PRs';
   }
 
   /** Reached only from an approved `add-job`; the cockpit edits jobs through `update`. */
@@ -5067,7 +5002,7 @@ type ProjectScopeAction = Extract<ManagerActionRequest, { type: 'attach-project'
 const isProjectScopeAction = (action: ManagerActionRequest): action is ProjectScopeAction =>
   action.type === 'attach-project' || action.type === 'detach-project';
 
-const scopeChangeNeedsOwner = (manager: Manager, action: ProjectScopeAction): boolean =>
+const scopeChangeExceedsGrant = (manager: Manager, action: ProjectScopeAction): boolean =>
   action.type === 'attach-project' && action.access === 'write' && managerAccessOf(manager, action.projectId) === 'read';
 
 const actionProject = (action: ManagerActionRequest): string | undefined =>

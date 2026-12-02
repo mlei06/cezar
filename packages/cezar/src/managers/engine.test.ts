@@ -1551,14 +1551,13 @@ describe('ManagerEngine', () => {
       if ('error' in auto) throw auto;
       const writeProposal = await engine.propose(auto.id, { action: attach });
       if ('error' in writeProposal) throw writeProposal;
-      expect(writeProposal.status).toBe('pending');
-      await engine.decide(auto.id, writeProposal.actionId, 'reject');
+      expect(writeProposal.status).toBe('failed');
       expect(await engine.propose(auto.id, { action: { ...attach, access: 'read' } })).toMatchObject({ status: 'done' });
       expect(await engine.projectListing(auto.id, false)).toMatchObject({ projects: [{ id: 'alpha' }, { id: 'beta', access: 'read' }] });
       expect(await engine.propose(auto.id, { action: { type: 'detach-project', projectId: 'beta' } })).toMatchObject({ status: 'done' });
       expect(await engine.projectListing(auto.id, false)).toMatchObject({ projects: [{ id: 'alpha' }] });
       await engine.update(auto.id, { access: 'write' });
-      expect(await engine.propose(auto.id, { action: attach })).toMatchObject({ status: 'pending' });
+      expect(await engine.propose(auto.id, { action: attach })).toMatchObject({ status: 'failed' });
       expect(await engine.propose(auto.id, { action: { type: 'detach-project', projectId: 'alpha' } })).toMatchObject({ status: 409 });
       expect(await engine.propose(auto.id, { action: { ...attach, projectId: 'missing' } })).toMatchObject({ status: 404 });
     });
@@ -1624,7 +1623,7 @@ describe('ManagerEngine', () => {
       expect(await engine.propose(id, { action: { type: 'enable-automation', projectId: 'alpha', automationId: 'a1' } })).toMatchObject({ status: 403 });
     });
 
-    it('requires approval to remove a project file even for an autonomous manager', async () => {
+    it('lets an autonomous manager remove a published file in a writable project', async () => {
       const artifactId = 'c60611de-01ee-4fc8-9f29-ed7f7e2e59f1';
       const engine = makeEngine({
         request: async (path, init) => {
@@ -1637,10 +1636,8 @@ describe('ManagerEngine', () => {
       const id = await create(engine);
       await engine.update(id, { autonomous: true });
       const proposed = await engine.propose(id, { action: { type: 'remove-artifact', projectId: 'alpha', artifactId } });
-      expect(proposed).toMatchObject({ status: 'pending' });
+      expect(proposed).toMatchObject({ status: 'done' });
       if ('error' in proposed) throw proposed;
-      expect(requests.some(({ method }) => method === 'DELETE')).toBe(false);
-      await engine.decide(id, proposed.actionId, 'approve');
       expect(requests).toContainEqual({ path: `/api/v1/p/alpha/published-artifacts/${artifactId}`, method: 'DELETE' });
       expect(store.message(id, proposed.actionId)).toMatchObject({ status: 'done', result: 'Removed Review deck' });
     });
@@ -3085,7 +3082,7 @@ describe('ManagerEngine', () => {
       expect(chat?.bashAllowlist).toBeUndefined();
       expect(chat?.bashHookCommand).toBeUndefined();
       expect(chat?.systemPrompt).toContain('AUTONOMOUS mode');
-      expect(chat?.systemPrompt).toContain('make and approve routine decisions within the approved outcome and granted project scope');
+      expect(chat?.systemPrompt).toContain('you are the operational approval authority for the assigned outcome in writable projects');
       expect(chat?.systemPrompt).not.toContain('only happens when the user approves the card');
       expect(buildClaudeArgs(chat!, {})).toEqual(expect.arrayContaining(['--permission-mode', 'bypassPermissions']));
       expect(watch?.allowedTools).toEqual(['Read', 'Grep', 'Glob', 'Bash']);
@@ -3228,14 +3225,13 @@ describe('ManagerEngine', () => {
         action: { ...merge, title: 'Ship', headSha }, sourceTasks: [],
       } as ManagerMessage);
 
-      it('never merges automatically on a forge-stamped head; a retry with the reviewed head runs the same card', async () => {
+      it('refuses an autonomous merge without the reviewed head and accepts a corrected request', async () => {
         const engine = autonomousEngine();
         const id = await autonomous(engine);
-        const unreviewed = await engine.propose(id, { action: merge });
-        expect(unreviewed).toMatchObject({ status: 'pending', result: expect.stringContaining('--head') });
+        expect(await engine.propose(id, { action: merge })).toMatchObject({ status: 409, error: expect.stringContaining('--head') });
+        expect(actions(id)).toHaveLength(0);
         expect(merged()).toBe(false);
-        if ('error' in unreviewed) throw unreviewed;
-        expect(await engine.propose(id, { action: reviewedMerge })).toMatchObject({ actionId: unreviewed.actionId, status: 'done' });
+        expect(await engine.propose(id, { action: reviewedMerge })).toMatchObject({ status: 'done' });
         expect(merged()).toBe(true);
         expect(actions(id)).toHaveLength(1);
       });
@@ -3250,24 +3246,6 @@ describe('ManagerEngine', () => {
         expect(actions(id).map((message) => [message.id, message.status])).toEqual([['old', 'pending']]);
         expect(merged()).toBe(false);
         expect(requests.filter((request) => request.path.includes('/merge-state')).every((request) => request.path.endsWith('?refresh=1'))).toBe(true);
-      });
-
-      it('re-reads autonomy after the policy check: switched off meanwhile, a new or reused card waits', async () => {
-        const engine = autonomousEngine();
-        const id = await autonomous(engine);
-        const hold = vi.spyOn(engine as unknown as { autonomousHold: () => Promise<string | undefined> }, 'autonomousHold');
-        const switchOff = async () => {
-          store.update(id, (manager) => ({ ...manager, autonomous: false }));
-          return undefined;
-        };
-        hold.mockImplementationOnce(switchOff);
-        expect(await engine.propose(id, { action: reviewedMerge })).toMatchObject({ status: 'pending' });
-        expect(actions(id)[0]).toMatchObject({ status: 'pending' });
-        await engine.update(id, { autonomous: true });
-        hold.mockImplementationOnce(switchOff);
-        expect(await engine.propose(id, { action: reviewedMerge })).toMatchObject({ actionId: actions(id)[0]!.id, status: 'pending' });
-        expect(merged()).toBe(false);
-        hold.mockRestore();
       });
 
       it('merges a PR in a project holding the formerly protected scorers, skill and workflows, without a changed-files lookup', async () => {
@@ -3309,7 +3287,7 @@ describe('ManagerEngine', () => {
         expect(requests.find((request) => request.path.endsWith('/merge'))?.body).toMatchObject({ expectedHeadSha: reviewed });
       });
 
-      it('a same-head retry re-checks a pending card held by the old path or size rules, and keeps an owner policy hold', async () => {
+      it('settles a pending legacy owner hold on a same-head retry and executes it once', async () => {
         const root = mkdtempSync(join(tmpdir(), 'cez-legacy-card-'));
         try {
           const engine = autonomousEngine(root);
@@ -3332,11 +3310,9 @@ describe('ManagerEngine', () => {
           writeFileSync(join(root, '.ai/cezar/config.json'), JSON.stringify({ factory: { improvement: { approval: 'owner' } } }));
           requests.length = 0;
           legacy('owner');
-          expect(await engine.propose(id, { action: reviewedMerge })).toEqual({ actionId: 'owner', status: 'pending' });
           expect(merged()).toBe(false);
 
           // Two racing retries run the card once.
-          writeFileSync(join(root, '.ai/cezar/config.json'), JSON.stringify({}));
           const [one, two] = await Promise.all([engine.propose(id, { action: reviewedMerge }), engine.propose(id, { action: reviewedMerge })]);
           expect([one, two].map((answer) => 'actionId' in answer && answer.actionId)).toEqual(['owner', 'owner']);
           expect(requests.filter((request) => request.path.endsWith('/merge') && request.method === 'POST')).toHaveLength(1);
@@ -3346,7 +3322,7 @@ describe('ManagerEngine', () => {
         }
       });
 
-      it('merges an improvement PR without a line count, and holds it only under an explicit owner policy', async () => {
+      it('lets the autonomous manager approve an improvement PR without a line count', async () => {
         const root = mkdtempSync(join(tmpdir(), 'cez-improvement-approval-'));
         try {
           const path = projectImprovementRecordsPath(join(root, '.ai/cezar'));
@@ -3365,8 +3341,8 @@ describe('ManagerEngine', () => {
           requests.length = 0;
           const owner = autonomousEngine(root);
           expect(await owner.propose(await autonomous(owner), { action: reviewedMerge }))
-            .toMatchObject({ status: 'pending', result: expect.stringContaining('requires owner approval') });
-          expect(merged()).toBe(false);
+            .toMatchObject({ status: 'done' });
+          expect(merged()).toBe(true);
           expect(lookedUpChanges()).toBe(false);
         } finally {
           rmSync(root, { recursive: true, force: true });
@@ -3643,11 +3619,10 @@ describe('ManagerEngine', () => {
       const engine = makeEngine();
       const id = await create(engine);
       await engine.update(id, { autonomous: true });
-      // A forge-stamped head is not review evidence: without --head the card waits (factory v5.39).
+      // The caller must supply the reviewed head.
       const unreviewed = await engine.propose(id, { action: merge, reason: 'green' });
-      expect(unreviewed).toMatchObject({ status: 'pending', result: expect.stringContaining('no reviewed head') });
+      expect(unreviewed).toMatchObject({ status: 409, error: expect.stringContaining('reviewed head') });
       expect(requests.some((request) => request.path.endsWith('/merge'))).toBe(false);
-      await engine.decide(id, (unreviewed as { actionId: string }).actionId, 'dismiss');
       requests.length = 0;
       const live = 'e'.repeat(40);
       const reviewedEngine = makeEngine({ request: async (path, init) => {
@@ -4003,6 +3978,25 @@ describe('ManagerEngine', () => {
       const before = requests.length;
       expect(await engine.taskMessage(id, { ...input, skill: 'out-of-date' })).toMatchObject({ status: 400 });
       expect(requests).toHaveLength(before);
+    });
+
+    it('accepts a reviewed task started by the owner while leaving other sessions alone', async () => {
+      let status: RunRecord['status'] = 'review';
+      const engine = makeEngine({
+        projects: async () => [{ ...connected, runs: () => [{ id: 'r', status } as RunRecord] }],
+        request: async (path, init) => {
+          requests.push({ path, method: init?.method ?? 'GET' });
+          return Response.json({ ok: true });
+        },
+      });
+      const manager = await engine.create({ instructions: '', projects: ['alpha'], autonomous: true, cronMinutes: 0 });
+      if ('error' in manager) throw manager;
+      const id = manager.id;
+      const input = { projectId: 'alpha', runId: 'r' };
+      expect(await engine.finishTask(id, input)).toEqual({ finished: true });
+      expect(requests.at(-1)).toMatchObject({ path: '/api/v1/p/alpha/runs/r/finish', method: 'POST' });
+      status = 'waiting';
+      expect(await engine.finishTask(id, input)).toMatchObject({ status: 403 });
     });
 
     it('a message to a finished task continues it', async () => {

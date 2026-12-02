@@ -666,6 +666,7 @@ interface ActiveRun {
    *  `deliverMessage` hands a user's reply to `graphAnswer`, `finish()` calls `graphFinish`,
    *  and a settling dispatch child resolves its entry in `graphChildWaits`. */
   graphAnswer?: (text: string) => void;
+  graphRequestId?: string;
   graphFinish?: () => void;
   graphChildWaits?: Map<string, (child: { status: string; summary: string }) => void>;
   idleTimer?: NodeJS.Timeout;
@@ -6503,9 +6504,12 @@ export class RunManager {
     const state = this.active.get(runId);
     if (managerId) {
       const run = this.store.getRun(runId);
-      if (run?.status !== 'waiting' || run.startedByManager?.id !== managerId
+      if (!run || run.archived || this.lifecycle.isBlocked(runId)) return false;
+      if (run.status === 'review') {
+        this.store.appendEvent(runId, { type: 'lifecycle', message: `review approval requested by manager ${managerId}` });
+      } else if (run.status !== 'waiting' || run.startedByManager?.id !== managerId
         || !state?.session?.open || state.cancelled || !this.waiting.has(runId)
-        || activeTaskRequestId(run) || state.graphFinish || state.autoLand || this.lifecycle.isBlocked(runId)) return false;
+        || activeTaskRequestId(run) || state.graphFinish || state.autoLand) return false;
     }
     if (state?.graphFinish && !state.session?.open) {
       this.store.appendEvent(runId, { type: 'lifecycle', message: 'finished by user at a workflow wait' });
@@ -7007,14 +7011,15 @@ export class RunManager {
   }
 
   private recoverableManagerAnswer(run: RunRecord): ReturnType<RunStore['pendingManagerAnswer']> {
-    if (run.archived || !run.startedByManager || !run.asks?.length) return undefined;
+    if (run.archived || !run.asks?.length) return undefined;
     try {
       const receipt = this.store.pendingManagerAnswer(run.id);
-      if (!receipt || run.startedByManager.id !== receipt.actor.id) return undefined;
+      if (!receipt) return undefined;
       const activeRequest = activeTaskRequestId(run);
       if (activeRequest && activeRequest !== receipt.requestId) return undefined;
       const ask = run.asks?.find((entry) => entry.requestId === receipt.requestId);
-      if (!ask?.managerMayAnswer || (ask.closed && ask.closed.answeredByManager?.id !== receipt.actor.id)) return undefined;
+      if (!ask || (ask.closed && ask.closed.answeredByManager?.id !== receipt.actor.id)) return undefined;
+      if (ask.workflowNodeId && run.graphState?.cursor !== ask.workflowNodeId) return undefined;
       return receipt;
     } catch (error) {
       console.warn(`[cezar] cannot read the manager answer receipt for ${run.id}:`, error);
@@ -7025,7 +7030,7 @@ export class RunManager {
   private managerAnswerContext(runId: string, state: ActiveRun, prompt: string): string | undefined {
     const run = this.store.getRun(runId);
     const receipt = run && this.recoverableManagerAnswer(run);
-    if (!receipt) return undefined;
+    if (!receipt || run?.asks?.find((ask) => ask.requestId === receipt.requestId)?.workflowNodeId) return undefined;
     state.managerAnswerFlight = receipt.requestId;
     if (prompt === receipt.text) return undefined;
     this.noteAskReply(runId, receipt.text, receipt.requestId, receipt.actor);
@@ -8843,6 +8848,7 @@ This answer may have reached your previous session. Check the existing work and 
         // Finish on a parked agent step gets (`askPark === 'abandoned'`).
         if (outcome === 'finished') {
           this.finishStep(runId, node.id, 'done', undefined, emit);
+          if (state.graphRequestId) this.store.settleManagerAnswer(runId, state.graphRequestId);
           return null;
         }
         port = outcome;
@@ -9041,7 +9047,16 @@ This answer may have reached your previous session. Check the existing work and 
       }
 
       step = advance(graph, leaveFrom, port, loopCounts);
+      const graphRequestId = state.graphRequestId;
+      if (graphRequestId) cursor = step.kind === 'node' ? step.node.id : undefined;
       record(step.transitions);
+      if (graphRequestId) {
+        const current = this.store.getRun(runId);
+        if (current?.attentionRequest?.requestId === graphRequestId) this.store.updateRun(runId, { attentionRequest: undefined });
+        this.store.flush();
+        this.store.settleManagerAnswer(runId, graphRequestId);
+        state.graphRequestId = undefined;
+      }
       // Nodes about to run again go back to pending so the rail reads truthfully.
       if (step.kind === 'node') this.store.updateStep(runId, step.node.id, { status: 'pending' });
     }
@@ -9262,7 +9277,7 @@ This answer may have reached your previous session. Check the existing work and 
         const header = node.name ?? 'Approval';
         const options = [GATE_APPROVE, ...(opensPr ? [GATE_FULL_PR] : []), GATE_REJECT].map((label) => ({ label }));
         const question = render(node.message) + (gateNote ? `\n\n${gateNote}` : '');
-        const outcome = await this.parkForUser(runId, state, node.id, [{ header, question, options }], node.timeoutMs);
+        const outcome = await this.parkForUser(runId, state, node.id, [{ header, question, options }], node.timeoutMs, resuming && !gateNote);
         if (outcome.kind !== 'answer') return outcome.kind === 'timeout' ? 'timeout' : 'finished';
         const reply = cardReply(outcome.text, header);
         // A typed reply is the gate's answer too: anything but a clear reject approves, and its
@@ -9288,7 +9303,7 @@ This answer may have reached your previous session. Check the existing work and 
             question: render(node.question),
             options: (node.options ?? []).map((label) => ({ label })),
           },
-        ], node.timeoutMs);
+        ], node.timeoutMs, resuming);
         if (outcome.kind !== 'answer') return outcome.kind === 'timeout' ? 'timeout' : 'finished';
         outputs.set(node.id, { answer: cardReply(outcome.text, header) });
         return 'answered';
@@ -9788,24 +9803,42 @@ This answer may have reached your previous session. Check the existing work and 
     }
   }
 
-  /** Ask the user through an ask card and park until they answer (see `parkGraphNode`). */
-  private parkForUser(
+  /** Park on the workflow question and recover an accepted manager answer after restart. */
+  private async parkForUser(
     runId: string,
     state: ActiveRun,
     nodeId: string,
     questions: { header: string; question: string; options: { label: string }[] }[],
-    timeoutMs?: number,
+    timeoutMs: number | undefined,
+    resuming: boolean,
   ): Promise<GraphParkOutcome> {
     state.currentStepId = nodeId;
+    const run = this.store.getRun(runId);
+    const receipt = run && this.recoverableManagerAnswer(run);
+    if (resuming && receipt && run?.asks?.some((ask) => ask.requestId === receipt.requestId && ask.workflowNodeId === nodeId)) {
+      state.graphRequestId = receipt.requestId;
+      this.noteAskReply(runId, receipt.text, receipt.requestId, receipt.actor);
+      this.store.flush();
+      return { kind: 'answer', text: receipt.text };
+    }
+    const oldRequest = state.graphRequestId ?? receipt?.requestId;
+    if (oldRequest) this.store.settleManagerAnswer(runId, oldRequest);
     const requestId = randomUUID();
+    state.graphRequestId = requestId;
     this.makeUiSink(runId, nodeId).handle({ type: 'ask.requested', requestId, questions, source: 'workflow' });
     const attentionRequest = this.recordAttention(requestId, questions);
-    return this.parkGraphNode(runId, state, nodeId, { askParked: true, attentionRequest, timeoutMs }, (resolve) => {
+    this.store.recordTaskAsk(runId, { requestId, askedAt: attentionRequest.askedAt, questions, workflowNodeId: nodeId });
+    const outcome = await this.parkGraphNode(runId, state, nodeId, { askParked: true, attentionRequest, timeoutMs }, (resolve) => {
       state.graphAnswer = (text) => resolve({ kind: 'answer', text });
       return () => {
         state.graphAnswer = undefined;
       };
     });
+    if (outcome.kind === 'answer') this.noteAskReply(runId, outcome.text, requestId);
+    else this.store.closeTaskAsks(runId, (ask) => ask.requestId === requestId, {
+      reason: 'expired', at: new Date().toISOString(),
+    });
+    return outcome;
   }
 
   /**
@@ -10871,11 +10904,10 @@ This answer may have reached your previous session. Check the existing work and 
     sink.handle(event);
     if (event.type !== 'ask.requested' || state.cancelled) return;
     const attention = this.recordAttention(event.requestId, event.questions);
-    if (event.managerMayAnswer === true) {
-      this.store.recordTaskAsk(runId, {
-        requestId: event.requestId, askedAt: attention.askedAt, questions: event.questions, managerMayAnswer: true,
-      });
-    }
+    this.store.recordTaskAsk(runId, {
+      requestId: event.requestId, askedAt: attention.askedAt, questions: event.questions,
+      ...(event.managerMayAnswer ? { managerMayAnswer: true } : {}),
+    });
     this.clearIdleTimer(state);
     this.leaveMonitoring(runId);
     this.clearMonitoringWakeTimer(state, runId);

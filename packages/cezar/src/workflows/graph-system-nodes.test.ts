@@ -148,6 +148,20 @@ describe('graph system nodes', () => {
     ]);
   }, 30_000);
 
+  it.each(['Approve', 'Reject'])('executes a manager gate answer and records its actor (%s)', async (text) => {
+    const id = manager.startRun(def(GATE), { task: 'the fix', worktree: false }).id;
+    const parked = await until(id, parkedAt('gate'));
+    const requestId = parked.attentionRequest!.requestId;
+    const actor = { id: 'project-manager', name: 'Project manager' };
+    expect(parked.asks).toContainEqual(expect.objectContaining({ requestId, workflowNodeId: 'gate' }));
+    expect(store.reserveManagerAnswer(id, requestId, text, actor)).toBe(true);
+    expect(manager.sendMessage(id, [{ type: 'text', text }], { askRequestId: requestId, answeredByManager: actor })).toBe(true);
+    const final = await until(id, terminal);
+    expect(final.asks?.find((ask) => ask.requestId === requestId)?.closed).toMatchObject({ answer: text, answeredByManager: actor });
+    expect(readFileSync(join(repoRoot, 'gate.txt'), 'utf8')).toBe(text === 'Approve' ? 'approved: Approve\n' : 'rejected: Reject\n');
+    expect(store.pendingManagerAnswer(id)).toBeUndefined();
+  }, 30_000);
+
   it('a click on the card ("<header>: Approve") approves — the card framing is not the answer', async () => {
     const named: WorkflowGraph = { ...GATE, nodes: GATE.nodes.map((n) => (n.id === 'gate' ? { ...n, name: 'Release gate' } : n)) };
     const id = manager.startRun(def(named), { task: 'x', worktree: false }).id;
@@ -277,6 +291,24 @@ describe('graph system nodes', () => {
     expect(final.status).not.toBe('failed');
     expect(readFileSync(join(repoRoot, 'resumed.txt'), 'utf8')).toBe('first-output / Approve\n');
   }, 40_000);
+
+  it('recovers an accepted manager gate answer after restart', async () => {
+    const id = manager.startRun(def(GATE), { task: 'the fix', worktree: false }).id;
+    const parked = await until(id, parkedAt('gate'));
+    const requestId = parked.attentionRequest!.requestId;
+    const actor = { id: 'project-manager' };
+    expect(store.reserveManagerAnswer(id, requestId, 'Approve', actor)).toBe(true);
+    store.flush();
+    manager.dispose();
+    store = RunStore.open(join(repoRoot, '.ai/cezar'), { keepLive: true });
+    manager = new RunManager(store, repoRoot);
+    await manager.recover();
+    const final = await until(id, terminal);
+    expect(final.asks?.find((ask) => ask.requestId === requestId)?.closed).toMatchObject({ answer: 'Approve', answeredByManager: actor });
+    expect(final.steps.find((step) => step.id === 'yes')?.iterations).toBe(1);
+    expect(readFileSync(join(repoRoot, 'gate.txt'), 'utf8')).toBe('approved: Approve\n');
+    expect(store.pendingManagerAnswer(id)).toBeUndefined();
+  }, 30_000);
 
   it('a restart mid-agent resumes the walk, so the later check still runs (#2001)', async () => {
     const graph: WorkflowGraph = {
