@@ -310,7 +310,7 @@ describe('graph system nodes', () => {
     expect(store.pendingManagerAnswer(id)).toBeUndefined();
   }, 30_000);
 
-  it('a restart mid-agent resumes the walk, so the later check still runs (#2001)', async () => {
+  it('a restart mid-agent resumes the same task and delivers its pending manager steering', async () => {
     const graph: WorkflowGraph = {
       nodes: [
         { id: 'start', type: 'start' },
@@ -331,6 +331,12 @@ describe('graph system nodes', () => {
       graphState: { loops: {}, taken: [], cursor: 'work', outputs: {} },
     });
     store.updateStep(id, 'work', { status: 'running', sessionId: 'sess-1', backend: 'claude' });
+    expect(manager.deferMessage(id, [{ type: 'text', text: 'Check the new result.' }], {
+      steer: { id: 'steer-restart', managerId: 'manager-1' },
+    })).toBe(false);
+    store.updateRun(id, {
+      deferredManagerSteers: [{ id: 'steer-restart', managerId: 'manager-1', text: 'Check the new result.', createdAt: new Date().toISOString() }],
+    });
 
     manager.dispose();
     store.flush();
@@ -341,6 +347,10 @@ describe('graph system nodes', () => {
     const final = await until(id, terminal);
     expect(final.status).not.toBe('failed');
     expect(final.steps.find((st) => st.id === 'verify')?.status).toBe('done');
+    expect(store.listRuns().map((task) => task.id)).toEqual([id]);
+    expect(final.managerSteerReceipts).toEqual([expect.objectContaining({ id: 'steer-restart', status: 'delivered' })]);
+    expect(final.deferredManagerSteers).toEqual([]);
+    expect(store.readEvents(id).filter((event) => event.type === 'user-message' && event.text === 'Check the new result.')).toHaveLength(1);
   }, 40_000);
 
   it('ask-user feeds the answer into later nodes', async () => {
@@ -447,6 +457,41 @@ describe('graph system nodes', () => {
       ['ci', 'done'],
     ]);
   }, 40_000);
+
+  it('keeps the original CI head and timeout after a restart', async () => {
+    delete process.env.CEZ_DRY_RUN;
+    const workflow = def({
+      nodes: [
+        { id: 'start', type: 'start' },
+        { id: 'ci', type: 'github.wait-ci', timeoutMs: 60_000, pollMs: 10_000 },
+        { id: 'expired', type: 'check', command: 'echo "{{nodes.ci.status}}"' },
+      ],
+      edges: [{ from: 'start', to: 'ci' }, { from: 'ci.timeout', to: 'expired' }],
+    });
+    const { id } = store.createRun({
+      title: 'Wait for CI', workflow: workflow.name, task: 'Wait for CI',
+      steps: graphRailSteps(workflow.graph!),
+    });
+    store.updateRun(id, {
+      status: 'running',
+      activity: 'monitoring',
+      worktree: false,
+      workflowDef: workflow,
+      pullRequestUrl: 'https://github.com/example/project/pull/12',
+      graphState: { loops: {}, taken: [], cursor: 'ci' },
+      ciWait: { nodeId: 'ci', headSha: '1234567890abcdef', pr: 12, deadline: Date.now() - 1, transitionCount: 0 },
+    });
+    store.flush();
+    manager.dispose();
+    store = RunStore.open(join(repoRoot, '.ai/cezar'), { keepLive: true });
+    manager = new RunManager(store, repoRoot);
+    await manager.recover();
+    const final = await until(id, terminal, 12_000);
+    expect(final.graphState?.outputs?.ci?.status).toBe('timeout');
+    expect(final.steps.find(({ id }) => id === 'expired')?.status).toBe('done');
+    expect(final.ciWait).toBeUndefined();
+    expect(store.readEvents(id)).toContainEqual(expect.objectContaining({ message: 'CI on PR #12 at 12345678 timed out' }));
+  }, 20_000);
 
   it('wait-ci with no PR takes failed, not red; the rail lists system nodes as check rows', async () => {
     const graph: WorkflowGraph = {

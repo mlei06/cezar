@@ -78,7 +78,7 @@ import { watchAutomationReports } from '../managers/automation-reports.ts';
 import { watchTaskReports } from '../managers/task-reports.ts';
 import { createManagerQuestionProvider, openAsk } from '../managers/questions.ts';
 import { createTaskQuestionProvider } from '../runs/questions.ts';
-import { askAlreadyClosed, managerMessageNeedsAnswer, QUESTION_ALREADY_CLOSED } from '../runs/task-asks.ts';
+import { activeTaskRequestId, askAlreadyClosed, managerMessageNeedsAnswer, QUESTION_ALREADY_CLOSED } from '../runs/task-asks.ts';
 import { createQuestionInbox } from '../questions/inbox.ts';
 import { questionsTopic } from '../questions/topic.ts';
 import type { QuestionProvider } from '../questions/types.ts';
@@ -6328,8 +6328,16 @@ export function createAppParts(deps: ServerDeps) {
       const run = store.getRun(id);
       if (!run) return c.json({ error: 'not found' }, 404);
       const parsed = { data: c.req.valid('json') };
-      // A retried POST whose first attempt already landed answers as it did (message-receipts.ts).
-      const receipt = parsed.data.idempotencyKey ? await messageReceipts.claim(`${id}:${parsed.data.idempotencyKey}`) : undefined;
+      const managerId = managerAgentTokenMatches(c.req.header(MANAGER_AGENT_HEADER)) ? c.req.header('x-cezar-manager-id') : undefined;
+      const key = parsed.data.idempotencyKey;
+      const steer = managerId && key ? { id: key, managerId } : undefined;
+      if (steer && run.managerSteerReceipts?.some((entry) => entry.id === steer.id && entry.managerId === managerId)) {
+        return c.json({ deferred: true as const });
+      }
+      if (steer && run.deferredManagerSteers?.some((entry) => entry.id === steer.id && entry.managerId === managerId)) {
+        return c.json({ deferred: true as const });
+      }
+      const receipt = key ? await messageReceipts.claim(`${c.get('project').dataDir}:${id}:${key}`) : undefined;
       if (receipt && 'prior' in receipt) return c.json(receipt.prior);
       let answered: MessageResponse | undefined;
       try {
@@ -6364,11 +6372,13 @@ export function createAppParts(deps: ServerDeps) {
         //   live session → delivered · still queued → folded into the prompt
         //   starting up or between sessions → buffered (1408d7cb) · anything else → 409
         // Sent from an ask card it answers that card; typed, it flags open cards (Questions inbox spec).
-        const reply = parsed.data.askRequestId ? { askRequestId: parsed.data.askRequestId } : {};
+        const reply = { ...(parsed.data.askRequestId ? { askRequestId: parsed.data.askRequestId } : {}), ...(steer ? { steer } : {}) };
         if (run.status === 'waiting' && deps.semaphore?.releaseHold?.current()) {
           return c.json({ error: 'Wait for the harness release before waking this task.' }, 409);
         }
-        if (manager.sendMessage(id, content, reply)) return c.json((answered = { delivered: true as const }));
+        if (manager.sendMessage(id, content, reply)) {
+          return c.json((answered = steer ? { deferred: true as const } : { delivered: true as const }));
+        }
 
         const currentRun = store.getRun(id);
         // Bounds apply only to a message that is actually about to be stacked. Without this
@@ -6381,9 +6391,10 @@ export function createAppParts(deps: ServerDeps) {
           if (refusal) return c.json({ error: refusal }, 400);
         }
 
+        if (steer && manager.deferMessage(id, content, reply)) return c.json((answered = { deferred: true as const }));
         const queued = manager.enqueueMessage(id, content);
         if (queued) return c.json((answered = { queued: true as const, message: queued }));
-        if (manager.deferMessage(id, content, { ...reply, userReply: true })) return c.json((answered = { deferred: true as const }));
+        if (!steer && manager.deferMessage(id, content, { ...reply, userReply: true })) return c.json((answered = { deferred: true as const }));
         return c.json({ error: 'session closed' }, 409);
       } finally {
         if (receipt && 'settle' in receipt) receipt.settle(answered);
@@ -6519,7 +6530,12 @@ export function createAppParts(deps: ServerDeps) {
       const parsed = { data: c.req.valid('json') };
       // A re-posted Continue whose first attempt landed — possibly as a Continue queued behind the
       // run's teardown, which adds no step yet — answers as it did instead of continuing twice.
-      const receipt = parsed.data.idempotencyKey ? await continueReceipts.claim(`${id}:${parsed.data.idempotencyKey}`) : undefined;
+      const key = parsed.data.idempotencyKey;
+      const managerId = managerAgentTokenMatches(c.req.header(MANAGER_AGENT_HEADER)) ? c.req.header('x-cezar-manager-id') : undefined;
+      const steer = managerId && key ? { id: key, managerId } : undefined;
+      if (steer && !activeTaskRequestId(run) && (run.deferredManagerSteers?.some((entry) => entry.id === steer.id && entry.managerId === managerId)
+        || run.managerSteerReceipts?.some((entry) => entry.id === steer.id && entry.managerId === managerId))) return c.json({ continued: true as const });
+      const receipt = key ? await continueReceipts.claim(`${c.get('project').dataDir}:${id}:${key}`) : undefined;
       if (receipt && 'prior' in receipt) return c.json(receipt.prior);
       let answered: ContinueResponse | undefined;
       try {
@@ -6550,7 +6566,7 @@ export function createAppParts(deps: ServerDeps) {
         if (askAlreadyClosed(store.getRun(id) ?? run, parsed.data.askRequestId)) return c.json({ error: QUESTION_ALREADY_CLOSED }, 409);
         const images = resolveAttachments(parsed.data.images);
         if (typeof images === 'string') return c.json({ error: images }, 400);
-        const result = manager.continueRun(id, {
+        const options = {
           text: parsed.data.text,
           images,
           runner: parsed.data.runner,
@@ -6560,7 +6576,10 @@ export function createAppParts(deps: ServerDeps) {
           ...(parsed.data.freshContext ? { freshContext: true } : {}),
           // The user's own Continue: answers its card, or flags open cards as replied in chat.
           reply: parsed.data.askRequestId ? { askRequestId: parsed.data.askRequestId } : {},
-        });
+        };
+        const result = steer && !activeTaskRequestId(store.getRun(id))
+          ? manager.continueManagerSteer(id, options, steer)
+          : manager.continueRun(id, options);
         if (!result.ok) return c.json({ error: result.error }, 409);
         return c.json((answered = { continued: true as const }));
       } finally {

@@ -1656,7 +1656,7 @@ describe('ManagerEngine', () => {
       const id = await readOnly(engine);
       expect(await engine.taskMessage(id, { projectId: 'alpha', runId: 'ask', text: 'edit it' })).toMatchObject({ status: 403 });
       expect(requests).toEqual([]);
-      expect(await engine.taskMessage(id, { projectId: 'alpha', runId: 'fenced', text: 'and?' })).toEqual({ ok: true });
+      expect(await engine.taskMessage(id, { projectId: 'alpha', runId: 'fenced', text: 'and?' })).toEqual({ ok: true, steeringId: expect.any(String) });
     });
 
     it('fails a card that waited through a downgrade', async () => {
@@ -1779,7 +1779,7 @@ describe('ManagerEngine', () => {
       await settled(engine);
       const first = store.messages(id).find((message) => message.kind === 'user')!;
       expect(await engine.taskMessage(id, { projectId: 'alpha', runId: 'r', fromMessage: first.id })).toEqual({
-        ok: true, forwarded: { messageId: first.id, chars: transcript.length, attachments: 0 },
+        ok: true, steeringId: expect.any(String), forwarded: { messageId: first.id, chars: transcript.length, attachments: 0 },
       });
       const continued = requests.find((request) => request.path.endsWith('/continue'))?.body as { text: string };
       expect(continued.text).toContain(transcript);
@@ -4009,7 +4009,7 @@ describe('ManagerEngine', () => {
         },
       });
       const id = await create(engine);
-      expect(await engine.taskMessage(id, { projectId: 'alpha', runId: 'r', text: 'more' })).toEqual({ ok: true });
+      expect(await engine.taskMessage(id, { projectId: 'alpha', runId: 'r', text: 'more' })).toEqual({ ok: true, steeringId: expect.any(String) });
       expect(requests.at(-1)?.path).toBe('/api/v1/p/alpha/runs/r/continue');
     });
   });
@@ -4803,7 +4803,7 @@ describe('ManagerEngine', () => {
     it('continues a finished task on the asked model, and refuses one for a live task', async () => {
       const engine = withRuns([run('done', { status: 'review', runner: 'claude' }), run('live')]);
       const id = await create(engine);
-      expect(await engine.taskMessage(id, { projectId: 'alpha', runId: 'done', text: 'again', model: 'opus', effort: 'high' })).toEqual({ ok: true });
+      expect(await engine.taskMessage(id, { projectId: 'alpha', runId: 'done', text: 'again', model: 'opus', effort: 'high' })).toEqual({ ok: true, steeringId: expect.any(String) });
       expect(requests.at(-1)).toMatchObject({ path: '/api/v1/p/alpha/runs/done/continue', body: { text: 'again', model: 'opus', reasoningEffort: 'high' } });
       expect(requests.some((request) => request.path.endsWith('/messages'))).toBe(false);
       expect(await engine.taskMessage(id, { projectId: 'alpha', runId: 'live', text: 'x', model: 'opus' })).toMatchObject({ status: 409 });
@@ -4818,7 +4818,7 @@ describe('ManagerEngine', () => {
           text: `Should [[task:alpha/${runId}]] continue?`, ask: { questions: [{ header: 'Go', question: 'Go?', options: [{ label: 'A' }, { label: 'B' }] }] },
         } as ManagerMessage);
       }
-      expect(await engine.taskMessage(id, { projectId: 'alpha', runId: 'done', text: 'Re-review PR 7', freshContext: true })).toEqual({ ok: true });
+      expect(await engine.taskMessage(id, { projectId: 'alpha', runId: 'done', text: 'Re-review PR 7', freshContext: true })).toEqual({ ok: true, steeringId: expect.any(String) });
       expect(requests.at(-1)).toMatchObject({ path: '/api/v1/p/alpha/runs/done/continue', body: { text: 'Re-review PR 7', freshContext: true } });
       expect(requests.some((request) => request.path.endsWith('/messages'))).toBe(false);
       const live = await engine.taskMessage(id, { projectId: 'alpha', runId: 'live', text: 'x', freshContext: true });

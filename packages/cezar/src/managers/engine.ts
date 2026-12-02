@@ -2431,14 +2431,37 @@ export class ManagerEngine {
     this.deliverFollowed(projectId, join(source.root, '.ai', 'cezar'), runs, (other) => source.runs().find((run) => run.id === other), manager.id);
   }
 
+  private reportSteeringFailures(projectId: string, run: RunRecord): void {
+    const { store } = this.deps;
+    for (const receipt of run.managerSteerReceipts ?? []) {
+      if (receipt.status !== 'failed') continue;
+      const manager = store.get(receipt.managerId);
+      if (!manager || !connectedTo(manager, projectId)) continue;
+      const messageId = `steering-failed:${projectId}/${run.id}:${receipt.id}`;
+      if (store.message(manager.id, messageId)) continue;
+      const text = `[[task:${projectId}/${run.id}]] Manager steering ${receipt.id} could not be delivered. ${receipt.reason ?? ''}`.trim();
+      if (manager.followUp !== false && !this.inactive(manager.id)) {
+        store.updateState(manager.id, (state) => state.followups.some((entry) => entry.ledger === messageId) ? state : ({
+          ...state,
+          followups: [...state.followups, { ledger: messageId, line: text }],
+        }));
+        this.scheduleFollowup(manager.id);
+      }
+      this.postDirect(manager.id, { messageId, turn: 'watch', text, fields: {}, attentionKeys: [] });
+    }
+  }
+
   /** A run in a project's store changed (the live listener): within seconds, no model call. */
   taskChanged(projectId: string, dataDir: string, run: RunRecord, getRun: (runId: string) => RunRecord | undefined): void {
+    if (this.disposed) return;
+    this.reportSteeringFailures(projectId, run);
     this.deliverFollowed(projectId, dataDir, [run], getRun);
   }
 
   /** A project's whole run list, at attach and at boot: what happened while nobody listened. */
   reconcileProject(projectId: string, dataDir: string, runs: RunRecord[]): void {
     const byId = new Map(runs.map((run) => [run.id, run]));
+    for (const run of runs) this.reportSteeringFailures(projectId, run);
     this.deliverFollowed(projectId, dataDir, runs, (runId) => byId.get(runId));
     this.reconcileAsks(projectId, runs);
   }
@@ -3754,7 +3777,20 @@ export class ManagerEngine {
       scope.manager.autonomous && !scope.manager.inactive && requestId && managerAccessOf(scope.manager, projectId) === 'write'
       && !run?.asks?.some((ask) => ask.requestId === requestId && ask.closed),
     );
-    return { ...rows, ...(lastMessage ? { lastMessage } : {}), ...(requestId ? { openQuestion: { requestId, managerMayAnswer } } : {}) };
+    const ci = run?.activity === 'monitoring' ? run.ciWait : undefined;
+    const steering: NonNullable<ManagerTaskDetail['steering']> = [
+      ...(run?.deferredManagerSteers ?? []).filter((entry) => entry.managerId === id)
+        .map((entry) => ({ id: entry.id, status: 'queued' as const })),
+      ...(run?.managerSteerReceipts ?? []).filter((entry) => entry.managerId === id)
+        .map(({ id, status, reason }) => ({ id, status, ...(reason ? { reason } : {}) })),
+    ];
+    return {
+      ...rows,
+      ...(lastMessage ? { lastMessage } : {}),
+      ...(requestId ? { openQuestion: { requestId, managerMayAnswer } } : {}),
+      ...(ci ? { waitingForCi: { pr: ci.pr, headSha: ci.headSha, deadline: new Date(ci.deadline).toISOString() } } : {}),
+      ...(steering.length ? { steering } : {}),
+    };
   }
 
   /** The user's own chat message, read off the log: `fromMessage` copies it verbatim, attachments too. */
@@ -4118,7 +4154,8 @@ export class ManagerEngine {
       skillNotice = `Selected skill ${skill.name} (${skill.source}, ${revision})`;
       text = `/${skill.name} ${text}\n\n${skillNotice}`;
     }
-    const body = { text, ...(forward && forward.images.length > 0 ? { images: forward.images } : {}) };
+    const steeringId = randomUUID();
+    const body = { text, idempotencyKey: steeringId, ...(forward && forward.images.length > 0 ? { images: forward.images } : {}) };
     this.rememberTaskSource(id, input.projectId, input.runId);
     // Recorded only once the task took the message: a refusal changed nothing to report.
     const sent = () => {
@@ -4155,13 +4192,14 @@ export class ManagerEngine {
           ...(input.freshContext ? { freshContext: true } : {}),
         },
       });
-      return continued.ok ? { ...sent(), ...(notice ? { notice: [skillNotice, notice].filter(Boolean).join('\n') } : {}) } : ManagerEngine.refusalOf(continued);
+      return continued.ok ? { ...sent(), steeringId, ...(notice ? { notice: [skillNotice, notice].filter(Boolean).join('\n') } : {}) } : ManagerEngine.refusalOf(continued);
     }
-    const delivered = await this.forward(`${path}/messages`, { method: 'POST', body, managerId: id });
-    if (delivered.ok) return sent();
+    const liveMessage = () => this.forward(`${path}/messages`, { method: 'POST', body, managerId: id });
+    const delivered = await liveMessage().catch(liveMessage);
+    if (delivered.ok) return { ...sent(), steeringId };
     if (delivered.status !== 409) return ManagerEngine.refusalOf(delivered);
     const continued = await this.forward(`${path}/continue`, { method: 'POST', body, managerId: id });
-    return continued.ok ? sent() : ManagerEngine.refusalOf(continued);
+    return continued.ok ? { ...sent(), steeringId } : ManagerEngine.refusalOf(continued);
   }
 
   async answerTask(id: string, input: ManagerTaskAnswerInput): Promise<QuestionResult | ManagerRefusal> {

@@ -387,18 +387,25 @@ class CodexSession implements AgentSession {
   }
 
   sendMessage(content: ContentBlock[]): boolean {
+    return this.sendMessageWithReceipt(content);
+  }
+
+  sendMessageWithReceipt(content: ContentBlock[], settle?: (error?: string) => void): boolean {
     if (!this.stdinOpen) return false;
     if (this.autoEndTimer) {
       clearTimeout(this.autoEndTimer);
       this.autoEndTimer = undefined;
     }
     const text = textOf(content);
-    if (!text) return true;
-    if (this.pendingUserInput && this.answerNativeQuestion(`codex-${String(this.pendingUserInput.rpcId)}`, text)) return true;
+    if (!text || (this.pendingUserInput && this.answerNativeQuestion(`codex-${String(this.pendingUserInput.rpcId)}`, text))) {
+      settle?.();
+      return true;
+    }
     // Wait for the thread to exist, then steer the live turn or start a new one.
     void this.ready
       .then(() => this.startOrSteerTurn(text))
-      .catch((err: unknown) => {
+      .then(() => settle?.(), (err: unknown) => {
+        settle?.(err instanceof Error ? err.message : String(err));
         if (this.followUpDeliveryOpen) {
           this.emit(this.asyncTurnFailure(err instanceof Error ? err.message : String(err)));
         }

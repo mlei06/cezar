@@ -339,6 +339,7 @@ export interface AgentSession {
   readonly pid?: number;
   /** Write a user message into the live session. False when it is closed. */
   sendMessage(content: ContentBlock[]): boolean;
+  sendMessageWithReceipt?(content: ContentBlock[], settle: (error?: string) => void): boolean;
   answerNativeQuestion?(requestId: string, text: string): boolean;
   /** Graceful close: end input, then a SIGTERM→SIGKILL watchdog. */
   end(): void;

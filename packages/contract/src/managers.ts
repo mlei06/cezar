@@ -936,6 +936,7 @@ export type ManagerFollowTaskResponse = z.infer<typeof managerFollowTaskResponse
 
 export const managerTaskMessageResponseSchema = z.object({
   ok: z.literal(true),
+  steeringId: z.string().optional(),
   forwarded: managerForwardedSchema.optional(),
   /** How a flag was applied, e.g. antigravity's `effort max -> <model>`. */
   notice: z.string().optional(),
@@ -1008,6 +1009,12 @@ export const managerTaskDetailSchema = z.object({
   /** The tail of the task's assistant text — what the manager quotes back. */
   lastMessage: z.string().optional(),
   openQuestion: z.object({ requestId: z.string(), managerMayAnswer: z.boolean() }).optional(),
+  waitingForCi: z.object({ pr: z.number(), headSha: z.string(), deadline: z.string() }).optional(),
+  steering: z.array(z.object({
+    id: z.string(),
+    status: z.enum(['queued', 'delivered', 'failed']),
+    reason: z.string().optional(),
+  })).optional(),
   children: z.array(managerSnapshotTaskSchema),
 });
 export type ManagerTaskDetail = z.infer<typeof managerTaskDetailSchema>;

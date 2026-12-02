@@ -37,7 +37,7 @@ import {
 } from '../core/ask.ts';
 import { activeTaskRequestId, askSkippedMessage, asksNamedBy, QUESTION_ALREADY_CLOSED, hasCommitsSince, openAsksBlock, openTaskAsks } from '../runs/task-asks.ts';
 import { AUTO_END_DELAY_MS, type AgentSession } from '../core/claude-cli-runner.ts';
-import { interruptAfterGrace, MISSING_SESSION_NOTE, ResumeFallback, trackFallbackOutcome } from './resume-fallback.ts';
+import { interruptAfterGrace, isMissingSessionError, MISSING_SESSION_NOTE, ResumeFallback, trackFallbackOutcome } from './resume-fallback.ts';
 import {
   loadPrivateMcp,
   PRIVATE_MCP_FILE,
@@ -606,7 +606,11 @@ const REPOSITORY_ROOT_LOCK_DISABLED_NOTE =
 
 const CONTINUABLE_STATUSES: readonly string[] = ['done', 'failed', 'cancelled', 'review'];
 
+type ManagerSteer = Pick<NonNullable<RunRecord['deferredManagerSteers']>[number], 'id' | 'managerId'>;
+type ManagerSteerReceipt = NonNullable<RunRecord['managerSteerReceipts']>[number];
+
 interface SendMessageOptions {
+  steer?: ManagerSteer;
   /** Sent from an ask card: answers that card (Questions inbox spec). */
   askRequestId?: string;
   answeredByManager?: QuestionClosed['answeredByManager'];
@@ -1016,6 +1020,7 @@ export const MONITORING_PR_QUIET_CHECKS = 5;
 /** A PR probe that has not answered by then reads as unavailable: with an interval configured
  *  the pending check is the park's only exit, so it must settle. */
 export const MONITORING_PR_PROBE_TIMEOUT_MS = 60_000;
+const REOPEN_FOR_MANAGER_STEERING = 'Resume this task and read the pending manager steering.';
 const MONITORING_WAKE_NUDGE =
   'Re-check the downstream work you were monitoring. Continue toward the task goal; emit CEZ:MONITORING again only if it is still pending.';
 /**
@@ -1750,6 +1755,7 @@ const SWITCH_AGENT_PROMPT =
   'Continue this task on the newly selected agent. Use the handoff, conversation and existing worktree to pick up the work. If a user decision was pending, wait for their answer.';
 /** Openings cezar sends on its own; recorded like the user's messages, but not instructions. */
 const CEZAR_OPENINGS = [
+  REOPEN_FOR_MANAGER_STEERING,
   RESTART_CONTINUATION_PROMPT,
   SWITCH_AGENT_PROMPT,
   AUTO_RESUME_PROMPT,
@@ -1788,6 +1794,7 @@ interface PersistedAttachments {
  *  repository lease. Reusing this preparation when the lease arrives prevents
  *  duplicate transcript events and duplicate attachment files. */
 interface PreparedUserMessage {
+  steer?: ManagerSteer;
   text: string;
   persisted: PersistedAttachment[];
   imageLibraryWrites: Array<() => void>;
@@ -3289,6 +3296,11 @@ export class RunManager {
   async recover(): Promise<void> {
     await this.lifecycle.reconcile();
     this.noteDeferredLostInRestart();
+    for (const run of this.store.listRuns()) {
+      for (const steer of run.deferredManagerSteers ?? []) {
+        if (steer.submitting) this.settleManagerSteer(run.id, steer, 'failed', 'runner acceptance was interrupted; inspect the task before retrying');
+      }
+    }
     const live = this.store
       .listRuns()
       // An idle park has no process to recover: it rests as it is until a message reopens it.
@@ -3459,6 +3471,11 @@ export class RunManager {
       if (!receipt) continue;
       const resumed = this.continueRun(id, { text: 'Resume from the accepted manager answer below.' }, true);
       if (resumed.ok) this.store.appendEvent(id, { type: 'lifecycle', message: 'cezar restarted — recovering an accepted manager answer' });
+    }
+    for (const run of this.store.listRuns()) {
+      if (run.deferredManagerSteers?.length && !this.isActive(run.id) && !this.lifecycle.isBlocked(run.id)) {
+        this.resumeDeferredManagerSteers(run.id);
+      }
     }
     // Re-arm usage-limit resumes (spec 2026-08-03-auto-resume-after-usage-limit): the wait is
     // routinely longer than a cezar session, so the deadline is durable and the timer is rebuilt
@@ -3657,6 +3674,7 @@ export class RunManager {
   private redeliverDeferred(runId: string, stoppedBy?: string): void {
     // A continuation already owns the run: its session's open flushes the buffer.
     if (this.active.has(runId) || this.starting.has(runId)) return;
+    this.resumeDeferredManagerSteers(runId, stoppedBy);
     const pending = this.deferredMessages.get(runId);
     this.setDeferred(runId, undefined);
     if (!pending?.length) return;
@@ -3681,6 +3699,78 @@ export class RunManager {
     if (refusal) return undelivered(refusal);
     const resumed = this.continueRun(runId, { text, images: blocks.filter((b) => b.type !== 'text') });
     if (!resumed.ok) undelivered(resumed.error ?? 'continue could not start');
+  }
+
+  private persistManagerSteer(runId: string, content: PastedContent[], steer: ManagerSteer, attachments?: PersistedAttachment[]): void {
+    const run = this.store.getRun(runId);
+    if (!run || run.deferredManagerSteers?.some(({ id }) => id === steer.id)) return;
+    const attachmentsOnDisk = attachments ?? this.persistPastedAttachments(runId, content);
+    const message = { ...steer, text: messageText(content), images: attachmentsOnDisk.map(({ url }) => url), createdAt: new Date().toISOString() };
+    this.store.updateRun(runId, { deferredManagerSteers: [...(run.deferredManagerSteers ?? []), message] });
+    try {
+      this.store.flush({ throwOnError: true });
+    } catch (error) {
+      this.store.updateRun(runId, { deferredManagerSteers: run.deferredManagerSteers });
+      throw error;
+    }
+  }
+
+  private claimManagerSteer(runId: string, steer: ManagerSteer): boolean {
+    const run = this.store.getRun(runId);
+    const pending = run?.deferredManagerSteers;
+    const entry = pending?.find(({ id }) => id === steer.id);
+    if (!entry || entry.submitting || !pending) return false;
+    this.store.updateRun(runId, { deferredManagerSteers: pending.map((candidate) => candidate === entry ? { ...entry, submitting: true } : candidate) });
+    this.store.flush({ throwOnError: true });
+    return true;
+  }
+
+  private settleManagerSteer(runId: string, steer: ManagerSteer, status: ManagerSteerReceipt['status'], reason?: string): void {
+    const run = this.store.getRun(runId);
+    if (!run || run.managerSteerReceipts?.some(({ id }) => id === steer.id)) return;
+    const receipt = { id: steer.id, managerId: steer.managerId, at: new Date().toISOString(), status, ...(reason ? { reason } : {}) };
+    this.store.updateRun(runId, {
+      deferredManagerSteers: run.deferredManagerSteers?.filter(({ id }) => id !== steer.id),
+      managerSteerReceipts: [...(run.managerSteerReceipts ?? []), receipt].slice(-50),
+    });
+    this.store.flush();
+    this.store.appendEvent(runId, {
+      type: 'lifecycle',
+      message: `Manager steering ${steer.id}: ${status}${reason ? ` — ${reason}` : ''}`,
+    });
+  }
+
+  private resumeDeferredManagerSteers(runId: string, stoppedBy?: string): void {
+    const run = this.store.getRun(runId);
+    const pending = run?.deferredManagerSteers;
+    if (!pending?.length || !run) return;
+    if (!stoppedBy && (this.isQueued(runId) || pending.every((steer) => steer.submitting))) return;
+    const blocked = stoppedBy ?? (activeTaskRequestId(run) ? 'resolve the active task question first' : undefined);
+    const resumed = blocked ? undefined : this.continueRun(runId, { text: REOPEN_FOR_MANAGER_STEERING }, true);
+    if (!resumed?.ok) {
+      for (const steer of pending) this.settleManagerSteer(runId, steer, 'failed', blocked ?? resumed?.error ?? 'could not reopen the task');
+    }
+  }
+
+  private flushManagerSteers(runId: string): void {
+    const run = this.store.getRun(runId);
+    for (const steer of run?.deferredManagerSteers ?? []) {
+      if (activeTaskRequestId(this.store.getRun(runId))) {
+        this.settleManagerSteer(runId, steer, 'failed', 'resolve the active task question first');
+        continue;
+      }
+      let content: PastedContent[];
+      try {
+        content = this.replayAttachments(runId, steer.images ?? []);
+      } catch {
+        this.settleManagerSteer(runId, steer, 'failed', 'an attachment is unavailable');
+        continue;
+      }
+      if (steer.text) content.push({ type: 'text', text: steer.text });
+      if (!this.sendMessage(runId, content, { replyNoted: true, steer })) {
+        this.settleManagerSteer(runId, steer, 'failed', 'the runner refused delivery');
+      }
+    }
   }
 
   /**
@@ -6270,8 +6360,9 @@ export class RunManager {
     const sessionGap = state !== undefined && !state.cancelled && !state.session?.open
       && (!this.waiting.has(runId) || state.turnSettled === true) && !this.lifecycle.isBlocked(runId);
     const switching = (state?.switchingAgent || this.cancelledStarting.has(runId)) && this.store.getRun(runId)?.status === 'queued';
-    if (!startingUp && !sessionGap && !switching) return false;
-    this.setDeferred(runId, [...(this.deferredMessages.get(runId) ?? []), content]);
+    if (!startingUp && !sessionGap && !switching && !(options.steer && this.isQueued(runId))) return false;
+    if (options.steer) this.persistManagerSteer(runId, content, options.steer);
+    else this.setDeferred(runId, [...(this.deferredMessages.get(runId) ?? []), content]);
     // Accepted is the reply's moment; the later flush must not count it twice.
     if (!options.replyNoted && (options.userReply || options.askRequestId)) this.noteAskReply(runId, messageText(content), options.askRequestId, options.answeredByManager);
     return true;
@@ -6279,6 +6370,7 @@ export class RunManager {
 
   /** Deliver anything `deferMessage` buffered, once the session is live. */
   private flushDeferred(runId: string): void {
+    this.flushManagerSteers(runId);
     const pending = this.deferredMessages.get(runId);
     if (!pending?.length) return;
     // Re-buffer whatever the session refused rather than dropping it. `sendMessage`
@@ -6295,7 +6387,7 @@ export class RunManager {
    * then offers "Continue" instead.
    */
   sendMessage(runId: string, content: PastedContent[], options: SendMessageOptions = {}): boolean {
-    const delivered = this.deliverMessage(runId, content, true, undefined, options.askRequestId) || this.reopenIdleParked(runId, content, options);
+    const delivered = this.deliverMessage(runId, content, true, undefined, options.askRequestId, options.steer) || this.reopenIdleParked(runId, content, options);
     if (delivered) {
       if (!options.replyNoted) this.noteAskReply(runId, messageText(content), options.askRequestId, options.answeredByManager);
       const state = this.active.get(runId);
@@ -6318,6 +6410,11 @@ export class RunManager {
   private reopenIdleParked(runId: string, content: PastedContent[], reply: SendMessageOptions): boolean {
     const run = this.store.getRun(runId);
     if (!run || !isIdleParked(run) || this.active.has(runId) || this.starting.has(runId)) return false;
+    if (reply.steer) {
+      this.persistManagerSteer(runId, content, reply.steer);
+      this.resumeDeferredManagerSteers(runId);
+      return true;
+    }
     const text = messageText(content);
     if (continuePromptRefusal(text, content)) return false;
     return this.continueRun(runId, {
@@ -6335,12 +6432,17 @@ export class RunManager {
     preparedUserMessage?: PreparedUserMessage,
     /** The ask this message answers: left out of the open-questions block it carries. */
     answering?: string,
+    steer?: ManagerSteer,
   ): boolean {
     if (this.lifecycle.isBlocked(runId)) return false;
+    if (preparedUserMessage?.steer && activeTaskRequestId(this.store.getRun(runId))) {
+      this.settleManagerSteer(runId, preparedUserMessage.steer, 'failed', 'resolve the active task question first');
+      return true;
+    }
     const state = this.active.get(runId);
     // A graph gate/question parked with no session (1c) takes the user's reply as its answer.
     // Only a USER-authored message answers it: a child report or a wake nudge must not approve a gate.
-    if (state && !state.cancelled && !state.session?.open && state.graphAnswer && userAuthored) {
+    if (state && !state.cancelled && !state.session?.open && state.graphAnswer && userAuthored && !preparedUserMessage?.steer) {
       const text = content
         .filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
         .map((b) => b.text)
@@ -6350,6 +6452,7 @@ export class RunManager {
       const answer = state.graphAnswer;
       state.graphAnswer = undefined;
       answer(text);
+      if (steer) this.settleManagerSteer(runId, steer, 'delivered');
       return true;
     }
     if (!state?.session?.open || state.cancelled) return false;
@@ -6366,8 +6469,9 @@ export class RunManager {
         .join('\n');
       const imageLibraryWrites: Array<() => void> = [];
       const persisted = this.persistPastedAttachments(runId, content, imageLibraryWrites);
-      prepared = { text, persisted, imageLibraryWrites };
-      this.store.appendEvent(runId, {
+      if (steer) this.persistManagerSteer(runId, content, steer, persisted);
+      prepared = { text, persisted, imageLibraryWrites, steer };
+      if (!steer) this.store.appendEvent(runId, {
         type: 'user-message',
         stepId: state.currentStepId,
         text,
@@ -6382,7 +6486,10 @@ export class RunManager {
     if (state.repoRootParked && !(state.repoRootResume === undefined && this.claimFreeRepoRoot(state, runId))) {
       const resume = (state.repoRootResume ??= this.resumeRepoRoot(runId, state));
       void resume.then((acquired) => {
-        if (!acquired) return;
+        if (!acquired) {
+          if (prepared?.steer && !this.disposed) this.settleManagerSteer(runId, prepared.steer, 'failed', 'the worktree lease is unavailable');
+          return;
+        }
         // Another in-place task held the tree while we waited, so this session's picture of it may
         // be stale. Delivered as its own engine message, ahead of the one the run woke for, so a
         // user-authored wake-up stays verbatim in the transcript.
@@ -6390,7 +6497,7 @@ export class RunManager {
         if (this.deliverMessage(runId, content, userAuthored, prepared, answering)) return;
         // The session closed while we waited: keep the message the way the ladder would.
         // `sendMessage` already recorded the reply when this was accepted.
-        if (!this.enqueueMessage(runId, content)) this.deferMessage(runId, content, { replyNoted: true });
+        if (!prepared?.steer && !this.enqueueMessage(runId, content)) this.deferMessage(runId, content, { replyNoted: true });
       });
       return true;
     }
@@ -6435,11 +6542,13 @@ export class RunManager {
           if (stillLive() && !this.disposed && this.deliverMessage(runId, content, userAuthored, message, answering)) return;
         }
         if (this.disposed || !this.store.getRun(runId)) return;
+        if (message.steer) return;
         // The message is already in the thread. A replacement session has a new owner and may
         // have been closed by Finish, so retry only on an explicit user action.
         this.store.appendEvent(runId, { type: 'lifecycle', message: 'the session closed while preparing the message. Continue the task to retry it.' });
       }).catch(() => {
-        this.store.appendEvent(runId, { type: 'lifecycle', message: 'a message could not be delivered after preparing its context' });
+        if (message.steer && !this.disposed) this.settleManagerSteer(runId, message.steer, 'failed', 'the runner could not prepare the message');
+        else this.store.appendEvent(runId, { type: 'lifecycle', message: 'a message could not be delivered after preparing its context' });
       });
       state.skillMessageDelivery = delivery;
       void delivery.then(() => {
@@ -6462,7 +6571,39 @@ export class RunManager {
     // Every turn names the run's open questions so the agent can close stale ones (Questions inbox spec).
     const asksBlock = openAsksBlock(this.store.getRun(runId)?.asks, answering);
     const deliverable = asksBlock ? [...withAttachments, { type: 'text' as const, text: asksBlock }] : withAttachments;
-    const delivered = state.session.sendMessage(deliverable);
+    const steerReceipt = prepared?.steer;
+    if (steerReceipt && !this.claimManagerSteer(runId, steerReceipt)) return true;
+    const acknowledge = (error?: string) => {
+      if (!steerReceipt || this.disposed) return;
+      if (error && state.sessionBackend && isRunnerId(state.sessionBackend) && isMissingSessionError(error, state.sessionBackend)) {
+        const pending = this.store.getRun(runId)?.deferredManagerSteers;
+        this.store.updateRun(runId, { deferredManagerSteers: pending?.map((entry) =>
+          entry.id === steerReceipt.id ? { ...entry, submitting: undefined } : entry) });
+        this.store.flush();
+        return;
+      }
+      this.settleManagerSteer(runId, steerReceipt, error ? 'failed' : 'delivered',
+        error ? 'the runner did not confirm delivery; inspect the task before retrying' : undefined);
+      if (!error && prepared) this.store.appendEvent(runId, {
+        type: 'user-message', stepId: state.currentStepId, text: prepared.text,
+        imageCount: content.filter((block) => block.type === 'image').length,
+        images: persisted.map(({ url }) => url),
+      });
+    };
+    const session = state.session;
+    const nativeReceipt = steerReceipt ? session.sendMessageWithReceipt : undefined;
+    let delivered: boolean;
+    try {
+      delivered = nativeReceipt ? nativeReceipt.call(session, deliverable, acknowledge) : session.sendMessage(deliverable);
+    } catch (error) {
+      if (!steerReceipt) throw error;
+      acknowledge('runner delivery failed');
+      return true;
+    }
+    if (steerReceipt) {
+      if (!nativeReceipt || !delivered) acknowledge(delivered ? undefined : 'runner refused delivery');
+      if (!delivered) return true;
+    }
     if (delivered) {
       const run = userAuthored && prepared ? this.store.getRun(runId) : undefined;
       const receipt = run && this.recoverableManagerAnswer(run);
@@ -6761,6 +6902,24 @@ export class RunManager {
     // Recorded only once accepted (a refused Continue answers nothing), and still before the
     // continuation's opening prompt lists the open cards: that prompt is built after its awaits.
     if (result.ok && opts.reply) this.noteAskReply(runId, opts.text ?? '', opts.reply.askRequestId, opts.reply.answeredByManager);
+    return result;
+  }
+
+  continueManagerSteer(runId: string, opts: ContinueRunOptions, steer: ManagerSteer): ReturnType<RunManager['continueRun']> {
+    const run = this.store.getRun(runId);
+    if (!run) return { ok: false, error: 'task not found' };
+    if (run.deferredManagerSteers?.some(({ id }) => id === steer.id)
+      || run.managerSteerReceipts?.some(({ id }) => id === steer.id)) return { ok: true };
+    const content: PastedContent[] = [...(opts.images ?? []), ...(opts.text ? [{ type: 'text' as const, text: opts.text }] : [])];
+    const refusal = continuePromptRefusal(opts.text ?? '', content);
+    if (refusal) return { ok: false, error: refusal };
+    this.persistManagerSteer(runId, content, steer);
+    const result = this.continueRun(runId, { ...opts, text: REOPEN_FOR_MANAGER_STEERING, images: undefined });
+    if (!result.ok) {
+      const latest = this.store.getRun(runId);
+      this.store.updateRun(runId, { deferredManagerSteers: latest?.deferredManagerSteers?.filter(({ id }) => id !== steer.id) });
+      this.store.flush();
+    }
     return result;
   }
 
@@ -8619,6 +8778,7 @@ This answer may have reached your previous session. Check the existing work and 
     let cursor: string | undefined;
     const persistWalk = () =>
       this.store.updateRun(runId, {
+        ...(this.store.getRun(runId)?.ciWait?.nodeId !== cursor ? { ciWait: undefined } : {}),
         graphState: {
           loops: Object.fromEntries(loopCounts),
           taken: taken.slice(-GRAPH_TAKEN_CAP),
@@ -9657,16 +9817,31 @@ This answer may have reached your previous session. Check the existing work and 
           outputs.set(node.id, { status: 'passing' });
           return 'green';
         }
-        // #1533: the verdict is for the commit this node was entered with, never a PR's previous head.
-        const headSha = await getHeadCommit(state.cwd);
+        const run = record();
+        const transitionCount = run?.graphState?.taken.length;
+        const saved = run?.ciWait;
+        const previous = saved?.nodeId === node.id && saved.pr === number
+          && saved.transitionCount === transitionCount ? saved : undefined;
+        const headSha = previous?.headSha ?? await getHeadCommit(state.cwd);
         if (!headSha) {
           note('cannot read the worktree HEAD — nothing to wait for', 'danger');
           outputs.set(node.id, { status: 'no-head' });
           return 'failed';
         }
-        note(`waiting for CI on PR #${number} at ${headSha.slice(0, 8)} (up to ${Math.round(node.timeoutMs / 60_000)} min)`);
+        const deadline = previous?.deadline ?? Date.now() + node.timeoutMs;
+        if (!previous) {
+          this.store.updateRun(runId, { ciWait: { nodeId: node.id, headSha, pr: number, deadline, transitionCount } });
+          this.store.flush();
+        }
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          note(`CI on PR #${number} at ${headSha.slice(0, 8)} timed out`, 'danger');
+          outputs.set(node.id, { status: 'timeout' });
+          return 'timeout';
+        }
+        note(`waiting for CI on PR #${number} at ${headSha.slice(0, 8)} (up to ${Math.ceil(remaining / 60_000)} min)`);
         let glyph = 'pending';
-        const outcome = await this.parkGraphNode(runId, state, node.id, { activity: 'monitoring', timeoutMs: node.timeoutMs }, (resolve) => {
+        const outcome = await this.parkGraphNode(runId, state, node.id, { activity: 'monitoring', timeoutMs: remaining }, (resolve) => {
           let stopped = false;
           const poll = async () => {
             if (stopped) return;

@@ -716,6 +716,7 @@ export async function runManagerCommand(
             body: { projectId: project.projectId, runId, ...(text ? { text } : {}), ...content, ...(values.model ? { model: values.model } : {}), ...(effort ? { effort } : {}), ...(values.fresh ? { freshContext: true } : {}), ...(values.skill ? { skill: values.skill } : {}) },
           });
           io.log(values.fresh ? `continued ${runId} in a fresh session` : `sent to ${runId}`);
+          if (sent.steeringId) io.log(`Steering receipt ${sent.steeringId}. Check the task for delivery status.`);
           if (sent.forwarded) io.log(forwardedLine(sent.forwarded));
           if (sent.notice) io.log(sent.notice);
           return 0;

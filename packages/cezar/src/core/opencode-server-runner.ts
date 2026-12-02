@@ -332,26 +332,40 @@ class OpencodeSession implements AgentSession {
   }
 
   sendMessage(content: ContentBlock[]): boolean {
+    return this.sendMessageWithReceipt(content);
+  }
+
+  sendMessageWithReceipt(content: ContentBlock[], settle?: (error?: string) => void): boolean {
     if (!this.serverOpen || this.spec.noTools) return false;
     if (this.autoEndTimer) {
       clearTimeout(this.autoEndTimer);
       this.autoEndTimer = undefined;
     }
     const text = textOf(content);
-    if (!text) return true;
+    if (!text) {
+      settle?.();
+      return true;
+    }
     const permission = this.pendingPermissions.shift();
     if (permission) {
       // The next card waits for the reply: raised inside this send(), its park would be
       // overwritten by the caller's own "resumed" write that follows the send.
-      void this.replyPermission(permission.id, permission.props, permissionAnswer(text)).then(() => this.askNextPermission());
+      void this.replyPermission(permission.id, permission.props, permissionAnswer(text)).then(() => {
+        settle?.();
+        this.askNextPermission();
+      });
       return true;
     }
-    if (this.pendingQuestion && this.answerNativeQuestion(`opencode-${this.pendingQuestion.id}`, text)) return true;
+    if (this.pendingQuestion && this.answerNativeQuestion(`opencode-${this.pendingQuestion.id}`, text)) {
+      settle?.();
+      return true;
+    }
     void this.ready
-      .then(() => this.prompt(text))
+      .then(() => this.prompt(text, settle))
       .catch((err: unknown) => {
-        if (!this.serverOpen) return;
         const message = err instanceof Error ? err.message : String(err);
+        settle?.(message);
+        if (!this.serverOpen) return;
         this.emit({ type: 'note', message: `opencode: prompt failed: ${message}` });
       });
     return true;
@@ -811,8 +825,16 @@ class OpencodeSession implements AgentSession {
    * always used, with `armTurnGrace()` as the bounded way out when no such
    * signal is coming.
    */
-  private async prompt(text: string): Promise<void> {
-    if (!this.sessionId || !this.serverOpen) return;
+  private async prompt(text: string, settle?: (error?: string) => void): Promise<void> {
+    if (!this.sessionId || !this.serverOpen) {
+      settle?.('session closed before accepting the prompt');
+      return;
+    }
+    let acknowledged = false;
+    const acknowledge = () => {
+      acknowledged = true;
+      settle?.();
+    };
     // A prompt posted while a turn is still in flight supersedes it — the
     // cockpit lets a user type into a running task (#986), so this is reachable.
     // Settle the old waiter here or its `await turnEnded` never resolves, and
@@ -844,14 +866,17 @@ class OpencodeSession implements AgentSession {
     try {
       if (this.apiVersion === 2) {
         await this.http('POST', `/api/session/${this.sessionId}/prompt`, { text });
+        acknowledge();
         // V2 admits input immediately. Only the agent loop's wait/idle, NOT
         // the prompt acknowledgement or a quiet five seconds, ends the turn.
         await this.http('POST', `/api/experimental/session/${this.sessionId}/wait`, undefined);
       } else {
         const res = await this.http('POST', `/session/${this.sessionId}/message`, body);
+        acknowledge();
         this.absorbUsage(res);
       }
     } catch (err) {
+      if (!acknowledged) settle?.(err instanceof Error ? err.message : String(err));
       // A transport drop on a session the event bus still shows alive is no
       // evidence about the agent — swallow it and keep listening. Anything
       // else (an HTTP status, a dead server) is a real failure and is raised
