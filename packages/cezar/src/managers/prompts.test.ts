@@ -39,7 +39,9 @@ describe('managerSystemPrompt and the manager goal', () => {
     expect(prompt).toContain('most serious execution failure');
     expect(prompt).toContain('default Quick Task workflow');
     expect(prompt).toContain('cez-manager guide');
-    expect(prompt).toContain('Owner-only gates still apply');
+    expect(prompt).toContain('make and approve routine decisions');
+    expect(prompt).toContain('use the supported production API and granted vault credentials');
+    expect(prompt).toContain('Honor gates explicitly reserved for the owner');
   });
 
   it('includes the owner goal when set and leaves it out when blank', () => {
