@@ -1,10 +1,14 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, writeFileSync } from 'node:fs';
-import { delimiter, join, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve, sep } from 'node:path';
+import { tmpdir } from 'node:os';
 import lockfile from 'proper-lockfile';
 import {
   isImageMediaType,
   managerAccessOf,
+  managerProjectsResponseSchema,
+  projectsResponseSchema,
+  registerProjectResponseSchema,
   managerConnectorToolMode,
   MAX_ATTACHMENTS_PER_MESSAGE,
   MAX_ATTACHMENTS_TOTAL_BASE64,
@@ -20,6 +24,7 @@ import {
   type ManagerActionStatus,
   type ManagerActivityNotice,
   type ManagerCancelTaskInput,
+  type ManagerFinishTaskInput,
   type ManagerCancelTaskResponse,
   type ManagerCommand,
   type ManagerConnectorsResponse,
@@ -34,14 +39,23 @@ import {
   type ManagerRetryTaskInput,
   type ManagerSwitchTaskInput,
   type ManagerSnapshot,
+  type ManagerProjectsResponse,
   type ManagerSummary,
   type ManagerTaskDetail,
   type ManagerTaskAgent,
+  type ManagerTaskBudgetInput,
+  type QueuedCause,
+  type HarnessReleaseReport,
+  type ManagerScoresQuery,
+  type ScoresResponse,
+  type RunBudgetResponse,
   type ManagerAgentRef,
   type ManagerAgentSwitchReason,
   type ManagerBackupAgent,
   type ManagerAccountState,
+  type ManagerAgentsResponse,
   type ManagerTaskMessageInput,
+  type ManagerTaskAnswerInput,
   type ManagerTaskMessageResponse,
   type ManagerTurnKind,
   type SwitchRunAgentResponse,
@@ -56,6 +70,8 @@ import {
   questionCardSharedHeaders,
 } from '@open-mercato/cezar-contract';
 import type { AttentionKind, AutomationDefinition, AutomationReportMode, ManagerBashDenial } from '@open-mercato/cezar-contract';
+import { questionKey } from '@open-mercato/cezar-contract';
+import type { AnswerOptions, QuestionResult } from '../questions/types.ts';
 import { DEFAULT_AGENT_ACCOUNT_ID } from '../workspace/agent-accounts.ts';
 import { taskAgentSelection } from '../runs/agent-selection.ts';
 import { loadConfig } from '../config.ts';
@@ -63,8 +79,10 @@ import { loadWorkspaceConfig } from '../workspace/config.ts';
 import { agentModelsLocked } from '../core/agent-model-policy.ts';
 import { parseAskCloseMarkers, parseAskMarker, stripAskCloseMarkers, stripAskMarker, type AskCloseMarker } from '../core/ask.ts';
 import type { RunRecord } from '../runs/store.ts';
-import { isIdleParked } from '../runs/store.ts';
-import { chooseTaskAgent, type AccountOption, type RoleRouting, type TaskAgentChoice } from './task-agent-choice.ts';
+import { isIdleParked, readRunEvents } from '../runs/store.ts';
+import { summarizeRunMetrics } from '../runs/task-metrics.ts';
+import { accountUsageAbove, chooseTaskAgent, type AccountOption, type RoleRouting, type TaskAgentChoice } from './task-agent-choice.ts';
+import { loadWorkflows, modelAlias } from '../workflows/load.ts';
 import { fiveHourUsedPercent } from '../workspace/usage-windows.ts';
 import {
   chainChanged,
@@ -88,10 +106,13 @@ import { supportsProfiles } from '../core/agent-profiles.ts';
 import { readOnlyEnv } from '../core/read-only-env.ts';
 import { canEnforceReadOnly, createRunner } from '../core/runner-factory.ts';
 import { noCompatibleRunnerRefusal, readOnlyWorkflowRefusal, workflowSupportsBackend } from '../workflows/capabilities.ts';
-import { loadWorkflows } from '../workflows/load.ts';
 import { parseUsageLimit } from '../core/usage-limit.ts';
 import type { UiEvent } from '../core/ui-events.ts';
-import { assertCezarHomeWriteIsSandboxed, managersDir } from '../paths.ts';
+import { assertCezarHomeWriteIsSandboxed, expandTilde, isAbsolutePath, managersDir } from '../paths.ts';
+import { withoutAgentLogins, type SecretStore } from '../workspace/secrets.ts';
+import { managerSkillSources, provisionManagerSkills } from './manager-skills.ts';
+import { checkoutRef } from '../server/checkout.ts';
+import { hasCommittedCharter, projectCharterPrompt } from './project-charter.ts';
 import { resolveProfileEnvForRoot } from '../workspace/agent-profiles.ts';
 import {
   changedSettingFields,
@@ -134,9 +155,13 @@ import { taskModelIssue, type TaskModelCatalog } from './task-model.ts';
 import { closestAntigravityEffort, isAntigravityModel, resolveAntigravityEffort } from '../core/antigravity-effort.ts';
 import { readAgentModelSettings } from '../agent-config/models.ts';
 import { TurnStatsCollector } from './turn-stats.ts';
-import { chatPrompt, followupPrompt, jobPrompt, MANAGER_IMPORTANT, managerSystemPrompt, MANAGER_QUIET, sessionPreamble, watchPrompt } from './prompts.ts';
+import { activeTaskRequestId } from '../runs/task-asks.ts';
+import { ManagerRecordError, ProjectManagerRecords, managerRecordPointers } from './records.ts';
+import { discoverSteeringSkills } from '../skills.ts';
+import type { ManagerRecordCommand } from '@open-mercato/cezar-contract';
+import { chatPrompt, followupPrompt, jobPrompt, MANAGER_IMPORTANT, managerSystemPrompt, MANAGER_QUIET, sessionPreamble, watchAttention, watchPrompt } from './prompts.ts';
 import { claudeAutoMemory, memoryBytes, readMemory, removeMemoryEntry, renderMemory, setMemoryEntry, writeMemory, type MemoryFile } from './memory.ts';
-import { buildSnapshot, findRun, gateAttention, openTaskAskId, prTie, taskDetailRows, taskEventOf, type ManagerGithubFacts, type ManagerProjectSource, type TaskEvent } from './snapshot.ts';
+import { buildSnapshot, findRun, gateAttention, openTaskAskId, prTie, taskDetailRows, taskBudgetEvents, taskEventOf, type ManagerGithubFacts, type ManagerProjectSource, type TaskEvent } from './snapshot.ts';
 import {
   ageLabel,
   cardHeaders,
@@ -164,7 +189,10 @@ import type { ManagerState, ManagerStore } from './store.ts';
 import { outsideRelayScope } from '../relay/scope.ts';
 import { PlanUsageTracker, recordUsageObservation, type LedgerAccountRef } from '../usage-ledger/recorder.ts';
 import { ledgerAccountRef } from '../usage-ledger/identity.ts';
+import { readLedger } from '../usage-ledger/store.ts';
 import { managerConsumerId } from '../usage-ledger/report.ts';
+import { FACTORY_REPORT_JOB } from '../factory/report.ts';
+import { automationRunResponseSchema, FACTORY_IMPROVEMENT_AUTOMATION_ID, type AutomationRunResponse } from '@open-mercato/cezar-contract';
 import type { RestartGate } from '../workspace/restart-gate.ts';
 
 /**
@@ -192,9 +220,12 @@ export interface ManagerEngineDeps {
   accountLoad?: () => ReadonlyMap<string, number>;
   /** The cockpit's own routes, in process: POST /runs, merge, enable have exactly one implementation. */
   request: LoopbackRequest;
+  answerTaskQuestion?: (key: string, text: string, options: AnswerOptions) => Promise<QuestionResult>;
   costVisible: () => boolean;
   /** Settings → Resources' auto-resume switch; off keeps a usage limit a plain failure. Absent = on. */
   autoResume?: () => boolean;
+  releaseHoldActive?: () => boolean;
+  factoryWeeklyReport?: (project: ManagerProjectSource, now: Date) => Promise<{ name: string; text: string }>;
   /** Raises the OS notification; absent where there is nobody at the machine. */
   notifySystem?: (title: string, body: string) => void;
   /** Wakes a sleeping phone (spec relay R5). The manager's id and the kind, which each phone's
@@ -209,6 +240,12 @@ export interface ManagerEngineDeps {
   olderAfterDays?: () => number | undefined | Promise<number | undefined>;
   /** Test seam for `TURN_LIMIT_MS`. */
   turnLimitMs?: number;
+  /** The secret store autonomous turns read `agents` secrets from. Absent: none are handed over. */
+  secrets?: SecretStore;
+  /** New managers start autonomous unless created with `autonomous: false`. Absent = off. */
+  autonomousDefault?: boolean;
+  /** Every registered project with no manager of its own gets one, once (a deleted one stays gone). */
+  autoProjectManagers?: boolean;
   /** Test seam for `RETRY_BACKOFF_MS`. */
   retryDelayMs?: number;
   /** A manager was deactivated or reactivated: the Questions count leaves its cards out while inactive. */
@@ -280,14 +317,12 @@ const FOLLOWUP_COALESCE_MS = 2_000;
 const FOLLOW_LIMIT = 200;
 /** Its history of created tasks; only the oldest goes past this. */
 const CREATED_LIMIT = 2_000;
-const PENDING_FOLLOWUP_LIMIT = 20;
+const FOLLOWUP_BATCH_SIZE = 20;
 /** Enough for a task's questions and its summary; the card keeps the whole message. */
 const FOLLOWUP_EXCERPT_LIMIT = 4_000;
 const FINAL_MESSAGE_MARK = '\nIts final message:\n';
-const followupHeadline = (entry: string): string => entry.split(FINAL_MESSAGE_MARK)[0] ?? entry;
-/** At most this many events owed a follow-up turn per followed task per window; past it, cards and notes only. */
-const FOLLOWUP_TURNS_PER_TASK = 5;
-const FOLLOWUP_TURN_WINDOW_MS = 60 * 60_000;
+const BUDGET_REPORT_MARK = '\nIts budget metrics:\n';
+const followupHeadline = (entry: string): string => entry.split(FINAL_MESSAGE_MARK)[0]?.split(BUDGET_REPORT_MARK)[0] ?? entry;
 /** A follow-up another cockpit's long turn kept waiting tries again this much later. */
 const FOLLOWUP_LEASE_RETRY_MS = 60_000;
 
@@ -309,10 +344,24 @@ const TASK_STATE_LINE: Record<TaskEvent['state'], string> = {
   failed: 'Failed',
   'needs-you': 'Needs you',
   cancelled: 'Cancelled',
+  budget: 'Task budget reached',
 };
 
 const firstLine = (text: string | undefined, limit: number): string | undefined =>
   text?.split('\n').find((line) => line.trim())?.trim().slice(0, limit);
+
+function taskBudgetExcerpt(dataDir: string, run: RunRecord): string {
+  const report = summarizeRunMetrics(run, readRunEvents(join(dataDir, 'runs', `${run.id}.ndjson`)));
+  const details = [
+    report.tokens.input === undefined ? undefined : `${report.tokens.input} input tokens`,
+    report.activeMs === undefined ? undefined : `${(report.activeMs / 60_000).toFixed(2)} active minutes`,
+    run.costUsd === undefined ? undefined : `$${run.costUsd.toFixed(2)} spent`,
+    `${report.toolCalls} tool calls`,
+  ].filter((value) => value !== undefined).join(', ');
+  const outputs = report.largestOutputs.map(({ tool, call, chars, head }) =>
+    `- ${tool} #${call} (${chars} chars) ${JSON.stringify(head)}`);
+  return [`Metrics so far: ${details}.`, ...(outputs.length ? ['Largest tool outputs:', ...outputs] : [])].join('\n');
+}
 
 type PendingFollowup = ManagerState['followups'][number];
 
@@ -374,8 +423,10 @@ interface ActiveTurn {
   started: boolean;
   stopped: boolean;
   session?: AgentSession;
+  nativeQuestion?: { requestId: string; card: AskMessage };
   stopTimer?: NodeJS.Timeout;
   limit?: NodeJS.Timeout;
+  yieldToChat?: NodeJS.Timeout;
   /** Interrupted by `TURN_LIMIT_MS`, not by the user. */
   timedOut?: boolean;
   /** The whole turn, gate and setup included: a delete waits for it before removing the files. */
@@ -410,6 +461,7 @@ const STREAM_THROTTLE_MS = 100;
 /** A full frame whenever the reply doubles past this, so the wire stays linear and a lost delta heals. */
 const KEYFRAME_FLOOR = 4_096;
 const STOP_GRACE_MS = 5_000;
+const CHAT_WAIT_MS = 15_000;
 /** A hung agent must not hold a manager forever: watch and job turns have nobody to press Stop. */
 const TURN_LIMIT_MS = 30 * 60_000;
 const TURN_LIMIT_ERROR = 'Stopped: this turn ran for 30 minutes without finishing.';
@@ -417,6 +469,24 @@ const LEASE_STALE_MS = 30_000;
 const LEASE_RETRY_MS = 5_000;
 const LEASE_RETRY_LIMIT = 24;
 const TICK_FLOOR_MS = 5_000;
+const AUTO_PROJECT_MANAGERS_MS = 60_000;
+
+/** Under the temp folder or inside a cezar worktree: a sandbox, never a project worth a manager. */
+export function isScratchRoot(root: string): boolean {
+  const roots = [tmpdir(), '/tmp', '/var/tmp', process.env.TMPDIR].filter((dir): dir is string => Boolean(dir));
+  const normalized = resolve(root);
+  if (normalized.includes(`${sep}.ai${sep}cezar${sep}worktrees${sep}`)) return true;
+  return roots.some((dir) => {
+    const base = resolve(dir);
+    return normalized === base || normalized.startsWith(base + sep);
+  });
+}
+
+/** The goal an automatic project manager starts with: generic, so it fits any repository. What is
+ *  specific to one project belongs in that repository's AGENTS.md, which the manager reads. */
+export function projectManagerGoal(project: string): string {
+  return `You lead ${project} on the owner's behalf. Carry each outcome from plan to verified delivery using tasks, pull requests, reviews, merges and releases. Follow the manage-project skill. Read .ai/project.md first, then AGENTS.md and the instructions it links for the work at hand.`;
+}
 const MAX_TIMER_MS = 2 ** 31 - 1;
 const MAX_WATCH_BACKOFF = 4;
 /** The pause before the one retry a passing failure (network, busy servers) earns. */
@@ -449,6 +519,8 @@ const TAIL_BYTES = 256 * 1024;
 const PREVIEW_LIMIT = 120;
 
 export const MANAGER_ALLOWED_TOOLS = ['Read', 'Grep', 'Glob', 'Bash'];
+/** An autonomous manager's chat turns: what the user's own coding agent has. */
+export const MANAGER_FULL_TOOLS = ['Read', 'Edit', 'Write', 'Grep', 'Glob', 'Bash', 'WebFetch', 'WebSearch', 'Skill', 'TodoWrite', 'NotebookEdit'];
 /** Claude's wildcard spelling: `cez-manager` alone or with arguments, nothing else. */
 export const MANAGER_SANDBOX_EXCLUDED = ['cez-manager *'] as const;
 /** Claude's absolute-path rule spelling: `//abs/path`, a Windows drive as `//c/…`. */
@@ -483,6 +555,7 @@ interface TurnOrigin {
   startedAt: number;
   /** The session record before this turn, when it resumes one. */
   prior?: NonNullable<ManagerState['sessions']['chat']>;
+  recordsDigest?: string;
 }
 
 const SESSION_FIELD = { chat: 'sessionId', watch: 'watchSessionId', job: 'jobSessionId' } as const;
@@ -648,7 +721,9 @@ function lastAssistantText(root: string, runId: string): string | undefined {
 
 export class ManagerEngine {
   private readonly runtimes = new Map<string, Runtime>();
+  private readonly charterStarts = new Set<string>();
   private readonly leases = new Map<string, () => void>();
+  private readonly nativeChats = new Set<string>();
   private readonly settling = new Set<Promise<unknown>>();
   private timer?: NodeJS.Timeout;
   private recoveryTimer?: NodeJS.Timeout;
@@ -719,11 +794,116 @@ export class ManagerEngine {
       this.recoveryTimer.unref?.();
     }
     this.reschedule();
+    if (this.deps.autoProjectManagers) {
+      void this.ensureProjectManagers();
+      // Projects added by another process (`cezar projects add`) are picked up within minutes.
+      this.autoTimer = setInterval(() => void this.ensureProjectManagers(), AUTO_PROJECT_MANAGERS_MS);
+      this.autoTimer.unref?.();
+    }
     // Events that happened while cezar was down: their cards, then the turns still owed.
     void this.reconcileFollows().catch((error) => console.warn(`[cezar] manager follows: ${error instanceof Error ? error.message : String(error)}`));
     for (const manager of this.deps.store.list()) {
       if (!manager.inactive && this.deps.store.state(manager.id).followups.length > 0) this.scheduleFollowup(manager.id);
     }
+  }
+
+  private async agentSecretEnv(sources: ManagerProjectSource[]): Promise<Record<string, string>> {
+    const store = this.deps.secrets;
+    if (!store) return {};
+    const project = sources.length === 1 && sources[0]!.available ? { projectId: sources[0]!.id, root: sources[0]!.root } : undefined;
+    try {
+      const values = withoutAgentLogins((await store.resolve(project, 'agents')).values);
+      this.deps.store.addSecretValues(Object.values(values));
+      return values;
+    } catch {
+      return {};
+    }
+  }
+
+  private autoTimer: ReturnType<typeof setInterval> | undefined;
+  private ensuring: Promise<string[]> | undefined;
+
+  /**
+   * One manager per registered project that has none naming it: autonomous, the project's own
+   * name, the generic project-manager goal. Each project is offered once — recorded in
+   * `auto-projects.json` — so a manager the user deleted is never recreated. Returns new ids.
+   */
+  ensureProjectManagers(): Promise<string[]> {
+    this.ensuring ??= this.ensureProjectManagersNow().finally(() => {
+      this.ensuring = undefined;
+    });
+    return this.ensuring;
+  }
+
+  private async ensureProjectManagersNow(): Promise<string[]> {
+    if (this.disposed) return [];
+    const path = join(managersDir(), 'auto-projects.json');
+    let seen: string[] = [];
+    let created: Record<string, string> = {};
+    try {
+      const parsed = JSON.parse(readFileSync(path, 'utf8')) as { projects?: unknown; created?: unknown };
+      if (Array.isArray(parsed.projects)) seen = parsed.projects.filter((p): p is string => typeof p === 'string');
+      if (parsed.created && typeof parsed.created === 'object') {
+        created = Object.fromEntries(Object.entries(parsed.created as Record<string, unknown>).filter((e): e is [string, string] => typeof e[1] === 'string'));
+      }
+    } catch {
+      // first run, or unreadable: start from the managers that exist
+    }
+    const known = new Set(seen);
+    const named = new Set(this.deps.store.list().flatMap((manager) => (manager.projects === 'all' ? [] : manager.projects)));
+    const sources = await this.deps.projects().catch(() => null);
+    if (!sources) return [];
+    const made: string[] = [];
+    let changed = false;
+    for (const source of sources) {
+      if (known.has(source.id)) continue;
+      // A throwaway project (a test sandbox under the temp folder, a task worktree) gets no manager.
+      if (isScratchRoot(source.root)) continue;
+      known.add(source.id);
+      changed = true;
+      if (named.has(source.id) || !source.available) continue;
+      const result = await this.create({
+        name: source.name.slice(0, 80) || source.id,
+        instructions: projectManagerGoal(source.name || source.id),
+        projects: [source.id],
+        autonomous: true,
+      });
+      if (!('error' in result)) {
+        await this.update(result.id, { cancelAnyTask: true });
+        created[source.id] = result.id;
+        made.push(result.id);
+      }
+    }
+    // A project that left the cockpit takes its automatic manager along, unless anyone talked to it.
+    const present = new Set(sources.map((source) => source.id));
+    for (const [projectId, managerId] of Object.entries(created)) {
+      if (present.has(projectId)) continue;
+      if (this.deps.store.get(managerId) && this.deps.store.messages(managerId).length === 0) await this.remove(managerId);
+      delete created[projectId];
+      changed = true;
+    }
+    if (this.deps.factoryWeeklyReport) {
+      for (const source of sources) {
+        if (!source.available || isScratchRoot(source.root)) continue;
+        const manager = this.deps.store.list().find((entry) =>
+          entry.projects !== 'all' && entry.projects.length === 1 && entry.projects[0] === source.id);
+        if (!manager || manager.jobs.length >= 32 || manager.jobs.some((job) => job.id === FACTORY_REPORT_JOB)) continue;
+        const job: ManagerJob = {
+          id: FACTORY_REPORT_JOB, name: 'Weekly factory report',
+          prompt: 'Summarize stored scores, project progress, causes and improvements.',
+          enabled: true, everyMinutes: 10_080, lastRunAt: this.iso(),
+        };
+        this.deps.store.update(manager.id, (entry) => ({ ...entry, jobs: [...entry.jobs, job] }));
+        this.emitChange(manager.id);
+      }
+      this.reschedule();
+    }
+    if (changed) {
+      assertCezarHomeWriteIsSandboxed(dirname(path));
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, `${JSON.stringify({ projects: [...known].sort(), created }, null, 2)}\n`);
+    }
+    return made;
   }
 
   private inactive(id: string): boolean {
@@ -766,6 +946,8 @@ export class ManagerEngine {
       if (message.kind === 'assistant' && message.streaming) {
         this.publish(id, { ...message, streaming: false, stopped: true }, true);
         this.addNotice(id, 'cezar restarted during this reply.');
+      } else if (openAsk(message) && message.nativeQuestion) {
+        this.expireNativeQuestion(id, message);
       } else if (message.kind === 'action' && message.status === 'running') {
         this.publish(id, { ...message, status: 'failed', result: 'cezar restarted before this finished. Check it before trying again.' }, true);
       }
@@ -780,6 +962,7 @@ export class ManagerEngine {
     for (const off of this.offRestartGate.splice(0)) off();
     if (this.timer) clearTimeout(this.timer);
     if (this.recoveryTimer) clearTimeout(this.recoveryTimer);
+    if (this.autoTimer) clearInterval(this.autoTimer);
     for (const timer of this.alerts) clearTimeout(timer);
     this.alerts.clear();
     for (const timer of this.followupTimers.values()) clearTimeout(timer);
@@ -852,6 +1035,50 @@ export class ManagerEngine {
     } catch {
       return undefined;
     }
+  }
+
+  hasNativeChat(id: string): boolean { return this.nativeChats.has(id); }
+
+  /** Claim a saved native chat with the same lease used by cockpit turns. */
+  async claimNativeChat(id: string): Promise<ManagerRefusal | {
+    runner: 'claude' | 'codex';
+    profile?: string;
+    sessionId: string;
+    cwd: string;
+    release: () => void;
+  }> {
+    const manager = this.deps.store.get(id);
+    if (!manager) return { error: 'manager not found', status: 404 };
+    if (manager.inactive || manager.autonomous !== true || manager.access === 'read' ||
+      Object.entries(manager.projectAccess ?? {}).some(([projectId, access]) => connectedTo(manager, projectId) && access === 'read')) {
+      return { error: 'Native handoff requires an active autonomous manager with write access throughout its scope.', status: 409 };
+    }
+    const releaseLease = this.tryLease(id);
+    if (!releaseLease) return { error: 'Wait for the manager’s current turn or terminal to finish.', status: 409 };
+    this.nativeChats.add(id);
+    let released = false;
+    let claimed = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      this.nativeChats.delete(id);
+      if (claimed) this.deps.store.updateState(id, (state) => {
+        const chat = state.sessions.chat;
+        return chat ? { ...state, sessions: { ...state.sessions, chat: { ...chat, recoverAfterNative: true } } } : state;
+      });
+      releaseLease();
+      this.emitChange(id);
+      outsideRelayScope(() => this.pump(id));
+    };
+    const { sessionId, sessionKey } = this.deps.store.state(id);
+    const [runner, profile] = sessionKey?.split('|') ?? [];
+    if ((runner !== 'claude' && runner !== 'codex') || !sessionId || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,199}$/.test(sessionId)) {
+      release();
+      return { error: 'Start a Codex or Claude manager conversation before opening its native terminal.', status: 409 };
+    }
+    claimed = true;
+    this.emitChange(id);
+    return { runner, ...(profile ? { profile } : {}), sessionId, cwd: this.deps.store.workdir(id), release };
   }
 
   // ---- reads -------------------------------------------------------------------------------
@@ -931,6 +1158,29 @@ export class ManagerEngine {
       (query.before === undefined || message.seq < query.before) && (query.pending === undefined || pendingAction(message))
       && (query.kind === undefined || message.kind === query.kind));
     return { messages: all.slice(-limit), hasMore: all.length > limit };
+  }
+
+  async projectListing(id: string, all: boolean): Promise<ManagerProjectsResponse | ManagerRefusal> {
+    const scope = await this.toolScope(id, undefined, false);
+    if ('error' in scope) return scope;
+    const response = await this.forward('/projects');
+    if (!response.ok) return ManagerEngine.refusalOf(response);
+    const listing = projectsResponseSchema.safeParse(await response.json().catch(() => undefined));
+    if (!listing.success) return { error: 'Could not read the workspace project registry.', status: 502 };
+    const managers = this.deps.store.list();
+    return managerProjectsResponseSchema.parse({
+      projects: listing.data.projects.flatMap((project) => {
+        const connected = connectedTo(scope.manager, project.id);
+        if (!connected && (!all || project.unregistered)) return [];
+        return [{
+          ...project,
+          access: connected ? managerAccessOf(scope.manager, project.id) : null,
+          supervisors: managers.filter((manager) => connectedTo(manager, project.id)).map((manager) => ({
+            id: manager.id, name: manager.name, access: managerAccessOf(manager, project.id),
+          })),
+        }];
+      }),
+    });
   }
 
   async snapshot(id: string): Promise<ManagerSnapshot | undefined> {
@@ -1033,6 +1283,7 @@ export class ManagerEngine {
       ...(input.taskBusyAt !== undefined ? { taskBusyAt: input.taskBusyAt } : {}),
       ...(input.taskLimitSwitch !== undefined ? { taskLimitSwitch: input.taskLimitSwitch } : {}),
       ...(input.connectors !== undefined ? { connectors: input.connectors } : {}),
+      ...((input.autonomous ?? this.deps.autonomousDefault === true) ? { autonomous: true } : {}),
       cronMinutes: input.cronMinutes ?? MANAGER_DEFAULT_CRON_MINUTES,
       jobs: [],
       createdAt: at,
@@ -1050,6 +1301,7 @@ export class ManagerEngine {
   async update(id: string, input: UpdateManagerInput, ctx: ManagerTelemetryContext = {}): Promise<ManagerSummary | ManagerRefusal> {
     const current = this.deps.store.get(id);
     if (!current) return { error: 'manager not found', status: 404 };
+    if (this.hasNativeChat(id)) return { error: 'Exit the manager terminal before changing settings.', status: 409 };
     // A toggle alone writes nothing else, and one already in that state is a no-op.
     if (Object.keys(input).every((key) => key === 'active' || key === 'catchUp')) {
       if (input.active !== undefined) this.applyActivity(id, input.active, input.catchUp === true);
@@ -1100,6 +1352,7 @@ export class ManagerEngine {
       ...(input.confirm !== undefined ? { confirm: input.confirm } : {}),
       ...(quickPrompts?.length ? { quickPrompts } : {}),
       ...(input.cancelAnyTask !== undefined ? { cancelAnyTask: input.cancelAnyTask } : {}),
+      ...(input.autonomous !== undefined ? { autonomous: input.autonomous } : {}),
       ...(bashAllow?.length ? { bashAllow } : {}),
       ...(input.jobs
         ? {
@@ -1253,10 +1506,20 @@ export class ManagerEngine {
     const superseded = supersededAskIds(messages);
     const open = messages.filter(openAsk);
     const answered = askId === undefined ? [] : open.filter((message) => message.id === askId);
+    const native = answered.find((message) => message.nativeQuestion);
+    if (native) {
+      const turn = this.runtime(id).active;
+      const request = turn?.nativeQuestion;
+      if (request?.card.id !== native.id || !turn?.session?.answerNativeQuestion?.(request.requestId, text)) {
+        this.expireNativeQuestion(id, native);
+        return true;
+      }
+      delete turn.nativeQuestion;
+    }
     for (const message of answered) {
       const written = this.publish(id, { ...message, askAnswer: text || 'Sent attachments' }, true);
       // Asked from a session the chat never saw: `Header: choice` alone answers nothing.
-      if (message.turn !== 'chat') this.addNote(id, askNote(message));
+      if (!message.nativeQuestion && message.turn !== 'chat') this.addNote(id, askNote(message));
       // The inbox hands this answer to the task question it copies (`about.ask`); a relay would send it twice.
       const relayed = (message.ask.about ?? []).flatMap((ref) => ('task' in ref && ref.ask ? [`[[task:${ref.task}]]`] : []));
       if (relayed.length > 0) this.addNote(id, `cezar already delivers the user's answer to «${cardHeaders(message.ask)}» to ${relayed.join(', ')}: do not pass it on with \`cez-manager task say\`.`.slice(0, 2_000));
@@ -1278,6 +1541,7 @@ export class ManagerEngine {
       text,
       ...(files.length > 0 ? { attachments: files.map((file) => file.saved) } : {}),
     }, true);
+    if (native) return true;
     const images: ContentBlock[] = attachments.flatMap((attachment) => (isImageMediaType(attachment.mediaType)
       ? [{ type: 'image' as const, source: { type: 'base64' as const, media_type: attachment.mediaType, data: attachment.data } }]
       : []));
@@ -1420,6 +1684,13 @@ export class ManagerEngine {
     if (this.inactive(id)) return;
     const runtime = this.runtime(id);
     runtime.queue.push(item);
+    const active = runtime.active;
+    if (item.kind === 'chat' && active && !active.stopped && !active.yieldToChat) {
+      // Let a short turn finish, then give queued owner messages the existing Stop-and-drain path.
+      active.yieldToChat = setTimeout(() => {
+        if (runtime.active === active) this.interrupt(runtime);
+      }, CHAT_WAIT_MS).unref?.();
+    }
     this.emitChange(id);
     outsideRelayScope(() => this.pump(id));
   }
@@ -1440,9 +1711,21 @@ export class ManagerEngine {
     return runtime.queue.shift();
   }
 
+  activeTurnCount(): number {
+    let count = 0;
+    for (const runtime of this.runtimes.values()) if (runtime.active) count++;
+    return count;
+  }
+
+  resumeAfterReleaseHold(): void {
+    outsideRelayScope(() => {
+      for (const id of this.runtimes.keys()) this.pump(id);
+    });
+  }
+
   private pump(id: string): void {
     const runtime = this.runtime(id);
-    if (this.disposed || runtime.deleted || runtime.active || runtime.queue.length === 0) return;
+    if (this.disposed || runtime.deleted || runtime.active || this.nativeChats.has(id) || runtime.queue.length === 0 || this.deps.releaseHoldActive?.()) return;
     // A pending restart: only what the user just typed starts a turn (and the restart waits for it).
     if (this.deps.restartGate?.holding && !runtime.queue.some((item) => item.kind === 'chat')) return;
     // Queued before it was deactivated, by a path that skipped the gate's sweep (a lease retry).
@@ -1501,6 +1784,7 @@ export class ManagerEngine {
       .catch((error) => console.warn(`[cezar] manager ${id}: ${error instanceof Error ? error.message : String(error)}`))
       .finally(() => {
         if (turn.stopTimer) clearTimeout(turn.stopTimer);
+        clearTimeout(turn.yieldToChat);
         clearTimeout(turn.limit);
         release();
         if (runtime.active === turn) runtime.active = undefined;
@@ -1553,38 +1837,56 @@ export class ManagerEngine {
     if (item.kind === 'chat') {
       // Only the session the user talks to needs them, and only a turn that landed has heard them.
       // Task events still owed a follow-up ride along: the user asking first answers them too.
-      const { notes, followups } = store.state(id);
+      const { notes, followups: pending } = store.state(id);
+      const followups = pending.slice(0, FOLLOWUP_BATCH_SIZE);
       turn.sourceTasks = [...item.messageIds.flatMap((messageId) => store.message(id, messageId)?.sourceTasks ?? []), ...taskSources([item.text, ...notes, ...followups.map((entry) => entry.line)].join('\n'))];
       const heard = (await this.visibleTurn(id, manager, chatPrompt(item.text, notes, item.paths, item.messageIds, followups.map((entry) => entry.line), this.openCards(id, turn)), 'chat', turn, undefined, item)) === 'heard';
       if (heard) this.consumeNotes(id, notes, followups);
       return;
     }
     if (item.kind === 'followup') {
-      const { notes, followups, resume } = store.state(id);
+      const { notes, followups: pending, resume } = store.state(id);
+      const followups = pending.slice(0, FOLLOWUP_BATCH_SIZE);
       // Nothing left (a chat took them up), or a usage limit holds: `tick` brings it back after.
       if (followups.length === 0 || (resume && msOf(resume.at) > this.now())) return;
       turn.sourceTasks = taskSources(followups.map((entry) => entry.line).join('\n'));
       const outcome = await this.visibleTurn(id, manager, followupPrompt(followups.map((entry) => entry.line), notes, this.openCards(id, turn)), 'chat', turn);
       if (outcome === 'heard') this.consumeNotes(id, notes, followups);
       // Failed: no retry that could bill in a loop; the next chat hears them instead.
-      else if (outcome === 'failed' && store.get(id)) {
+      else if (outcome === 'failed' && store.get(id) && !this.disposed) {
         store.updateState(id, (state) => ({
           ...state,
           // Only the status line: notes reach every later prompt unfenced, the task's words must not.
           notes: [...state.notes, ...followups.map((entry) => followupHeadline(entry.line))].slice(-20),
           followups: withoutHeard(state.followups, followups),
         }));
+        if (store.state(id).followups.length > 0) this.scheduleFollowup(id);
       }
       return;
     }
     const job = manager.jobs.find((candidate) => candidate.id === item.jobId);
-    if (!job) return;
+    if (!job || !job.enabled || (job.id === FACTORY_REPORT_JOB && jobDueAt(manager, job) > this.now())) return;
     // Stamped here, under the lease: a cockpit that lost the race must not eat the interval.
     const lastRunAt = this.iso();
     store.update(id, (current) => ({
       ...current,
       jobs: current.jobs.map((candidate) => (candidate.id === job.id ? { ...candidate, lastRunAt } : candidate)),
     }));
+    if (job.id === FACTORY_REPORT_JOB) {
+      const projectId = manager.projects !== 'all' && manager.projects.length === 1 ? manager.projects[0] : undefined;
+      if (!projectId || !this.deps.factoryWeeklyReport) return;
+      const source = (await this.deps.projects().catch(() => [])).find((project) => project.id === projectId && project.available);
+      if (!source) return;
+      const report = await this.deps.factoryWeeklyReport(source, new Date(lastRunAt)).catch(() => undefined);
+      this.postDirect(id, {
+        messageId: `${FACTORY_REPORT_JOB}:${lastRunAt}`,
+        turn: 'job', attentionKeys: [], fields: { jobName: job.name },
+        text: report
+          ? `${report.text}\n\n[Weekly factory report](/api/v1/p/${encodeURIComponent(projectId)}/factory/reports/${report.name})`
+          : 'The weekly factory report could not be written.',
+      });
+      return;
+    }
     turn.sourceTasks = taskSources(job.prompt);
     const outcome = await this.visibleTurn(id, manager, jobPrompt(job.name, job.prompt, this.openCards(id)), 'job', turn, job.name);
     // Due again, so it runs as soon as the limit lifts.
@@ -1604,6 +1906,7 @@ export class ManagerEngine {
       notes: state.notes.slice(notes.length),
       followups: withoutHeard(state.followups, followups),
     }));
+    if (this.deps.store.state(id).followups.length > 0) this.scheduleFollowup(id);
   }
 
   private addNote(id: string, note: string): void {
@@ -1894,6 +2197,7 @@ export class ManagerEngine {
     if (!('card' in found)) return found;
     const { message } = found.card;
     if (!openAsk(message)) return { ok: false, status: 409, error: 'question already closed' };
+    if (message.nativeQuestion) return { ok: false, status: 409, error: 'Answer the question or stop the manager turn.' };
     const headers = cardHeaders(message.ask);
     this.closeCard(id, message, { reason: 'dismissed', at: this.iso(), detail: `You skipped «${headers}»`.slice(0, 300) });
     this.addNote(id, `The user skipped your question «${headers}». Don't wait for an answer; decide yourself, or ask again later only if it still blocks you.`);
@@ -1909,9 +2213,14 @@ export class ManagerEngine {
     this.closeCard(id, message, closed);
     if (closed.reason === 'answered' && closed.answeredIn) {
       const where = closed.answeredIn.replace(/^task:/, '');
-      this.addNote(id, `The user answered your question «${cardHeaders(message.ask)}» in the task ${closed.answeredIn.startsWith('task:') ? `[[task:${where}]]` : where}: ${closed.answer ?? ''}`.slice(0, 2_000));
+      const actor = closed.answeredByManager?.name ?? (closed.answeredByManager ? 'The manager' : 'The user');
+      this.addNote(id, `${actor} answered your question «${cardHeaders(message.ask)}» in the task ${closed.answeredIn.startsWith('task:') ? `[[task:${where}]]` : where}: ${closed.answer ?? ''}`.slice(0, 2_000));
     }
     return this.refreshed(id, messageId);
+  }
+
+  private expireNativeQuestion(id: string, message: AskMessage): void {
+    this.closeCard(id, message, { reason: 'expired', at: this.iso(), detail: 'The provider request is no longer available.' });
   }
 
   private closeCard(id: string, message: AskMessage, closed: QuestionClosed): void {
@@ -2103,7 +2412,7 @@ export class ManagerEngine {
       const key = followKey(projectId, runId);
       const kept = Object.entries(state.follows).filter(([other]) => other !== key)
         .sort(([, a], [, b]) => msOf(a.at) - msOf(b.at)).slice(-(FOLLOW_LIMIT - 1));
-      // Re-following keeps the entry whole: its `turns` bound must not reset.
+      // Re-following retains the original event boundary.
       return {
         ...state,
         follows: Object.fromEntries([...kept, [key, { ...state.follows[key], at: state.follows[key]?.at ?? at, ...(created ? { created } : {}) }]]),
@@ -2122,14 +2431,37 @@ export class ManagerEngine {
     this.deliverFollowed(projectId, join(source.root, '.ai', 'cezar'), runs, (other) => source.runs().find((run) => run.id === other), manager.id);
   }
 
+  private reportSteeringFailures(projectId: string, run: RunRecord): void {
+    const { store } = this.deps;
+    for (const receipt of run.managerSteerReceipts ?? []) {
+      if (receipt.status !== 'failed') continue;
+      const manager = store.get(receipt.managerId);
+      if (!manager || !connectedTo(manager, projectId)) continue;
+      const messageId = `steering-failed:${projectId}/${run.id}:${receipt.id}`;
+      if (store.message(manager.id, messageId)) continue;
+      const text = `[[task:${projectId}/${run.id}]] Manager steering ${receipt.id} could not be delivered. ${receipt.reason ?? ''}`.trim();
+      if (manager.followUp !== false && !this.inactive(manager.id)) {
+        store.updateState(manager.id, (state) => state.followups.some((entry) => entry.ledger === messageId) ? state : ({
+          ...state,
+          followups: [...state.followups, { ledger: messageId, line: text }],
+        }));
+        this.scheduleFollowup(manager.id);
+      }
+      this.postDirect(manager.id, { messageId, turn: 'watch', text, fields: {}, attentionKeys: [] });
+    }
+  }
+
   /** A run in a project's store changed (the live listener): within seconds, no model call. */
   taskChanged(projectId: string, dataDir: string, run: RunRecord, getRun: (runId: string) => RunRecord | undefined): void {
+    if (this.disposed) return;
+    this.reportSteeringFailures(projectId, run);
     this.deliverFollowed(projectId, dataDir, [run], getRun);
   }
 
   /** A project's whole run list, at attach and at boot: what happened while nobody listened. */
   reconcileProject(projectId: string, dataDir: string, runs: RunRecord[]): void {
     const byId = new Map(runs.map((run) => [run.id, run]));
+    for (const run of runs) this.reportSteeringFailures(projectId, run);
     this.deliverFollowed(projectId, dataDir, runs, (runId) => byId.get(runId));
     this.reconcileAsks(projectId, runs);
   }
@@ -2157,26 +2489,31 @@ export class ManagerEngine {
     });
     if (followers.length === 0) return;
     for (const run of runs) {
-      const event = taskEventOf(projectId, run);
-      if (!event) continue;
+      const settled = taskEventOf(projectId, run);
+      const events = taskBudgetEvents(projectId, run);
+      if (settled) events.push(settled);
       const rootId = run.dispatch?.parentRunId ? run.dispatch.rootRunId : run.id;
+      const ownKey = followKey(projectId, run.id);
       for (const { manager, follows } of followers) {
-        const key = follows[followKey(projectId, run.id)]
-          ? followKey(projectId, run.id)
-          : rootId !== run.id && event.state === 'needs-you' ? followKey(projectId, rootId) : undefined;
-        const follow = key ? follows[key] : undefined;
-        if (!key || !follow || msOf(event.at) < msOf(follow.at)) continue;
-        try {
-          this.postTaskEvent(manager, projectId, dataDir, run, event, key, rootId !== run.id ? getRun(rootId) ?? { id: rootId } : undefined);
-        } catch (error) {
-          console.warn(`[cezar] manager ${manager.id} task card: ${error instanceof Error ? error.message : String(error)}`);
+        for (const event of events) {
+          if (event.state === 'budget' && manager.id !== run.startedByManager?.id) continue;
+          const key = follows[ownKey]
+            ? ownKey
+            : rootId !== run.id && event.state === 'needs-you' ? followKey(projectId, rootId) : undefined;
+          const follow = key ? follows[key] : undefined;
+          if (!key || !follow || msOf(event.at) < msOf(follow.at)) continue;
+          try {
+            this.postTaskEvent(manager, projectId, dataDir, run, event, rootId !== run.id ? getRun(rootId) ?? { id: rootId } : undefined);
+          } catch (error) {
+            console.warn(`[cezar] manager ${manager.id} task card: ${error instanceof Error ? error.message : String(error)}`);
+          }
         }
       }
     }
   }
 
   /** The card at once; then one follow-up turn per burst of events, unless the manager turned them off. */
-  private postTaskEvent(manager: Manager, projectId: string, dataDir: string, run: RunRecord, event: TaskEvent, follow: string, root?: Pick<RunRecord, 'id'> & Partial<RunRecord>): boolean {
+  private postTaskEvent(manager: Manager, projectId: string, dataDir: string, run: RunRecord, event: TaskEvent, root?: Pick<RunRecord, 'id'> & Partial<RunRecord>): boolean {
     const { store } = this.deps;
     const id = manager.id;
     const messageId = `task-report:${event.ledger}`;
@@ -2189,10 +2526,29 @@ export class ManagerEngine {
     // A wait with no question is a turn that ended: its last message is what the user answers.
     const why = detail ?? (event.state === 'needs-you' ? 'waiting for your reply' : undefined);
     const state = `${TASK_STATE_LINE[event.state]}${under}${why ? `: ${why}` : '.'}${resumes ? ` It resumes on its own at ${resumes}.` : ''}`;
-    const final = event.state === 'done' || event.state === 'review' || event.state === 'needs-you' ? finalAssistantText(dataDir, run.id) : undefined;
+    const isBudget = event.state === 'budget';
+    const final = isBudget
+      ? taskBudgetExcerpt(dataDir, run)
+      : event.state === 'done' || event.state === 'review' || event.state === 'needs-you' ? finalAssistantText(dataDir, run.id) : undefined;
     const clipped = final && final.length > TASK_REPORT_TEXT_LIMIT ? `${final.slice(0, TASK_REPORT_TEXT_LIMIT)}…` : final;
     const important = event.state === 'failed' || event.state === 'needs-you';
     const switched = run.agentSwitch?.summary;
+    const askId = event.state === 'needs-you' ? openTaskAskId(run) : undefined;
+    // The id a relayed card names, so the inbox shows one question, not two (Questions inbox spec).
+    const relay = askId ? ` Its open question's id is "${askId}": a card that asks it for the task declares "about":[{"task":"${projectId}/${run.id}","ask":"${askId}"}].` : '';
+    const line = `${card} "${title}": ${state}${clipped && !isBudget ? ' Its final message is on the card; `cez-manager task` reads the rest.' : ''}${relay}`;
+    // The follow-up acts on what the task said, so it gets the words, not just the state.
+    const excerpt = final ? (final.length > FOLLOWUP_EXCERPT_LIMIT ? `${final.slice(0, FOLLOWUP_EXCERPT_LIMIT)}…` : final) : undefined;
+    const followup = excerpt ? `${line}${isBudget ? BUDGET_REPORT_MARK : FINAL_MESSAGE_MARK}${excerpt}` : line;
+    const shouldWake = manager.followUp !== false && event.state !== 'cancelled' && !resumes && !this.inactive(id);
+    if (shouldWake) {
+      store.updateState(id, (current) => ({
+        ...current,
+        followups: current.followups.some((entry) => entry.ledger === event.ledger)
+          ? current.followups
+          : [...current.followups, { ledger: event.ledger, line: followup }],
+      }));
+    }
     this.postDirect(id, {
       messageId,
       turn: 'watch',
@@ -2201,32 +2557,8 @@ export class ManagerEngine {
       fields: { taskReport: { projectId, runId: run.id, state: event.state, ...(root ? { rootRunId: root.id } : {}) } },
       attentionKeys: event.attentionKeys,
     });
-    const askId = event.state === 'needs-you' ? openTaskAskId(run) : undefined;
-    // The id a relayed card names, so the inbox shows one question, not two (Questions inbox spec).
-    const relay = askId ? ` Its open question's id is "${askId}": a card that asks it for the task declares "about":[{"task":"${projectId}/${run.id}","ask":"${askId}"}].` : '';
-    const line = `${card} "${title}": ${state}${clipped ? ' Its final message is on the card; `cez-manager task` reads the rest.' : ''}${relay}`;
-    // The follow-up acts on what the task said, so it gets the words, not just the state.
-    const excerpt = final ? (final.length > FOLLOWUP_EXCERPT_LIMIT ? `${final.slice(0, FOLLOWUP_EXCERPT_LIMIT)}…` : final) : undefined;
-    const followup = excerpt ? `${line}${FINAL_MESSAGE_MARK}${excerpt}` : line;
-    // A cancel is the user's own doing, and an auto-resume will report again: neither needs a turn.
-    // Nor does an inactive manager take one: it hears the note on its next chat (spec 2026-11-19-manager-deactivate).
-    if (manager.followUp === false || event.state === 'cancelled' || resumes || this.inactive(id)) {
-      this.addNote(id, `Task update, posted to the chat by cezar: ${line}`);
-      return true;
-    }
-    // A manager and a task answering each other is one turn per round: past the bound, the user decides.
-    const now = this.now();
-    const recent = (store.state(id).follows[follow]?.turns ?? []).filter((at) => now - msOf(at) < FOLLOWUP_TURN_WINDOW_MS);
-    if (recent.length >= FOLLOWUP_TURNS_PER_TASK) {
-      this.addNote(id, `Task update, posted to the chat by cezar (no follow-up turn: this task already had ${FOLLOWUP_TURNS_PER_TASK} follow-ups within the hour): ${line}`);
-      return true;
-    }
-    store.updateState(id, (current) => ({
-      ...current,
-      follows: current.follows[follow] ? { ...current.follows, [follow]: { ...current.follows[follow], turns: [...recent, this.iso()] } } : current.follows,
-      followups: [...current.followups.filter((entry) => entry.ledger !== event.ledger), { ledger: event.ledger, line: followup }].slice(-PENDING_FOLLOWUP_LIMIT),
-    }));
-    this.scheduleFollowup(id);
+    if (shouldWake) this.scheduleFollowup(id);
+    else this.addNote(id, `Task update, posted to the chat by cezar: ${line}`);
     return true;
   }
 
@@ -2281,10 +2613,11 @@ export class ManagerEngine {
     turn: ActiveTurn,
   ): Promise<void> {
     const { store } = this.deps;
-    turn.sourceTasks = fresh.flatMap((item) => item.runId ? [{ projectId: item.projectId, runId: item.runId }] : []);
+    const attention = watchAttention(snapshot, fresh);
+    turn.sourceTasks = attention.newItems.flatMap((item) => item.runId ? [{ projectId: item.projectId, runId: item.runId }] : []);
     const startedAt = this.now();
     const plan = await this.chainPlan(id, manager);
-    const chain = await this.driveChain(id, manager, plan, watchPrompt(snapshot, fresh, this.openCards(id), await this.taskQuestions(manager), manager.instructions), turn, () => undefined)
+    const chain = await this.driveChain(id, manager, plan, watchPrompt(snapshot, fresh, this.openCards(id), await this.taskQuestions(manager), manager.instructions, attention), turn, () => undefined)
       .catch((error: unknown) => ({ result: turnFailure(error), ran: manager } as ChainOutcome));
     const result = chain.result;
     const agent = chain.ref ? { agent: chain.ref } : {};
@@ -2335,7 +2668,7 @@ export class ManagerEngine {
       ...state,
       watchFailures: 0,
       watchNoticeId: undefined,
-      reported: { ...state.reported, ...Object.fromEntries(snapshot.attention.map((item) => [item.key, reportedAt])) },
+      reported: { ...state.reported, ...Object.fromEntries(attention.newItems.map((item) => [item.key, reportedAt])) },
     }));
     // A quiet check may still withdraw its own cards.
     const closes = parseAskCloseMarkers(result.text);
@@ -2473,6 +2806,15 @@ export class ManagerEngine {
     const planAccount = turn.planAccount;
     // Stopped or deleted during setup: building the spec would recreate the workdir.
     if (turn.stopped) return { text: '', commands: [], costUsd: 0 };
+    // The manager playbook and its kin live only in a manager's own folder, never globally.
+    const harnessProjects = sources.filter((source) => source.available && existsSync(join(source.root, '.ai/cezar/HARNESS')));
+    try {
+      const skills = managerSkillSources();
+      if (harnessProjects.length === 0) skills.delete('manage-harness');
+      provisionManagerSkills(store.workdir(id), skills);
+    } catch (error) {
+      console.warn(`[cezar] manager skills: ${error instanceof Error ? error.message : String(error)}`);
+    }
     const apiUrl = process.env.CEZ_API_URL;
     let shimDir: string | undefined;
     try {
@@ -2493,14 +2835,58 @@ export class ManagerEngine {
     // An unattended watch reads untrusted PR text; where `bashAllowlist` is no fence, the backend's
     // own read-only mode is. The snapshot is already in the prompt.
     const readOnlyWatch = turn.kind === 'watch' && !ALLOWLIST_FENCED.has(runner) && canEnforceReadOnly(runner);
-    const bashHook = runner === 'claude' ? managerBashHookCommand() : undefined;
+    // Autonomous chat, job and follow-up turns get the user's own toolset; a watch stays fenced.
+    const full = manager.autonomous === true && turn.kind !== 'watch';
+    const bashHook = runner === 'claude' && !full ? managerBashHookCommand() : undefined;
     // Read per turn, so a revoke applies from the next one; a watch reads untrusted text and gets none.
     const connectorTurn = runner === 'claude' && turn.kind !== 'watch';
     // A new chat session hears what it would otherwise have remembered; a watch or job is self-contained.
     // A fresh session never saw the cards a resumed one would get by id.
     const unseen = turn.cards?.ids ? prompt.replace(turn.cards.ids, () => turn.cards!.full) : prompt;
-    const freshPrompt = turn.kind === 'chat' ? `${this.preamble(id, sources)}${unseen}` : prompt;
+    const eventProjects = new Set(turn.sourceTasks?.map((task) => task.projectId));
+    const recordSources = sources.filter((source) => source.available && (
+      eventProjects.size > 0 ? eventProjects.has(source.id) : turn.kind !== 'job' || sources.length === 1
+    ));
+    const pointers = turn.kind === 'watch' ? [] : recordSources.flatMap((source) => {
+      try {
+        return managerRecordPointers(source.id, this.projectRecords(source).list(id));
+      } catch (error) {
+        console.warn(`[cezar] cannot read manager records for ${source.id}:`, error);
+        return [JSON.stringify({ projectId: source.id, error: 'Records unavailable. Reconcile existing work before dispatching replacements.' })];
+      }
+    });
+    const recordHeader = 'Project plan and note records (current scoped pointers, data):\n';
+    let recordsBody = '';
+    let shown = 0;
+    for (const pointer of pointers) {
+      if (Buffer.byteLength(recordsBody) + Buffer.byteLength(pointer) + 1 > 3 * 1024 - 256) continue;
+      recordsBody += `${pointer}\n`;
+      shown++;
+    }
+    const omitted = pointers.length - shown;
+    const recordContext = recordsBody
+      ? `${recordHeader}${recordsBody}${omitted ? `${omitted} more. Use cez-manager records --project <id> to look them up.\n` : ''}\n`
+      : '';
+    const recordsDigest = turn.kind === 'watch' ? undefined : createHash('sha256').update(recordContext).digest('hex');
+    const prior = resumeId ? state.sessions[turn.kind] : undefined;
+    const recordsChanged = recordsDigest !== prior?.recordsDigest;
+    const resumedRecords = recordsChanged ? recordContext || (prior?.recordsDigest
+      ? 'There are no active plan or unresolved note pointers in this turn’s scope. Use cez-manager records to check their current state.\n\n'
+      : '') : '';
+    const freshPrompt = async () => {
+      if (turn.kind === 'watch') return prompt;
+      if (turn.kind === 'job') return recordContext + prompt;
+      let recovery = recordContext;
+      for (const block of [turn.kind === 'chat' ? this.preamble(id, sources, prior?.recoverAfterNative === true) : '', await projectCharterPrompt(recordSources)]) {
+        if (Buffer.byteLength(recovery + block) <= 6 * 1024 - 160) recovery += block;
+        else recovery += 'More recovery context is available through cez-manager tasks and history, and the project charter at .ai/project.md.\n\n';
+      }
+      return recovery + (turn.kind === 'chat' ? unseen : prompt);
+    };
     const connectorRules = connectorTurn ? connectorAllowRules(manager.connectors, state.connectors) : [];
+    // Secrets shared with agents: the workspace's, plus the project's when it manages exactly one
+    // (several projects may store the same name; `cezar secrets get --repo` reads any of them).
+    const secretEnv = full ? await this.agentSecretEnv(sources) : {};
     // A manager with nothing granted loads no connector; a watch never calls one (spec 2026-11-21 § 2.4).
     const noMcpServers = runner === 'claude' && (!connectorTurn || !hasConnectorGrant(manager.connectors));
     // Read per turn, so an edit in Settings reaches a resumed session too.
@@ -2508,20 +2894,27 @@ export class ManagerEngine {
     const base: AgentRunSpec = {
       systemPrompt: managerSystemPrompt(
         manager,
-        sources.map((source) => ({ id: source.id, name: source.name, access: managerAccessOf(manager, source.id) })),
+        sources.map((source) => ({ id: source.id, name: source.name })),
         connectorTurn ? connectorPromptSection(manager.connectors, state.connectors) : '',
         // Only where the turn can Write the file it would pass.
         {
           textInFiles: runner === 'claude' && writable !== undefined,
+          full,
+          harnessProjects: harnessProjects.map((source) => source.id),
           memory: renderMemory(this.memoryFor(id, (profile.env as Record<string, string | undefined>).CLAUDE_CONFIG_DIR ?? process.env.CLAUDE_CONFIG_DIR).entries),
           globalInstructions,
         },
       ),
       // A session restored from another row may not have seen the cards an ids-only prompt names.
-      userPrompt: resumeId ? (turn.cards?.ids && state.sessions.chat?.cardsDigest !== turn.cards.digest ? unseen : prompt) : freshPrompt,
+      userPrompt: resumeId && !prior?.recoverAfterNative ? resumedRecords + (turn.cards?.ids && state.sessions.chat?.cardsDigest !== turn.cards.digest ? unseen : prompt) : await freshPrompt(),
       cwd: store.workdir(id),
-      allowedTools: [...MANAGER_ALLOWED_TOOLS, ...(writable ? managerWriteRules(writable) : []), ...connectorRules],
-      bashAllowlist: [...MANAGER_BASH_ALLOWLIST, ...(manager.bashAllow ?? [])],
+      // A full turn off Claude sends no tool list: Codex and the others then run unrestricted.
+      ...(full && runner !== 'claude' ? {} : {
+        allowedTools: full
+          ? [...MANAGER_FULL_TOOLS, ...connectorRules]
+          : [...MANAGER_ALLOWED_TOOLS, ...(writable ? managerWriteRules(writable) : []), ...connectorRules],
+      }),
+      ...(full ? { bypassPermissions: true } : { bashAllowlist: [...MANAGER_BASH_ALLOWLIST, ...(manager.bashAllow ?? [])] }),
       ...(bashHook ? { bashHookCommand: bashHook } : {}),
       // The user's Bash sandbox blocks the loopback cockpit `cez-manager` talks to; the hook still vets it.
       ...(runner === 'claude' ? { sandboxExcludedCommands: [...MANAGER_SANDBOX_EXCLUDED] } : {}),
@@ -2532,6 +2925,7 @@ export class ManagerEngine {
       ],
       ...(turn.images ? { images: turn.images } : {}),
       env: {
+        ...secretEnv,
         ...profile.env,
         CEZ_MANAGER_ID: id,
         CEZ_MANAGER_TURN: turn.kind,
@@ -2551,9 +2945,9 @@ export class ManagerEngine {
       ...(manager.effort && runnerSupportsReasoningEffort(runner) ? { reasoningEffort: manager.effort } : {}),
     };
     // Claude's Bash inherits the cockpit's env plus the turn's; the broker runs Codex's commands in the same.
-    if (runner === 'codex') base.brokeredShell = codexManagerShell(manager.bashAllow, { ...process.env, ...base.env });
+    if (runner === 'codex' && !full) base.brokeredShell = codexManagerShell(manager.bashAllow, { ...process.env, ...base.env });
     // A retry is the same user turn: it counts once, measured from the session as it stood before.
-    const origin: TurnOrigin = { startedAt: this.now(), ...(resumeId && state.sessions[turn.kind] ? { prior: state.sessions[turn.kind]! } : {}) };
+    const origin: TurnOrigin = { startedAt: this.now(), prior, recordsDigest };
     const first = await this.session(id, base, sessionKey, runner, resumeId, turn, onProgress, origin);
     // A turn that ran a command may have acted: running it twice could act twice.
     if (!first.error || turn.stopped || turn.timedOut || first.commands.length > 0) return { ...first, runner };
@@ -2565,7 +2959,7 @@ export class ManagerEngine {
       const again = await this.session(id, base, sessionKey, runner, resumeId, turn, onProgress, origin);
       return { ...again, costUsd: again.costUsd + first.costUsd, runner };
     }
-    const fresh = await this.session(id, { ...base, userPrompt: freshPrompt }, sessionKey, runner, undefined, turn, onProgress, { startedAt: origin.startedAt });
+    const fresh = await this.session(id, { ...base, userPrompt: await freshPrompt() }, sessionKey, runner, undefined, turn, onProgress, { startedAt: origin.startedAt, recordsDigest });
     return { ...fresh, costUsd: fresh.costUsd + first.costUsd, runner };
   }
 
@@ -2582,7 +2976,14 @@ export class ManagerEngine {
     const { store } = this.deps;
     // Claude takes an id we mint; every other backend mints its own and reports it (`session`).
     const sessionId = resumeId ?? (runnerId === 'claude' ? randomUUID() : undefined);
-    const spec: AgentRunSpec = { ...base, ...(sessionId ? { sessionId } : {}), ...(resumeId ? { resume: true } : {}) };
+    const guidanceDigest = base.systemPrompt ? createHash('sha256').update(base.systemPrompt).digest('hex') : undefined;
+    const unchangedCodexGuidance = runnerId === 'codex' && resumeId && !origin.prior?.recoverAfterNative && guidanceDigest === origin.prior?.guidanceDigest;
+    const spec: AgentRunSpec = {
+      ...base,
+      ...(unchangedCodexGuidance ? { systemPrompt: undefined, globalInstructions: false } : {}),
+      ...(sessionId ? { sessionId } : {}),
+      ...(resumeId ? { resume: true } : {}),
+    };
     let committed = '';
     let draft = '';
     let costUsd = 0;
@@ -2660,6 +3061,23 @@ export class ManagerEngine {
       if (event.type === 'item.delta' && event.field === 'text') {
         draft += event.delta;
         progress();
+      } else if (event.type === 'ask.closed' && turn.nativeQuestion?.requestId === event.requestId) {
+        this.expireNativeQuestion(id, turn.nativeQuestion.card);
+        delete turn.nativeQuestion;
+      } else if (event.type === 'ask.requested' && event.managerMayAnswer && !event.source && !turn.stopped) {
+        const prior = turn.nativeQuestion;
+        if (prior?.requestId === event.requestId) return;
+        if (prior) this.expireNativeQuestion(id, prior.card);
+        const cardId = randomUUID();
+        const card: AskMessage = {
+          id: cardId, seq: store.nextSeq(id), at: this.iso(),
+          kind: 'assistant', turn: turn.kind, text: '', streaming: false, commands: [],
+          ask: { id: cardId, questions: event.questions }, nativeQuestion: true,
+        };
+        turn.nativeQuestion = { requestId: event.requestId, card };
+        const written = this.publish(id, card, true);
+        if (written.kind === 'assistant') this.askChanged(id, written, false);
+        this.emitChange(id);
       }
     };
     if (turn.stopped) return { text: '', commands, costUsd };
@@ -2681,6 +3099,10 @@ export class ManagerEngine {
     } catch (cause) {
       error ??= cause instanceof Error ? cause.message : String(cause);
     }
+    if (turn.nativeQuestion) {
+      this.expireNativeQuestion(id, turn.nativeQuestion.card);
+      delete turn.nativeQuestion;
+    }
     const sessionTurn = (priorSession?.turns ?? 0) + 1;
     const stats = turnStats.stats({
       fresh: !resumeId,
@@ -2694,6 +3116,8 @@ export class ManagerEngine {
       const at = this.iso();
       store.updateState(id, (state) => {
         const cardsDigest = !error && turn.cards ? turn.cards.digest : resumeId ? state.sessions[turn.kind]?.cardsDigest : undefined;
+        const seenGuidance = error ? origin.prior?.guidanceDigest : guidanceDigest;
+        const seenRecords = error ? origin.prior?.recordsDigest : origin.recordsDigest;
         return {
           ...state,
           sessions: {
@@ -2701,6 +3125,9 @@ export class ManagerEngine {
             [turn.kind]: {
               // Seen only once the turn ran; a failed one keeps what the resumed transcript had.
               ...(cardsDigest !== undefined ? { cardsDigest } : {}),
+              ...(seenGuidance !== undefined ? { guidanceDigest: seenGuidance } : {}),
+              ...(seenRecords !== undefined ? { recordsDigest: seenRecords } : {}),
+              ...(error && origin.prior?.recoverAfterNative ? { recoverAfterNative: true } : {}),
               startedAt: priorSession?.startedAt ?? new Date(turnStartedAt).toISOString(),
               lastAt: at,
               turns: sessionTurn,
@@ -3012,7 +3439,7 @@ export class ManagerEngine {
   }
 
   /** What a new chat session starts from besides memory: recent exchanges and followed tasks. */
-  private preamble(id: string, sources: ManagerProjectSource[]): string {
+  private preamble(id: string, sources: ManagerProjectSource[], handback = false): string {
     const { store } = this.deps;
     const messages = store.messages(id).filter((message) => !(message.kind === 'assistant' && message.streaming));
     const tasks = Object.entries(store.state(id).follows)
@@ -3023,7 +3450,7 @@ export class ManagerEngine {
         const run = projectId && runId ? findRun(sources.find((source) => source.id === projectId)?.runs() ?? [], runId) : undefined;
         return run ? [`- [[task:${projectId}/${run.id}]] ${run.status}${run.prNumber !== undefined ? `, PR #${run.prNumber}` : ''}: ${run.title ?? run.task.slice(0, 80)}`] : [];
       });
-    return sessionPreamble(messages, tasks);
+    return sessionPreamble(messages, tasks, handback);
   }
 
   /** The manager's memory, importing Claude Code's auto-memory for its workdir once. */
@@ -3258,10 +3685,53 @@ export class ManagerEngine {
     return { manager, source };
   }
 
-  private async forward(path: string, init?: { method: string; body?: unknown }): Promise<Response> {
+  private projectRecords(source: ManagerProjectSource): ProjectManagerRecords {
+    return new ProjectManagerRecords(source.dataDir ?? join(source.root, '.ai/cezar'));
+  }
+
+  async records(id: string, projectId?: string) {
+    const manager = this.deps.store.get(id);
+    if (!manager) return { error: 'manager not found', status: 404 } as const;
+    const sources = (await this.sources(manager)).filter((source) => source.available);
+    if (projectId !== undefined && !sources.some((source) => source.id === projectId)) {
+      return { error: 'project is unavailable to this manager', status: 403 } as const;
+    }
+    return { projects: sources.filter((source) => projectId === undefined || source.id === projectId)
+      .map((source) => ({ projectId: source.id, ...this.projectRecords(source).list(id) })) };
+  }
+
+  async changeRecord(id: string, projectId: string, command: ManagerRecordCommand) {
+    const scope = await this.toolScope(id, projectId, true);
+    if ('error' in scope) return scope;
+    const source = scope.source!;
+    if (scope.manager.inactive || !source.available || managerAccessOf(scope.manager, projectId) !== 'write') {
+      return { error: 'this manager cannot modify project records', status: 403 } as const;
+    }
+    if (command.action === 'acknowledge-note') {
+      const currentTurn = this.runtimes.get(id)?.active;
+      const message = this.deps.store.messages(id).find((item) => item.id === command.ownerRequestMessageId);
+      if (!message || !currentTurn?.messageIds?.includes(message.id) || message.kind !== 'user' ||
+        !message.text.split('\n').some((line) => line.trim() === `/ack-note ${command.id}`)) {
+        return { error: 'acknowledgement needs an owner message in this turn containing /ack-note followed by the note ID', status: 403 } as const;
+      }
+    }
+    try {
+      const linked = new Set(source.runs().map((run) => run.id));
+      return { record: await this.projectRecords(source).apply(id, command, { type: 'manager', managerId: id }, (runId) => linked.has(runId)) };
+    } catch (error) {
+      if (error instanceof ManagerRecordError) return { error: error.message, status: error.status };
+      throw error;
+    }
+  }
+
+  private async forward(path: string, init?: { method: string; body?: unknown; managerId?: string }): Promise<Response> {
     return this.deps.request(`/api/v1${path}`, {
       method: init?.method ?? 'GET',
-      headers: { host: '127.0.0.1', ...(init?.body !== undefined ? { 'content-type': 'application/json' } : {}) },
+      headers: {
+        host: '127.0.0.1',
+        ...(init?.managerId ? { 'x-cezar-manager-id': init.managerId } : {}),
+        ...(init?.body !== undefined ? { 'content-type': 'application/json' } : {}),
+      },
       ...(init?.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
     });
   }
@@ -3296,11 +3766,31 @@ export class ManagerEngine {
     const scope = await this.toolScope(id, projectId, false);
     if ('error' in scope) return scope;
     const source = scope.source;
-    const rows = source ? taskDetailRows(source.runs(), runId) : undefined;
+    const runs = source?.runs() ?? [];
+    const rows = taskDetailRows(runs, runId);
     if (!source || !rows) return { error: 'task not found', status: 404 };
     this.rememberTaskSource(id, projectId, rows.task.runId);
     const lastMessage = lastAssistantText(source.root, rows.task.runId);
-    return { ...rows, ...(lastMessage ? { lastMessage } : {}) };
+    const run = runs.find((candidate) => candidate.id === rows.task.runId);
+    const requestId = activeTaskRequestId(run);
+    const managerMayAnswer = Boolean(
+      scope.manager.autonomous && !scope.manager.inactive && requestId && managerAccessOf(scope.manager, projectId) === 'write'
+      && !run?.asks?.some((ask) => ask.requestId === requestId && ask.closed),
+    );
+    const ci = run?.activity === 'monitoring' ? run.ciWait : undefined;
+    const steering: NonNullable<ManagerTaskDetail['steering']> = [
+      ...(run?.deferredManagerSteers ?? []).filter((entry) => entry.managerId === id)
+        .map((entry) => ({ id: entry.id, status: 'queued' as const })),
+      ...(run?.managerSteerReceipts ?? []).filter((entry) => entry.managerId === id)
+        .map(({ id, status, reason }) => ({ id, status, ...(reason ? { reason } : {}) })),
+    ];
+    return {
+      ...rows,
+      ...(lastMessage ? { lastMessage } : {}),
+      ...(requestId ? { openQuestion: { requestId, managerMayAnswer } } : {}),
+      ...(ci ? { waitingForCi: { pr: ci.pr, headSha: ci.headSha, deadline: new Date(ci.deadline).toISOString() } } : {}),
+      ...(steering.length ? { steering } : {}),
+    };
   }
 
   /** The user's own chat message, read off the log: `fromMessage` copies it verbatim, attachments too. */
@@ -3371,7 +3861,7 @@ export class ManagerEngine {
     const workflowCompatible = (candidateRunner: RunnerId) =>
       readOnly || workflowSupportsBackend(workflowDef, candidateRunner, workflowCatalog);
     const agents = scope.manager.taskAgents?.filter((agent): agent is ManagerTaskAgent & { runner: RunnerId } => isRunnerId(agent.runner));
-    const preferred = await this.runnerOf(scope.manager);
+    const preferred = root && existsSync(root) ? (await loadConfig(root)).defaultRunner : await this.runnerOf(scope.manager);
     const matching = agents?.filter((agent) => (!input.runner || agent.runner === input.runner)
       && (input.agentProfile === undefined || agent.agentProfile === input.agentProfile));
     if (matching?.length === 0) {
@@ -3386,6 +3876,7 @@ export class ManagerEngine {
     const now = this.now();
     let choice: TaskAgentChoice | undefined;
     let fallbackOptions: AccountOption[] | undefined;
+    let allowedOptions: AccountOption[] | undefined;
     /** The runner picked when every listed account has capacity: --model/--effort are refused, not dropped, there. */
     let firstRunner: string | undefined;
     // Roles on the list switch on routing (spec 2026-11-25-manager-task-routing); none keeps the original order.
@@ -3402,6 +3893,7 @@ export class ManagerEngine {
         const usage = fiveHourUsedPercent(option.runner, option.account, now);
         return { ...option, role: agent.role ?? 'main', load: load?.get(`${option.runner}:${option.account}`) ?? 0, ...(usage !== undefined ? { usage } : {}) };
       }));
+      allowedOptions = allowed;
       const options = ordered.map((agent) => allowed.find((option) => option.runner === agent.runner && option.agentProfile === agent.agentProfile)!);
       const own = roles && retry?.allowed && input.agentProfile === undefined
         ? options.find((option) => option.runner === retry.runner && option.agentProfile === retry.agentProfile && option.role === 'main')
@@ -3423,9 +3915,37 @@ export class ManagerEngine {
       fallbackOptions = scope.manager.taskLimitSwitch === 'wait' ? [] : allowed.filter((option, index) => (!sameRunner || option.runner === picked.runner)
         && allowed.findIndex((other) => other.runner === option.runner && other.account === option.account) === index);
     }
-    const runner = choice?.chosen.runner ?? scope.manager.taskRunner ?? input.runner ?? preferred;
-    const agentProfile = choice ? choice.chosen.agentProfile : input.agentProfile;
-    if (!isRunnerId(runner)) return { error: `unknown runner: ${runner}`, status: 400 };
+    const candidateRunner = choice?.chosen.runner ?? scope.manager.taskRunner ?? input.runner ?? preferred;
+    if (!isRunnerId(candidateRunner)) return { error: `unknown runner: ${candidateRunner}`, status: 400 };
+    let runner = candidateRunner;
+    let agentProfile = choice ? choice.chosen.agentProfile : input.agentProfile;
+    if (root && preferred === 'codex' && !retry && !scope.manager.taskRunner &&
+      !input.runner && !input.model && !input.effort && input.agentProfile === undefined && !agentModelsLocked(root)) {
+      const models = (await loadWorkspaceConfig()).factory?.models;
+      const high = models?.highReasoning;
+      if (high && (!allowedOptions || allowedOptions.some((entry) => entry.runner === high.runner))) {
+        const codex = allowedOptions?.filter((entry) => entry.runner === 'codex') ?? [await this.accountOption('codex', undefined, root)];
+        if (codex.length) {
+          const source = chooseTaskAgent(codex, { explicitAccount: false, fromSettings: !!allowedOptions, now }).chosen;
+          const { profile } = await resolveProfileEnvForRoot(root, 'codex', source.account);
+          const account = await ledgerAccountRef('codex', profile);
+          if (accountUsageAbove(readLedger(1, now), account, now, models?.switchAbove)) {
+            const workflow = (await loadWorkflows(root)).workflows.find((entry) => entry.name === (input.workflow ?? 'quick-task'));
+            const steps = workflow?.steps.filter((step) => !step.command) ?? [];
+            if (steps.length && steps.every((step) => !step.model && !step.runner)) {
+              const highOptions = allowedOptions?.filter((entry) => entry.runner === high.runner) ?? [await this.accountOption(high.runner, undefined, root)];
+              choice = chooseTaskAgent(highOptions, { explicitAccount: false, fromSettings: !!allowedOptions, now });
+              choice.reason = `OpenAI account usage crossed the configured threshold; ${choice.reason}`;
+              runner = choice.chosen.runner;
+              agentProfile = choice.chosen.agentProfile;
+              fallbackOptions = allowedOptions ? highOptions : [];
+              input = { ...input, model: high.model };
+              firstRunner = runner;
+            }
+          }
+        }
+      }
+    }
     if (!readOnly) {
       const workflowRefusal = readOnlyWorkflowRefusal(workflowDef, runner, workflowCatalog);
       if (workflowRefusal) return { error: workflowRefusal, status: 400 };
@@ -3524,12 +4044,15 @@ export class ManagerEngine {
         workflow: input.workflow ?? 'quick-task',
         task: composed.text,
         ...(forward && forward.images.length > 0 ? { images: forward.images } : {}),
+        ...(input.artifactIds?.length ? { artifacts: input.artifactIds.map((publishedId) => ({ publishedId })) } : {}),
         ...(readOnly ? { readOnly: true, enforceReadOnly: true } : {}),
         runner,
         ...(agentProfile !== undefined ? { agentProfile } : {}),
         ...(effectiveModel ? { model: effectiveModel } : {}),
         ...(carried.effort ? { reasoningEffort: carried.effort } : {}),
         ...(dispatch ? { dispatch: {} } : {}),
+        ...(input.secrets !== undefined ? { secrets: input.secrets } : {}),
+        ...(input.budget !== undefined ? { budget: input.budget } : {}),
         startedByManager: { id: scope.manager.id, name: scope.manager.name },
         managerAgent: {
           note: agentNote.slice(0, 500),
@@ -3579,13 +4102,20 @@ export class ManagerEngine {
     };
   }
 
+  async taskAccounts(id: string, projectId: string): Promise<ManagerAgentsResponse | ManagerRefusal> {
+    const scope = await this.toolScope(id, projectId, false);
+    if ('error' in scope) return scope;
+    return { accounts: await this.accountStates(scope.manager, scope.source ? [scope.source] : []) };
+  }
+
   /** The accounts new tasks may use and their limit state, for `cez-manager status`. */
   private async accountStates(manager: Manager, sources: ManagerProjectSource[]): Promise<ManagerAccountState[]> {
     const root = sources.find((source) => source.available)?.root;
     const agents = manager.taskAgents?.filter((agent): agent is ManagerTaskAgent & { runner: RunnerId } => isRunnerId(agent.runner))
       ?? [{ runner: manager.taskRunner && isRunnerId(manager.taskRunner) ? manager.taskRunner : await this.runnerOf(manager) }];
     const now = this.now();
-    return Promise.all(agents.map(async (agent) => {
+    const rows = await Promise.all(agents.map(async (agent) => {
+      if (await this.accountIssue(agent.runner, agent.agentProfile)) return undefined;
       const option = await this.accountOption(agent.runner, agent.agentProfile, root);
       return {
         runner: option.runner,
@@ -3595,6 +4125,7 @@ export class ManagerEngine {
         ...(option.until !== undefined && option.until > now ? { outOfLimitsUntil: new Date(option.until).toISOString() } : {}),
       };
     }));
+    return rows.filter((row) => row !== undefined);
   }
 
   /** A live task takes the message; a finished one is continued with it. */
@@ -3609,12 +4140,27 @@ export class ManagerEngine {
     const composed = this.composed(id, input.text, input);
     if ('error' in composed) return composed;
     const { forward } = composed;
-    const body = { text: composed.text, ...(forward && forward.images.length > 0 ? { images: forward.images } : {}) };
+    let text = composed.text;
+    let skillNotice: string | undefined;
+    if (input.skill) {
+      const run = scope.source?.runs().find((candidate) => candidate.id === input.runId);
+      if (!run) return { error: 'task not found', status: 404 };
+      const checkout = run.worktreePath ?? (run.worktree === false ? scope.source?.root : undefined);
+      if (!checkout || !existsSync(checkout)) return { error: 'the task checkout is unavailable; wait for it to be prepared or restore it', status: 409 };
+      const catalog = await discoverSteeringSkills(scope.source!.root, checkout, input.skill);
+      const skill = catalog.find((entry) => entry.name === input.skill && !entry.kind && !entry.missingShared);
+      if (!skill) return { error: `skill "${input.skill}" is unavailable in the task checkout; update that checkout or choose another skill`, status: 400 };
+      const revision = skill.team?.commit ?? createHash('sha256').update(skill.body).digest('hex');
+      skillNotice = `Selected skill ${skill.name} (${skill.source}, ${revision})`;
+      text = `/${skill.name} ${text}\n\n${skillNotice}`;
+    }
+    const steeringId = randomUUID();
+    const body = { text, idempotencyKey: steeringId, ...(forward && forward.images.length > 0 ? { images: forward.images } : {}) };
     this.rememberTaskSource(id, input.projectId, input.runId);
     // Recorded only once the task took the message: a refusal changed nothing to report.
     const sent = () => {
       this.managerActed(id, { tasks: [followKey(input.projectId, input.runId)] }, 'you messaged that task since');
-      return { ok: true as const, ...(forward ? { forwarded: forward.forwarded } : {}) };
+      return { ok: true as const, ...(forward ? { forwarded: forward.forwarded } : {}), ...(skillNotice ? { notice: skillNotice } : {}) };
     };
     const path = `/p/${encodeURIComponent(input.projectId)}/runs/${encodeURIComponent(input.runId)}`;
     if (input.model || input.effort || input.freshContext) {
@@ -3638,6 +4184,7 @@ export class ManagerEngine {
       if (issue) return issue;
       const continued = await this.forward(`${path}/continue`, {
         method: 'POST',
+        managerId: id,
         body: {
           ...body,
           ...(model ? { model } : {}),
@@ -3645,13 +4192,28 @@ export class ManagerEngine {
           ...(input.freshContext ? { freshContext: true } : {}),
         },
       });
-      return continued.ok ? { ...sent(), ...(notice ? { notice } : {}) } : ManagerEngine.refusalOf(continued);
+      return continued.ok ? { ...sent(), steeringId, ...(notice ? { notice: [skillNotice, notice].filter(Boolean).join('\n') } : {}) } : ManagerEngine.refusalOf(continued);
     }
-    const delivered = await this.forward(`${path}/messages`, { method: 'POST', body });
-    if (delivered.ok) return sent();
+    const liveMessage = () => this.forward(`${path}/messages`, { method: 'POST', body, managerId: id });
+    const delivered = await liveMessage().catch(liveMessage);
+    if (delivered.ok) return { ...sent(), steeringId };
     if (delivered.status !== 409) return ManagerEngine.refusalOf(delivered);
-    const continued = await this.forward(`${path}/continue`, { method: 'POST', body });
-    return continued.ok ? sent() : ManagerEngine.refusalOf(continued);
+    const continued = await this.forward(`${path}/continue`, { method: 'POST', body, managerId: id });
+    return continued.ok ? { ...sent(), steeringId } : ManagerEngine.refusalOf(continued);
+  }
+
+  async answerTask(id: string, input: ManagerTaskAnswerInput): Promise<QuestionResult | ManagerRefusal> {
+    const scope = await this.toolScope(id, input.projectId, true);
+    if ('error' in scope) return scope;
+    if (scope.manager.inactive || !scope.manager.autonomous || managerAccessOf(scope.manager, input.projectId) !== 'write') {
+      return { error: 'answering a task requires an active autonomous manager with project write access', status: 403 };
+    }
+    if (!this.deps.answerTaskQuestion) return { error: 'task questions are unavailable', status: 409 };
+    return this.deps.answerTaskQuestion(
+      questionKey({ kind: 'task', projectId: input.projectId, runId: input.runId, requestId: input.requestId }),
+      input.text,
+      { manager: { id, name: scope.manager.name, ...(input.reason ? { reason: input.reason } : {}) } },
+    );
   }
 
   /** `--effort` on antigravity as the model variant that carries it (core/antigravity-effort.ts); a 400 naming the valid ones. */
@@ -3674,6 +4236,7 @@ export class ManagerEngine {
 
   /** `--model`/`--effort` against the runner and the host's model catalog; a 400 naming the valid ones. */
   private async modelIssue(runner: string, model: string | undefined, effort: string | undefined): Promise<ManagerRefusal | undefined> {
+    if (modelAlias(model)) return undefined;
     if (!isRunnerId(runner)) return undefined;
     let catalog: TaskModelCatalog | undefined;
     if ((MODEL_DISCOVERY_RUNNERS as readonly string[]).includes(runner)) {
@@ -3682,6 +4245,22 @@ export class ManagerEngine {
     }
     const issue = taskModelIssue({ runner, model, effort, catalog });
     return issue ? { error: issue, status: 400 } : undefined;
+  }
+
+  async finishTask(id: string, input: ManagerFinishTaskInput): Promise<{ finished: true } | ManagerRefusal> {
+    const scope = await this.toolScope(id, input.projectId, true);
+    if ('error' in scope) return scope;
+    if (scope.manager.inactive || !scope.manager.autonomous || managerAccessOf(scope.manager, input.projectId) !== 'write') {
+      return { error: 'closing a task requires an active autonomous manager with project write access', status: 403 };
+    }
+    const run = scope.source?.runs().find((candidate) => candidate.id === input.runId);
+    if (!run) return { error: 'task not found', status: 404 };
+    if (run.archived || (run.status !== 'review' && run.startedByManager?.id !== id)) {
+      return { error: 'this manager can accept an active review or close an idle task it started', status: 403 };
+    }
+    const path = `/p/${encodeURIComponent(input.projectId)}/runs/${encodeURIComponent(input.runId)}/finish`;
+    const response = await this.forward(path, { method: 'POST', managerId: id });
+    return response.ok ? { finished: true } : ManagerEngine.refusalOf(response);
   }
 
   /**
@@ -3719,6 +4298,112 @@ export class ManagerEngine {
       status: after.get(run.id) ?? run.status,
       children: liveDescendants.filter((childId) => after.get(childId) === 'cancelled'),
     };
+  }
+
+  /** Infrastructure findings go first to the autonomous manager responsible for the work. */
+  reportInfrastructureCause(entry: QueuedCause, startedByManager?: string): void {
+    if (this.disposed) return;
+    const connected = this.deps.store.list().filter((manager) => connectedTo(manager, entry.projectId));
+    const manager = connected.find(({ id }) => id === startedByManager)
+      ?? connected.find(({ projects }) => projects !== 'all') ?? connected[0];
+    if (!manager) return;
+    const messageId = `factory-infra:${entry.id}`;
+    if (this.deps.store.message(manager.id, messageId)) return;
+    const guidance = firstLine(entry.cause.fix, REPORT_REASON_LIMIT);
+    const delegated = !manager.inactive && manager.autonomous === true && managerAccessOf(manager, entry.projectId) === 'write';
+    const text = `[[task:${entry.projectId}/${entry.runId}]]\n\n${delegated
+      ? 'Scoring flagged an infrastructure issue. Investigate it and resolve it within your project scope.'
+      : "Scoring found an infrastructure issue that needs the owner's attention."}${guidance ? `\n\n${guidance}` : ''}`;
+    this.postDirect(manager.id, {
+      messageId, turn: 'watch',
+      text,
+      ...(delegated ? {} : { headline: 'Infrastructure issue from task scoring' }),
+      fields: {},
+      attentionKeys: [],
+    });
+    if (!delegated) return;
+    if (manager.followUp === false) {
+      this.addNote(manager.id, text);
+      return;
+    }
+    this.deps.store.updateState(manager.id, (state) => ({
+      ...state,
+      followups: [...state.followups, { ledger: messageId, line: text }],
+    }));
+    this.scheduleFollowup(manager.id);
+  }
+
+  reportHarnessRelease(projectId: string, report: HarnessReleaseReport): boolean {
+    if (this.disposed) return false;
+    const manager = this.deps.store.list().find(({ projects }) =>
+      projects !== 'all' && projects.length === 1 && projects[0] === projectId);
+    if (!manager) return false;
+    const messageId = `factory-release:${report.id}`;
+    if (this.deps.store.message(manager.id, messageId)) return true;
+    const current = report.version ?? report.commit.slice(0, 7);
+    const headline = `Harness release ${report.result.replaceAll('-', ' ')}`;
+    const text = [
+      `${headline} for ${current}${report.previous ? ` (previous ${report.previous})` : ''}.`,
+      ...(report.benchmark ? [
+        `Benchmark ${report.benchmark.passRate}%, baseline ${report.benchmark.baseline}%, tolerance ${report.benchmark.tolerance} points.`,
+      ] : []),
+      ...report.changes.map((change) => `- ${change}`),
+    ].join('\n');
+    this.postDirect(manager.id, { messageId, turn: 'watch', text, headline, fields: {}, attentionKeys: [] });
+    if (manager.followUp === false || this.inactive(manager.id)) {
+      this.addNote(manager.id, `${headline}. Cezar posted the report in this chat.`);
+      return true;
+    }
+    this.deps.store.updateState(manager.id, (state) => ({
+      ...state,
+      followups: [...state.followups, { ledger: messageId, line: text.slice(0, FOLLOWUP_EXCERPT_LIMIT) }],
+    }));
+    this.scheduleFollowup(manager.id);
+    return true;
+  }
+
+  async publishedArtifacts(id: string, projectId: string): Promise<{ artifacts: unknown[] } | ManagerRefusal> {
+    const scope = await this.toolScope(id, projectId, false);
+    if ('error' in scope) return scope;
+    const response = await this.forward(`/p/${encodeURIComponent(projectId)}/published-artifacts`);
+    if (!response.ok) return ManagerEngine.refusalOf(response);
+    return { artifacts: (await response.json()) as unknown[] };
+  }
+
+  async scores(id: string, input: ManagerScoresQuery): Promise<ScoresResponse | ManagerRefusal> {
+    const scope = await this.toolScope(id, input.projectId, false);
+    if ('error' in scope) return scope;
+    const query = new URLSearchParams({ groupBy: input.groupBy });
+    if (input.since) query.set('since', input.since);
+    const response = await this.forward(`/p/${encodeURIComponent(input.projectId)}/scores?${query}`);
+    return response.ok ? (await response.json()) as ScoresResponse : ManagerEngine.refusalOf(response);
+  }
+
+  async improve(id: string, projectId: string): Promise<AutomationRunResponse | ManagerRefusal> {
+    const scope = await this.toolScope(id, projectId, true);
+    if ('error' in scope) return scope;
+    if (managerAccessOf(scope.manager, projectId) === 'read') return { error: 'This project is read-only for this manager.', status: 403 };
+    const response = await this.forward('/p/' + encodeURIComponent(projectId) + '/automations/' +
+      FACTORY_IMPROVEMENT_AUTOMATION_ID + '/run?fromManager=1', { method: 'POST' });
+    return response.ok ? automationRunResponseSchema.parse(await response.json()) : ManagerEngine.refusalOf(response);
+  }
+
+  async raiseTaskBudget(id: string, input: ManagerTaskBudgetInput): Promise<RunBudgetResponse | ManagerRefusal> {
+    const scope = await this.toolScope(id, input.projectId, true);
+    if ('error' in scope) return scope;
+    if (managerAccessOf(scope.manager, input.projectId) === 'read') {
+      return { error: 'This project is read-only for this manager.', status: 403 };
+    }
+    const run = findRun(scope.source?.runs() ?? [], input.runId);
+    if (!run) return { error: 'task not found', status: 404 };
+    if (run.startedByManager?.id !== id) {
+      return { error: 'Only the manager that started this task can raise its budget.', status: 403 };
+    }
+    const response = await this.forward(`/p/${encodeURIComponent(input.projectId)}/runs/${encodeURIComponent(run.id)}/budget`, {
+      method: 'PATCH', body: input.budget,
+    });
+    if (!response.ok) return ManagerEngine.refusalOf(response);
+    return (await response.json()) as RunBudgetResponse;
   }
 
   async switchTask(id: string, input: ManagerSwitchTaskInput): Promise<ManagerCreateTaskResponse | ManagerRefusal> {
@@ -3814,23 +4499,74 @@ export class ManagerEngine {
       ...(pinned && run.agentProfile ? { agentProfile: run.agentProfile } : {}),
       ...(run.model ? { model: run.model } : {}),
       ...(effort ? { effort } : {}),
+      ...(run.secretNames !== undefined ? { secrets: run.secretNames } : {}),
+      ...(run.budget !== undefined ? { budget: run.budget } : {}),
     }, { runner: run.runner, agentProfile: run.agentProfile, allowed });
     if (!('error' in created)) this.managerActed(id, { tasks: [followKey(input.projectId, run.id)] }, 'you retried that task since');
     return created;
   }
 
+  private async checkScopeAction(id: string, action: ProjectScopeAction): Promise<ManagerRefusal | { manager: Manager; projects: string[] }> {
+    if (action.type === 'attach-project') {
+      const listing = await this.projectListing(id, true);
+      if ('error' in listing) return listing;
+      if (!listing.projects.some((project) => project.id === action.projectId)) {
+        return { error: 'registered project not found', status: 404 };
+      }
+    }
+    const manager = this.deps.store.get(id);
+    if (!manager) return { error: 'manager not found', status: 404 };
+    if (manager.projects === 'all') return { error: 'Change the all-projects scope in manager settings first.', status: 409 };
+    const connected = manager.projects.includes(action.projectId);
+    if (action.type === 'attach-project') {
+      if (connected) return { error: 'Project is already attached. Change its access in manager settings.', status: 409 };
+      return { manager, projects: [...manager.projects, action.projectId] };
+    }
+    if (!connected) return { error: 'Project is not attached.', status: 409 };
+    if (manager.projects.length === 1) return { error: 'A manager must keep at least one project.', status: 409 };
+    return { manager, projects: manager.projects.filter((project) => project !== action.projectId) };
+  }
+
   /** Checked against the forge now, so a card never offers a merge that was already impossible. */
   private async stampAction(id: string, action: ManagerActionRequest): Promise<ManagerActionRequest | ManagerRefusal> {
+    if (action.type === 'add-project') {
+      const target = checkoutRef(action.target)?.cloneUrl
+        ?? (isAbsolutePath(action.target) || /^~[/\\]/.test(action.target) ? action.target : undefined);
+      if (!target || /[\p{Cc}]/u.test(target)) {
+        return { error: 'Give an absolute folder path or a GitHub or Azure Repos URL.', status: 400 };
+      }
+      return { ...action, target };
+    }
+    if (isProjectScopeAction(action)) {
+      const checked = await this.checkScopeAction(id, action);
+      return 'error' in checked ? checked : action;
+    }
     if (action.type === 'add-job') return action;
     // Claude's server name, never the agent's: the card is what the user decides on.
     if (action.type === 'connector-call') return { ...action, connectorName: connectorDisplayName(action.connector, this.deps.store.state(id).connectors).slice(0, 200) };
     const prefix = `/p/${encodeURIComponent(action.projectId)}`;
+    if (action.type === 'remove-artifact') {
+      const response = await this.forward(`${prefix}/published-artifacts`);
+      if (!response.ok) return ManagerEngine.refusalOf(response);
+      const entries = (await response.json()) as Array<{ id: string; label: string }>;
+      const entry = entries.find(({ id }) => id === action.artifactId);
+      if (!entry) return { error: 'published artifact not found', status: 404 };
+      return { ...action, label: entry.label };
+    }
     if (action.type === 'merge-pr') {
-      const response = await this.forward(`${prefix}/github/prs/${action.number}/merge-state`);
+      // A reviewed head is compared with the live forge, never a cached read (factory D6, v5.39).
+      const response = await this.forward(`${prefix}/github/prs/${action.number}/merge-state${action.headSha !== undefined ? '?refresh=1' : ''}`);
       if (!response.ok) return ManagerEngine.refusalOf(response);
       const body = (await response.json()) as { available: boolean; reason?: string; mergeState?: { title: string; state: string; headSha: string } };
       if (!body.available || !body.mergeState) return { error: body.reason ?? 'GitHub merge is unavailable', status: 409 };
       if (body.mergeState.state !== 'open') return { error: `#${action.number} is already ${body.mergeState.state}`, status: 409 };
+      // A supplied head is the reviewed one: a precondition, never restamped (factory D6, v5.39).
+      if (action.headSha !== undefined) {
+        if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(action.headSha)) return { error: '--head must be the full commit SHA that was reviewed', status: 400 };
+        if (action.headSha.toLowerCase() !== body.mergeState.headSha.toLowerCase()) {
+          return { error: `#${action.number}'s head moved: reviewed ${action.headSha.slice(0, 12)}, now ${body.mergeState.headSha.slice(0, 12)}. Review the new head first.`, status: 409 };
+        }
+      }
       // The forge's title, never the agent's: the card is what the user decides on.
       return { ...action, title: body.mergeState.title.slice(0, 1000), headSha: body.mergeState.headSha };
     }
@@ -3843,7 +4579,7 @@ export class ManagerEngine {
     return { ...action, name: automation.name.slice(0, 1000), revision: automation.revision, summary: clipSummary(JSON.stringify(definition)) };
   }
 
-  async propose(id: string, input: ManagerProposeActionInput): Promise<{ actionId: string; status: ManagerActionStatus; replaced?: string[]; alsoWaitingIn?: string[] } | ManagerRefusal> {
+  async propose(id: string, input: ManagerProposeActionInput): Promise<{ actionId: string; status: ManagerActionStatus; replaced?: string[]; alsoWaitingIn?: string[]; result?: string } | ManagerRefusal> {
     const scope = await this.toolScope(id, actionProject(input.action), true);
     if ('error' in scope) return scope;
     const refused = accessRefusal(scope.manager, input.action);
@@ -3856,10 +4592,20 @@ export class ManagerEngine {
     }
     const action = await this.stampAction(id, input.action);
     if ('error' in action) return action;
+    const stillAutonomous = () => this.deps.store.get(id)?.autonomous === true;
+    if (stillAutonomous() && input.action.type === 'merge-pr' && !input.action.headSha) {
+      return { error: 'No reviewed head SHA was passed. Retry with --head <full sha> of the reviewed head.', status: 409 };
+    }
     // From here to `publish` nothing awaits, so two racing proposals see each other's card.
     const same = (other: ManagerActionRequest) => actionKey(other) === actionKey(action) && sameMethod(other, action);
     const pending = this.deps.store.messages(id).find((message) => message.kind === 'action' && message.status === 'pending' && same(message.action));
-    if (pending) return { actionId: pending.id, status: 'pending' };
+    const running = this.deps.store.messages(id).find((message) =>
+      message.kind === 'action' && message.status === 'running' && same(message.action));
+    if (running) return { actionId: running.id, status: 'running' };
+    if (pending?.kind === 'action') {
+      if (stillAutonomous()) return this.runAutonomous(id, pending.id, []);
+      return { actionId: pending.id, status: 'pending' };
+    }
     // One waiting card per PR or automation: a new head, method or revision replaces the older card.
     const replaced: string[] = [];
     for (const older of this.deps.store.messages(id)) {
@@ -3882,9 +4628,19 @@ export class ManagerEngine {
     if (action.type === 'merge-pr') this.managerActed(id, { prs: [{ projectId: action.projectId, number: action.number }] }, `you proposed merging #${action.number} since`);
     this.deps.telemetry?.track('manager_action_proposed', managerActionLabel(action));
     this.emitChange(id);
+    if (stillAutonomous()) return this.runAutonomous(id, message.id, replaced);
     // An approval always waits on the user, so it never needs the agent's judgement.
     this.alert(id, message, `Needs your approval: ${describeAction(action)}`, 'approval');
     return { actionId: message.id, status: 'pending', ...(replaced.length ? { replaced } : {}), ...(alsoWaitingIn.length ? { alsoWaitingIn } : {}) };
+  }
+
+  /** Autonomous: the card is the record, not a question — it runs now, as an approval would. */
+  private async runAutonomous(id: string, actionId: string, replaced: string[]): Promise<{ actionId: string; status: ManagerActionStatus; replaced?: string[]; result?: string }> {
+    const decided = await this.decide(id, actionId, 'approve', {}, false, true);
+    const settled = this.deps.store.message(id, actionId);
+    const status = settled?.kind === 'action' ? settled.status : 'failed';
+    const result = settled?.kind === 'action' ? settled.result : 'error' in decided ? decided.error : undefined;
+    return { actionId, status, ...(result ? { result } : {}), ...(replaced.length ? { replaced } : {}) };
   }
 
   /**
@@ -3935,13 +4691,14 @@ export class ManagerEngine {
     }
   }
 
-  /** The only path to a merge or an enabled automation; the agent's tools cannot reach it. */
+  /** Apply a decision from the cockpit or the autonomous action path. */
   async decide(
     id: string,
     actionId: string,
     decision: 'approve' | 'reject' | 'dismiss',
     ctx: ManagerTelemetryContext = {},
     onlyIfStale = false,
+    autonomous = false,
   ): Promise<{ ok: true } | ManagerRefusal> {
     const manager = this.deps.store.get(id);
     if (!manager) return { error: 'manager not found', status: 404 };
@@ -3981,11 +4738,14 @@ export class ManagerEngine {
       const connected = projectId === undefined || (await this.sources(manager)).some((source) => source.id === projectId);
       // Read fresh: access may have been lowered while the card waited.
       const refused = accessRefusal(this.deps.store.get(id) ?? manager, message.action);
-      outcome = !connected
+      const revoked = autonomous && this.deps.store.get(id)?.autonomous !== true;
+      outcome = revoked
+        ? { ok: false, result: 'Autonomous mode was disabled before the action ran.' }
+        : !connected
         ? { ok: false, result: `This manager is no longer connected to ${projectId}.` }
         : refused
           ? { ok: false, result: refused }
-          : await this.perform(id, message.action);
+          : await this.perform(id, message.action, ctx, autonomous);
     } catch (cause) {
       // `running` has no other exit but a restart.
       outcome = { ok: false, result: cause instanceof Error ? cause.message : String(cause) };
@@ -4087,7 +4847,94 @@ export class ManagerEngine {
     }
   }
 
-  private async perform(id: string, action: ManagerActionRequest): Promise<{ ok: boolean; result: string; dismissed?: boolean }> {
+  private findCheckout(listing: ManagerProjectsResponse, url: string) {
+    return listing.projects.find((row) => !row.unregistered && checkoutRef(row.repoUrl ?? '')?.cloneUrl === url);
+  }
+
+  private async addProject(id: string, target: string, autonomous: boolean): Promise<{ ok: boolean; result: string }> {
+    const canAdd = (manager: Manager): boolean => !autonomous || (manager.autonomous === true && manager.access !== 'read');
+    const before = this.deps.store.get(id);
+    if (!before || !canAdd(before)) return { ok: false, result: 'Manager permissions changed. Propose the project again.' };
+
+    const ref = checkoutRef(target);
+    const listing = ref ? await this.projectListing(id, true) : undefined;
+    if (listing && 'error' in listing) return { ok: false, result: listing.error };
+    let project = listing && ref ? this.findCheckout(listing, ref.cloneUrl) : undefined;
+    if (!project) {
+      const response = await this.forward(ref ? '/projects/checkout' : '/projects', {
+        method: 'POST', body: ref ? { url: ref.cloneUrl } : { root: target },
+      });
+      if (!response.ok && (ref || response.status !== 409)) {
+        return { ok: false, result: (await ManagerEngine.refusalOf(response)).error };
+      }
+      const registered = registerProjectResponseSchema.safeParse(await response.json().catch(() => undefined));
+      if (!registered.success) return { ok: false, result: 'Could not register that project.' };
+      project = { ...registered.data.project, access: null, supervisors: [] };
+    }
+
+    const { id: projectId, root } = project;
+    const current = this.deps.store.get(id);
+    if (!current || !canAdd(current) || (autonomous && managerAccessOf(current, projectId) === 'read')) {
+      return { ok: false, result: `Registered ${projectId} at ${root}. This manager does not have write access there.` };
+    }
+    if (!connectedTo(current, projectId) || managerAccessOf(current, projectId) === 'read') {
+      this.deps.store.update(id, (manager) => ({
+        ...manager,
+        projects: manager.projects === 'all' || manager.projects.includes(projectId) ? manager.projects : [...manager.projects, projectId],
+        projectAccess: { ...manager.projectAccess, [projectId]: 'write' },
+        updatedAt: this.iso(),
+      }));
+      this.reschedule();
+    }
+
+    if (this.charterStarts.has(projectId)) return { ok: true, result: `Attached ${projectId}. Another onboarding action is starting its charter task.` };
+    this.charterStarts.add(projectId);
+    try {
+      return await this.startProjectCharter(id, projectId, root);
+    } finally {
+      this.charterStarts.delete(projectId);
+    }
+  }
+
+  private async startProjectCharter(id: string, projectId: string, root: string): Promise<{ ok: boolean; result: string }> {
+    if (await hasCommittedCharter(root)) return { ok: true, result: `Attached ${projectId}. Its charter is already committed.` };
+    const title = 'Draft the project charter';
+    const source = (await this.deps.projects()).find((entry) => entry.id === projectId);
+    const existing = source?.runs().find((run) => run.title === title && !run.archived && run.status !== 'failed' && run.status !== 'cancelled');
+    if (existing) return { ok: true, result: `Attached ${projectId}. Charter task: [[task:${projectId}/${existing.id}]].` };
+    const task = await this.createTask(id, {
+      projectId, title, secrets: [],
+      task: 'Draft .ai/project.md using this repository’s README, AGENTS.md, planning docs and recent history. Include Vision, Goals, Non-goals, Backlog, Progress and Open questions. Link existing roadmaps and flag decisions the owner must make. Change only the charter and return it to the supervising manager for review.',
+    });
+    return 'error' in task
+      ? { ok: false, result: `Attached ${projectId} at ${root}. Charter task could not start: ${task.error}. Retry using this folder path.` }
+      : { ok: true, result: `Attached ${projectId}. Charter task: [[task:${projectId}/${task.runId}]].` };
+  }
+
+  private async perform(id: string, action: ManagerActionRequest, ctx: ManagerTelemetryContext, autonomous: boolean): Promise<{ ok: boolean; result: string; dismissed?: boolean }> {
+    if (action.type === 'add-project') return this.addProject(id, action.target, autonomous);
+    if (isProjectScopeAction(action)) {
+      const checked = await this.checkScopeAction(id, action);
+      if ('error' in checked) return { ok: false, result: checked.error };
+      const { manager, projects } = checked;
+      if (autonomous && scopeChangeExceedsGrant(manager, action)) {
+        return { ok: false, result: 'This manager cannot change its own read-only project grant.' };
+      }
+      const projectAccess = action.type === 'attach-project'
+        ? { ...manager.projectAccess, [action.projectId]: action.access }
+        : { ...manager.projectAccess };
+      // Keep a read-only override so detaching and reattaching cannot grant write.
+      if (action.type === 'detach-project' && projectAccess[action.projectId] !== 'read') delete projectAccess[action.projectId];
+      const updated = this.deps.store.update(id, (current) => ({
+        ...current, projects, projectAccess, updatedAt: this.iso(),
+      }));
+      if (!updated) return { ok: false, result: 'manager not found' };
+      this.deps.telemetry?.track('manager_settings_changed', 'projects', ctx);
+      this.reschedule();
+      return { ok: true, result: action.type === 'attach-project'
+        ? `Attached ${action.projectId} with ${action.access} access`
+        : `Detached ${action.projectId}` };
+    }
     if (action.type === 'connector-call') return this.callConnector(id, action);
     if (action.type === 'add-job') {
       // Counted from now: an approved job must not fire seconds after the click.
@@ -4095,6 +4942,11 @@ export class ManagerEngine {
       return 'error' in added ? { ok: false, result: added.error } : { ok: true, result: `Added job ${action.name}` };
     }
     const prefix = `/p/${encodeURIComponent(action.projectId)}`;
+    if (action.type === 'remove-artifact') {
+      const response = await this.forward(`${prefix}/published-artifacts/${action.artifactId}`, { method: 'DELETE' });
+      if (response.ok) return { ok: true, result: `Removed ${action.label ?? action.artifactId}` };
+      return { ok: false, result: (await ManagerEngine.refusalOf(response)).error };
+    }
     if (action.type === 'enable-automation') {
       const current = await this.forward(`${prefix}/automations/${encodeURIComponent(action.automationId)}`);
       if (!current.ok) return { ok: false, result: (await ManagerEngine.refusalOf(current)).error };
@@ -4176,8 +5028,15 @@ function descendantsOf(runs: RunRecord[], rootId: string): RunRecord[] {
 const askNote = (message: Extract<ManagerMessage, { kind: 'assistant' }>): string =>
   `Your ${message.turn} turn asked the user, who answers in their next message: ${(message.ask?.questions ?? []).map((question) => `${question.header}: ${question.question}`).join(' / ')}`.slice(0, 2_000);
 
+type ProjectScopeAction = Extract<ManagerActionRequest, { type: 'attach-project' | 'detach-project' }>;
+const isProjectScopeAction = (action: ManagerActionRequest): action is ProjectScopeAction =>
+  action.type === 'attach-project' || action.type === 'detach-project';
+
+const scopeChangeExceedsGrant = (manager: Manager, action: ProjectScopeAction): boolean =>
+  action.type === 'attach-project' && action.access === 'write' && managerAccessOf(manager, action.projectId) === 'read';
+
 const actionProject = (action: ManagerActionRequest): string | undefined =>
-  action.type === 'add-job' || action.type === 'connector-call' ? undefined : action.projectId;
+  action.type === 'add-job' || action.type === 'add-project' || action.type === 'connector-call' || isProjectScopeAction(action) ? undefined : action.projectId;
 
 /** Also read at the decision: a grant revoked while the card waited fails it. */
 const accessRefusal = (manager: Manager, action: ManagerActionRequest): string | undefined => {
@@ -4197,6 +5056,9 @@ const actionKey = (action: ManagerActionRequest): string => {
   if (action.type === 'merge-pr') return `merge:${action.projectId}:${action.number}:${action.headSha}`;
   if (action.type === 'enable-automation') return `enable:${action.projectId}:${action.automationId}:${action.revision}`;
   if (action.type === 'connector-call') return `connector:${action.connector}:${action.tool}:${canonicalJson(action.args)}`;
+  if (action.type === 'remove-artifact') return `artifact:${action.projectId}:${action.artifactId}`;
+  if (isProjectScopeAction(action)) return `${action.type}:${action.projectId}:${action.type === 'attach-project' ? action.access : ''}`;
+  if (action.type === 'add-project') return `add-project:${action.target}`;
   return `job:${action.name}:${action.everyMinutes}:${action.prompt}`;
 };
 
@@ -4221,6 +5083,10 @@ export const describeAction = (action: ManagerActionRequest): string => {
   if (action.type === 'merge-pr') return `Merge of ${action.projectId}#${action.number}`;
   if (action.type === 'enable-automation') return `Enabling automation ${action.name ?? action.automationId}`;
   if (action.type === 'connector-call') return `Calling ${action.tool} on ${action.connectorName ?? action.connector}`;
+  if (action.type === 'remove-artifact') return `Removing project file ${action.label ?? action.artifactId}`;
+  if (action.type === 'attach-project') return `Attaching ${action.projectId} with ${action.access} access`;
+  if (action.type === 'detach-project') return `Detaching ${action.projectId}`;
+  if (action.type === 'add-project') return `Adding project ${action.target}`;
   return `Adding job ${action.name}`;
 };
 

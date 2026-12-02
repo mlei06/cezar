@@ -7,12 +7,15 @@ import { readFile, realpath } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { cezarHomeDir } from '../paths.ts';
 import { parseArgs } from 'node:util';
-import type { ManagerCancelTaskResponse, ManagerCreateTaskResponse, ManagerFollowTaskResponse, ManagerForwarded, ManagerMemoryResponse, ManagerMessage, ManagerSnapshot, ManagerSnapshotProject, ManagerTaskMessageResponse } from '@open-mercato/cezar-contract';
-import { managerAccessOf, managerMemoryKeySchema, managerMemoryKindSchema, managerTaskEffortSchema, MANAGER_MEMORY_LIMITS, type Manager } from '@open-mercato/cezar-contract';
+import type { ManagerAgentsResponse, ManagerCancelTaskResponse, ManagerCreateTaskResponse, ManagerFollowTaskResponse, ManagerForwarded, ManagerMemoryResponse, ManagerMessage, ManagerSnapshot, ManagerSnapshotProject, ManagerTaskMessageResponse, WorkflowCatalogEntry } from '@open-mercato/cezar-contract';
+import { managerRecordCommandSchema, managerProjectsResponseSchema, agentStepSecretsSchema, RUNNER_IDS, runnerSchema, runnerDiscoversModels, runnerModelCatalogResponseSchema, runBudgetSchema, secretsListSchema, skillSchema, managerAccessOf, managerMemoryKeySchema, managerMemoryKindSchema, managerTaskEffortSchema, MANAGER_MEMORY_LIMITS, type Manager } from '@open-mercato/cezar-contract';
 import { runAutomationCommand } from '../automations/automation-cli.ts';
 import { missingCockpitMessage } from '../cockpit-address.ts';
 import { parseConnectorTool } from './connectors.ts';
 import { MANAGER_COMMANDS, MANAGER_JOB_SUBCOMMANDS, MANAGER_MEMORY_SUBCOMMANDS, MANAGER_TASK_SUBCOMMANDS } from './cli-vocabulary.ts';
+import { managerSkillSources } from './manager-skills.ts';
+import { KNOWN_PRESETS_BY_RUNNER } from '../core/model-presets.ts';
+import { STATIC_EFFORTS } from './task-model.ts';
 import { recentTasks } from './snapshot.ts';
 import { sameModel } from '../runs/reported-model.ts';
 
@@ -38,8 +41,9 @@ const USAGE = `cez manager — the tools of a cezar manager's agent (CEZ_MANAGER
 
   cez manager status | attention | tasks | prs   what is going on (add --json for data)
   cez manager task <run> [--project <id>]        one task, its model, PR, last message and children
-  cez manager task create --project <id> [--title t] [--workflow w] [--runner r] [--account id] [--model m] [--effort e] [--dispatch] "<objective>"
-  cez manager task say --project <id> <run> [--model m] [--effort e] [--fresh] "<text>"
+  cez manager task create --project <id> [--title t] [--workflow w] [--skill s] [--runner r] [--account id] [--model m] [--effort e] [--dispatch] "<objective>"
+  cez manager task say --project <id> <run> [--model m] [--effort e] [--fresh] [--skill name] "<text>"
+  cez manager task answer --project <id> <run> --question <id> [--reason "<why>"] "<answer>"
                                                  --model/--effort/--fresh only when it continues a finished task;
                                                  --fresh starts a new session with no prior conversation
   cez manager task switch --project <id> <run> [--runner r] [--account id] [--model m] [--effort e]
@@ -55,8 +59,8 @@ const USAGE = `cez manager — the tools of a cezar manager's agent (CEZ_MANAGER
         --from-message <id>          the same for a given chat message
         --file <path> | --stdin      append the text of a file, or of stdin
         --allow-placeholder          send text holding a marker such as [transcript here] or PASTE anyway
-  cez manager workflows --project <id> [--json]  each workflow and what it can do (push, open a PR, post to GitHub)
-  cez manager merge --project <id> <number> [--method merge|squash|rebase] [--title t] [--reason "…"]
+  cez manager workflows|secrets|skills|models|agents [--project <id>] [--json]
+  cez manager merge --project <id> <number> [--head <sha>] [--method merge|squash|rebase] [--title t] [--reason "…"]
                                                  proposes a merge; the user approves it in the chat
   cez manager automation --project <id> <cez automation args>
                                                  always paused, editing one pauses it; enable proposes;
@@ -70,6 +74,10 @@ const USAGE = `cez manager — the tools of a cezar manager's agent (CEZ_MANAGER
                                                  proposes one connector call (--tool may also be the full
                                                  mcp__<key>__<tool>); the user approves it in the chat and
                                                  cezar runs exactly that call
+  cez manager guide                            show the manage-project skill
+  cez manager skills --project <id>             list the project skills
+  cez manager records --project <id> [--id <plan-or-note-id>]
+  cez manager records --project <id> --apply '<JSON command>'
   cez manager rename "<role>"                    a short role the user recognizes it by
 
   Every command and subcommand takes --help.`;
@@ -115,16 +123,22 @@ const HELP: Record<string, string> = {
   tasks: SNAPSHOT_HELP('tasks', "Every connected project's tasks, the user's own included, with their model, effort and PR."),
   prs: SNAPSHOT_HELP('prs', 'Open pull requests and their status.'),
   task: `cez manager task <run> [--project <id>]
-cez manager task create|say|switch|cancel|retry|follow|unfollow …   (each takes --help)
+cez manager task create|say|switch|cancel|retry|budget|follow|unfollow …   (each takes --help)
 
 One task as JSON: status, startedBy, runner, model, actualModel (what the agent reported running), effort, prNumber/prUrl, its last message and its children.
   --project <id>   the task's project; found from the snapshot when omitted`,
-  'task create': `cez manager task create --project <id> [flags] "<objective>"
+  'task create': `cez manager task create --project <id> [--artifact <id>] [flags] "<objective>"
 
 Starts a task.
   --project <id>     the project (required unless only one is connected)
   --title <t>        its title
   --workflow <w>     a workflow name (default quick-task); see cez manager workflows
+  --artifact <id>    stage a published project file (repeatable)
+  --secrets <names>  comma-separated agent secret names; pass an empty string for none
+  --budget-usd <n>   record a positive USD budget
+  --budget-tokens <n>  record a positive integer input-token budget
+  --budget-minutes <n>  record a positive active-minute budget
+  --skill <s>        attach one skill, as the composer's /skill does: it is installed into the task
   --runner <r>       the agent backend, e.g. claude or codex, from the manager's allowed task accounts
   --account <id>     the agent account id from those accounts
                      Omit both to use the manager's settings: its first allowed account with usage capacity,
@@ -136,6 +150,23 @@ Starts a task.
   --effort <e>       ${EFFORTS.join(' | ')}; refused when the runner or model has no such level
   --dispatch         start it as the root of a dispatch tree, only for work worth splitting;
                      ignored in a trunk-based project, whose tasks work in its checkout${CONTENT_HELP}`,
+  projects: 'cez manager projects [--all] [--json] — list connected or registered projects and their managers. Use projects attach <id> [--access read|write] or projects detach <id> to propose a scope change. Use projects add <repo URL or folder> to onboard a project.',
+  artifacts: 'cez manager artifacts --project <id>',
+  'remove-artifact': 'cez manager remove-artifact --project <id> <artifact-id> [--reason "…"]',
+  scores: 'cez manager scores [--project <id>] [--since <date|7d>] [--group-by scorer|category|target]',
+  improve: 'cez manager improve [--project <id>]',
+  'task budget': 'cez manager task budget <run> [--project <id>] [--tokens N] [--minutes N] [--usd N] — raise a task budget.',
+  records: `cez manager records --project <id> [--id <record>]
+cez manager records --project <id> --apply '<JSON>'
+  create-plan: objective, acceptance, nextAction, steps [{id, title, dependsOn?, taskIds?}], prerequisites?, decisions?
+  update-plan: id, revision, nextAction?, status?, blocker?, decision?, addSteps?
+  update-step: id, revision, stepId, state?, taskIds?, evidence?
+  complete-plan: id, revision, evidence
+  create-note: title, body, planId?, evidence?
+  acknowledge-note: id, revision, ownerRequestMessageId (owner's current /ack-note <id> message)
+  resolve-note: id, revision
+
+Put the action name in the JSON's action field. Read the current revision before changing a record.`,
   'task say': `cez manager task say --project <id> <run> [flags] "<text>"
 
 Messages a running task, or continues a finished one with the text.
@@ -145,12 +176,14 @@ Messages a running task, or continues a finished one with the text.
   --fresh            continue in a new agent session with no prior conversation (a finished task only):
                      same task id, worktree, branch and PR, but nothing anchors it on earlier verdicts.
                      The text is all it is told, so make it self-contained, e.g. the PR and what to check${CONTENT_HELP}`,
+  'task answer': 'cez manager task answer --project <id> <run> --question <id> [--reason "<why>"] "<answer>"\n\nAnswers the active worker question or workflow gate in a writable project. The task records the manager as the actor.',
   'task switch': `cez manager task switch --project <id> <run> [--runner r] [--account id] [--model m] [--effort e]
 
 Choose at least one agent flag. Switches a queued task before it starts, interrupts a live agent turn,
 or continues a settled task with its conversation. Keeps the run id, worktree, branch, and history.
 The choice applies to unfinished agent steps that use the replaced runner.
 Only a task this manager started, unless the user allowed "Cancel or switch any task" in its settings.`,
+  'task finish': 'cez manager task finish --project <id> <run> — accept a task in review or close a supervised idle session after verifying its work.',
   'task cancel': `cez manager task cancel --project <id> <run> [--reason "…"]
 
 Stops the task and every task it dispatched, and marks them cancelled. Their worktree and branch stay.
@@ -176,10 +209,15 @@ The project's workflows, each with what it can do: push, open-pr, posts-to-githu
 For review-only work pick a read-only one (review-pr when it exists).
   --project <id>   the project
   --json           the raw list`,
+  secrets: 'cez manager secrets [--project <id>] [--json] — project and workspace secret metadata.',
+  skills: 'cez manager skills [--project <id>] [--json] — skills available to tasks.',
+  models: 'cez manager models [--project <id>] [--runner <runner>] [--json] — model and effort catalogs.',
+  agents: 'cez manager agents [--project <id>] [--json] — task accounts and usage limits.',
   merge: `cez manager merge --project <id> <number> [flags]
 
 Proposes merging a pull request; the user approves it in the chat.
   --project <id>     the project
+  --head <sha>       the full head SHA you reviewed; refused if the PR moved
   --method <m>       merge | squash | rebase
   --title <t>        the merge commit title
   --reason "…"       why, shown on the card`,
@@ -319,12 +357,20 @@ async function workflowNames(url: string | undefined, env: ManagerCliEnv, io: Ma
 }
 
 /** One workflow's line: name, description and, when the cockpit says, what it can do. */
-interface WorkflowRow { name: string; description?: string; capabilities?: { push?: boolean; openPr?: boolean; postToGithub?: boolean } }
+type WorkflowRow = Pick<WorkflowCatalogEntry, 'name' | 'description' | 'budget'>
+  & Partial<Pick<WorkflowCatalogEntry, 'steps' | 'graph' | 'capabilities'>>;
 function workflowLine(workflow: WorkflowRow): string {
   const caps = workflow.capabilities;
   const can = caps ? [caps.push && 'push', caps.openPr && 'open-pr', caps.postToGithub && 'posts-to-github'].filter(Boolean) : [];
   const tag = caps ? `[${can.length > 0 ? can.join(', ') : 'read-only'}]` : '[capabilities unknown]';
-  return `${workflow.name}  ${workflow.description?.replace(/\s+/g, ' ').trim() || '-'}  ${tag}`;
+  const steps = workflow.graph?.nodes.filter((node) => node.type === 'agent') ?? workflow.steps ?? [];
+  const models = [...new Set(steps.flatMap((step) => step.model ? [step.runner ? `${step.runner}/${step.model}` : step.model] : []))];
+  const { tokens, minutes } = workflow.budget ?? {};
+  const budget = [tokens !== undefined && `${tokens} tokens`, minutes !== undefined && `${minutes} min`].filter(Boolean);
+  return [workflow.name, workflow.description?.replace(/\s+/g, ' ').trim() || '-', tag,
+    ...(models.length ? [`model: ${models.join(', ')}`] : []),
+    ...(budget.length ? [`budget: ${budget.join(', ')}`] : []),
+  ].join('  ');
 }
 
 /** "opus → claude-opus-5-5", "auto → …" when no model was asked for; one name when the two agree. */
@@ -459,8 +505,20 @@ export async function runManagerCommand(
    */
   const propose = async (body: { action: Record<string, unknown>; reason?: string }, what: string) => {
     const before = await call<{ messages: Array<{ id: string; at: string }> }>('/messages?pending=1&limit=500');
-    const proposed = await call<{ actionId: string; replaced?: string[]; alsoWaitingIn?: string[] }>('/actions', { method: 'POST', body });
+    const proposed = await call<{ actionId: string; status?: string; result?: string; replaced?: string[]; alsoWaitingIn?: string[] }>('/actions', { method: 'POST', body });
     const waiting = before.messages.find((message) => message.id === proposed.actionId);
+    // An autonomous manager's action ran at once, a reused card included: the settled status wins over the snapshot.
+    if (proposed.status === 'running') {
+      io.log(`running ${proposed.actionId}: ${what} is already in progress`);
+      return;
+    }
+    if (proposed.status && proposed.status !== 'pending') {
+      io.log(proposed.status === 'done'
+        ? `done ${proposed.actionId}: ${what} — ${proposed.result ?? 'ok'}`
+        : `${proposed.status} ${proposed.actionId}: ${what} did not happen — ${proposed.result ?? 'no reason given'}`);
+      return;
+    }
+    if (proposed.result) io.log(proposed.result);
     io.log(waiting
       ? `already pending ${proposed.actionId} (proposed ${waiting.at}): ${what} still waits for the user's approval on that card, earlier in the chat. No new card was added; point the user to it instead of asking again.`
       : `proposed ${proposed.actionId}: ${what} waits for the user's approval in the chat`);
@@ -489,6 +547,48 @@ export async function runManagerCommand(
 
   try {
     switch (command) {
+      case 'projects': {
+        const [operation, ...args] = rest;
+        if (operation === 'add') {
+          const { positionals, values } = parse('projects', args, { reason: { type: 'string' } }, true);
+          const [target] = positionals;
+          if (!target || positionals.length !== 1) fail('give exactly one repository URL or folder path');
+          await propose({
+            action: { type: 'add-project', target },
+            ...(values.reason ? { reason: values.reason } : {}),
+          }, 'adding a project and drafting its charter');
+          return 0;
+        }
+        if (operation === 'attach' || operation === 'detach') {
+          const { positionals, values } = parse('projects', args, {
+            ...(operation === 'attach' ? { access: { type: 'string' } as const } : {}),
+            reason: { type: 'string' },
+          }, true);
+          const [projectId] = positionals;
+          if (!projectId || positionals.length !== 1) fail('give exactly one registered project ID');
+          const access = values.access ?? 'read';
+          if (access !== 'read' && access !== 'write') fail('--access must be read or write');
+          await propose({
+            action: operation === 'attach' ? { type: 'attach-project', projectId, access } : { type: 'detach-project', projectId },
+            ...(values.reason ? { reason: values.reason } : {}),
+          }, `${operation === 'attach' ? 'attaching' : 'detaching'} ${projectId}`);
+          return 0;
+        }
+        const { values } = parse('projects', rest, { all: { type: 'boolean' }, json: { type: 'boolean' } });
+        const listing = managerProjectsResponseSchema.parse(await call(values.all ? '/projects?all=1' : '/projects'));
+        if (values.json) {
+          printJson(listing);
+        } else if (!listing.projects.length) {
+          io.log(values.all ? 'No registered projects.' : 'No connected projects.');
+        } else {
+          for (const { id, name, root, repoUrl, forge, status, access, supervisors } of listing.projects) {
+            const leads = supervisors.map((manager) => `${manager.name} [${manager.access}]`).join(', ');
+            io.log(`${id} (${name}) · ${access ?? 'not connected'} · ${forge ?? 'local'} · ${status} · ${repoUrl ?? root} · managers: ${leads || 'none'}`);
+          }
+        }
+        return 0;
+      }
+
       case 'status':
       case 'attention':
       case 'tasks':
@@ -550,10 +650,24 @@ export async function runManagerCommand(
           const { values, positionals } = parse('task create', taskArgs, {
             project: { type: 'string' }, title: { type: 'string' }, workflow: { type: 'string' },
             runner: { type: 'string' }, account: { type: 'string' }, model: { type: 'string' }, effort: { type: 'string' }, dispatch: { type: 'boolean' },
+            artifact: { type: 'string', multiple: true }, skill: { type: 'string' }, secrets: { type: 'string' },
+            'budget-usd': { type: 'string' }, 'budget-tokens': { type: 'string' }, 'budget-minutes': { type: 'string' },
             ...CONTENT_OPTIONS,
           }, true);
+          const secrets = values.secrets === undefined ? undefined
+            : agentStepSecretsSchema.safeParse(values.secrets === '' ? [] : values.secrets.split(',').map((name) => name.trim()));
+          if (secrets && !secrets.success) fail('--secrets must contain comma-separated secret names, or be empty');
+          const budgetFlags = { usd: values['budget-usd'], tokens: values['budget-tokens'], minutes: values['budget-minutes'] };
+          const entries = Object.entries(budgetFlags).filter((entry) => entry[1] !== undefined);
+          const budget = entries.length === 0 ? undefined : runBudgetSchema.safeParse(Object.fromEntries(
+            entries.map(([key, value]) => [key, Number(value)]),
+          ));
+          if (budget && !budget.success) fail('budget flags must be positive numbers, with a whole number for --budget-tokens');
           const effort = effortOf(values.effort);
-          const { text: task, ...content } = await contentOf(positionals, values, io, env);
+          if (values.skill !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(values.skill)) fail(`--skill takes one skill name, e.g. --skill write-cezar-workflow, not '${values.skill}'`);
+          const { text: objective, ...content } = await contentOf(positionals, values, io, env);
+          // Attached as the composer does: a leading `/name`, which installs the skill into the task.
+          const task = values.skill ? `/${values.skill} ${objective ?? ''}`.trim() : objective;
           if (!task && !content.fromMessage) fail('an objective is required: cez manager task create --project <id> "<objective>" (or --attach-last-user-message)');
           const project = await projectOf(values.project);
           const created = await call<ManagerCreateTaskResponse>('/tasks', {
@@ -562,6 +676,7 @@ export async function runManagerCommand(
               projectId: project.projectId,
               ...(task ? { task } : {}),
               ...content,
+              ...(values.artifact?.length ? { artifactIds: values.artifact } : {}),
               ...(values.title ? { title: values.title } : {}),
               ...(values.workflow ? { workflow: values.workflow } : {}),
               ...(values.runner ? { runner: values.runner } : {}),
@@ -569,6 +684,8 @@ export async function runManagerCommand(
               ...(values.model ? { model: values.model } : {}),
               ...(effort ? { effort } : {}),
               ...(values.dispatch ? { dispatch: true } : {}),
+              ...(secrets?.success ? { secrets: [...new Set(secrets.data)] } : {}),
+              ...(budget?.success ? { budget: budget.data } : {}),
             },
           });
           io.log(`[[task:${created.projectId}/${created.runId}]]`);
@@ -588,7 +705,7 @@ export async function runManagerCommand(
           return 0;
         }
         if (sub === 'say') {
-          const { values, positionals } = parse('task say', taskArgs, { project: { type: 'string' }, model: { type: 'string' }, effort: { type: 'string' }, fresh: { type: 'boolean' }, ...CONTENT_OPTIONS }, true);
+          const { values, positionals } = parse('task say', taskArgs, { project: { type: 'string' }, model: { type: 'string' }, effort: { type: 'string' }, fresh: { type: 'boolean' }, skill: { type: 'string' }, ...CONTENT_OPTIONS }, true);
           const effort = effortOf(values.effort);
           const [runId, ...words] = positionals;
           const { text, ...content } = runId ? await contentOf(words, values, io, env) : { text: '' };
@@ -596,11 +713,38 @@ export async function runManagerCommand(
           const project = await projectOf(values.project);
           const sent = await call<ManagerTaskMessageResponse>('/task-message', {
             method: 'POST',
-            body: { projectId: project.projectId, runId, ...(text ? { text } : {}), ...content, ...(values.model ? { model: values.model } : {}), ...(effort ? { effort } : {}), ...(values.fresh ? { freshContext: true } : {}) },
+            body: { projectId: project.projectId, runId, ...(text ? { text } : {}), ...content, ...(values.model ? { model: values.model } : {}), ...(effort ? { effort } : {}), ...(values.fresh ? { freshContext: true } : {}), ...(values.skill ? { skill: values.skill } : {}) },
           });
           io.log(values.fresh ? `continued ${runId} in a fresh session` : `sent to ${runId}`);
+          if (sent.steeringId) io.log(`Steering receipt ${sent.steeringId}. Check the task for delivery status.`);
           if (sent.forwarded) io.log(forwardedLine(sent.forwarded));
           if (sent.notice) io.log(sent.notice);
+          return 0;
+        }
+        if (sub === 'answer') {
+          const { values, positionals } = parse('task answer', taskArgs, {
+            project: { type: 'string' }, question: { type: 'string' }, reason: { type: 'string' },
+          }, true);
+          const [runId, ...words] = positionals;
+          const text = words.join(' ').trim();
+          if (!runId || !values.question || !text) fail(HELP['task answer']!);
+          if (env.CEZ_MANAGER_TURN === 'watch') fail('a watch check is read-only');
+          const project = await projectOf(values.project);
+          const result = await call<{ item: { closed?: { answeredByManager?: { id: string } } } }>('/task-answer', {
+            method: 'POST',
+            body: { projectId: project.projectId, runId, requestId: values.question, text, ...(values.reason ? { reason: values.reason } : {}) },
+          });
+          io.log(result.item.closed?.answeredByManager ? `manager answer recorded for ${values.question}` : `question ${values.question} was already closed`);
+          return 0;
+        }
+        if (sub === 'finish') {
+          const { values, positionals } = parse('task finish', taskArgs, { project: { type: 'string' } }, true);
+          const [runId, ...extra] = positionals;
+          if (!runId || extra.length > 0) fail('usage: cez manager task finish --project <id> <run>');
+          if (env.CEZ_MANAGER_TURN === 'watch') fail('a watch check is read-only');
+          const projectId = await projectForRun(values.project, runId);
+          await call('/task-finish', { method: 'POST', body: { projectId, runId } });
+          io.log(`Finish requested for ${runId}.`);
           return 0;
         }
         if (sub === 'cancel') {
@@ -614,6 +758,23 @@ export async function runManagerCommand(
           io.log(result.cancelled
             ? `cancelled ${result.runId}${children}. Its worktree and branch are kept.`
             : `${result.runId} is ${result.status}, so there was nothing to stop${children ? `; cancelled${children.slice(1)}` : ''}.`);
+          return 0;
+        }
+        if (sub === 'budget') {
+          const { values, positionals } = parse('task budget', taskArgs, {
+            project: { type: 'string' }, tokens: { type: 'string' }, minutes: { type: 'string' }, usd: { type: 'string' },
+          }, true);
+          const [runId, ...extra] = positionals;
+          if (!runId || extra.length > 0) fail('usage: cez manager task budget <run> [--tokens N] [--minutes N] [--usd N]');
+          if (env.CEZ_MANAGER_TURN === 'watch') fail('a watch check is read-only: ask the user instead');
+          const budget = runBudgetSchema.safeParse({
+            ...(values.tokens !== undefined ? { tokens: Number(values.tokens) } : {}),
+            ...(values.minutes !== undefined ? { minutes: Number(values.minutes) } : {}),
+            ...(values.usd !== undefined ? { usd: Number(values.usd) } : {}),
+          });
+          if (!budget.success) fail('set at least one positive budget, with a whole number for --tokens');
+          const projectId = await projectForRun(values.project, runId);
+          printJson(await call('/task-budget', { method: 'POST', body: { projectId, runId, budget: budget.data } }));
           return 0;
         }
         if (sub === 'switch' || sub === 'retry') {
@@ -666,6 +827,105 @@ export async function runManagerCommand(
         return 0;
       }
 
+      case 'secrets':
+      case 'skills':
+      case 'models':
+      case 'agents': {
+        const { values } = parse(command, rest, {
+          project: { type: 'string' }, json: { type: 'boolean' },
+          ...(command === 'models' ? { runner: { type: 'string' } } as const : {}),
+        });
+        const { projectId } = await projectOf(values.project);
+        const prefix = `/p/${encodeURIComponent(projectId)}`;
+        const get = async (path: string): Promise<unknown> => {
+          const response = await io.fetch(`${url}/api/v1${path}`);
+          if (!response.ok) fail(`${response.status} ${response.statusText}`);
+          return response.json();
+        };
+        if (command === 'secrets') {
+          const scopes = ['project', 'workspace'] as const;
+          const lists = await Promise.all([get(`${prefix}/secrets`), get('/workspace/secrets')]);
+          const secrets = lists.flatMap((list, index) => secretsListSchema.parse(list).secrets.map((secret) => ({
+            ...secret, scope: scopes[index],
+          })));
+          if (values.json) printJson({ secrets });
+          else for (const secret of secrets) io.log(`${secret.name}  ${secret.scope}  ${secret.audiences.join(', ')}  ${secret.description ?? '-'}`);
+        } else if (command === 'skills') {
+          const managerPaths = await Promise.all([...managerSkillSources().values()].map((dir) => realpath(join(dir, 'SKILL.md')).catch(() => undefined)));
+          const rows = skillSchema.array().parse(await get(`${prefix}/skills`));
+          const skills = (await Promise.all(rows.map(async ({ path, name, description, source, missingShared, kind }) => {
+            if (missingShared || kind === 'command' || managerPaths.includes(await realpath(path).catch(() => path))) return undefined;
+            return { name, description, source };
+          }))).filter((skill) => skill !== undefined);
+          if (values.json) printJson({ skills });
+          else for (const skill of skills) io.log(`${skill.name}  ${skill.description ?? '-'}`);
+        } else if (command === 'models') {
+          const runner = values.runner === undefined ? undefined : runnerSchema.safeParse(values.runner);
+          if (runner && !runner.success) fail(`--runner must be one of ${RUNNER_IDS.join(', ')}`);
+          const catalogs = await Promise.all((runner?.success ? [runner.data] : RUNNER_IDS).map(async (id) => {
+            const live = runnerDiscoversModels(id)
+              ? runnerModelCatalogResponseSchema.parse(await get(`/models?${new URLSearchParams({ runner: id })}`))
+              : undefined;
+            if (live?.models.length) return live;
+            const models = KNOWN_PRESETS_BY_RUNNER[id].map((model) => ({
+              id: model, label: model, description: '',
+              ...(STATIC_EFFORTS[id] ? { reasoningEfforts: STATIC_EFFORTS[id].map((effort) => ({ id: effort, description: '' })) } : {}),
+            }));
+            return models.length
+              ? { runner: id, models, source: 'presets', stale: false }
+              : live ?? { runner: id, models, source: 'unavailable', stale: false, reason: 'no model catalog' };
+          }));
+          if (values.json) printJson({ catalogs });
+          else for (const catalog of catalogs) {
+            if (catalog.models.length === 0) io.log(`${catalog.runner}  ${('reason' in catalog ? catalog.reason : undefined) ?? 'no models reported'}`);
+            for (const model of catalog.models) io.log(`${catalog.runner}  ${model.id}  ${model.reasoningEfforts?.map((effort) => effort.id).join(', ') || '-'}`);
+          }
+        } else {
+          const { accounts } = await call<ManagerAgentsResponse>(`/agents?${new URLSearchParams({ projectId })}`);
+          if (values.json) printJson({ accounts });
+          else for (const account of accounts) io.log(`${account.runner}  ${account.account}  ${account.label}  ${account.outOfLimitsUntil ? `out of limits until ${account.outOfLimitsUntil}` : 'available'}`);
+        }
+        return 0;
+      }
+
+      case 'remove-artifact': {
+        const { values, positionals } = parse('remove-artifact', rest, { project: { type: 'string' }, reason: { type: 'string' } }, true);
+        const [artifactId] = positionals;
+        if (!artifactId || positionals.length !== 1) fail('give exactly one published artifact ID');
+        const project = await projectOf(values.project);
+        await propose({
+          action: { type: 'remove-artifact', projectId: project.projectId, artifactId },
+          ...(values.reason ? { reason: values.reason } : {}),
+        }, 'removing the published project file');
+        return 0;
+      }
+
+      case 'artifacts': {
+        const { values } = parse('artifacts', rest, { project: { type: 'string' } });
+        const project = await projectOf(values.project);
+        const query = new URLSearchParams({ projectId: project.projectId });
+        printJson(await call(`/artifacts?${query}`));
+        return 0;
+      }
+
+      case 'scores': {
+        const { values } = parse('scores', rest, { project: { type: 'string' }, since: { type: 'string' }, 'group-by': { type: 'string' } });
+        const project = await projectOf(values.project);
+        const query = new URLSearchParams({ projectId: project.projectId });
+        if (values.since) query.set('since', values.since);
+        if (values['group-by']) query.set('groupBy', values['group-by']);
+        printJson(await call(`/scores?${query}`));
+        return 0;
+      }
+
+      case 'improve': {
+        const { values } = parse('improve', rest, { project: { type: 'string' } });
+        const project = await projectOf(values.project);
+        const result = await call<{ runId: string }>('/improve', { method: 'POST', body: { projectId: project.projectId } });
+        io.log('Queued improvement task ' + result.runId);
+        return 0;
+      }
+
       case 'workflows': {
         const { values } = parse('workflows', rest, { project: { type: 'string' }, json: { type: 'boolean' } });
         const project = await projectOf(values.project);
@@ -683,7 +943,7 @@ export async function runManagerCommand(
       }
 
       case 'merge': {
-        const { values, positionals } = parse('merge', rest, { project: { type: 'string' }, method: { type: 'string' }, title: { type: 'string' }, reason: { type: 'string' } }, true);
+        const { values, positionals } = parse('merge', rest, { project: { type: 'string' }, head: { type: 'string' }, method: { type: 'string' }, title: { type: 'string' }, reason: { type: 'string' } }, true);
         const number = Number(positionals[0]);
         if (!Number.isInteger(number) || number <= 0) fail('usage: cez manager merge --project <id> <number>');
         const project = await projectOf(values.project);
@@ -694,6 +954,7 @@ export async function runManagerCommand(
             number,
             ...(values.title ? { title: values.title } : {}),
             ...(values.method ? { method: values.method } : {}),
+            ...(values.head ? { headSha: values.head } : {}),
           },
           ...(values.reason ? { reason: values.reason } : {}),
         }, `merging #${number}`);
@@ -748,6 +1009,34 @@ export async function runManagerCommand(
           : `unknown subcommand '${sub}' for 'job'. Valid: ${JOB_SUBCOMMANDS.join(', ')}. See: cez manager job --help`);
       }
       // falls through: `fail` never returns
+
+      case 'guide': {
+        parse('guide', rest, {});
+        const guide = managerSkillSources().get('manage-project');
+        if (!guide) fail('manage-project is unavailable');
+        io.log(await readFile(join(guide, 'SKILL.md'), 'utf8'));
+        return 0;
+      }
+      case 'records': {
+        const { values } = parse('records', rest, { project: { type: 'string' }, id: { type: 'string' }, apply: { type: 'string' } });
+        if (!values.project) fail('records requires --project <id>');
+        if (values.apply !== undefined) {
+          if (env.CEZ_MANAGER_TURN === 'watch') fail('a watch check is read-only');
+          if (values.id) fail('put the record ID in the command when using --apply');
+          const command = managerRecordCommandSchema.parse(JSON.parse(values.apply));
+          printJson(await call('/records', { method: 'POST', body: { projectId: values.project, command } }));
+        } else {
+          const { projects } = await call<{ projects: Array<{ plans: Array<{ id: string }>; notes: Array<{ id: string }> }> }>(
+            `/records?projectId=${encodeURIComponent(values.project)}`,
+          );
+          if (values.id) {
+            const record = projects.flatMap((project) => [...project.plans, ...project.notes]).find((item) => item.id === values.id);
+            if (!record) fail(`unknown plan or note ${values.id}`);
+            printJson(record);
+          } else printJson(projects);
+        }
+        return 0;
+      }
 
       case 'memory': {
         const [sub, ...memoryArgs] = rest;

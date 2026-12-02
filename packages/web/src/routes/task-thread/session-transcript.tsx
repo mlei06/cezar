@@ -633,6 +633,7 @@ const ASK_CLOSED_COMPARE_FIELDS = {
   replacedBy: true,
   answer: true,
   answeredIn: true,
+  answeredByManager: true,
   at: true,
 } satisfies Record<keyof NonNullable<ThreadAsk['closed']>, true>
 

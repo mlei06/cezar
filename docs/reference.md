@@ -186,6 +186,35 @@ cezar projects tag api storefront backend   # set the grouping tags (no tags cle
 These read and write `~/.cezar/config.json` directly, so they work with the
 server stopped, and `CEZ_HOME` selects which workspace they operate on.
 
+Settings → Projects → Workspace operator opens a native terminal on the local
+cockpit host, with harness, account, permission and resume controls. The shell
+launcher opens the harness in your current directory. On authenticated hosted
+cockpits with `CEZ_TERMINAL=1`, the same card opens or reattaches to a workspace
+terminal in the browser. The operator receives the registered project paths and the local
+cockpit URL when Cezar can identify one.
+
+```bash
+cezar operator --runner codex
+cezar operator --runner claude --profile work
+cezar operator --runner codex --full-access --resume <native-session-id>
+```
+
+The workspace operator uses the harness’s configured permissions unless you
+save Full access as the default. Use `--full-access` or `--harness-permissions`
+to override the saved default for one Codex or Claude launch. For
+OpenCode, configure permissions in OpenCode. Use the same harness, account
+and directory when resuming a native session. In a hosted operator terminal,
+copy the native session ID, exit the harness, and use **Resume with different
+permissions** to reopen it on the same account.
+
+When project browsers are enabled, a running writable task can use
+`node "$CEZ_BIN" browser --help` to list, start, navigate, inspect, click, type,
+switch tabs, capture a screenshot or close a session in its own project. The
+owner can take control or hand it to a writable task in that project. Screenshots
+default to the task’s artifacts directory. The project’s **Browser** view
+shows the same live tab. Click the view to send mouse or keyboard input
+while you have control. Press Shift+Esc to return to the cockpit controls.
+
 Settings is one full-screen surface with one navigation (the app sidebar is
 hidden there; **Back** or Escape returns to the page you came from). The
 **General settings** group — **Appearance**, **Notifications**, **Resources**,
@@ -393,8 +422,11 @@ known token shapes redacted — is appended to the retried agent's prompt so the
 next attempt can see what broke.
 
 A check step runs `bash -lc <command>` in the task's worktree with the server's
-environment plus the **secrets** it may read, which no agent step ever
-receives. A secret has a scope — the project (Settings → *Secrets*,
+environment plus the **secrets** it may read. Secrets with the `agents`
+audience (on by default) also reach every agent step and manager turn as
+environment variables; `cezar secrets get <NAME>` and `cezar secrets env`
+read them back on this machine. Agent login names (`ANTHROPIC_API_KEY`,
+`OPENAI_API_KEY`, …) are never handed to agents, so they keep their own login. A secret has a scope — the project (Settings → *Secrets*,
 `cezar secrets …`) or the whole workspace (Settings → Global → *Secrets*,
 `cezar secrets … --workspace`) — and audiences: `checks` (check steps) and/or
 `cezar` (cezar's own features). By default a check step gets every
@@ -648,11 +680,14 @@ Useful environment variables:
 | `CEZ_PUSH=0` | Turns phone push off. Unset, nothing is sent until a paired phone switches notifications on for this computer in its own app; then a manager's approval, question or important reply, or a task newly waiting on you, sends one text-free signal through the relay (at most one a minute, none while the app is open), and the phone shows "Cezar needs you". With `CEZ_PUSH=0` cezar takes no grant and sends nothing. |
 | `CEZ_DESIGN_MODE=0` | Turn off Design Mode in a task's **Preview** tab (spec `.ai/specs/2026-10-09-design-mode.md`). Unset, it is on for a local cockpit: switching it on makes cezar re-serve the previewed local `http://` dev server on a second `127.0.0.1` port with an element picker injected, so you can click an element and send the agent a note about it. The port opens only on that click and closes when idle. Always off on a hosted cockpit, where a loopback port reaches nobody — there is no `=1`. |
 | `CEZ_FOLLOWUPS=1` | Turn on the global follow-up **Inbox**: agents are asked to leave follow-ups in `todos.json` when they finish, and the Inbox view appears. Off by default — each task's own **Notes** handoff journal runs either way. |
+| `CEZ_SCORING=0` | Turn off task scoring. Existing scores stay available in the cockpit. |
+| `CEZ_SELF_IMPROVEMENT=0` | Pause new factory improvement runs. Existing batches can settle. |
 | `CEZ_MANAGERS=0` | Turn **managers** off (spec `.ai/specs/2026-10-31-managers.md`). On by default, and nothing runs until you create one: a manager is a global, long-lived agent you chat with, connected to one or more projects. It watches them on its cadence (a check with no new attention item makes no model call), starts and steers tasks, and proposes merges and automation enables that only happen when you approve them in the chat. Tool limits (`Read`, `Grep`, `Glob`, a `Bash` allowlist of `cez-manager` plus read-only `gh`/`git`, and Write only under the manager's own `files/` folder) are enforced on Claude only. Codex refuses these restricted manager sessions before launch; other backends do not honor `allowedTools`, so there the system prompt is the only fence. Only the exact value `0` opts out; opted out, the Manager mode is absent, the endpoints answer `409` and no timer starts. Read at boot; definitions and chats in `~/.cezar/` are kept either way. |
 | `CEZ_AUTOMATIONS=0` | Turn **automations** off. On by default since the automations redesign (spec `.ai/specs/2026-09-14-automations-redesign.md`): the Automations view lists GitHub-triggered and scheduled automations, and cezar polls GitHub or fires schedules on each enabled one while it is running — nothing runs until you enable an automation yourself. An agent can also **create an automation from a prompt**: type "whenever a PR is opened, review it" into New task — pick the built-in `create-cezar-automation` skill, or just ask; every task's system prompt teaches it to recognise the intent — and the agent writes the definition and creates it through `cez automation create` (paused, with a `cez automation check` preview of what it would match), then links the Automations page. Only the exact value `0` opts out (`CEZ_AUTOMATIONS=1`, the old opt-in, is accepted and changes nothing); opted out, the nav item is absent, the endpoints answer `409`, and the workspace scheduler never starts. Read at boot, so restart after changing it; definitions, receipts and high-watermarks are kept either way. |
 | `CEZ_WEBHOOKS=1` | Enable project lifecycle notifications in Settings → Webhooks. Off by default; independent of graph workflow notifications. See the [receiver guide](../packages/cezar/docs/webhooks.md). |
 | `CEZ_WORKFLOW_WEBHOOKS=1` | Let a workflow graph's **`notify.webhook`** node POST to the URL it names (JSON: `text`, `run`, `node`). Off by default: a workflow file — which can be imported from anywhere — calling out to an arbitrary URL widens exposure, so it is opt-in. Off, the node leaves by `failed` with a note; under `CEZ_DRY_RUN=1` nothing is sent either way. |
 | `CEZ_TERMINAL=1` / `=0` | The task view's interactive **terminal** (spec `.ai/specs/2026-10-07-task-workspace.md` §6). Unset it is on for a local cockpit and off on a hosted one (`CEZ_REMOTE=1` or a non-loopback bind). `1` allows it there too — without a sign-in in front of cezar this hands a shell on the server to anyone your reverse proxy admits. `0` turns it off everywhere. A platform with no prebuilt PTY binary reports the terminal unavailable with a reason instead of failing. |
+| `CEZ_PROJECT_BROWSER=1` | Enables project browser sessions on the cockpit host. Install Playwright Chromium and its host dependencies under the Cezar service account. Hosted access uses the cockpit’s authenticated perimeter. |
 | `CEZ_DISPATCH=0` | Turn OFF **task dispatch**, which is on by default: a running task may start other cezar tasks with `cez task create` — each in its OWN worktree forked off the parent's branch, with a budget carved out of the parent's — and they report back into the parent's session when they settle (`cez task report`). Children appear nested under their parent in the task lists. Tasks talk through a tree directory (`.ai/cezar/dispatch/<root>/`: the brief, each task's order/notes/report, an inbox per task) and cezar wakes a parked recipient when a file lands. A `--kind review` child judges another task's branch and answers with a verdict. ON by default (the owner-approved exception to "cost-widening features are opt-in" — see `AGENTS.md`), and only the exact value `0` turns it off; with it off the `/runs/:id/dispatch` and `/runs/:id/report` routes answer `409`, no task is told about the CLI, and the cockpit hides the "Review open PRs" template. A headless `cezar run` never dispatches either way — there is no cockpit for the CLI to reach, so no task is told about it. Read at boot, so restart after changing it. This is the widest cost-widening flag here — one task can start four more agents — so give dispatching tasks a budget. |
 | `CEZ_MONITORING_PR_WATCH=0` | Spend a model turn on every automatic monitoring wake-up again. On by default (#2040): when a task parked on `CEZ:MONITORING` has a PR, each wake-up first reads that PR with one `gh pr view`, and if its head, checks, review state, reviews and comments are the same as when the task parked, the tick is noted in the timeline and spent without waking the agent. A change wakes it at once; after five quiet ticks in a row it wakes anyway. Quiet ticks count toward the 40 automatic wake-ups, so a parked task hands off to you no later than before. When `gh` cannot answer (not installed, logged out, offline, `CEZ_DRY_RUN=1`) every tick wakes the agent as before. Only the exact value `0` turns it off. |
 | `CEZ_TASK_PROCESS_REAP=0` | Turn OFF **leftover-process reaping**, which is on by default (#1411): when a task settles, cezar stops every process still carrying that task's `CEZ_TASK_ID` in its environment — a hung test binary, a dev server, a `setsid`ed background job — with SIGTERM five seconds after the settle and SIGKILL three seconds later, and notes what it stopped in the task's timeline. On boot it does the same for tasks that settled while cezar was down. A task you Continue within the grace is left alone. Linux (`/proc`) and macOS (`ps -E`) only. Only the exact value `0` turns it off. |

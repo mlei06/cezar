@@ -41,7 +41,7 @@ export interface ManagerTaskRouting {
 }
 /** A manager's current task accounts; `null` = the manager is gone or no longer limits tasks. A bare
  *  list (an older lookup) is the agents alone. */
-export type ManagerTaskAccountsLookup = (managerId: string) => ReadonlyArray<{ runner: string; agentProfile?: string }> | ManagerTaskRouting | null;
+export type ManagerTaskAccountsLookup = (managerId: string, grantAccount?: AgentFallbackCandidate) => ReadonlyArray<{ runner: string; agentProfile?: string }> | ManagerTaskRouting | null;
 let managerTaskAccounts: ManagerTaskAccountsLookup | undefined;
 /** Installed by the server, which owns the manager store; absent (`cezar run`, tests) keeps the snapshot. */
 export function setManagerTaskAccountsLookup(lookup: ManagerTaskAccountsLookup | undefined): void {
@@ -76,6 +76,23 @@ function inManagerList(
   repoRoot: string | undefined,
 ): boolean {
   return managerEntry(list, c, accounts, repoRoot) !== undefined;
+}
+
+/** Explicit manager grants follow the manager's current account selection on every spawn. */
+export async function managerSecretAccountAllowed(
+  managerId: string,
+  account: AgentFallbackCandidate,
+  repoRoot: string,
+): Promise<boolean> {
+  const found = managerTaskAccounts?.(managerId, account);
+  if (found === undefined) return false;
+  // A routing object (spec 2026-11-25-manager-task-routing) carries its agents; a bare list is them.
+  const list = found && 'agents' in found ? found.agents : found;
+  const accounts = await loadAgentAccounts().catch(() => null);
+  if (account.profileId !== DEFAULT_AGENT_ACCOUNT_ID
+    && !accounts?.accounts.some((entry) => entry.provider === account.provider && entry.id === account.profileId)) return false;
+  // A null list belongs to a present manager with unrestricted account selection.
+  return list === null || inManagerList(list, account, accounts, repoRoot);
 }
 
 const candidateSchema = z.object({

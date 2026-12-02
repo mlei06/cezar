@@ -3,6 +3,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import type { ManagerEngine } from '../managers/engine.ts';
+import { ManagerStore } from '../managers/store.ts';
 import { RunStore } from '../runs/store.ts';
 import type { RunManager } from '../workflows/run.ts';
 import { createApp, type ServerDeps } from './server.ts';
@@ -24,8 +26,10 @@ class FakePty implements PtyProcess {
   resized: Array<[number, number]> = [];
   killed = 0;
   private data?: (chunk: string) => void;
+  private exited?: (event: { exitCode: number }) => void;
   onData(listener: (chunk: string) => void) { this.data = listener; return { dispose: () => {} }; }
-  onExit() { return { dispose: () => {} }; }
+  onExit(listener: (event: { exitCode: number }) => void) { this.exited = listener; return { dispose: () => {} }; }
+  exit() { this.exited?.({ exitCode: 0 }); }
   write(data: string) { this.written.push(data); }
   resize(cols: number, rows: number) { this.resized.push([cols, rows]); }
   kill() { this.killed += 1; }
@@ -39,6 +43,7 @@ describe('the workspace terminal routes', () => {
   let sessions: TerminalSessions;
   let ptys: FakePty[];
   let spawned: PtySpawnOptions[];
+  let commands: Array<{ file: string; args: string[] }>;
   const savedRemote = process.env.CEZ_REMOTE;
   const savedTerminal = process.env.CEZ_TERMINAL;
   const savedDryRun = process.env.CEZ_DRY_RUN;
@@ -53,10 +58,12 @@ describe('the workspace terminal routes', () => {
     process.env.CEZ_DRY_RUN = '1';
     ptys = [];
     spawned = [];
+    commands = [];
     const binding = async (): Promise<PtyBinding> => ({
       available: true,
       module: {
-        spawn: (_file: string, _args: string[], options: PtySpawnOptions) => {
+        spawn: (file: string, args: string[], options: PtySpawnOptions) => {
+          commands.push({ file, args });
           spawned.push(options);
           const pty = new FakePty();
           ptys.push(pty);
@@ -90,6 +97,111 @@ describe('the workspace terminal routes', () => {
       terminalSessions: sessions,
       ...over,
     });
+
+  it('launches the workspace operator only for a local owner and accepts only typed options', async () => {
+    const openTerminal = vi.fn(async () => false);
+    const app = makeApp({ openTerminal });
+    const launch = (body: unknown, extra?: Record<string, string>) => apiRequest(app, '/api/v1/workspace/operator/open', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...extra },
+      body: JSON.stringify(body),
+    });
+    expect((await launch({ runner: 'codex', resume: 'session;echo x' })).status).toBe(400);
+    expect((await launch({ runner: 'codex' }, { 'x-cezar-manager-agent': 'fixture' })).status).toBe(409);
+    expect((await launch({ runner: 'opencode', fullAccess: true })).status).toBe(400);
+    expect((await launch({ runner: 'codex', profile: 'missing-profile' })).status).toBe(400);
+    process.env.CEZ_REMOTE = '1';
+    expect((await launch({ runner: 'codex' })).status).toBe(409);
+    expect(openTerminal).not.toHaveBeenCalled();
+    delete process.env.CEZ_REMOTE;
+
+    const response = await launch({ runner: 'claude', fullAccess: true, resume: 'session-1' });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ command: expect.stringContaining('cezar operator --runner claude --full-access --resume session-1') });
+    expect(openTerminal.mock.calls).toHaveLength(1);
+  });
+
+  it('keeps hosted operator PTYs behind the terminal opt-in and scoped to the workspace', async () => {
+    const app = makeApp();
+    const path = '/api/v1/workspace/operator/terminal';
+    const send = (url: string, body: unknown, headers?: Record<string, string>) => apiRequest(app, url, {
+      method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body),
+    });
+    process.env.CEZ_REMOTE = '1';
+    expect((await send(path, { runner: 'codex' })).status).toBe(409);
+    process.env.CEZ_TERMINAL = '1';
+    expect((await send(path, { runner: 'codex' }, { 'x-cezar-manager-agent': 'fixture' })).status).toBe(409);
+    const opened = await send(path, { runner: 'codex', fullAccess: true, resume: 'native-1' });
+    expect(opened.status).toBe(201);
+    const { id } = await opened.json() as { id: string };
+    expect(commands[0]?.args.slice(0, 6)).toEqual(['--sandbox', 'danger-full-access', '--ask-for-approval', 'never', 'resume', 'native-1']);
+    expect(commands[0]?.args.at(-1)).toContain('Cezar workspace operator');
+
+    ptys[0]?.emit('operator output');
+    const output = await apiRequest(app, `${path}/${id}/output`);
+    expect(output.headers.get('cache-control')).toBe('no-store');
+    expect(await output.json()).toMatchObject({ data: 'operator output' });
+    expect((await apiRequest(app, `/api/v1/terminal/${id}/output`)).status).toBe(404);
+    expect((await send(`${path}/${id}/input`, { data: 'input' })).status).toBe(200);
+    expect(ptys[0]?.written).toContain('input');
+    expect((await send(`${path}/${id}/resize`, { cols: 90, rows: 30 })).status).toBe(200);
+    expect(ptys[0]?.resized).toContainEqual([90, 30]);
+    expect((await apiRequest(app, `${path}/${id}`, { method: 'DELETE' })).status).toBe(200);
+    expect((await apiRequest(app, `${path}/${id}/output`)).status).toBe(404);
+  });
+
+  it('resumes an exited operator terminal with explicit permissions and its original harness', async () => {
+    const app = makeApp();
+    const path = '/api/v1/workspace/operator/terminal';
+    const send = (url: string, body: unknown) => apiRequest(app, url, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    });
+    const opened = await send(path, { runner: 'codex', fullAccess: true });
+    expect(opened.status).toBe(201);
+    const { id } = await opened.json() as { id: string };
+    const resume = () => send(`${path}/${id}/permissions`, { resume: 'native-1', fullAccess: false });
+    expect((await resume()).status).toBe(409);
+    ptys[0]?.exit();
+    const resumed = await resume();
+    expect(resumed.status).toBe(201);
+    expect(await resumed.json()).toMatchObject({ label: 'Operator · codex · Harness permissions' });
+    expect(commands[1]?.args.slice(0, 2)).toEqual(['resume', 'native-1']);
+    expect((await resume()).status).toBe(404);
+  });
+
+  it('opens the saved manager chat in its own terminal and releases it on native exit', async () => {
+    vi.stubEnv('CEZ_HOME', join(repoRoot, 'home'));
+    try {
+      let engine!: ManagerEngine;
+      const app = makeApp({ onManagerEngine: (created) => { engine = created; } });
+      const manager = await engine.create({ instructions: 'Lead', projects: 'all', autonomous: true, cronMinutes: 0 });
+      if ('error' in manager) throw manager;
+      const managers = new ManagerStore();
+      managers.updateState(manager.id, (state) => ({ ...state, sessionId: 'chat-fixture', sessionKey: 'codex|' }));
+      const path = `/api/v1/workspace/managers/${manager.id}/native-terminal`;
+      const opened = await apiRequest(app, path, { method: 'POST' });
+      expect(opened.status).toBe(201);
+      const { id } = await opened.json() as { id: string };
+      expect(commands[0]?.args).toEqual(['resume', 'chat-fixture']);
+      expect(spawned[0]?.cwd).toBe(managers.workdir(manager.id));
+      expect(spawned[0]?.env.CEZ_MANAGER_ID).toBe(manager.id);
+      expect(engine.hasNativeChat(manager.id)).toBe(true);
+      expect((await apiRequest(app, path, { method: 'POST' })).status).toBe(409);
+      ptys[0]?.emit('native chat output');
+      expect(await (await apiRequest(app, `${path}/${id}/output`)).json()).toMatchObject({ data: 'native chat output' });
+      expect((await apiRequest(app, `/api/v1/workspace/operator/terminal/${id}/output`)).status).toBe(404);
+      ptys[0]?.exit();
+      expect(engine.hasNativeChat(manager.id)).toBe(false);
+      const full = await apiRequest(app, `${path}?fullAccess=1`, { method: 'POST' });
+      expect(full.status).toBe(201);
+      expect(await full.json()).toMatchObject({ label: 'Manager · codex · Full access' });
+      expect(commands[1]?.args).toEqual(['--sandbox', 'danger-full-access', '--ask-for-approval', 'never', 'resume', 'chat-fixture']);
+      ptys[1]?.exit();
+      await engine.shutdown();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 
   /** A run with a worktree the terminal is allowed to open. */
   const seedRun = (over: Record<string, unknown> = {}) => {

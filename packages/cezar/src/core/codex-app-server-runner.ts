@@ -178,6 +178,7 @@ class CodexSession implements AgentSession {
     this.emit({ type: 'text', text });
   });
   private tokensUsed = 0;
+  private usageSampleTotal = 0;
   /**
    * Did the CURRENT turn's last act turn out to be the app-server compacting its own
    * context window (#955)? Set by a completed `contextCompaction` item on OUR thread and
@@ -386,27 +387,37 @@ class CodexSession implements AgentSession {
   }
 
   sendMessage(content: ContentBlock[]): boolean {
+    return this.sendMessageWithReceipt(content);
+  }
+
+  sendMessageWithReceipt(content: ContentBlock[], settle?: (error?: string) => void): boolean {
     if (!this.stdinOpen) return false;
     if (this.autoEndTimer) {
       clearTimeout(this.autoEndTimer);
       this.autoEndTimer = undefined;
     }
     const text = textOf(content);
-    if (!text) return true;
-    if (this.pendingUserInput) {
-      const pending = this.pendingUserInput;
-      this.pendingUserInput = undefined;
-      this.rpc.respond({ id: pending.rpcId, result: { answers: userInputAnswers(pending.questions, text) } });
+    if (!text || (this.pendingUserInput && this.answerNativeQuestion(`codex-${String(this.pendingUserInput.rpcId)}`, text))) {
+      settle?.();
       return true;
     }
     // Wait for the thread to exist, then steer the live turn or start a new one.
     void this.ready
       .then(() => this.startOrSteerTurn(text))
-      .catch((err: unknown) => {
+      .then(() => settle?.(), (err: unknown) => {
+        settle?.(err instanceof Error ? err.message : String(err));
         if (this.followUpDeliveryOpen) {
           this.emit(this.asyncTurnFailure(err instanceof Error ? err.message : String(err)));
         }
       });
+    return true;
+  }
+
+  answerNativeQuestion(requestId: string, text: string): boolean {
+    const pending = this.pendingUserInput;
+    if (!this.stdinOpen || !pending || requestId !== `codex-${String(pending.rpcId)}`) return false;
+    this.pendingUserInput = undefined;
+    this.rpc.respond({ id: pending.rpcId, result: { answers: userInputAnswers(pending.questions, text) } });
     return true;
   }
 
@@ -706,7 +717,7 @@ class CodexSession implements AgentSession {
     // A native ask IS the user owning the next action, whatever happened before it (#955).
     this.compactionEndedTurn = false;
     this.pendingUserInput = { rpcId, questions };
-    this.opts.onUiEvent?.({ type: 'ask.requested', requestId: `codex-${String(rpcId)}`, questions });
+    this.opts.onUiEvent?.({ type: 'ask.requested', requestId: `codex-${String(rpcId)}`, questions, managerMayAnswer: true });
   }
 
   private rejectPendingUserInput(message: string): void {
@@ -803,6 +814,13 @@ class CodexSession implements AgentSession {
         if (total > 0) {
           this.tokensUsed = total;
           this.emit({ type: 'token-usage', tokensUsed: this.tokensUsed });
+        }
+        if (!this.isForeignThreadTurn(params) && Number.isFinite(total) && total > this.usageSampleTotal) {
+          const sample = codexRequestContext(params);
+          if (sample) {
+            this.usageSampleTotal = total;
+            this.emit({ type: 'usage-status', status: sample });
+          }
         }
         break;
       }
@@ -1014,6 +1032,14 @@ function tokenTotal(params: Record<string, unknown>): number {
   const usage = params.tokenUsage as { total?: { totalTokens?: unknown } } | undefined;
   const total = usage?.total?.totalTokens;
   return typeof total === 'number' ? total : 0;
+}
+
+function codexRequestContext(params: Record<string, unknown>): { contextTokens: number; contextWindow?: number } | undefined {
+  const usage = params.tokenUsage as { last?: { inputTokens?: unknown }; modelContextWindow?: unknown } | undefined;
+  const contextTokens = usage?.last?.inputTokens;
+  if (typeof contextTokens !== 'number' || !Number.isFinite(contextTokens) || contextTokens <= 0) return undefined;
+  const contextWindow = usage?.modelContextWindow;
+  return { contextTokens, ...(typeof contextWindow === 'number' && Number.isFinite(contextWindow) && contextWindow > 0 ? { contextWindow } : {}) };
 }
 
 function safeStringify(value: unknown): string {

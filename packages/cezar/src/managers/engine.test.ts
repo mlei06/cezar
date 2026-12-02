@@ -1,20 +1,25 @@
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import lockfile from 'proper-lockfile';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mergeWriteAgentAccounts } from '../workspace/agent-accounts.ts';
-import { managerAccessOf, type GithubData, type ManagerAsk, type ManagerMessage } from '@open-mercato/cezar-contract';
-import type { AgentEvent, AgentRunner, AgentRunSpec, AgentSession, RunnerId } from '../core/agent-runner.ts';
+import { mergeWriteWorkspaceConfig } from '../workspace/config.ts';
+import { FACTORY_REPORT_JOB } from '../factory/report.ts';
+import { projectImprovementRecordsPath } from '../improvement/bookkeeping.ts';
+import { appendLedger } from '../usage-ledger/store.ts';
+import { managerAccessOf, managerRecordCommandSchema, type GithubData, type ManagerAsk, type ManagerMessage } from '@open-mercato/cezar-contract';
+import type { AgentEvent, AgentRunner, AgentRunSpec, AgentSession, RunnerId, SessionOptions } from '../core/agent-runner.ts';
+import type { UiEvent } from '../core/ui-events.ts';
 import { inRelayScope, runInRelayScope } from '../relay/scope.ts';
 import { buildClaudeArgs, ClaudeCliRunner } from '../core/claude-cli-runner.ts';
 import { fileURLToPath } from 'node:url';
 import { MANAGER_BASH_FILTERS, MANAGER_TEXT_IN_FILES } from './bash-policy.ts';
 import { compileCodexRestrictedPolicy } from '../core/codex-restricted-policy.ts';
 import { CodexReadBroker } from '../core/codex-restricted-tools.ts';
-import { ManagerEngine, managerWriteRules, type AutomationRunReport, type ManagerEngineDeps } from './engine.ts';
+import { isScratchRoot, ManagerEngine, managerWriteRules, type AutomationRunReport, type ManagerEngineDeps } from './engine.ts';
 import { followupPrompt, MANAGER_GLOBAL_INSTRUCTIONS_HEADING, MANAGER_QUIET, managerSystemPrompt, watchPrompt } from './prompts.ts';
-import { mergeWriteWorkspaceConfig } from '../workspace/config.ts';
 import { readColdRuns, type ManagerProjectSource } from './snapshot.ts';
 import type { RunRecord } from '../runs/store.ts';
 import { ManagerStore } from './store.ts';
@@ -26,6 +31,8 @@ interface Script {
   play?: (emit: (event: AgentEvent) => void, spec: AgentRunSpec) => void;
   /** Keep the turn open until `finish()`. */
   hold?: boolean;
+  ui?: UiEvent;
+  answer?: (requestId: string, text: string) => boolean;
   fail?: string;
 }
 
@@ -35,7 +42,7 @@ function fakeBackend() {
   const open: Array<{ finish: () => void; interrupted: boolean }> = [];
   const runner = {
     backend: 'claude',
-    startSession(spec: AgentRunSpec, onEvent?: (event: AgentEvent) => void): AgentSession {
+    startSession(spec: AgentRunSpec, onEvent?: (event: AgentEvent) => void, opts?: SessionOptions): AgentSession {
       specs.push(spec);
       const script = scripts.shift() ?? {};
       let settle!: () => void;
@@ -47,6 +54,7 @@ function fakeBackend() {
       const handle = { finish: settle, interrupted: false };
       open.push(handle);
       queueMicrotask(() => {
+        if (script.ui) opts?.onUiEvent?.(script.ui);
         script.play?.((event) => onEvent?.(event), spec);
         if (script.fail) {
           onEvent?.({ type: 'error', message: script.fail });
@@ -56,6 +64,7 @@ function fakeBackend() {
       return {
         result,
         sendMessage: () => false,
+        answerNativeQuestion: script.answer,
         end: () => settle(),
         interrupt: () => { handle.interrupted = true; settle(); },
         open: true,
@@ -135,6 +144,27 @@ describe('ManagerEngine', () => {
     await vi.waitFor(() => expect(engine.inFlight()).toBe(0));
   };
 
+  it('parks cockpit turns while the native chat owns its lease and resumes after exit', async () => {
+    const engine = makeEngine();
+    const manager = await engine.create({ instructions: 'Lead', projects: ['alpha'], autonomous: true, cronMinutes: 0 });
+    if ('error' in manager) throw manager;
+    const { id } = manager;
+    expect(await engine.claimNativeChat(id)).toMatchObject({ status: 409 });
+    store.updateState(id, (state) => ({ ...state, sessionKey: 'claude|', sessionId: 'native-session' }));
+    const lease = await engine.claimNativeChat(id);
+    if ('error' in lease) throw lease;
+    expect(lease).toMatchObject({ runner: 'claude', sessionId: 'native-session', cwd: store.workdir(id) });
+    expect(await engine.claimNativeChat(id)).toMatchObject({ status: 409 });
+    expect(await engine.update(id, { access: 'read' })).toMatchObject({ status: 409 });
+    expect(engine.send(id, 'Continue in cockpit after terminal exit')).toBe(true);
+    expect(backend.specs).toHaveLength(0);
+    lease.release();
+    await vi.waitFor(() => expect(backend.specs).toHaveLength(1));
+    await settled(engine);
+    await engine.update(id, { access: 'read' });
+    expect(await engine.claimNativeChat(id)).toMatchObject({ status: 409 });
+  });
+
   const assistants = (id: string) => store.messages(id).filter((message): message is Extract<ManagerMessage, { kind: 'assistant' }> => message.kind === 'assistant');
   const actions = (id: string) => store.messages(id).filter((message): message is Extract<ManagerMessage, { kind: 'action' }> => message.kind === 'action');
 
@@ -153,6 +183,107 @@ describe('ManagerEngine', () => {
     await Promise.all(engines.map((engine) => engine.shutdown()));
     process.env.CEZ_HOME = previous;
     rmSync(home, { recursive: true, force: true });
+  });
+
+  const nativeAsk: UiEvent = {
+    type: 'ask.requested', requestId: 'native-42', managerMayAnswer: true,
+    questions: [{ header: 'Scope', question: 'Which scope?', options: [{ label: 'Small' }, { label: 'Large' }] }],
+  };
+
+  it('uses the original provider request once and runs queued chat after the provider turn', async () => {
+    const engine = makeEngine();
+    const id = await create(engine, 0);
+    const answer = vi.fn(() => true);
+    backend.scripts.push({ hold: true, ui: nativeAsk, answer });
+    engine.send(id, 'Start native question');
+    await vi.waitFor(() => expect(engine.askCards()).toHaveLength(1));
+    const card = engine.askCards()[0]!.message;
+    expect(card.ask?.questions[0]?.question).toBe('Which scope?');
+    expect(engine.dismissAsk(id, card.id)).toMatchObject({ status: 409 });
+    engine.send(id, 'Queued independent input');
+    expect(backend.specs).toHaveLength(1);
+    expect(answer).not.toHaveBeenCalled();
+    expect(engine.answerAsk(id, card.id, 'Scope: Small').ok).toBe(true);
+    expect(engine.answerAsk(id, card.id, 'Scope: Large')).toMatchObject({ status: 409 });
+    expect(answer).toHaveBeenCalledExactlyOnceWith('native-42', 'Scope: Small');
+    expect(backend.specs).toHaveLength(1);
+    backend.open[0]!.finish();
+    await settled(engine);
+    expect(backend.specs).toHaveLength(2);
+    expect(assistants(id).find((message) => message.id === card.id)?.askAnswer).toBe('Scope: Small');
+  });
+
+  it('expires the card when its provider request ends or cannot survive restart', async () => {
+    const engine = makeEngine();
+    const id = await create(engine, 0);
+    backend.scripts.push({ hold: true, ui: nativeAsk });
+    engine.send(id, 'Ask and exit');
+    await vi.waitFor(() => expect(engine.askCards()).toHaveLength(1));
+    const card = engine.askCards()[0]!.message;
+    backend.open[0]!.finish();
+    await settled(engine);
+    expect(store.message(id, card.id)).toMatchObject({ askClosed: { reason: 'expired' } });
+    store.persistMessage(id, { ...card, id: 'orphaned-native-card', seq: store.nextSeq(id) });
+    const restarted = makeEngine();
+    expect(restarted.recover()).toBe(true);
+    expect(restarted.answerAsk(id, 'orphaned-native-card', 'Scope: Small')).toMatchObject({ status: 409 });
+    expect(store.message(id, 'orphaned-native-card')).toMatchObject({ askClosed: { reason: 'expired' } });
+  });
+
+  it('delivers manager-owned plan and note pointers on fresh and changed turns', async () => {
+    const engine = makeEngine({ projects: async () => [{ ...connected, dataDir: join(home, 'project-data') }] });
+    const id = await create(engine, 0);
+    const other = await create(engine, 0);
+    const apply = (command: unknown) => engine.changeRecord(id, 'alpha', managerRecordCommandSchema.parse(command));
+    const created = await apply({
+      action: 'create-plan', objective: 'Verify fake release', acceptance: 'Check image digest',
+      nextAction: 'Collect screenshots', steps: [{ id: 'browser', title: 'Check sign-in' }],
+    });
+    const noted = await apply({ action: 'create-note', title: 'Synthetic receipts recorded', body: 'Detailed links' });
+    if ('error' in created || 'error' in noted) throw new Error('fixture could not create records');
+    expect(await engine.records(other)).toEqual({ projects: [{ projectId: 'alpha', plans: [], notes: [] }] });
+
+    const acknowledge = { play: (emit: (event: AgentEvent) => void) => { emit({ type: 'session', sessionId: 'records-session' }); emit({ type: 'text', text: 'On it.' }); } };
+    backend.scripts.push(acknowledge, acknowledge, acknowledge, acknowledge);
+    engine.send(id, 'Begin the rehearsal.');
+    await settled(engine);
+    expect(backend.specs.at(-1)?.userPrompt).toMatch(/^Project plan and note records/);
+    expect(backend.specs.at(-1)?.userPrompt).toContain('Collect screenshots');
+    expect(backend.specs.at(-1)?.userPrompt).toContain('Synthetic receipts recorded');
+    expect(backend.specs.at(-1)?.userPrompt).not.toContain('Detailed links');
+    engine.send(id, 'Any progress?');
+    await settled(engine);
+    expect(backend.specs.at(-1)?.resume).toBe(true);
+    expect(backend.specs.at(-1)?.userPrompt).not.toContain('Project plan and note records');
+    await apply({ action: 'update-step', id: created.record.id, revision: 1, stepId: 'browser', state: 'done', evidence: 'sign-in screenshot' });
+    await apply({ action: 'resolve-note', id: noted.record.id, revision: 1 });
+    engine.send(id, 'Continue.');
+    await settled(engine);
+    expect(backend.specs.at(-1)?.sessionId).toBeDefined();
+    expect(backend.specs.at(-1)?.userPrompt).toContain('"progress":"1/1"');
+    expect(backend.specs.at(-1)?.userPrompt).not.toContain('Synthetic receipts recorded');
+    await apply({ action: 'complete-plan', id: created.record.id, revision: 2, evidence: 'digest and sign-in verified' });
+    engine.send(id, 'Finish.');
+    await settled(engine);
+    expect(backend.specs.at(-1)?.userPrompt).not.toContain('Project plan and note records');
+  });
+
+  it('omits unchanged Codex guidance on resume and refreshes changed owner instructions', async () => {
+    const engine = makeEngine({ defaultRunner: async () => 'codex' });
+    const id = await create(engine, 0);
+    const reply = { play: (emit: (event: AgentEvent) => void) => { emit({ type: 'session', sessionId: 'codex-thread' }); emit({ type: 'text', text: 'On it.' }); } };
+    backend.scripts.push(reply, reply, reply);
+    engine.send(id, 'First turn');
+    await settled(engine);
+    expect(backend.specs.at(-1)?.systemPrompt).toMatch(/^You are .+, the manager responsible for your projects\./);
+    engine.send(id, 'Next turn');
+    await settled(engine);
+    expect(backend.specs.at(-1)).toMatchObject({ sessionId: 'codex-thread', resume: true, globalInstructions: false });
+    expect(backend.specs.at(-1)?.systemPrompt).toBeUndefined();
+    await engine.update(id, { instructions: 'Check release readiness' });
+    engine.send(id, 'Check now');
+    await settled(engine);
+    expect(backend.specs.at(-1)?.systemPrompt).toContain('Check release readiness');
   });
 
   it('has no quick prompts until the user saves some, and an emptied list removes the key', async () => {
@@ -390,6 +521,29 @@ describe('ManagerEngine', () => {
       await settled(engine);
       expect(assistants(id)[0]).toMatchObject({ text: 'partial', stopped: true, streaming: false });
       expect(assistants(id)[1]).toMatchObject({ text: 'next' });
+    });
+
+    it('gives queued owner messages the turn when the active manager takes too long', async () => {
+      const engine = makeEngine();
+      const id = await create(engine);
+      backend.scripts.push({ hold: true }, say('answered'));
+      engine.send(id, 'long task');
+      await vi.waitFor(() => expect(backend.open).toHaveLength(1));
+
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        engine.send(id, 'status?');
+        await vi.advanceTimersByTimeAsync(14_000);
+        engine.send(id, 'what is blocking it?');
+        expect(backend.open[0]?.interrupted).toBe(false);
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(backend.open[0]?.interrupted).toBe(true);
+      } finally {
+        vi.useRealTimers();
+      }
+      await settled(engine);
+      expect(backend.specs[1]?.userPrompt).toContain('status?\n\nwhat is blocking it?');
+      expect(assistants(id).at(-1)?.text).toBe('answered');
     });
 
     it('a failed resume restarts fresh with a recap rather than wedging the chat', async () => {
@@ -1149,10 +1303,13 @@ describe('ManagerEngine', () => {
       const prompt = backend.specs[0]?.userPrompt ?? '';
       expect(prompt).toContain('New attention items: 150');
       expect(prompt).toContain('it takes precedence over the default role of watching pull requests and proposing merges:\nWatch\n');
-      expect(prompt).toContain('"newItemsNotShown":50');
+      expect(prompt).toMatch(/"newItemsNotShown":[1-9][0-9]*/);
       expect(prompt).toContain('Nightly 149');
       expect(prompt).not.toContain('Nightly 10"');
-      expect(Object.keys(store.state(id).reported)).toHaveLength(150);
+      const attention = JSON.parse(prompt.split('\n').find((line) => line.startsWith('{'))!);
+      expect(Buffer.byteLength(JSON.stringify(attention))).toBeLessThanOrEqual(4 * 1024);
+      expect(Object.keys(store.state(id).reported)).toEqual(attention.newItems.map((item: { key: string }) => item.key));
+      expect(attention.newItems.length + attention.newItemsNotShown).toBe(150);
     });
 
     it('an unwritable home costs a lease, not a throw from the timer or the boot', async () => {
@@ -1340,6 +1497,110 @@ describe('ManagerEngine', () => {
       expect(managerAccessOf({ access: 'read', projectAccess: { alpha: 'write' } }, 'alpha')).toBe('write');
     });
 
+    it('lists explicitly connected projects by default and can discover other registered projects', async () => {
+      const row = (id: string) => ({ id, name: id, root: `/projects/${id}`, addedAt: '', lastOpenedAt: '', status: 'ok', source: 'local' });
+      const engine = makeEngine({
+        projects: async () => [connected, { ...connected, id: 'beta', name: 'Beta', root: '/projects/beta' }],
+        request: async () => Response.json({
+          projectsDir: '/projects', bootProject: 'alpha',
+          projects: [
+            { ...row('alpha'), forge: 'github', repoUrl: 'https://github.com/example/alpha' },
+            { ...row('beta'), forge: 'azure-devops' },
+            { ...row('synthetic'), unregistered: true },
+          ],
+        }),
+      });
+      const id = await readOnly(engine);
+      const other = await engine.create({ instructions: '', name: 'Beta lead', projects: ['beta'] });
+      if ('error' in other) throw other;
+      expect(await engine.projectListing(id, false)).toEqual({
+        projects: [expect.objectContaining({
+          id: 'alpha', access: 'read', forge: 'github', supervisors: [expect.objectContaining({ id, access: 'read' })],
+        })],
+      });
+      expect(await engine.projectListing(id, true)).toEqual({
+        projects: [expect.objectContaining({ id: 'alpha' }),
+          expect.objectContaining({
+            id: 'beta', access: null, forge: 'azure-devops',
+            supervisors: [expect.objectContaining({ id: other.id, name: 'Beta lead', access: 'write' })],
+          })],
+      });
+      expect(await engine.createTask(id, { projectId: 'beta', task: 'Out of scope' })).toMatchObject({ status: 403 });
+    });
+
+    it('changes project scope through owner and autonomous action decisions', async () => {
+      const sources = [connected, { ...connected, id: 'beta', name: 'Beta', root: '/projects/beta' }];
+      const engine = makeEngine({
+        projects: async () => sources,
+        request: async () => Response.json({
+          projectsDir: '/projects', bootProject: 'alpha',
+          projects: sources.map(({ id, name, root }) => ({ id, name, root, addedAt: '', lastOpenedAt: '', status: 'ok', source: 'local' })),
+        }),
+      });
+      const ownerApproval = await engine.create({ name: 'Owner approval', instructions: '', projects: ['alpha'], autonomous: false });
+      if ('error' in ownerApproval) throw ownerApproval;
+      const attach = { type: 'attach-project', projectId: 'beta', access: 'write' } as const;
+      const proposed = await engine.propose(ownerApproval.id, { action: attach });
+      if ('error' in proposed) throw proposed;
+      expect(proposed.status).toBe('pending');
+      expect(await engine.projectListing(ownerApproval.id, false)).toMatchObject({ projects: [{ id: 'alpha' }] });
+      await engine.decide(ownerApproval.id, proposed.actionId, 'approve');
+      expect(await engine.projectListing(ownerApproval.id, false)).toMatchObject({ projects: [{ id: 'alpha' }, { id: 'beta', access: 'write' }] });
+
+      const auto = await engine.create({ name: 'Autonomous', instructions: '', projects: ['alpha'], autonomous: true, access: 'read' });
+      if ('error' in auto) throw auto;
+      const writeProposal = await engine.propose(auto.id, { action: attach });
+      if ('error' in writeProposal) throw writeProposal;
+      expect(writeProposal.status).toBe('failed');
+      expect(await engine.propose(auto.id, { action: { ...attach, access: 'read' } })).toMatchObject({ status: 'done' });
+      expect(await engine.projectListing(auto.id, false)).toMatchObject({ projects: [{ id: 'alpha' }, { id: 'beta', access: 'read' }] });
+      expect(await engine.propose(auto.id, { action: { type: 'detach-project', projectId: 'beta' } })).toMatchObject({ status: 'done' });
+      expect(await engine.projectListing(auto.id, false)).toMatchObject({ projects: [{ id: 'alpha' }] });
+      await engine.update(auto.id, { access: 'write' });
+      expect(await engine.propose(auto.id, { action: attach })).toMatchObject({ status: 'failed' });
+      expect(await engine.propose(auto.id, { action: { type: 'detach-project', projectId: 'alpha' } })).toMatchObject({ status: 409 });
+      expect(await engine.propose(auto.id, { action: { ...attach, projectId: 'missing' } })).toMatchObject({ status: 404 });
+    });
+
+    it('registers and attaches only after approval, and retries charter creation through the registered folder', async () => {
+      const beta = { ...connected, id: 'beta', root: '/projects/beta' };
+      const row = { id: beta.id, name: beta.name, root: beta.root, addedAt: '', lastOpenedAt: '', status: 'ok', source: 'local' };
+      let registered = false;
+      let charterAttempts = 0;
+      const engine = makeEngine({
+        projects: async () => registered ? [connected, beta] : [connected],
+        request: async (path, init) => {
+          if (path.endsWith('/projects')) {
+            expect(JSON.parse(String(init?.body))).toEqual({ root: beta.root });
+            const response = Response.json({ project: row }, { status: registered ? 409 : 200 });
+            registered = true;
+            return response;
+          }
+          if (path.endsWith('/runs')) {
+            expect(JSON.parse(String(init?.body))).toMatchObject({ task: expect.stringContaining('.ai/project.md'), secrets: [] });
+            if (++charterAttempts === 1) return Response.json({ error: 'Agent unavailable' }, { status: 503 });
+            return Response.json({ id: 'charter-run' });
+          }
+          return Response.json({});
+        },
+      });
+      const manager = await engine.create({ name: 'Onboarding', instructions: '', projects: ['alpha'], autonomous: false });
+      if ('error' in manager) throw manager;
+      for (const expected of ['failed', 'done']) {
+        const proposed = await engine.propose(manager.id, { action: { type: 'add-project', target: beta.root } });
+        if ('error' in proposed) throw proposed;
+        expect(proposed.status).toBe('pending');
+        expect(charterAttempts).toBe(expected === 'failed' ? 0 : 1);
+        await engine.decide(manager.id, proposed.actionId, 'approve');
+        expect(engine.messages(manager.id, {}).messages.find((message) => message.id === proposed.actionId)).toMatchObject({
+          status: expected,
+          result: expect.stringContaining(expected === 'failed' ? 'Agent unavailable' : 'charter-run'),
+        });
+        expect(await engine.summary(manager.id)).toMatchObject({ connectedProjectIds: ['alpha', 'beta'] });
+      }
+      expect(charterAttempts).toBe(2);
+    });
+
     it('starts only a read-only task, on whichever agent was asked for', async () => {
       const engine = makeEngine();
       const id = await readOnly(engine);
@@ -1362,6 +1623,25 @@ describe('ManagerEngine', () => {
       expect(await engine.propose(id, { action: { type: 'enable-automation', projectId: 'alpha', automationId: 'a1' } })).toMatchObject({ status: 403 });
     });
 
+    it('lets an autonomous manager remove a published file in a writable project', async () => {
+      const artifactId = 'c60611de-01ee-4fc8-9f29-ed7f7e2e59f1';
+      const engine = makeEngine({
+        request: async (path, init) => {
+          requests.push({ path, method: init?.method ?? 'GET' });
+          return path.endsWith('/published-artifacts')
+            ? Response.json([{ id: artifactId, label: 'Review deck' }])
+            : Response.json({ removed: true });
+        },
+      });
+      const id = await create(engine);
+      await engine.update(id, { autonomous: true });
+      const proposed = await engine.propose(id, { action: { type: 'remove-artifact', projectId: 'alpha', artifactId } });
+      expect(proposed).toMatchObject({ status: 'done' });
+      if ('error' in proposed) throw proposed;
+      expect(requests).toContainEqual({ path: `/api/v1/p/alpha/published-artifacts/${artifactId}`, method: 'DELETE' });
+      expect(store.message(id, proposed.actionId)).toMatchObject({ status: 'done', result: 'Removed Review deck' });
+    });
+
     it('will not steer a write task', async () => {
       const engine = makeEngine();
       const id = await readOnly(engine);
@@ -1376,7 +1656,7 @@ describe('ManagerEngine', () => {
       const id = await readOnly(engine);
       expect(await engine.taskMessage(id, { projectId: 'alpha', runId: 'ask', text: 'edit it' })).toMatchObject({ status: 403 });
       expect(requests).toEqual([]);
-      expect(await engine.taskMessage(id, { projectId: 'alpha', runId: 'fenced', text: 'and?' })).toEqual({ ok: true });
+      expect(await engine.taskMessage(id, { projectId: 'alpha', runId: 'fenced', text: 'and?' })).toEqual({ ok: true, steeringId: expect.any(String) });
     });
 
     it('fails a card that waited through a downgrade', async () => {
@@ -1390,13 +1670,15 @@ describe('ManagerEngine', () => {
       expect(requests.some((request) => request.path.endsWith('/merge'))).toBe(false);
     });
 
-    it('tells the agent which projects are read-only', async () => {
+    it('enforces project access through task tools without project permissions in the prompt', async () => {
       const engine = makeEngine();
       const id = await readOnly(engine);
       backend.scripts.push(say('ok'));
       engine.send(id, 'hi');
       await settled(engine);
-      expect(backend.specs[0]?.systemPrompt).toContain('READ-ONLY');
+      expect(backend.specs[0]?.systemPrompt).toContain('- alpha (alpha)');
+      expect(backend.specs[0]?.systemPrompt).not.toContain('READ-ONLY');
+      expect(await engine.createTask(id, { projectId: 'alpha', task: 'Change the code', workflow: 'implement' })).toMatchObject({ status: 403 });
     });
   });
 
@@ -1497,7 +1779,7 @@ describe('ManagerEngine', () => {
       await settled(engine);
       const first = store.messages(id).find((message) => message.kind === 'user')!;
       expect(await engine.taskMessage(id, { projectId: 'alpha', runId: 'r', fromMessage: first.id })).toEqual({
-        ok: true, forwarded: { messageId: first.id, chars: transcript.length, attachments: 0 },
+        ok: true, steeringId: expect.any(String), forwarded: { messageId: first.id, chars: transcript.length, attachments: 0 },
       });
       const continued = requests.find((request) => request.path.endsWith('/continue'))?.body as { text: string };
       expect(continued.text).toContain(transcript);
@@ -2301,6 +2583,82 @@ describe('ManagerEngine', () => {
       expect(store.state(id).sessions.chat).toMatchObject({ turns: 1 });
     });
 
+    it('keeps concurrent managers scoped to their own charters and the harness skill scoped to the harness', async () => {
+      const harness = join(home, 'harness-project');
+      const ordinary = join(home, 'ordinary-project');
+      const nested = join(harness, 'nested-folder');
+      const git = (root: string, ...args: string[]) =>
+        execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', ...args], { cwd: root });
+      for (const root of [harness, ordinary]) {
+        mkdirSync(join(root, '.ai/cezar'), { recursive: true });
+        git(root, 'init', '-q', '-b', 'main');
+        writeFileSync(join(root, '.ai/project.md'), [
+          '# Project charter', '## Vision', 'Read this in the repo.',
+          '## Backlog', `- P0 ${root === harness ? 'harness backlog' : 'ordinary backlog'}`,
+          `- P2 ${'x'.repeat(2_100)} end of backlog.`,
+          '## Progress', '- Work in progress.', '## Open questions', 'Read these in the repo.',
+        ].join('\n'));
+        if (root === harness) writeFileSync(join(root, '.ai/cezar/HARNESS'), '');
+        git(root, 'add', '.ai');
+        git(root, 'commit', '-qm', 'Charter');
+      }
+      const local = git(harness, 'rev-parse', 'HEAD').toString().trim();
+      const charter = join(harness, '.ai/project.md');
+      writeFileSync(charter, readFileSync(charter, 'utf8').replace('Work in progress.', 'Progress from a merged PR.'));
+      git(harness, 'commit', '-qam', 'Update progress');
+      git(harness, 'remote', 'add', 'fixture', ordinary);
+      git(harness, 'update-ref', 'refs/remotes/fixture/main', 'HEAD');
+      git(harness, 'branch', '--set-upstream-to=fixture/main');
+      git(harness, 'update-ref', 'refs/heads/main', local);
+      writeFileSync(join(harness, '.ai/project.md'), '## Backlog\nUncommitted draft.');
+      mkdirSync(nested);
+      const engine = makeEngine({ now: () => clock, projects: async () => [
+        { ...connected, id: 'harness', root: harness },
+        { ...connected, id: 'ordinary', root: ordinary },
+        { ...connected, id: 'nested', root: nested },
+      ] });
+      const createProjectManager = async (project: string) => {
+        const created = await engine.create({ instructions: 'Work on the project', projects: [project], cronMinutes: 0 });
+        if ('error' in created) throw new Error(created.error);
+        return created.id;
+      };
+      const harnessId = await createProjectManager('harness');
+      const ordinaryId = await createProjectManager('ordinary');
+      backend.scripts.push({ ...reply('Ready.'), hold: true }, { ...reply('Ready.'), hold: true });
+      engine.send(harnessId, 'status?');
+      engine.send(ordinaryId, 'status?');
+      await vi.waitFor(() => expect(backend.specs).toHaveLength(2));
+      expect(engine.inFlight()).toBe(2);
+      const first = backend.specs.find((spec) => spec.cwd === store.workdir(harnessId))!;
+      expect(first.userPrompt).toMatch(/At the start of this session, first read \.ai\/project\.md/);
+      expect(first.userPrompt).toContain('harness backlog');
+      expect(first.userPrompt).toContain('Progress from a merged PR.');
+      expect(first.userPrompt).not.toMatch(/ordinary backlog|Uncommitted draft|Work in progress|Read this in the repo|Read these in the repo|end of backlog/);
+      expect(first.systemPrompt).toContain('Use the manage-harness skill alongside manage-project for these projects: harness.');
+      expect(existsSync(join(store.workdir(harnessId), '.agents/skills/manage-harness/SKILL.md'))).toBe(true);
+
+      const other = backend.specs.find((spec) => spec.cwd === store.workdir(ordinaryId))!;
+      expect(other.userPrompt).toContain('ordinary backlog');
+      expect(other.userPrompt).not.toContain('harness backlog');
+      expect(other.systemPrompt).not.toContain('manage-harness');
+      expect(existsSync(join(store.workdir(ordinaryId), '.agents/skills/manage-harness/SKILL.md'))).toBe(false);
+      for (const session of backend.open) session.finish();
+      await settled(engine);
+
+      const warm = await turn(engine, harnessId, 'still ready?', reply('Yes.'));
+      expect(warm.resume).toBe(true);
+      expect(warm.userPrompt).not.toContain('harness backlog');
+      clock += 56 * 60_000;
+      const cold = await turn(engine, harnessId, 'where were we?', reply('At the next item.'));
+      expect(cold.resume).toBeUndefined();
+      expect(cold.userPrompt).toContain('harness backlog');
+
+      const nestedId = await createProjectManager('nested');
+      const nestedTurn = await turn(engine, nestedId, 'status?', reply('Ready.'));
+      expect(nestedTurn.userPrompt).not.toContain('harness backlog');
+      expect(nestedTurn.systemPrompt).not.toContain('manage-harness');
+    });
+
     it('tells a resumed session its unchanged open cards by id only, and the full list when they change', async () => {
       const engine = makeEngine({ now: () => clock });
       const id = await create(engine, 0);
@@ -2358,19 +2716,19 @@ describe('ManagerEngine', () => {
       expect(after.userPrompt).not.toContain('unchanged since your last turn');
     });
 
-    it('gives a watch only unfinished and recent tasks, and finished items only when they are new', () => {
-      const done = (i: number) => ({ runId: `d${i}`, title: `Done ${i}`, status: 'done', workflow: 'w', childCount: 0, startedBy: 'user' as const, lastActivityAt: `2026-11-${String(i + 1).padStart(2, '0')}T00:00:00Z` });
-      const finished = (i: number) => ({ key: `f${i}`, kind: 'task-finished' as const, projectId: 'alpha', title: `Done ${i}`, runId: `d${i}` });
+    it('gives a watch compact attention without the bulk task snapshot', () => {
+      const finished = { key: 'f', kind: 'task-finished' as const, projectId: 'alpha', title: 'New completion', runId: 'done' };
+      const blocker = { key: 'b', kind: 'task-needs-you' as const, projectId: 'alpha', title: 'Waiting decision', runId: 'waiting' };
       const prompt = watchPrompt({
         generatedAt: '',
-        attention: [finished(0), finished(1)],
-        projects: [{ projectId: 'alpha', name: 'alpha', available: true, prs: [], tasks: [{ ...done(0), runId: 'live', status: 'running' }, ...Array.from({ length: 25 }, (_, i) => done(i))] }],
-      }, [finished(1)]);
-      const data = JSON.parse(prompt.split('\n').find((line) => line.startsWith('{'))!) as { newItems: Array<{ key: string }>; snapshot: { attention: unknown[]; projects: Array<{ tasks: Array<{ runId: string }> }> } };
-      expect(data.newItems.map((item) => item.key)).toEqual(['f1']);
-      expect(data.snapshot.attention).toEqual([]);
-      expect(data.snapshot.projects[0]!.tasks.map((task) => task.runId)).toContain('live');
-      expect(data.snapshot.projects[0]!.tasks).toHaveLength(21);
+        attention: [finished, blocker, { ...finished, key: 'old', title: 'Old completion' }],
+        projects: [],
+      }, [finished], '', [{ task: 'alpha/waiting', ask: 'exact-request' }]);
+      expect(prompt).toContain('New completion');
+      expect(prompt).toContain('Waiting decision');
+      expect(prompt).toContain('exact-request');
+      expect(prompt).not.toContain('Old completion');
+      expect(prompt).not.toContain('"projects"');
     });
 
     it('starts over once the context passes 100k tokens, and the first turn after an upgrade starts over too', async () => {
@@ -2712,6 +3070,107 @@ describe('ManagerEngine', () => {
       expect(backend.specs).toHaveLength(1);
     });
 
+    it('gives an autonomous manager the full toolset in chat, and keeps its watch fenced', async () => {
+      const engine = makeEngine();
+      const id = await create(engine);
+      await engine.update(id, { autonomous: true });
+      engine.send(id, 'hi');
+      await settled(engine);
+      engine.check(id);
+      await settled(engine);
+      const [chat, watch] = backend.specs;
+      expect(chat?.allowedTools).toEqual(expect.arrayContaining(['Bash', 'Edit', 'Write', 'WebFetch', 'Skill']));
+      expect(chat?.bypassPermissions).toBe(true);
+      expect(chat?.bashAllowlist).toBeUndefined();
+      expect(chat?.bashHookCommand).toBeUndefined();
+      expect(chat?.systemPrompt).toContain('You have the owner’s operational authority and full use');
+      expect(watch?.systemPrompt).not.toContain('owner’s operational authority');
+      expect(chat?.systemPrompt).not.toContain('only happens when the user approves the card');
+      expect(buildClaudeArgs(chat!, {})).toEqual(expect.arrayContaining(['--permission-mode', 'bypassPermissions']));
+      expect(watch?.allowedTools).toEqual(['Read', 'Grep', 'Glob', 'Bash']);
+      expect(watch?.bypassPermissions).toBeUndefined();
+      expect(watch?.bashAllowlist).toContain('cez-manager');
+    });
+
+    it('starts new managers autonomous when the cockpit says so, unless asked not to', async () => {
+      const engine = makeEngine({ autonomousDefault: true });
+      const on = await create(engine);
+      expect(store.get(on)?.autonomous).toBe(true);
+      const off = await engine.create({ instructions: 'x', projects: ['alpha'], autonomous: false });
+      if ('error' in off) throw off;
+      expect(store.get(off.id)?.autonomous).toBeUndefined();
+    });
+
+    it('gives each project without a manager one, once: a deleted one is not recreated', async () => {
+      const engine = makeEngine({ autoProjectManagers: true });
+      const made = await engine.ensureProjectManagers();
+      expect(made).toHaveLength(1);
+      const manager = store.get(made[0]!)!;
+      expect(manager).toMatchObject({ projects: ['alpha'], autonomous: true, cancelAnyTask: true });
+      expect(manager.instructions).toContain('manage-project skill');
+      expect(manager.instructions).toContain('AGENTS.md');
+      expect(await engine.ensureProjectManagers()).toEqual([]);
+      await engine.remove(made[0]!);
+      expect(await engine.ensureProjectManagers()).toEqual([]);
+    });
+
+    it('never gives a scratch project a manager, and drops an unused automatic one when its project goes', async () => {
+      expect(isScratchRoot(join(tmpdir(), 'webui-deploy-cockpit.v2OQCy'))).toBe(true);
+      expect(isScratchRoot('/home/me/dev/repo/.ai/cezar/worktrees/abc')).toBe(true);
+      expect(isScratchRoot('/home/me/dev/repo')).toBe(false);
+      let projects = [connected];
+      const engine = makeEngine({ autoProjectManagers: true, projects: async () => projects });
+      const [made] = await engine.ensureProjectManagers();
+      expect(store.get(made!)).toBeDefined();
+      projects = [];
+      await engine.ensureProjectManagers();
+      expect(store.get(made!)).toBeUndefined();
+    });
+
+    it('links the manager-only skills into its working folder on every turn', async () => {
+      const engine = makeEngine();
+      const id = await create(engine);
+      engine.send(id, 'hi');
+      await settled(engine);
+      const workdir = join(home, 'managers', id, 'workdir');
+      for (const dir of ['.claude/skills', '.agents/skills']) {
+        expect(existsSync(join(workdir, dir, 'manage-project', 'SKILL.md'))).toBe(true);
+      }
+    });
+
+    it('runs a non-Claude autonomous turn with no tool list, so the backend is unrestricted', async () => {
+      const engine = makeEngine();
+      const id = await create(engine);
+      await engine.update(id, { autonomous: true, runner: 'pi' });
+      engine.send(id, 'hi');
+      await settled(engine);
+      const spec = backend.specs.at(-1)!;
+      expect(spec.allowedTools).toBeUndefined();
+      expect(spec.bashAllowlist).toBeUndefined();
+      expect(spec.brokeredShell).toBeUndefined();
+    });
+
+    it('posts the weekly factory artifact from one project manager without a model turn', async () => {
+      let now = Date.parse('2026-11-01T12:00:00.000Z');
+      const report = vi.fn(async () => ({ name: 'factory-week-2026-11-08.html', text: 'One score recorded.' }));
+      const engine = makeEngine({ now: () => now, factoryWeeklyReport: report });
+      const manager = await engine.create({ name: 'Lead', instructions: 'Read project status.', projects: ['alpha'], cronMinutes: 0 });
+      if ('error' in manager) throw new Error(manager.error);
+      await engine.ensureProjectManagers();
+      await engine.ensureProjectManagers();
+      expect(store.get(manager.id)?.jobs.map(({ id }) => id)).toEqual([FACTORY_REPORT_JOB]);
+
+      now += 7 * 24 * 60 * 60_000;
+      engine.tick();
+      await settled(engine);
+      engine.tick();
+      await settled(engine);
+
+      expect(report).toHaveBeenCalledTimes(1);
+      expect(backend.specs).toHaveLength(0);
+      expect(assistants(manager.id).at(-1)?.text).toContain('/api/v1/p/alpha/factory/reports/factory-week-2026-11-08.html');
+    });
+
     it('skips a disabled job', async () => {
       let now = Date.parse('2026-10-31T12:00:00.000Z');
       const engine = makeEngine({ now: () => now });
@@ -2726,6 +3185,172 @@ describe('ManagerEngine', () => {
 
   describe('safety', () => {
     const merge = { type: 'merge-pr', projectId: 'alpha', number: 7 } as const;
+
+    describe('autonomous merges (factory D6, v5.39)', () => {
+      // `heads` are the PR's head at each merge-state read; the last one repeats.
+      const reviewed = 'a'.repeat(40);
+      const pushed = 'b'.repeat(40);
+      // `cached` is what a merge-state read without ?refresh=1 answers, when set.
+      const autonomousEngine = (root = '/alpha', heads = [reviewed], cached?: string) => {
+        let reads = 0;
+        return makeEngine({
+          projects: async () => [{ ...connected, root }],
+          request: async (path, init) => {
+            requests.push({ path, method: init?.method ?? 'GET', ...(typeof init?.body === 'string' ? { body: JSON.parse(init.body) } : {}) });
+            const head = heads[Math.min(reads, heads.length - 1)]!;
+            if (path.includes('/merge-state') && cached && !path.endsWith('?refresh=1')) {
+              return Response.json({ available: true, mergeState: { title: 'Ship', state: 'open', headSha: cached, defaultMethod: 'squash', methods: ['squash'] } });
+            }
+            if (path.includes('/merge-state')) {
+              reads += 1;
+              return Response.json({ available: true, mergeState: { title: 'Ship', state: 'open', headSha: head, defaultMethod: 'squash', methods: ['squash'] } });
+            }
+            if (path.includes('/changes')) throw new Error('a merge must not look up changed files');
+            if (path.endsWith('/merge')) {
+              const expected = (JSON.parse(String(init?.body)) as { expectedHeadSha?: string }).expectedHeadSha;
+              return expected === head ? Response.json({ merged: true }) : Response.json({ error: 'the head changed since the review' }, { status: 409 });
+            }
+            return Response.json({ ok: true });
+          },
+        });
+      };
+      const autonomous = async (engine: ManagerEngine) => {
+        const id = await create(engine);
+        await engine.update(id, { autonomous: true });
+        return id;
+      };
+      const merged = () => requests.some((request) => request.path.endsWith('/merge') && request.method === 'POST');
+      const lookedUpChanges = () => requests.some((request) => request.path.includes('/changes'));
+      const reviewedMerge = { ...merge, headSha: reviewed };
+      const pendingCard = (id: string, messageId: string, headSha = reviewed) => store.persistMessage(id, {
+        id: messageId, seq: store.nextSeq(id), at: new Date().toISOString(), kind: 'action', status: 'pending',
+        action: { ...merge, title: 'Ship', headSha }, sourceTasks: [],
+      } as ManagerMessage);
+
+      it('refuses an autonomous merge without the reviewed head and accepts a corrected request', async () => {
+        const engine = autonomousEngine();
+        const id = await autonomous(engine);
+        expect(await engine.propose(id, { action: merge })).toMatchObject({ status: 409, error: expect.stringContaining('--head') });
+        expect(actions(id)).toHaveLength(0);
+        expect(merged()).toBe(false);
+        expect(await engine.propose(id, { action: reviewedMerge })).toMatchObject({ status: 'done' });
+        expect(merged()).toBe(true);
+        expect(actions(id)).toHaveLength(1);
+      });
+
+      it('compares the reviewed head with live forge state, not a cached read, for a new card and a reused one', async () => {
+        const engine = autonomousEngine('/alpha', [pushed], reviewed);
+        const id = await autonomous(engine);
+        expect(await engine.propose(id, { action: reviewedMerge })).toMatchObject({ status: 409, error: expect.stringContaining('head moved') });
+        expect(actions(id)).toHaveLength(0);
+        pendingCard(id, 'old');
+        expect(await engine.propose(id, { action: reviewedMerge })).toMatchObject({ status: 409 });
+        expect(actions(id).map((message) => [message.id, message.status])).toEqual([['old', 'pending']]);
+        expect(merged()).toBe(false);
+        expect(requests.filter((request) => request.path.includes('/merge-state')).every((request) => request.path.endsWith('?refresh=1'))).toBe(true);
+      });
+
+      it('merges a PR in a project holding the formerly protected scorers, skill and workflows, without a changed-files lookup', async () => {
+        const root = mkdtempSync(join(tmpdir(), 'cez-formerly-protected-'));
+        try {
+          for (const dir of ['.ai/cezar/scorers/outcome', '.ai/cezar/workflows', 'packages/cezar/skills/improve-factory']) mkdirSync(join(root, dir), { recursive: true });
+          writeFileSync(join(root, '.ai/cezar/workflows/improve-factory.yaml'), 'name: improve-factory\n');
+          writeFileSync(join(root, '.ai/cezar/workflows/harness-release.yaml'), 'name: harness-release\n');
+          const engine = autonomousEngine(root);
+          expect(await engine.propose(await autonomous(engine), { action: reviewedMerge })).toMatchObject({ status: 'done' });
+          expect(merged()).toBe(true);
+          expect(lookedUpChanges()).toBe(false);
+        } finally {
+          rmSync(root, { recursive: true, force: true });
+        }
+      });
+
+      it('carries the reviewed head as a precondition and refuses a head that moved before the proposal', async () => {
+        const moved = autonomousEngine('/alpha', [pushed]);
+        const id = await autonomous(moved);
+        expect(await moved.propose(id, { action: { ...merge, headSha: reviewed } }))
+          .toMatchObject({ status: 409, error: expect.stringContaining('head moved') });
+        expect(actions(id)).toHaveLength(0);
+        expect(await moved.propose(id, { action: { ...merge, headSha: 'aaaa' } })).toMatchObject({ status: 400 });
+        expect(merged()).toBe(false);
+
+        requests.length = 0;
+        const same = autonomousEngine('/alpha', [reviewed]);
+        const other = await autonomous(same);
+        expect(await same.propose(other, { action: { ...merge, headSha: reviewed.toUpperCase() } })).toMatchObject({ status: 'done' });
+        expect(requests.find((request) => request.path.endsWith('/merge'))?.body).toMatchObject({ expectedHeadSha: reviewed });
+      });
+
+      it('refuses an autonomous merge whose head moved after the proposal, through the forge guard', async () => {
+        const engine = autonomousEngine('/alpha', [reviewed, pushed]);
+        const id = await autonomous(engine);
+        expect(await engine.propose(id, { action: { ...merge, headSha: reviewed } }))
+          .toMatchObject({ status: 'failed', result: expect.stringContaining('head changed') });
+        expect(requests.find((request) => request.path.endsWith('/merge'))?.body).toMatchObject({ expectedHeadSha: reviewed });
+      });
+
+      it('settles a pending legacy owner hold on a same-head retry and executes it once', async () => {
+        const root = mkdtempSync(join(tmpdir(), 'cez-legacy-card-'));
+        try {
+          const engine = autonomousEngine(root);
+          const id = await autonomous(engine);
+          const legacy = (messageId: string) => store.persistMessage(id, {
+            id: messageId, seq: store.nextSeq(id), at: new Date().toISOString(), kind: 'action', status: 'pending',
+            action: { ...merge, title: 'Ship', headSha: reviewed }, sourceTasks: [],
+          } as ManagerMessage);
+          legacy('held');
+          expect(await engine.propose(id, { action: reviewedMerge })).toMatchObject({ actionId: 'held', status: 'done' });
+          expect(actions(id).map((message) => [message.id, message.status])).toEqual([['held', 'done']]);
+          expect(lookedUpChanges()).toBe(false);
+
+          mkdirSync(join(root, '.ai/cezar/factory'), { recursive: true });
+          writeFileSync(projectImprovementRecordsPath(join(root, '.ai/cezar')), JSON.stringify([{
+            id: 'batch', queue: 'project', projectId: 'alpha', runId: 'run',
+            startedBy: 'automation', startedAt: '2026-11-10T00:00:00.000Z',
+            causeIds: ['cause'], state: 'pr-open', pr: { number: 7 },
+          }]));
+          writeFileSync(join(root, '.ai/cezar/config.json'), JSON.stringify({ factory: { improvement: { approval: 'owner' } } }));
+          requests.length = 0;
+          legacy('owner');
+          expect(merged()).toBe(false);
+
+          // Two racing retries run the card once.
+          const [one, two] = await Promise.all([engine.propose(id, { action: reviewedMerge }), engine.propose(id, { action: reviewedMerge })]);
+          expect([one, two].map((answer) => 'actionId' in answer && answer.actionId)).toEqual(['owner', 'owner']);
+          expect(requests.filter((request) => request.path.endsWith('/merge') && request.method === 'POST')).toHaveLength(1);
+          expect(actions(id).find((message) => message.id === 'owner')?.status).toBe('done');
+        } finally {
+          rmSync(root, { recursive: true, force: true });
+        }
+      });
+
+      it('lets the autonomous manager approve an improvement PR without a line count', async () => {
+        const root = mkdtempSync(join(tmpdir(), 'cez-improvement-approval-'));
+        try {
+          const path = projectImprovementRecordsPath(join(root, '.ai/cezar'));
+          mkdirSync(join(root, '.ai/cezar/factory'), { recursive: true });
+          writeFileSync(path, JSON.stringify([{
+            id: 'batch', queue: 'project', projectId: 'alpha', runId: 'run',
+            startedBy: 'automation', startedAt: '2026-11-10T00:00:00.000Z',
+            causeIds: ['cause'], state: 'pr-open', pr: { number: 7 },
+          }]));
+          const plain = autonomousEngine(root);
+          expect(await plain.propose(await autonomous(plain), { action: reviewedMerge })).toMatchObject({ status: 'done' });
+          expect(merged()).toBe(true);
+          expect(lookedUpChanges()).toBe(false);
+
+          writeFileSync(join(root, '.ai/cezar/config.json'), JSON.stringify({ factory: { improvement: { approval: 'owner' } } }));
+          requests.length = 0;
+          const owner = autonomousEngine(root);
+          expect(await owner.propose(await autonomous(owner), { action: reviewedMerge }))
+            .toMatchObject({ status: 'done' });
+          expect(merged()).toBe(true);
+          expect(lookedUpChanges()).toBe(false);
+        } finally {
+          rmSync(root, { recursive: true, force: true });
+        }
+      });
+    });
 
     it('a job the agent asks for waits for approval, and its interval starts at the click', async () => {
       const now = Date.parse('2026-10-31T12:00:00.000Z');
@@ -2992,6 +3617,33 @@ describe('ManagerEngine', () => {
       await settled(engine);
     });
 
+    it('an autonomous manager merges at once: the card is the record, already done', async () => {
+      const engine = makeEngine();
+      const id = await create(engine);
+      await engine.update(id, { autonomous: true });
+      // The caller must supply the reviewed head.
+      const unreviewed = await engine.propose(id, { action: merge, reason: 'green' });
+      expect(unreviewed).toMatchObject({ status: 409, error: expect.stringContaining('reviewed head') });
+      expect(requests.some((request) => request.path.endsWith('/merge'))).toBe(false);
+      requests.length = 0;
+      const live = 'e'.repeat(40);
+      const reviewedEngine = makeEngine({ request: async (path, init) => {
+        requests.push({ path, method: init?.method ?? 'GET' });
+        if (path.includes('/merge-state')) return Response.json({ available: true, mergeState: { title: 'Ship', state: 'open', headSha: live, defaultMethod: 'squash', methods: ['squash'] } });
+        if (path.endsWith('/merge')) return Response.json({ merged: true });
+        return Response.json({ ok: true });
+      } });
+      const proposed = await reviewedEngine.propose(id, { action: { ...merge, headSha: live }, reason: 'green' });
+      expect(proposed).toMatchObject({ status: 'done', result: 'Merged #7' });
+      expect(requests.find((request) => request.path.endsWith('/merge'))).toMatchObject({ path: '/api/v1/p/alpha/github/prs/7/merge', method: 'POST' });
+      expect(actions(id).at(-1)).toMatchObject({ status: 'done', result: 'Merged #7' });
+      expect((await reviewedEngine.summary(id))?.pendingActions).toBe(0);
+      // Turned off again, the next merge waits on the user.
+      await reviewedEngine.update(id, { autonomous: false });
+      const next = await reviewedEngine.propose(id, { action: { ...merge, number: 8, headSha: live } });
+      expect(next).toMatchObject({ status: 'pending' });
+    });
+
     it('proposing performs nothing; only the decision reaches the merge route', async () => {
       const engine = makeEngine();
       const id = await create(engine);
@@ -3011,7 +3663,11 @@ describe('ManagerEngine', () => {
     it('an agent cannot pre-stamp the head it wants merged', async () => {
       const engine = makeEngine();
       const id = await create(engine);
-      await engine.propose(id, { action: { ...merge, headSha: 'attacker' } });
+      // A supplied head is a precondition (factory v5.39): any head but the forge's is refused, never carded.
+      expect(await engine.propose(id, { action: { ...merge, headSha: 'attacker' } })).toMatchObject({ status: 400 });
+      expect(await engine.propose(id, { action: { ...merge, headSha: 'd'.repeat(40) } })).toMatchObject({ status: 409 });
+      expect(actions(id)).toHaveLength(0);
+      await engine.propose(id, { action: merge });
       expect(actions(id)[0]?.action).toMatchObject({ headSha: 'sha-at-proposal' });
     });
 
@@ -3299,6 +3955,52 @@ describe('ManagerEngine', () => {
       expect(requests[1]).toMatchObject({ path: '/api/v1/p/alpha/runs/new-run', method: 'PATCH', body: { title: 'Fix' } });
     });
 
+    it('uses the selected skill from the task checkout for live messages and continuation', async () => {
+      const checkout = join(home, 'task-checkout');
+      const directory = join(checkout, '.ai', 'cezar', 'skills', 'check-release');
+      mkdirSync(directory, { recursive: true });
+      writeFileSync(join(directory, 'SKILL.md'), '---\nname: check-release\ndescription: Verify the candidate\n---\nCheck the isolated image digest.\n');
+      let status: RunRecord['status'] = 'running';
+      const engine = makeEngine({
+        projects: async () => [{ ...connected, runs: () => [{ id: 'r', status, worktreePath: checkout } as RunRecord] }],
+        request: async (path, init) => {
+          requests.push({ path, method: init?.method ?? 'GET', body: JSON.parse(String(init?.body)) });
+          return path.endsWith('/messages') && status === 'done'
+            ? Response.json({ error: 'session closed' }, { status: 409 })
+            : Response.json({ ok: true });
+        },
+      });
+      const id = await create(engine, 0);
+      const input = { projectId: 'alpha', runId: 'r', text: 'Verify it', skill: 'check-release' };
+      expect(await engine.taskMessage(id, input)).toMatchObject({ ok: true, notice: expect.stringContaining('Selected skill check-release') });
+      expect(requests.at(-1)).toMatchObject({ path: '/api/v1/p/alpha/runs/r/messages', body: { text: expect.stringMatching(/^\/check-release Verify it/) } });
+      status = 'done';
+      await engine.taskMessage(id, input);
+      expect(requests.at(-1)).toMatchObject({ path: '/api/v1/p/alpha/runs/r/continue', body: { text: expect.stringMatching(/^\/check-release Verify it/) } });
+      const before = requests.length;
+      expect(await engine.taskMessage(id, { ...input, skill: 'out-of-date' })).toMatchObject({ status: 400 });
+      expect(requests).toHaveLength(before);
+    });
+
+    it('accepts a reviewed task started by the owner while leaving other sessions alone', async () => {
+      let status: RunRecord['status'] = 'review';
+      const engine = makeEngine({
+        projects: async () => [{ ...connected, runs: () => [{ id: 'r', status } as RunRecord] }],
+        request: async (path, init) => {
+          requests.push({ path, method: init?.method ?? 'GET' });
+          return Response.json({ ok: true });
+        },
+      });
+      const manager = await engine.create({ instructions: '', projects: ['alpha'], autonomous: true, cronMinutes: 0 });
+      if ('error' in manager) throw manager;
+      const id = manager.id;
+      const input = { projectId: 'alpha', runId: 'r' };
+      expect(await engine.finishTask(id, input)).toEqual({ finished: true });
+      expect(requests.at(-1)).toMatchObject({ path: '/api/v1/p/alpha/runs/r/finish', method: 'POST' });
+      status = 'waiting';
+      expect(await engine.finishTask(id, input)).toMatchObject({ status: 403 });
+    });
+
     it('a message to a finished task continues it', async () => {
       const engine = makeEngine({
         request: async (path, init) => {
@@ -3307,7 +4009,7 @@ describe('ManagerEngine', () => {
         },
       });
       const id = await create(engine);
-      expect(await engine.taskMessage(id, { projectId: 'alpha', runId: 'r', text: 'more' })).toEqual({ ok: true });
+      expect(await engine.taskMessage(id, { projectId: 'alpha', runId: 'r', text: 'more' })).toEqual({ ok: true, steeringId: expect.any(String) });
       expect(requests.at(-1)?.path).toBe('/api/v1/p/alpha/runs/r/continue');
     });
   });
@@ -3315,13 +4017,55 @@ describe('ManagerEngine', () => {
   it('the system prompt tells the manager to write PRs, issues and tasks in a card as markers (#2306)', async () => {
     const created = await makeEngine().create({ instructions: '', projects: 'all', cronMinutes: 0 });
     if ('error' in created) throw created;
-    const prompt = managerSystemPrompt(created, [{ id: 'alpha', name: 'Alpha', access: 'write' }]);
-    expect(prompt).toContain('Inside the question, labels and descriptions, write every pull request as [[pr:<projectId>/<number>]], every issue as [[issue:<projectId>/<number>]] and every task as [[task:<projectId>/<runId>]]');
-    expect(prompt).toContain('never a bare number, "#123" or "<project>/123"');
-    expect(prompt).toContain('The header is a short plain label: no markers in it.');
+    const prompt = managerSystemPrompt(created, [{ id: 'alpha', name: 'Alpha' }]);
+    expect(prompt).toContain('Add task, PR and issue links using the markers below');
+    expect(prompt).toContain('[[pr:<projectId>/<number>]]');
+    expect(prompt).toContain('Use a short plain header');
   });
 
   describe('task agent selection', () => {
+    it('uses the project default at the threshold and the configured high model above it', async () => {
+      const root = join(home, 'fixture-project');
+      const workflows = join(root, '.ai/cezar/workflows');
+      mkdirSync(workflows, { recursive: true });
+      writeFileSync(join(root, '.ai/cezar/config.json'), JSON.stringify({ defaultRunner: 'codex' }));
+      writeFileSync(join(workflows, 'pinned.yml'), [
+        'name: pinned', 'steps:', '  - id: work', '    prompt: Review the fixture', '    model: fixture-pinned',
+      ].join('\n'));
+      const configDir = join(home, 'codex-fixture');
+      mkdirSync(configDir);
+      await mergeWriteAgentAccounts((accounts) => ({
+        ...accounts, accounts: [{ id: 'fixture', provider: 'codex', label: 'Fixture', configDir, addedAt: '' }],
+      }));
+      await mergeWriteWorkspaceConfig((config) => {
+        config.factory = { models: { highReasoning: { runner: 'claude', model: 'fixture-high' } } };
+      });
+      let now = Date.now();
+      const engine = makeEngine({ projects: async () => [{ ...connected, root }], now: () => now });
+      const manager = await engine.create({
+        projects: 'all', runner: 'claude', model: 'fixture-chat', cronMinutes: 0, instructions: '',
+        taskAgents: [{ runner: 'codex', agentProfile: 'fixture' }, { runner: 'claude' }],
+      });
+      if ('error' in manager) throw manager;
+      const createTask = (workflow = 'quick-task') =>
+        engine.createTask(manager.id, { projectId: 'alpha', task: 'Review the fixture', workflow });
+      const reading = { t: 'reading', source: 'codex-notification', account: 'codex:fixture',
+        window: 'five-hour', status: 'allowed', resetsAt: now + 60_000 } as const;
+      appendLedger({ ...reading, at: now - 2, usedPercent: 80 });
+      expect(await createTask()).toMatchObject({ agent: { runner: 'codex' } });
+      expect(requests.at(-1)?.body).not.toHaveProperty('model');
+
+      appendLedger({ ...reading, at: now - 1, usedPercent: 81 });
+      expect(await createTask()).toMatchObject({ agent: { runner: 'claude' } });
+      expect(requests.at(-1)?.body).toMatchObject({ model: 'fixture-high' });
+      expect(await createTask('pinned')).toMatchObject({ agent: { runner: 'codex' } });
+      expect(requests.at(-1)?.body).not.toHaveProperty('model');
+      expect(store.get(manager.id)).toMatchObject({ runner: 'claude', model: 'fixture-chat' });
+
+      now += 60_000;
+      expect(await createTask()).toMatchObject({ agent: { runner: 'codex' } });
+    });
+
     it('selects only allowed runner/account pairs, validates at launch and tells the manager their CLI arguments', async () => {
       let removed = false;
       const engine = makeEngine({ accountError: async (_runner, account) => removed && account === 'first' ? 'account removed' : null });
@@ -3349,7 +4093,7 @@ describe('ManagerEngine', () => {
       expect(requests.at(-1)?.body).toMatchObject({ runner: 'codex', agentProfile: 'new-account' });
     });
 
-    it('automatically uses the manager backend instead of the project default', async () => {
+    it('uses the manager backend when the project checkout is unavailable', async () => {
       const engine = makeEngine({ defaultRunner: async () => 'codex' });
       const id = await create(engine, 0);
       await engine.createTask(id, { projectId: 'alpha', task: 'Fix it' });
@@ -4059,7 +4803,7 @@ describe('ManagerEngine', () => {
     it('continues a finished task on the asked model, and refuses one for a live task', async () => {
       const engine = withRuns([run('done', { status: 'review', runner: 'claude' }), run('live')]);
       const id = await create(engine);
-      expect(await engine.taskMessage(id, { projectId: 'alpha', runId: 'done', text: 'again', model: 'opus', effort: 'high' })).toEqual({ ok: true });
+      expect(await engine.taskMessage(id, { projectId: 'alpha', runId: 'done', text: 'again', model: 'opus', effort: 'high' })).toEqual({ ok: true, steeringId: expect.any(String) });
       expect(requests.at(-1)).toMatchObject({ path: '/api/v1/p/alpha/runs/done/continue', body: { text: 'again', model: 'opus', reasoningEffort: 'high' } });
       expect(requests.some((request) => request.path.endsWith('/messages'))).toBe(false);
       expect(await engine.taskMessage(id, { projectId: 'alpha', runId: 'live', text: 'x', model: 'opus' })).toMatchObject({ status: 409 });
@@ -4074,7 +4818,7 @@ describe('ManagerEngine', () => {
           text: `Should [[task:alpha/${runId}]] continue?`, ask: { questions: [{ header: 'Go', question: 'Go?', options: [{ label: 'A' }, { label: 'B' }] }] },
         } as ManagerMessage);
       }
-      expect(await engine.taskMessage(id, { projectId: 'alpha', runId: 'done', text: 'Re-review PR 7', freshContext: true })).toEqual({ ok: true });
+      expect(await engine.taskMessage(id, { projectId: 'alpha', runId: 'done', text: 'Re-review PR 7', freshContext: true })).toEqual({ ok: true, steeringId: expect.any(String) });
       expect(requests.at(-1)).toMatchObject({ path: '/api/v1/p/alpha/runs/done/continue', body: { text: 'Re-review PR 7', freshContext: true } });
       expect(requests.some((request) => request.path.endsWith('/messages'))).toBe(false);
       const live = await engine.taskMessage(id, { projectId: 'alpha', runId: 'live', text: 'x', freshContext: true });
@@ -4580,6 +5324,129 @@ describe('ManagerEngine', () => {
       expect(Object.keys(store.state(id).reported)).toContain(`task-review:alpha:new-run:${done.finishedAt}`);
     });
 
+    it('follows up once for each newly crossed budget threshold while a task is running', async () => {
+      const engine = followedEngine();
+      const id = await started(engine);
+      const first = { metric: 'tokens', limit: 50000, value: 55000, multiple: 1, at: later(1), stepId: 'implement' } as const;
+      const working = run({ id: 'new-run', startedByManager: { id, name: 'Lead' }, budgetExceeded: [first] });
+      runs = [working];
+      const eventsDir = join(dataDir(), 'runs');
+      mkdirSync(eventsDir, { recursive: true });
+      const log = [
+        { type: 'tool-call', id: 'a', tool: 'Read', ts: later(0), stepId: 'implement' },
+        { type: 'tool-result', toolCallId: 'a', result: 'local fixture data', ts: later(1), stepId: 'implement' },
+      ];
+      writeFileSync(join(eventsDir, 'new-run.ndjson'), log.map((event) => JSON.stringify(event)).join('\n'));
+      backend.scripts.push(say('Reviewing the budget.'));
+      engine.taskChanged('alpha', dataDir(), working, () => undefined);
+      engine.taskChanged('alpha', dataDir(), working, () => undefined);
+      await vi.waitFor(() => expect(assistants(id)).toHaveLength(2), { timeout: 5000 });
+      await settled(engine);
+      expect(cards(id)).toHaveLength(1);
+      expect(cards(id)[0]).toMatchObject({ taskReport: { state: 'budget' } });
+      expect(prompts()[0]).toContain('1× the 50000 input tokens ceiling (55000 used) in step implement');
+      expect(prompts()[0]).toContain('Read #1 (18 chars) "local fixture data"');
+
+      const laterRun = { ...working, budgetExceeded: [first, { ...first, value: 102000, multiple: 2 as const, at: later(2) }] };
+      runs = [laterRun];
+      backend.scripts.push(say('Reviewing the second alert.'));
+      engine.taskChanged('alpha', dataDir(), laterRun, () => undefined);
+      engine.reconcileProject('alpha', dataDir(), runs);
+      await vi.waitFor(() => expect(assistants(id)).toHaveLength(4), { timeout: 5000 });
+      await settled(engine);
+      expect(cards(id)).toHaveLength(2);
+      expect(prompts()).toHaveLength(2);
+      expect(prompts()[1]).toContain('2× the 50000 input tokens ceiling (102000 used)');
+    });
+
+    it('posts an infrastructure finding once without starting another manager turn', async () => {
+      const engine = followedEngine();
+      const id = await started(engine);
+      const entry = {
+        id: 'fixture-cause', projectId: 'alpha', runId: 'new-run', scorer: 'outcome',
+        label: 'missed', reasoning: 'The fixture could not connect.', at: later(0), state: 'open',
+        cause: { category: 'access', target: 'infra', evidence: 'Fixture endpoint refused.', fix: 'Restore fixture access.' },
+      } as const;
+      engine.reportInfrastructureCause(entry, id);
+      engine.reportInfrastructureCause(entry, id);
+      expect(assistants(id)).toEqual([expect.objectContaining({
+        turn: 'watch',
+        text: expect.stringContaining('Restore fixture access.'),
+      })]);
+      expect(backend.specs).toEqual([]);
+    });
+
+    it('routes a scoring finding to the autonomous project manager without a human alert', async () => {
+      const engine = followedEngine();
+      const id = await started(engine);
+      await engine.update(id, { autonomous: true });
+      backend.scripts.push(say('I verified that the fixture was restarted.'));
+      const entry = {
+        id: 'delegated-cause', projectId: 'alpha', runId: 'new-run', scorer: 'outcome',
+        label: 'missed', reasoning: 'The fixture could not connect.', at: later(0), state: 'open',
+        cause: { category: 'access', target: 'infra', evidence: 'Fixture endpoint refused.', fix: 'Restore fixture access.' },
+      } as const;
+      engine.reportInfrastructureCause(entry, id);
+      engine.reportInfrastructureCause(entry, id);
+      expect(assistants(id)[0]).toMatchObject({ text: expect.stringContaining('resolve it within your project scope') });
+      expect(assistants(id)[0]).not.toHaveProperty('important');
+      expect(raised).toEqual([]);
+      await vi.waitFor(() => expect(backend.specs).toHaveLength(1), { timeout: 5_000 });
+      await settled(engine);
+      expect(prompts()[0]).toContain('Restore fixture access.');
+      expect(assistants(id).filter((message) => message.id === 'factory-infra:delegated-cause')).toHaveLength(1);
+    });
+
+    it('posts the saved harness release and wakes its manager only once', async () => {
+      const engine = followedEngine();
+      const id = await started(engine);
+      await engine.update(id, { projects: ['alpha'] });
+      const report = {
+        id: '41a8ac9a-32a5-4318-9a7f-000000000001',
+        commit: 'a'.repeat(40),
+        result: 'rolled-back' as const,
+        version: '0.1.0+fixture',
+        previous: '0.1.0+previous',
+        benchmark: { passRate: 80, baseline: 90, tolerance: 10 },
+        changes: ['fix(fixture): preserve the previous release (#1)'],
+      };
+      backend.scripts.push(say('Release follow-up complete.'));
+      expect(engine.reportHarnessRelease('unrelated', report)).toBe(false);
+      expect(engine.reportHarnessRelease('alpha', report)).toBe(true);
+      expect(engine.reportHarnessRelease('alpha', report)).toBe(true);
+      expect(assistants(id)).toEqual([expect.objectContaining({
+        turn: 'watch', headline: 'Harness release rolled back',
+        text: expect.stringContaining('Benchmark 80%, baseline 90%, tolerance 10 points.'),
+      })]);
+      await vi.waitFor(() => expect(backend.specs).toHaveLength(1), { timeout: 5_000 });
+      await settled(engine);
+      expect(prompts()[0]).toContain('Benchmark 80%, baseline 90%, tolerance 10 points.');
+      expect(store.state(id).followups).toEqual([]);
+      expect(engine.reportHarnessRelease('alpha', report)).toBe(true);
+      expect(store.state(id).followups).toEqual([]);
+
+      await engine.update(id, { followUp: false });
+      expect(engine.reportHarnessRelease('alpha', { ...report, id: '41a8ac9a-32a5-4318-9a7f-000000000002' })).toBe(true);
+      expect(store.state(id).followups).toEqual([]);
+      expect(store.state(id).notes.join()).toContain('Harness release rolled back');
+      expect(backend.specs).toHaveLength(1);
+    });
+
+    it('only forwards a budget raise for a task started by this manager', async () => {
+      const engine = followedEngine();
+      const id = await started(engine);
+      runs = [
+        run({ id: 'new-run', startedByManager: { id, name: 'Lead' } }),
+        run({ id: 'another', startedByManager: { id: 'other', name: 'Other lead' } }),
+      ];
+      const budget = { tokens: 75000, minutes: 15 };
+      expect(await engine.raiseTaskBudget(id, { projectId: 'alpha', runId: 'another', budget })).toMatchObject({ status: 403 });
+      expect(await engine.raiseTaskBudget(id, { projectId: 'alpha', runId: 'new-run', budget })).not.toHaveProperty('error');
+      expect(requests.filter(({ method }) => method === 'PATCH')).toEqual([
+        { path: '/api/v1/p/alpha/runs/new-run/budget', method: 'PATCH', body: budget },
+      ]);
+    });
+
     it('hands a waiting task\'s own words to the follow-up, which asks them on a question card', async () => {
       const engine = followedEngine();
       const id = await started(engine);
@@ -4976,21 +5843,20 @@ describe('ManagerEngine', () => {
       expect(store.state(id).followups).toEqual([]);
     });
 
-    it('bounds the follow-up turns one task can buy in an hour', async () => {
+    it('retains a burst above the prompt batch size and deduplicates repeated events', async () => {
       const engine = followedEngine();
       const id = await started(engine);
-      for (let index = 1; index <= 6; index += 1) {
-        engine.taskChanged('alpha', dataDir(), run({ id: 'new-run', status: 'waiting', waitingSince: later(index) }), () => undefined);
+      for (let index = 1; index <= 25; index += 1) {
+        const waiting = run({ id: 'new-run', status: 'waiting', waitingSince: later(index) });
+        engine.taskChanged('alpha', dataDir(), waiting, () => undefined);
+        engine.taskChanged('alpha', dataDir(), waiting, () => undefined);
       }
-      expect(cards(id)).toHaveLength(6);
-      expect(store.state(id).followups).toHaveLength(5);
-      expect(store.state(id).notes.join()).toContain('no follow-up turn: this task already had 5 follow-ups within the hour');
-      // Following it again does not reset the bound.
-      runs = [run({ id: 'new-run' })];
-      await engine.followTask(id, { projectId: 'alpha', runId: 'new-run' });
-      engine.taskChanged('alpha', dataDir(), run({ id: 'new-run', status: 'waiting', waitingSince: later(7) }), () => undefined);
-      expect(store.state(id).followups).toHaveLength(5);
-      await engine.shutdown();
+      expect(cards(id)).toHaveLength(25);
+      expect(store.state(id).followups).toHaveLength(25);
+      backend.scripts.push(say('Checked the first batch.'), say('Checked the rest.'));
+      await vi.waitFor(() => expect(backend.specs).toHaveLength(2), { timeout: 8_000 });
+      await settled(engine);
+      expect(store.state(id).followups).toEqual([]);
     });
 
     it('an inactive manager still gets the card and the note, but no follow-up turn and no alert (spec 2026-11-19-manager-deactivate)', async () => {

@@ -5,12 +5,12 @@ import { reasoningEffortSchema } from './agent.ts';
 import { webhookAttentionRequestSchema, webhookCompletionReasonSchema } from './webhooks.ts';
 import { worktreeLifecycleProjectionSchema } from './worktree-lifecycle.ts';
 import { runnerSchema } from './health.ts';
-import { runSubjectSchema } from './artifacts.ts';
+import { MAX_SELECTED_ARTIFACTS, runSubjectSchema, artifactInputSchema } from './artifacts.ts';
 import { runParkedSchema } from './agent-login.ts';
 import { referenceStatusSchema } from './github.ts';
 // The chain shapes belong to the workflows family; the run record embeds one, so this file
 // consumes them rather than redeclaring. One-way on purpose — see the header of `./workflows.ts`.
-import { workflowDefSchema, workflowStepDefSchema } from './workflows.ts';
+import { agentStepSecretsSchema, workflowBudgetSchema, workflowDefSchema, workflowStepDefSchema } from './workflows.ts';
 import { taskAskRecordSchema } from './questions.ts';
 import { RUN_TAGS_MAX, runTagSchema, taskTagRefSchema } from './task-tags.ts';
 
@@ -126,7 +126,44 @@ export type StepStatus = z.infer<typeof stepStatusSchema>;
 
 const usageCounterSchema = z.number().finite().nonnegative();
 
+export const runBudgetSchema = z.object({
+  ...workflowBudgetSchema.shape,
+  usd: z.number().positive().optional(),
+}).strict().refine((budget) => Object.values(budget).some((value) => value !== undefined), {
+  message: 'budget must set usd, tokens or minutes',
+});
+export const runBudgetActionSchema = z.enum(['park', 'notify']);
+export const runBudgetResponseSchema = z.object({ budget: runBudgetSchema });
+export type RunBudgetResponse = z.infer<typeof runBudgetResponseSchema>;
+export const runBudgetThresholdSchema = z.object({
+  metric: z.enum(['usd', 'tokens', 'minutes']),
+  limit: usageCounterSchema,
+  value: usageCounterSchema,
+  multiple: z.union([z.literal(1), z.literal(2), z.literal(4)]),
+  at: z.string().datetime(),
+  stepId: z.string().optional(),
+});
+export type RunBudgetThreshold = z.infer<typeof runBudgetThresholdSchema>;
+export const runBudgetExceededEventSchema = z.object({
+  projectId: z.string(),
+  runId: z.string(),
+  threshold: runBudgetThresholdSchema,
+});
+export type RunBudgetExceededEvent = z.infer<typeof runBudgetExceededEventSchema>;
+
+const scoreColumnSchema = z.object({ label: z.string(), pass: z.boolean() });
+export const runScoreSummarySchema = z.object({
+  finishedAt: z.string().datetime(),
+  outcome: scoreColumnSchema.optional(),
+  efficiency: scoreColumnSchema.optional(),
+  mainCause: z.string().optional(),
+});
+export type RunScoreSummary = z.infer<typeof runScoreSummarySchema>;
+
 /** Effective grants captured at launch, including nested/synthetic steps. Optional on old records. */
+/** Present after launch. An empty object records the omitted allowlist. */
+export const sessionSecretPolicySchema = z.object({ names: agentStepSecretsSchema.optional() });
+
 export const stepToolPolicySchema = z.object({
   allowedTools: z.array(z.string()),
   bashAllowlist: z.array(z.string()).optional(),
@@ -142,6 +179,24 @@ export const modelUsageSchema = z.object({
   costUsd: z.number().optional(),
 });
 export type ModelUsage = z.infer<typeof modelUsageSchema>;
+
+export const harnessVersionSchema = z.object({
+  id: z.string(),
+  commit: z.string().optional(),
+});
+export type HarnessVersion = z.infer<typeof harnessVersionSchema>;
+
+export const taskTurnStatsSchema = z.object({
+  requests: usageCounterSchema,
+  contextFirst: usageCounterSchema,
+  contextTotal: usageCounterSchema,
+  contextPeak: usageCounterSchema,
+  toolCalls: usageCounterSchema,
+  toolResultChars: usageCounterSchema,
+  cacheReadTokens: usageCounterSchema.optional(),
+  cacheWriteTokens: usageCounterSchema.optional(),
+});
+export type TaskTurnStats = z.infer<typeof taskTurnStatsSchema>;
 
 /** One step of a run's chain. */
 export const stepStateSchema = z.object({
@@ -160,7 +215,11 @@ export const stepStateSchema = z.object({
   usageTurnsStarted: usageCounterSchema.optional(),
   usageTurnsRecorded: usageCounterSchema.optional(),
   usageInvocationEpoch: usageCounterSchema.optional(),
+  taskStats: taskTurnStatsSchema.optional(),
   startedAt: z.string().optional(),
+  /** Starting revision and harness for a Continue step, independent of the original run. */
+  startCommit: z.string().optional(),
+  harnessVersion: harnessVersionSchema.optional(),
   finishedAt: z.string().optional(),
   error: z.string().optional(),
   /** Latest agent session id — `claude --resume <id>` and friends. */
@@ -179,6 +238,9 @@ export const stepStateSchema = z.object({
   /** A queued fresh Continue's instruction until its session opens. */
   freshPrompt: z.string().optional(),
   toolPolicy: stepToolPolicySchema.optional(),
+  sessionSecretPolicy: sessionSecretPolicySchema.optional(),
+  /** Capability section sent at the latest launch of this step. Rebuilt when launching again. */
+  capabilityPrompt: z.string().optional(),
   /** Canonical provider/model identity resolved for this step; absent for auto-model steps and
    *  records written before per-step attribution existed. */
   modelIdentity: z.string().optional(),
@@ -333,7 +395,7 @@ export const runRecordSchema = z.object({
       automationId: z.string(),
       automationRevision: z.number(),
       receiptId: z.string(),
-      trigger: z.enum(['schedule', 'catch-up', 'manual']),
+      trigger: z.enum(['schedule', 'catch-up', 'manual', 'factory']),
       /** The scheduled wall-time instant (UTC ISO); for `manual`, the launch time. */
       occurrenceAt: z.string(),
     })
@@ -442,6 +504,14 @@ export const runRecordSchema = z.object({
       ref: z.string(),
     })
     .optional(),
+  /** An explicit task-wide agent-vault allowlist. The workflow still governs checks. */
+  secretNames: agentStepSecretsSchema.optional(),
+  budget: runBudgetSchema.optional(),
+  onBudget: runBudgetActionSchema.optional(),
+  budgetExceeded: z.array(runBudgetThresholdSchema).optional(),
+  /** Checkpointed wall time spent with an executing step. */
+  activeMs: usageCounterSchema.optional(),
+  scoreSummary: runScoreSummarySchema.optional(),
   /** The PR head came from a fork: its check steps run without the project's or workspace's secrets. */
   untrustedHead: z.boolean().optional(),
   createdAt: z.string(),
@@ -506,9 +576,17 @@ export const runRecordSchema = z.object({
     .optional(),
   /** Stable baseline for session git views: a worktree's fork ref, or an in-place run's starting commit. */
   baseBranch: z.string().optional(),
+  /** Immutable fork revision (initial HEAD for an in-place run). */
+  startCommit: z.string().optional(),
+  harnessVersion: harnessVersionSchema.optional(),
   /** Set when count-based retention (#483) reclaimed the worktree DIRECTORY (the branch is
    *  kept): the dir is gone but recoverable. */
   worktreeReclaimedAt: z.string().optional(),
+  /** For D8 experiments, the original task and the single changed input. */
+  replayOf: z.string().optional(),
+  /** Host-created association with the claimed improvement batch. */
+  improvementId: z.string().uuid().optional(),
+  replayChange: z.string().max(200).optional(),
   /** Parallel variants (spec 010): runs sharing a groupId are one group. */
   groupId: z.string().optional(),
   /** Variant letter within the group — 'A' | 'B' | 'C'. */
@@ -569,6 +647,51 @@ export const runRecordSchema = z.object({
     .optional(),
 });
 export type RunRecord = z.infer<typeof runRecordSchema>;
+
+/** USD ceiling from current run records or a legacy dispatch allocation. */
+export function runBudgetUsd(run: Pick<RunRecord, 'budget' | 'dispatch'>): number | undefined {
+  return run.budget?.usd ?? run.dispatch?.budgetUsd;
+}
+
+const measuredToolSchema = z.object({
+  call: z.number().int().positive(),
+  tool: z.string(),
+  head: z.string(),
+});
+
+export const runMetricsSchema = z.object({
+  runId: z.string(),
+  workflow: z.string(),
+  runner: runnerSchema.optional(),
+  model: z.string().optional(),
+  startedBy: z.enum(['owner', 'manager', 'automation', 'replay']),
+  startCommit: z.string().optional(),
+  harnessVersion: harnessVersionSchema.optional(),
+  wallMs: usageCounterSchema,
+  activeMs: usageCounterSchema.optional(),
+  modelMs: usageCounterSchema,
+  toolMs: usageCounterSchema,
+  tokens: z.object({
+    input: usageCounterSchema.optional(),
+    output: usageCounterSchema.optional(),
+    cacheRead: usageCounterSchema.optional(),
+  }),
+  requests: usageCounterSchema.optional(),
+  contextAvg: usageCounterSchema.optional(),
+  contextPeak: usageCounterSchema.optional(),
+  toolCalls: usageCounterSchema,
+  toolResultChars: usageCounterSchema,
+  largestOutputs: z.array(measuredToolSchema.extend({ chars: usageCounterSchema })),
+  longestCalls: z.array(measuredToolSchema.extend({ ms: usageCounterSchema })),
+  budget: runBudgetSchema.optional(),
+  budgetExceeded: z.array(runBudgetThresholdSchema).optional(),
+  outcome: z.object({
+    status: runStatusSchema,
+    pr: z.string().optional(),
+    checks: z.object({ passed: usageCounterSchema, failed: usageCounterSchema }),
+  }),
+});
+export type RunMetrics = z.infer<typeof runMetricsSchema>;
 
 /**
  * What `GET /runs` and `GET /runs/:id` answer: the stored record plus the live `usage` sample the
@@ -690,6 +813,7 @@ export const runIndexEntrySchema = z.object({
   /** What the run has cost so far. Absent means nothing was recorded, which is NOT `$0` — the
    *  cockpit prints an em dash rather than claiming a measurement that never happened. */
   costUsd: z.number().optional(),
+  scoreSummary: runScoreSummarySchema.optional(),
   /** The requested model and the one the agent reported running — the row's hover line. */
   model: z.string().optional(),
   actualModel: z.string().optional(),
@@ -990,6 +1114,9 @@ export const groupVariantSchema = z.object({
   inputTokens: usageCounterSchema.optional(),
   outputTokens: usageCounterSchema.optional(),
   costUsd: z.number().optional(),
+  activeMs: usageCounterSchema.optional(),
+  scores: z.array(scoreColumnSchema.extend({ scorer: z.string() })).optional(),
+  replayChange: z.string().optional(),
   diffStat: z.string(),
   /** First lines of the handoff journal's "## Progress log" section, as markdown. */
   handoffExcerpt: z.string(),
@@ -999,6 +1126,7 @@ export type GroupVariant = z.infer<typeof groupVariantSchema>;
 /** `GET /groups/:groupId` — every run sharing a groupId, side by side. */
 export const groupResponseSchema = z.object({
   groupId: z.string(),
+  replay: z.literal(true).optional(),
   runs: z.array(groupVariantSchema),
 });
 export type GroupResponse = z.infer<typeof groupResponseSchema>;
@@ -1252,6 +1380,8 @@ export function sanitizeAttachmentName(name: string, mediaType: string): string 
   return `${safeStem}.${keepsExtension ? ext : canonical}`;
 }
 
+export const MAX_ATTACHMENT_BASE64 = 7_000_000;
+
 /**
  * One inline attachment, base64 — ~5 MB each once decoded; a request carries an
  * `attachmentListSchema` of them.
@@ -1271,7 +1401,7 @@ export const attachmentInputSchema = z.object({
   mediaType: z.string().refine(isAttachmentMediaType, {
     message: 'unsupported attachment type — send other files as application/octet-stream',
   }),
-  data: z.string().min(1).max(7_000_000),
+  data: z.string().min(1).max(MAX_ATTACHMENT_BASE64),
   name: z.string().max(255).optional(),
 });
 export type AttachmentInput = z.input<typeof attachmentInputSchema>;
@@ -1360,6 +1490,9 @@ export const createRunInputBaseSchema = z
     /** Agent account for this task (spec 2026-07-29-agent-profiles). Omit to follow the
      *  project's own selection; an id that no longer exists is a 400, not a silent default. */
     agentProfile: z.string().max(64).optional(),
+    secrets: agentStepSecretsSchema.optional(),
+    budget: runBudgetSchema.optional(),
+    onBudget: runBudgetActionSchema.optional(),
     /** Task tags (spec 2026-11-23-task-tags): resolved before the run is created, so a bad ref is a
      *  400 and nothing starts. Every ×N variant gets the same tags. */
     tags: z.array(taskTagRefSchema).max(RUN_TAGS_MAX).optional(),
@@ -1396,6 +1529,9 @@ export const createRunInputBaseSchema = z
      *  too; delivered with the first agent step. The key keeps its name: the wire contract widened
      *  in place rather than growing a second list. */
     images: attachmentListSchema.optional(),
+    /** Prior tasks' artifacts in this project, copied into the run's attachment folder and listed
+     *  with the task's attachments (a review's evidence). Never another project's. */
+    artifacts: z.array(artifactInputSchema).max(MAX_SELECTED_ARTIFACTS).optional(),
     /** The inbox entry this task came from (#374). Best-effort bookkeeping: an unknown or
      *  already-started id never fails the run. For ×2/×3 the FIRST variant is recorded. */
     todoId: z.string().min(1).max(200, 'must be at most 200 characters').optional(),

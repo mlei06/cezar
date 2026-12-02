@@ -1,5 +1,8 @@
 import { z } from 'zod';
-import { attachmentListSchema } from './runs.ts';
+import { MAX_SELECTED_ARTIFACTS, publishedArtifactIdSchema } from './artifacts.ts';
+import { attachmentListSchema, runBudgetSchema } from './runs.ts';
+import { agentStepSecretsSchema } from './workflows.ts';
+import { projectListEntrySchema } from './projects.ts';
 import { runnerSchema } from './runners.ts';
 import { questionAboutSchema, questionCardReplaces, questionClosedSchema, questionStaleSchema } from './questions.ts';
 
@@ -65,6 +68,16 @@ export function managerAccessOf(
 ): ManagerAccess {
   return manager.projectAccess?.[projectId] ?? manager.access ?? 'write';
 }
+
+export const managerProjectsResponseSchema = z.object({
+  projects: z.array(projectListEntrySchema.pick({
+    id: true, name: true, root: true, status: true, forge: true, repoUrl: true, unregistered: true,
+  }).extend({
+    access: managerAccessSchema.nullable(),
+    supervisors: z.array(z.object({ id: z.string(), name: z.string(), access: managerAccessSchema })),
+  })),
+});
+export type ManagerProjectsResponse = z.infer<typeof managerProjectsResponseSchema>;
 
 export const managerEffortSchema = z.enum(['low', 'medium', 'high']);
 export type ManagerEffort = z.infer<typeof managerEffortSchema>;
@@ -277,6 +290,10 @@ export const managerSchema = z.object({
   quickPrompts: z.array(managerQuickPromptSchema).max(MANAGER_QUICK_PROMPTS_MAX).optional(),
   /** `task cancel` and `task switch` may act on other tasks in connected write projects. Absent = own only. */
   cancelAnyTask: z.boolean().optional(),
+  /** Autonomous mode: its merges, automation enables, jobs and connector calls run at once instead of
+   *  waiting on an approval card, and its chat turns get the full toolset (no Bash policy, Edit and
+   *  Write anywhere, permission prompts skipped on Claude). Scheduled checks stay read-only. Absent = off. */
+  autonomous: z.boolean().optional(),
   /** Read-only `gh` patterns the user allowed beyond the built-in policy. Absent = none. */
   bashAllow: z.array(managerBashPatternSchema).max(MANAGER_BASH_ALLOW_MAX).optional(),
   jobs: z.array(managerJobSchema).max(32),
@@ -355,6 +372,7 @@ export const createManagerInputSchema = z.object({
   avatar: z.number().int().min(0).max(63).optional(),
   mascot: managerMascotSchema.optional(),
   connectors: managerConnectorsSchema.optional(),
+  autonomous: z.boolean().optional(),
 });
 export type CreateManagerInput = z.infer<typeof createManagerInputSchema>;
 
@@ -392,6 +410,7 @@ export const updateManagerInputSchema = z.object({
   /** Replaces the whole list; `[]` removes every chip. */
   quickPrompts: z.array(managerQuickPromptSchema).max(MANAGER_QUICK_PROMPTS_MAX).optional(),
   cancelAnyTask: z.boolean().optional(),
+  autonomous: z.boolean().optional(),
   /** Replaces the whole list; `[]` removes every pattern. */
   bashAllow: z.array(managerBashPatternSchema).max(MANAGER_BASH_ALLOW_MAX).optional(),
   /** Forget the refused-command log. */
@@ -432,7 +451,7 @@ export const managerActionRequestSchema = z.discriminatedUnion('type', [
     number: z.number().int().positive(),
     title: z.string().max(1000).optional(),
     method: z.enum(['merge', 'squash', 'rebase']).optional(),
-    /** Stamped by the server at proposal: a push after it makes the approval refuse, not merge. */
+    /** The reviewed head when supplied (refused if the PR moved), else stamped at proposal: a later push refuses, not merges. */
     headSha: z.string().max(200).optional(),
   }),
   z.object({
@@ -443,6 +462,25 @@ export const managerActionRequestSchema = z.discriminatedUnion('type', [
     /** Stamped by the server at proposal, with what the card shows: an edit after it refuses. */
     revision: z.number().int().optional(),
     summary: z.string().max(20_000).optional(),
+  }),
+  z.object({
+    type: z.literal('remove-artifact'),
+    projectId: boundedId,
+    artifactId: publishedArtifactIdSchema,
+    label: z.string().max(200).optional(),
+  }),
+  z.object({
+    type: z.literal('attach-project'),
+    projectId: boundedId,
+    access: managerAccessSchema.default('read'),
+  }),
+  z.object({
+    type: z.literal('detach-project'),
+    projectId: boundedId,
+  }),
+  z.object({
+    type: z.literal('add-project'),
+    target: z.string().trim().min(1).max(4096),
   }),
   /** A job runs unattended, so one the agent asks for waits for the user too. */
   z.object({
@@ -494,7 +532,7 @@ export const managerAttachmentSchema = z.object({
 export type ManagerAttachment = z.infer<typeof managerAttachmentSchema>;
 
 /** What a followed task's status card reports. */
-export const managerTaskReportStateSchema = z.enum(['done', 'review', 'failed', 'needs-you', 'cancelled']);
+export const managerTaskReportStateSchema = z.enum(['done', 'review', 'failed', 'needs-you', 'cancelled', 'budget']);
 export type ManagerTaskReportState = z.infer<typeof managerTaskReportStateSchema>;
 
 export const managerTaskSourceSchema = z.object({
@@ -540,6 +578,7 @@ export const managerMessageSchema = z.discriminatedUnion('kind', [
     important: z.boolean().optional(),
     headline: z.string().optional(),
     ask: managerAskSchema.optional(),
+    nativeQuestion: z.literal(true).optional(),
     /** What the user answered; the next message they send answers an open card. */
     askAnswer: z.string().optional(),
     /** Closed without a card answer: dismissed, replaced, withdrawn, expired, or answered on its linked copy. */
@@ -775,6 +814,9 @@ export const managerAccountStateSchema = z.object({
   outOfLimitsUntil: z.string().optional(),
 });
 export type ManagerAccountState = z.infer<typeof managerAccountStateSchema>;
+export const managerAgentsQuerySchema = z.object({ projectId: z.string().min(1).max(256) });
+export const managerAgentsResponseSchema = z.object({ accounts: z.array(managerAccountStateSchema) });
+export type ManagerAgentsResponse = z.infer<typeof managerAgentsResponseSchema>;
 
 export const managerSnapshotSchema = z.object({
   generatedAt: z.string(),
@@ -823,6 +865,9 @@ export const managerCreateTaskInputSchema = z.object({
   model: modelInput.optional(),
   effort: managerTaskEffortSchema.optional(),
   dispatch: z.boolean().optional(),
+  secrets: agentStepSecretsSchema.optional(),
+  budget: runBudgetSchema.optional(),
+  artifactIds: z.array(publishedArtifactIdSchema).max(MAX_SELECTED_ARTIFACTS).optional(),
   ...forwardFields,
 }).refine((input) => Boolean(input.task) || input.fromMessage !== undefined, {
   message: 'write an objective or forward a message (fromMessage)',
@@ -861,12 +906,22 @@ export const managerTaskMessageInputSchema = z.object({
   effort: managerTaskEffortSchema.optional(),
   /** Only for a finished task: continue it in a new session with no prior conversation. */
   freshContext: z.boolean().optional(),
+  skill: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,99}$/).optional(),
   ...forwardFields,
 }).refine((input) => Boolean(input.text) || input.fromMessage !== undefined, {
   message: 'write a message or forward one (fromMessage)',
   path: ['text'],
 });
 export type ManagerTaskMessageInput = z.infer<typeof managerTaskMessageInputSchema>;
+
+export const managerTaskAnswerInputSchema = z.strictObject({
+  projectId: boundedId,
+  runId: boundedId,
+  requestId: boundedId,
+  text: z.string().trim().min(1).max(4000),
+  reason: z.string().trim().min(1).max(300).optional(),
+});
+export type ManagerTaskAnswerInput = z.infer<typeof managerTaskAnswerInputSchema>;
 
 /** `follow: false` unfollows. A manager hears about the tasks it created without this. */
 export const managerFollowTaskInputSchema = z.object({
@@ -881,6 +936,7 @@ export type ManagerFollowTaskResponse = z.infer<typeof managerFollowTaskResponse
 
 export const managerTaskMessageResponseSchema = z.object({
   ok: z.literal(true),
+  steeringId: z.string().optional(),
   forwarded: managerForwardedSchema.optional(),
   /** How a flag was applied, e.g. antigravity's `effort max -> <model>`. */
   notice: z.string().optional(),
@@ -895,6 +951,9 @@ export const managerCancelTaskInputSchema = z.object({
 });
 export type ManagerCancelTaskInput = z.infer<typeof managerCancelTaskInputSchema>;
 
+export const managerFinishTaskInputSchema = managerCancelTaskInputSchema.pick({ projectId: true, runId: true });
+export type ManagerFinishTaskInput = z.infer<typeof managerFinishTaskInputSchema>;
+
 export const managerCancelTaskResponseSchema = z.object({
   runId: z.string(),
   /** Whether the run itself was stopped; a task that already settled is left as it was. */
@@ -904,6 +963,9 @@ export const managerCancelTaskResponseSchema = z.object({
   children: z.array(z.string()),
 });
 export type ManagerCancelTaskResponse = z.infer<typeof managerCancelTaskResponseSchema>;
+
+export const managerTaskBudgetInputSchema = z.object({ projectId: boundedId, runId: boundedId, budget: runBudgetSchema });
+export type ManagerTaskBudgetInput = z.infer<typeof managerTaskBudgetInputSchema>;
 
 export const managerRetryTaskInputSchema = z.object({
   projectId: boundedId,
@@ -934,6 +996,8 @@ export const managerProposeActionResponseSchema = z.object({
   replaced: z.array(z.string()).optional(),
   /** Other managers whose chats already wait on a card for the same PR or automation. */
   alsoWaitingIn: z.array(z.string()).optional(),
+  /** An autonomous manager's action ran at once: what it did, or why it failed. */
+  result: z.string().optional(),
 });
 
 export const managerTaskDetailQuerySchema = z.object({
@@ -944,6 +1008,13 @@ export const managerTaskDetailSchema = z.object({
   task: managerSnapshotTaskSchema,
   /** The tail of the task's assistant text — what the manager quotes back. */
   lastMessage: z.string().optional(),
+  openQuestion: z.object({ requestId: z.string(), managerMayAnswer: z.boolean() }).optional(),
+  waitingForCi: z.object({ pr: z.number(), headSha: z.string(), deadline: z.string() }).optional(),
+  steering: z.array(z.object({
+    id: z.string(),
+    status: z.enum(['queued', 'delivered', 'failed']),
+    reason: z.string().optional(),
+  })).optional(),
   children: z.array(managerSnapshotTaskSchema),
 });
 export type ManagerTaskDetail = z.infer<typeof managerTaskDetailSchema>;

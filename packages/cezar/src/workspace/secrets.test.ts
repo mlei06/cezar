@@ -3,7 +3,7 @@ import { chmod, cp, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { secretNameIssue } from '@open-mercato/cezar-contract';
+import { SECRET_VALUE_MAX_BYTES, secretNameIssue } from '@open-mercato/cezar-contract';
 import type { DataKeyring } from './secret-keyring.ts';
 import { SecretStore, SecretsError, parseSecretFile, type SecretScopeRef } from './secrets.ts';
 
@@ -49,7 +49,7 @@ describe('SecretStore (spec 2026-10-10-project-secrets-vault-options)', () => {
     const raw = await readFile(join(dir, 'demo.json'), 'utf8');
     expect(raw).not.toContain('value-1-with-enough-length');
     expect(raw).toContain('"E2E_KEY"');
-    expect((await store.read(project)).values.E2E_KEY).toMatchObject({ value: 'value-1-with-enough-length', audiences: ['checks'] });
+    expect((await store.read(project)).values.E2E_KEY).toMatchObject({ value: 'value-1-with-enough-length', audiences: ['checks', 'agents'] });
     expect(await store.keyBackend()).toBe('file');
   });
 
@@ -62,6 +62,70 @@ describe('SecretStore (spec 2026-10-10-project-secrets-vault-options)', () => {
     expect(await store.unset(project, 'ZED')).toBe(true);
     expect(await store.unset(project, 'ZED')).toBe(false);
     expect((await store.list(project)).secrets.map((s) => s.name)).toEqual(['ALPHA']);
+  });
+
+  it('refuses a description containing its own value on set, rotation, and describe', async () => {
+    const scope = { kind: 'workspace' } as const;
+    const value = 'synthetic-own-value';
+    const refused = 'A description must not contain its own secret value.';
+    await expect(store.set(scope, 'GUARD_KEY', value, ['agents'], `Copied: ${value}`)).rejects.toThrow(refused);
+    expect((await store.list(scope)).secrets).toEqual([]);
+
+    await store.set(scope, 'GUARD_KEY', value, ['agents'], 'Synthetic description');
+    await expect(store.describe(scope, 'GUARD_KEY', `Copied: ${value}`)).rejects.toThrow(refused);
+    await expect(store.set(scope, 'GUARD_KEY', 'Synthetic description', ['agents'])).rejects.toThrow(refused);
+    expect((await store.read(scope)).values.GUARD_KEY).toMatchObject({ value, description: 'Synthetic description' });
+  });
+
+  it.each(['\0', '\t', '\n', '\r', '\u007f', '\u0085', '\u2028', '\u2029'])(
+    'refuses non-printable or multiline descriptions on set and describe (%j)',
+    async (control) => {
+      const description = `Synthetic${control}description`;
+      const refused = 'A description must be one line without control characters.';
+      await expect(store.set(workspace, 'GUARD_KEY', 'synthetic-value', ['agents'], description)).rejects.toThrow(refused);
+      expect((await store.list(workspace)).secrets).toEqual([]);
+      await store.set(workspace, 'GUARD_KEY', 'synthetic-value', ['agents'], 'Original');
+      await expect(store.describe(workspace, 'GUARD_KEY', description)).rejects.toThrow(refused);
+      expect((await store.read(workspace)).values.GUARD_KEY?.description).toBe('Original');
+    },
+  );
+
+  it('guards creation and rotation against the value stored as UTF-8', async () => {
+    const input = 'synthetic-\uD800';
+    const description = 'Copied: synthetic-\uFFFD';
+    const refused = 'A description must not contain its own secret value.';
+    await expect(store.set(workspace, 'GUARD_KEY', input, ['agents'], description)).rejects.toThrow(refused);
+    expect((await store.list(workspace)).secrets).toEqual([]);
+
+    await store.set(workspace, 'GUARD_KEY', 'synthetic-original', ['agents'], description);
+    await expect(store.set(workspace, 'GUARD_KEY', input, ['agents'])).rejects.toThrow(refused);
+    expect((await store.read(workspace)).values.GUARD_KEY).toMatchObject({ value: 'synthetic-original', description });
+  });
+
+  it('preserves a readable vault when a description would exceed the UTF-8 file limit', { timeout: 20_000 }, async () => {
+    const path = join(home, 'secrets', 'workspace.json');
+    const maxBytes = 1024 * 1024;
+    // Fill the vault through the real write path, which encrypts and syncs each update.
+    for (let i = 0; i < 47; i++) {
+      await store.set(workspace, `FILLER_${i}`, 'x'.repeat(SECRET_VALUE_MAX_BYTES));
+    }
+    await store.set(workspace, 'KEY', 'key', ['checks'], 'original');
+    const available = maxBytes - (await stat(path)).size;
+    // Base64 grows by four bytes for every three bytes added to the value.
+    const value = 'x'.repeat(3 + 3 * Math.floor((available - 300) / 4));
+    await store.set(workspace, 'KEY', value, ['checks']);
+    const before = await readFile(path);
+    const description = '界'.repeat(200);
+    const candidate = before.toString('utf8').replace('"original"', JSON.stringify(description));
+    expect(candidate.length).toBeLessThan(maxBytes);
+    expect(Buffer.byteLength(candidate, 'utf8')).toBeGreaterThan(maxBytes);
+
+    await expect(store.describe(workspace, 'KEY', description)).rejects.toThrow('at most');
+    expect(await readFile(path)).toEqual(before);
+    const readable = await store.read(workspace);
+    expect(readable.skipped).toBeUndefined();
+    expect(Object.keys(readable.values)).toHaveLength(48);
+    expect(readable.values.KEY).toMatchObject({ value, audiences: ['checks'], description: 'original' });
   });
 
   it('keeps the data key in the keychain when one is usable, and in a file otherwise', async () => {
@@ -330,8 +394,15 @@ it.each(['malformed', 'unsafe-mode'])('degrades %s keychain markers on reads but
     await expect(restarted.set(scope, 'OTHER', 'must-not-write')).rejects.toThrow();
     expect(writes).toBe(1);
     expect(await readFile(file, 'utf8')).toBe(ciphertext);
+    await expect(restarted.describe(scope, 'KEY', 'Deployment credential')).rejects.toThrow('unavailable');
+    expect(await readFile(file, 'utf8')).toBe(ciphertext);
+    await expect(restarted.list(scope)).resolves.toEqual({
+      secrets: [{ name: 'KEY', audiences: ['checks', 'agents'], updatedAt: expect.any(String) }],
+      skipped: expect.any(String),
+    });
     await expect(stat(join(home, 'secrets', '.key'))).rejects.toMatchObject({ code: 'ENOENT' });
     await writeFile(marker, identity); await chmod(marker, 0o600);
-    expect((await new SecretStore({ CEZ_HOME: home }, { keychain }).read(scope)).values.KEY?.value).toBe('synthetic-secret');
+    expect(await restarted.describe(scope, 'KEY', 'Deployment credential')).toBe(true);
+    expect((await restarted.read(scope)).values.KEY).toMatchObject({ value: 'synthetic-secret', description: 'Deployment credential' });
   } finally { await rm(home, { recursive: true, force: true }); }
 });

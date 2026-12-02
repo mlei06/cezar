@@ -52,6 +52,7 @@ import {
 import { useArtifactRefBridge, type ArtifactReference } from './artifact-bridge'
 import { AssetsAskComposer } from './ask-composer'
 import { AssetCommentsLayer, withPicker } from './asset-comments'
+import { PublishedArtifacts, PublishArtifactButton, TaskArtifactLocation } from './published-artifacts'
 
 export const ASSETS_EMPTY_TITLE = 'No assets yet'
 export const ASSETS_EMPTY_SUBTITLE =
@@ -112,6 +113,15 @@ export function AssetsView({ runId, routed, run }: { runId: string; routed: bool
   const countsByAsset = new Map<string, number>()
   for (const comment of comments.assetComments) countsByAsset.set(comment.asset, (countsByAsset.get(comment.asset) ?? 0) + 1)
   const frameKey = current ? `${current.name}@${current.updatedAt}#${reloads}v${viewing ?? ''}` : ''
+  const outputDirectory = listing.data?.outputDirectory
+  const separator = outputDirectory?.includes('\\') ? '\\' : '/'
+  const taskPath = current && outputDirectory
+    ? [outputDirectory, ...(viewing === undefined ? [] : ['.versions', String(viewing)]), ...current.name.split('/')].join(separator)
+    : undefined
+  const supportingFiles = current?.kind === 'html'
+    ? (viewing === undefined ? artifacts.map(({ name }) => name) : versions.find(({ version }) => version === viewing)?.files ?? [])
+      .filter((name) => name !== current.name)
+    : []
 
   if (listing.isPending) {
     return (
@@ -262,6 +272,11 @@ export function AssetsView({ runId, routed, run }: { runId: string; routed: bool
             </>
           ) : null}
         </div>
+      </div>
+      <div className="max-h-[40%] space-y-2 overflow-auto px-3">
+        {current && taskPath ? <TaskArtifactLocation key={`location-${frameKey}`} runId={runId} path={taskPath} name={current.name} version={viewing} /> : null}
+        {current ? <PublishArtifactButton key={frameKey} runId={runId} name={current.name} version={viewing} supportingFiles={supportingFiles} /> : null}
+        <PublishedArtifacts runId={runId} />
       </div>
       {current && commentable ? (
         // The popup is placed over the frame, in the frame's own coordinates.

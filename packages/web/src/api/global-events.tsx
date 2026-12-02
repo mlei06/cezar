@@ -9,6 +9,7 @@ import { connectionStatus, nativeConnectionStatus } from './connection-status'
 import { reconnectTopics } from './ws'
 import {
   runArtifactsEventSchema,
+  scoreChangedEventSchema,
   trackerChangedEventSchema,
   type ArtifactsBySubjectResponse,
   type RunArtifactsResponse,
@@ -888,9 +889,14 @@ export function useGlobalEvents(usage: UsageStore, url: string = SSE_URL): void 
           inactiveProjectRefresher.onEvent(project)
           return
         }
-        const listing: RunArtifactsResponse = { artifacts, truncated, ...(versions ? { versions } : {}) }
+        void queryClient.invalidateQueries({ queryKey: ['published-artifacts'] })
         const key = queryKeys.runs.artifacts(runId)
-        if (queryClient.getQueryData(key) !== undefined) queryClient.setQueryData<RunArtifactsResponse>(key, listing)
+        const cached = queryClient.getQueryData<RunArtifactsResponse>(key)
+        const listing: RunArtifactsResponse = {
+          artifacts, truncated, ...(versions ? { versions } : {}),
+          ...(cached?.outputDirectory ? { outputDirectory: cached.outputDirectory } : {}),
+        }
+        if (cached !== undefined) queryClient.setQueryData<RunArtifactsResponse>(key, listing)
         // An impact control showing this run (Assessing… → Open impact) takes the same listing.
         queryClient.setQueriesData<ArtifactsBySubjectResponse>(
           { queryKey: queryKeys.runs.impactSubjects },
@@ -951,6 +957,24 @@ export function useGlobalEvents(usage: UsageStore, url: string = SSE_URL): void 
           if (name !== 'manager-delta') {
             noteQuestionsMaybeChanged(queryClient)
             noteAttentionMaybeChanged(queryClient)
+          }
+        })
+      }
+
+      for (const name of ['score.recorded', 'score.changed']) {
+        current.addEventListener(name, (event) => {
+          if (disposed || source !== current) return
+          lastFrameAt = Date.now()
+          try {
+            const parsed = scoreChangedEventSchema.safeParse(JSON.parse((event as MessageEvent<string>).data))
+            if (!parsed.success) return
+            const id = parsed.data.runId
+            void queryClient.invalidateQueries({
+              predicate: ({ queryKey }) => queryKey[1] === 'groups' || queryKey[1] === 'factory' ||
+                (queryKey[1] === 'runs' && queryKey[2] === 'scores' && queryKey[3] === id),
+            })
+          } catch {
+            // Ignore a malformed event.
           }
         })
       }

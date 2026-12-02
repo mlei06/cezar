@@ -78,7 +78,7 @@ export function AskCard({ ask, run }: { ask: ThreadAsk; run: ApiRun }) {
   // Threads accumulate asks; every resolved one would otherwise carry live machinery for a
   // question nobody can answer again.
   // Closed by the server for any reason but a plain answer: one quiet line (Questions inbox).
-  if (ask.closed && (ask.closed.reason !== 'answered' || ask.closed.answeredIn)) {
+  if (ask.closed && (ask.closed.reason !== 'answered' || ask.closed.answeredIn || ask.closed.answeredByManager)) {
     return (
       <QuietClosedAsk
         closed={ask.closed}

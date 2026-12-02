@@ -6,7 +6,7 @@ import { readFileWithRetry, renameSyncWithRetry, renameWithRetry } from '../fs-r
 // Contract VALUES, like `workspaceUiStateSchema` in workspace/migrations.ts: the tag bounds this
 // file must not `.catch` away are the same constants the PATCH route validates against, so they
 // are imported rather than repeated.
-import { PROJECT_TAGS_MAX, PROJECT_TAG_MAX_LENGTH, perRunner } from '@open-mercato/cezar-contract';
+import { PROJECT_TAGS_MAX, PROJECT_TAG_MAX_LENGTH, perRunner, factoryImprovementSettingsSchema, factoryScoringSettingsSchema, runBudgetSchema, runnerSchema } from '@open-mercato/cezar-contract';
 import { PROVIDER_IDS, type ProviderId } from '../core/provider-auth.ts';
 import { assertCezarHomeWriteIsSandboxed, isAbsolutePath, workspaceConfigPath } from '../paths.ts';
 
@@ -209,8 +209,32 @@ const orgSkillsRepoSchema = z
   .object({ repo: z.string().min(1).max(500), ref: z.string().min(1).max(200).default('main') })
   .passthrough();
 
+const factoryModelRouteSchema = z.object({
+  runner: runnerSchema,
+  model: z.string().trim().min(1).max(200).refine((model) => model !== 'low-reasoning' && model !== 'high-reasoning'),
+}).passthrough();
+
 export const workspaceConfigSchema = z
   .object({
+    factory: z.object({
+      judge: factoryModelRouteSchema.optional().catch(undefined),
+      harnessProject: z.string().trim().min(1).max(64).optional().catch(undefined),
+      scoring: factoryScoringSettingsSchema.optional().catch(undefined),
+      improvement: factoryImprovementSettingsSchema.optional().catch(undefined),
+      release: z.object({ benchmarkTolerance: z.number().min(0).max(100).optional() }).optional().catch(undefined),
+      budget: runBudgetSchema.optional().catch(undefined),
+      models: z.object({
+        lowReasoning: factoryModelRouteSchema.extend({
+          healthUrl: z.url({ protocol: /^https?$/ }).refine((value) => {
+            const url = new URL(value);
+            return !url.username && !url.password;
+          }).optional().catch(undefined),
+        }).optional().catch(undefined),
+        highReasoning: factoryModelRouteSchema.optional().catch(undefined),
+        lowReasoningFallback: z.array(factoryModelRouteSchema).max(10).optional().catch(undefined),
+        switchAbove: z.number().min(0).max(1).optional().catch(undefined),
+      }).passthrough().optional().catch(undefined),
+    }).passthrough().optional().catch(undefined),
     /** Optional instance name shown in the cockpit; absent keeps the product default. */
     branding: z.object({
       name: z.string().trim().min(1).max(80).optional().catch(undefined),
@@ -286,6 +310,7 @@ export const workspaceConfigSchema = z
     /** Host-wide provider preferences; absent means every provider is enabled. */
     disabledProviders: disabledProvidersSchema,
     /** Machine-wide agent/model defaults for repos that set none of their own. */
+    operatorFullAccess: z.boolean().optional().catch(undefined),
     agentDefaults: agentDefaultsSchema.default(() => ({})).catch(() => ({})),
     /** Per-entry salvage: a corrupt entry is dropped, the rest of the registry
      *  survives (a whole-array `.catch([])` would evict every project over one

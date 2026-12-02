@@ -26,7 +26,7 @@ import { enforceWorktreeRetention } from './runs/retention.ts';
 import { armRepoHandle } from './runs/arm-repo-handle.ts';
 import { isIdleParked, RunStore } from './runs/store.ts';
 import { RunManager } from './workflows/run.ts';
-import { loadWorkflows } from './workflows/load.ts';
+import { loadWorkflows, resolveWorkflowModelAlias } from './workflows/load.ts';
 import { resolveCapabilities } from './server/capabilities.ts';
 import { narrowForRelay } from './relay/scope.ts';
 import { startServer, WorkspaceEventBus } from './server/server.ts';
@@ -49,6 +49,7 @@ import { runSelfUpdateCommand, runVersionsPruneCommand } from './self-update/cli
 import { writeLaunchers } from './self-update/launcher.ts';
 import { initServeWorkspace, initWorkspace } from './workspace/boot.ts';
 import { loadWorkspaceConfig } from './workspace/config.ts';
+import { runWorkspaceOperator } from './workspace/operator.ts';
 import { runProjectsCommand } from './workspace/projects-cli.ts';
 import { WorkspaceSemaphore } from './workspace/semaphore.ts';
 import { flushTelemetry, initTelemetry, installCrashReporter, registerDailyInventory, registerTelemetryContext, reportError, startDailyPing, telemetryEnvelope, telemetryRuntime, track } from './telemetry.ts';
@@ -56,6 +57,7 @@ import { reportUncleanExits, startLiveMarker, supervisorGoneError } from './uncl
 import { collectFeatureInventory } from './feature-telemetry.ts';
 import { runTaskCommand } from './dispatch/task-cli.ts';
 import { runAutomationCommand } from './automations/automation-cli.ts';
+import { attachManager } from './managers/attach.ts';
 import { runManagerCommand } from './managers/manager-cli.ts';
 import { runHandoffCommand } from './handoff-cli.ts';
 import { apiOrigin } from './api-origin.ts';
@@ -68,6 +70,7 @@ import { runImpactCommand } from './impact/impact-cli.ts';
 import { runUsageCommand } from './usage-ledger/cli.ts';
 
 import { runTrackerConnectionsCommand } from './server/tracker/connections-cli.ts';
+import { runProjectBrowserCommand } from './server/browser/task-cli.ts';
 import { runTrackerCommand } from './server/tracker/task-cli.ts';
 import { runSecretsCommand } from './workspace/secrets-cli.ts';
 import { launchPageUrl } from './cockpit-address.ts';
@@ -84,6 +87,11 @@ import {
   type CockpitRuntimeRecord,
 } from './runtime/cockpit-runtime.ts';
 import { handoffMarkerLine, handoffProject } from './runtime/cockpit-handoff.ts';
+import { checkFactory } from './factory/check.ts';
+import { runScoreCommand } from './scoring/cli.ts';
+import { runImproveCommand } from './improvement/cli.ts';
+import { runBenchmarkCommand } from './benchmarks/cli.ts';
+import { runReplayCommand } from './workflows/replay-cli.ts';
 
 const HELP = `cezar — local cockpit for AI agent tasks in your repo
 
@@ -92,7 +100,10 @@ Usage:
   cezar run "<task>"        run a task headless in the terminal
   cezar task <create|report|list>  dispatch or report from inside a running task (CEZ_DISPATCH=0 turns it off)
   cezar automation <add|create|check|run|list|…>  create and manage automations (GitHub polls, schedules) on a running cockpit
+  cezar manager attach <name-or-id>    open the live manager conversation in your terminal
   cezar manager <status|tasks|merge|…>  the tools a manager's agent calls on a running cockpit (needs CEZ_MANAGER_ID)
+  cezar browser <command>   control project browser sessions from an authorized task
+  cezar operator [--runner <id>]  open a native workspace operator session
   cezar handoff <log|resume>  update a running task's handoff file (CEZ_HANDOFF_FILE)
   cezar runs list           list a running cockpit's tasks from a shell (CEZ_API_URL=http://127.0.0.1:4321)
   cezar worktrees <list|reclaim|prune|remove>  task worktrees on disk: sizes, reclaim idle ones
@@ -102,6 +113,11 @@ Usage:
   cezar usage [--json]      which tasks and managers used your Claude/Codex plan limits (\`cezar usage --help\`)
   cezar impact <evidence|render>  collect evidence for, and render, an impact report
                             (local, no cockpit; paths default to $CEZ_ARTIFACTS_DIR)
+  cezar factory check       validate workflows, skills, scorers, and benchmark suites
+  cezar benchmark           list suites or add a frozen task from a saved run
+  cezar score <run> [--scorer <name>]  queue scoring for a finished run
+  cezar improve              start the project's factory improvement
+  cezar replay <run> [--times n]      replay a finished task in its comparison group
   cezar init                scaffold .ai/cezar/ (example workflow + skill)
   cezar projects            list the projects this cockpit serves
                             (also: projects add [<dir>] · projects remove <id>)
@@ -155,6 +171,24 @@ Skills live in .ai/skills/, .ai/cezar/skills/ and your team skills repo
 workflows in .ai/cezar/workflows/.`;
 
 async function main(): Promise<void> {
+  if (process.argv[2] === 'benchmark') {
+    const cwd = process.cwd();
+    const repo = await getRepoInfo(cwd);
+    process.exitCode = await runBenchmarkCommand(process.argv.slice(3), repo?.root ?? cwd);
+    return;
+  }
+  if (process.argv[2] === 'score' || process.argv[2] === 'replay' || process.argv[2] === 'improve') {
+    const cwd = process.cwd();
+    const repo = await getRepoInfo(cwd);
+    const command = process.argv[2] === 'score' ? runScoreCommand
+      : process.argv[2] === 'improve' ? runImproveCommand : runReplayCommand;
+    process.exitCode = await command(process.argv.slice(3), repo?.root ?? cwd);
+    return;
+  }
+  if (process.argv[2] === 'browser') {
+    process.exitCode = await runProjectBrowserCommand(process.argv.slice(3));
+    return;
+  }
   if (process.argv[2] === 'tracker') {
     process.exitCode = await runTrackerCommand(process.argv.slice(3));
     return;
@@ -181,7 +215,13 @@ async function main(): Promise<void> {
   }
   // `cez manager …` (spec 2026-10-31-managers): the tools of a manager's agent, same shape again.
   if (process.argv[2] === 'manager') {
-    process.exitCode = await runManagerCommand(process.argv.slice(3));
+    process.exitCode = process.argv[3] === 'attach'
+      ? await attachManager(process.argv.slice(4))
+      : await runManagerCommand(process.argv.slice(3));
+    return;
+  }
+  if (process.argv[2] === 'operator') {
+    process.exitCode = await runWorkspaceOperator(process.argv.slice(3));
     return;
   }
   // `cez handoff …`: an agent's own handoff file (CEZ_HANDOFF_FILE), no server involved.
@@ -280,6 +320,18 @@ async function main(): Promise<void> {
     case 'run':
       await runCommand(repoRoot, positionals.slice(1).join(' ').trim(), values.workflow, values.model, values.effort);
       return;
+    case 'factory': {
+      if (positionals.length !== 2 || positionals[1] !== 'check') {
+        console.error('Usage: cezar factory check [--repo <directory>]');
+        process.exitCode = 2;
+        return;
+      }
+      const issues = await checkFactory(repoRoot);
+      for (const issue of issues) console.error(`${issue.path}: ${issue.message}`);
+      if (issues.length) process.exitCode = 1;
+      else console.log('Factory files passed validation.');
+      return;
+    }
     case 'init':
       initCommand(repoRoot);
       return;
@@ -433,7 +485,7 @@ async function serveCommand(
   // the boot manager and every lazily-built project context count their runs
   // against the same `resources.maxParallel`. The boot refresh() below is the
   // cache hook's first call; PUT /api/workspace/config (step 2.7) re-fires it.
-  const semaphore = new WorkspaceSemaphore();
+  const semaphore = new WorkspaceSemaphore({ releaseHold: true });
   await semaphore.refresh();
   // keepLive + recover() (#367): runs that were queued/running/waiting when
   // the previous process exited are re-queued or resumed instead of failed.
@@ -537,6 +589,7 @@ async function serveCommand(
   const recovered = store
     .listRuns()
     .filter((r) => ['queued', 'waiting', 'running'].includes(r.status) && !isIdleParked(r)).length;
+  const factoryScoringRecoveredSince = Date.now();
   await recoverWithProviderRuntimeAuthObservation(
     store,
     () => manager.recover(),
@@ -623,6 +676,7 @@ async function serveCommand(
     manager,
     version,
     runtimeId,
+    factoryScoringRecoveredSince,
     runtimeHandoffToken: cockpitLease?.ownership.identity.token,
     update,
     bootProjectId,
@@ -761,8 +815,9 @@ async function runCommand(
   }
 
   const providerAuth = new ProviderAuthService({ cwd: repoRoot, onInconclusive: (probe) => void reportInconclusiveProbe(probe) });
+  const preflightWorkflow = (await resolveWorkflowModelAlias(workflow, repoRoot)).workflow;
   const requiredProviders = providersRequiredByWorkflow(
-    workflow,
+    preflightWorkflow,
     (await loadConfig(repoRoot)).defaultRunner,
   );
   if (requiredProviders.length > 0 && !providerAuthChecksDisabled()) {

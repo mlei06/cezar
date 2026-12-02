@@ -52,7 +52,7 @@ describe('secrets API (spec 2026-10-10-project-secrets-vault-options)', () => {
       expect(text).not.toMatch(/secret-value-123|llm-value-123/);
       const body = secretsListSchema.parse(JSON.parse(text));
       expect(body.keyBackend).toBe('file');
-      expect(body.secrets.map((s) => [s.name, s.audiences])).toEqual([['E2E_KEY', ['checks']], ['LLM_KEY', ['cezar']]]);
+      expect(body.secrets.map((s) => [s.name, s.audiences])).toEqual([['E2E_KEY', ['checks', 'agents']], ['LLM_KEY', ['cezar']]]);
     }
     const raw = readFileSync(join(root, 'home', 'secrets', `${id}.json`), 'utf8');
     expect(raw).toContain('"E2E_KEY"');
@@ -72,6 +72,37 @@ describe('secrets API (spec 2026-10-10-project-secrets-vault-options)', () => {
     expect((await apiRequest(instance, `/api/v1/p/${id}/workspace/secrets`)).status).toBe(404);
     expect((await apiRequest(instance, '/api/v1/workspace/secrets/SHARED', { method: 'DELETE' })).status).toBe(204);
     expect((await apiRequest(instance, '/api/v1/workspace/secrets/SHARED', { method: 'DELETE' })).status).toBe(404);
+  });
+
+  it('updates descriptions independently in both scopes and accepts old records', async () => {
+    const { id, instance } = await app();
+    const patch = (body: unknown): RequestInit => ({ ...put(body), method: 'PATCH' });
+    for (const [path, file] of [
+      [`/api/v1/p/${id}/secrets`, `${id}.json`],
+      ['/api/v1/workspace/secrets', 'workspace.json'],
+    ] as const) {
+      const url = `${path}/KEY`;
+      const list = async () => (await (await apiRequest(instance, path)).json()) as { secrets: object[] };
+      const persisted = () => JSON.parse(readFileSync(join(root, 'home', 'secrets', file), 'utf8')).secrets.KEY;
+      expect((await apiRequest(instance, url, patch({ description: 'Missing' }))).status).toBe(404);
+      expect((await apiRequest(instance, url, put({ value: 'original-value', audiences: ['checks'] }))).status).toBe(204);
+      expect((await list()).secrets[0]).not.toHaveProperty('description');
+      const original = persisted();
+      const description = 'd'.repeat(200);
+      expect((await apiRequest(instance, url, patch({ description: description + 'd' }))).status).toBe(400);
+      expect((await apiRequest(instance, url, patch({ description, value: 'ignored' }))).status).toBe(400);
+      expect((await apiRequest(instance, url, put({ value: 'new-value', description: description + 'd' }))).status).toBe(400);
+      expect(persisted()).toEqual(original);
+      expect((await apiRequest(instance, url, patch({ description }))).status).toBe(204);
+      expect(persisted()).toEqual({ ...original, description, updatedAt: expect.any(String) });
+      expect((await list()).secrets).toEqual([{ name: 'KEY', audiences: ['checks'], description, updatedAt: expect.any(String) }]);
+      expect((await apiRequest(instance, url, put({ value: 'new-value' }))).status).toBe(204);
+      expect((await list()).secrets[0]).toHaveProperty('description', description);
+      expect((await apiRequest(instance, url, put({ value: 'newer-value', description: 'Replacement' }))).status).toBe(204);
+      expect((await list()).secrets[0]).toHaveProperty('description', 'Replacement');
+      expect((await apiRequest(instance, url, patch({ description: '' }))).status).toBe(204);
+      expect((await list()).secrets[0]).not.toHaveProperty('description');
+    }
   });
 
   it('refuses a bad name, value or audience with a 400 naming the reason', async () => {
@@ -95,7 +126,7 @@ describe('secrets API (spec 2026-10-10-project-secrets-vault-options)', () => {
     expect((await apiRequest(instance, '/api/v1/secrets/KEY', put({ value: 'x'.repeat(16 * 1024 + 1) }))).status).toBe(400);
     expect((await apiRequest(instance, '/api/v1/secrets/KEY', put({ value: 42 }))).status).toBe(400);
     expect((await apiRequest(instance, '/api/v1/secrets/KEY', put({ value: 'ok', audiences: [] }))).status).toBe(400);
-    expect((await apiRequest(instance, '/api/v1/secrets/KEY', put({ value: 'ok', audiences: ['agents'] }))).status).toBe(400);
+    expect((await apiRequest(instance, '/api/v1/secrets/KEY', put({ value: 'ok', audiences: ['nobody'] }))).status).toBe(400);
     expect(secretsListSchema.parse(await (await apiRequest(instance, '/api/v1/secrets')).json()).secrets).toEqual([]);
   });
 

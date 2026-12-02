@@ -4,6 +4,8 @@
  * Limit state is the workspace's account holds — the same the queue enforces — never a second source.
  */
 import type { RunnerId } from '../core/agent-runner.ts';
+import type { LedgerAccountRef } from '../usage-ledger/recorder.ts';
+import type { LedgerRecord } from '../usage-ledger/store.ts';
 
 export interface AccountOption {
   runner: RunnerId;
@@ -28,8 +30,8 @@ export interface RoleRouting {
   maxRunning?: number;
 }
 
-export interface TaskAgentChoice {
-  chosen: AccountOption;
+export interface TaskAgentChoice<T extends AccountOption = AccountOption> {
+  chosen: T;
   reason: string;
   /** Every open account already runs as many tasks as it may: the task waits for one to free up. */
   busy?: boolean;
@@ -48,8 +50,8 @@ export const accountFlags = (option: Pick<AccountOption, 'runner' | 'agentProfil
  * `candidates` are ordered, preferred first, and already narrowed by explicit flags; `allowed` is
  * every account the manager may use, for naming an alternative to an explicit pick. Never empty.
  */
-export function chooseTaskAgent(
-  candidates: readonly AccountOption[],
+export function chooseTaskAgent<T extends AccountOption>(
+  candidates: readonly T[],
   options: {
     explicitAccount: boolean; fromSettings: boolean; allowed?: readonly AccountOption[]; now: number;
     /** Set when the list carries roles: Main by load, then Backup in order. */
@@ -57,7 +59,7 @@ export function chooseTaskAgent(
     /** The flag that narrowed `candidates` below `allowed` (e.g. `--runner codex`), for honest wording. */
     narrowedBy?: string;
   },
-): TaskAgentChoice {
+): TaskAgentChoice<T> {
   const open = (option: AccountOption) => option.until === undefined || option.until <= options.now;
   const first = candidates[0];
   if (!first) throw new Error('chooseTaskAgent needs at least one candidate');
@@ -81,7 +83,8 @@ export function chooseTaskAgent(
     };
   }
   const source = options.fromSettings ? 'default from manager settings' : 'automatic selection';
-  if (options.roles) return chooseByRole(candidates, options.roles, busy, open, options);
+  // The chosen option is always one of `candidates`, so it is a T.
+  if (options.roles) return chooseByRole(candidates, options.roles, busy, open, options) as TaskAgentChoice<T>;
   const available = candidates.find(open);
   const skipped = candidates.slice(0, available ? candidates.indexOf(available) : candidates.length);
   const skippedText = skipped.map((option) => `${accountName(option)} out of limits until ${iso(option.until!)}`).join('; ');
@@ -100,6 +103,20 @@ export function chooseTaskAgent(
     queuedUntil: soonest.until,
     ...(alternative ? { warning: `${options.narrowedBy} has no account with capacity until ${iso(soonest.until!)}; ${accountName(alternative)} has capacity (${accountFlags(alternative)})` } : {}),
   };
+}
+
+/** Fresh account-wide readings can route new ordinary tasks before the account is held. */
+export function accountUsageAbove(
+  records: readonly LedgerRecord[], account: LedgerAccountRef, now: number, threshold = 0.8,
+): boolean {
+  type Reading = Extract<LedgerRecord, { t: 'reading' }>;
+  const latest = new Map<Reading['window'], Reading>();
+  for (const entry of records) {
+    if (entry.t !== 'reading' || entry.account !== account.key || entry.identity !== account.identity ||
+      entry.at > now || now - entry.at > 30 * 60_000) continue;
+    if (entry.at >= (latest.get(entry.window)?.at ?? 0)) latest.set(entry.window, entry);
+  }
+  return [...latest.values()].some((entry) => entry.resetsAt > now && entry.usedPercent > threshold * 100);
 }
 
 const loadText = (option: AccountOption) => `${option.load ?? 0} running${option.usage !== undefined ? `, ${Math.round(option.usage)}% of 5h` : ''}`;

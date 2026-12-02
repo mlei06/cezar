@@ -1,0 +1,174 @@
+import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import {
+  managerRecordsSchema, type ManagerNote, type ManagerPlan, type ManagerRecordActor,
+  type ManagerRecordCommand, type ManagerRecords,
+} from '@open-mercato/cezar-contract';
+import { LifecycleConflictError, withLifecycleFileLock } from '../worktree-lifecycle/store.ts';
+import { atomicWriteJsonSync } from '../workspace/config.ts';
+
+export class ManagerRecordError extends Error {
+  constructor(message: string, readonly status: 400 | 403 | 404 | 409) {
+    super(message);
+  }
+}
+
+export class ProjectManagerRecords {
+  private readonly path: string;
+  constructor(dataDir: string) {
+    this.path = join(dataDir, 'manager-records', 'records.json');
+  }
+
+  private read(): ManagerRecords {
+    try {
+      return managerRecordsSchema.parse(JSON.parse(readFileSync(this.path, 'utf8')));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { plans: [], notes: [] };
+      throw error;
+    }
+  }
+
+  list(managerId?: string): ManagerRecords {
+    const data = this.read();
+    if (!managerId) return data;
+    return {
+      plans: data.plans.filter((plan) => plan.managerId === managerId),
+      notes: data.notes.filter((note) => note.managerId === managerId),
+    };
+  }
+
+  async apply(managerId: string, command: ManagerRecordCommand, actor: ManagerRecordActor, taskExists: (id: string) => boolean): Promise<ManagerPlan | ManagerNote> {
+    try {
+      return await withLifecycleFileLock(`${this.path}.lock`, async () => {
+        const data = this.read();
+        const result = applyRecord(data, managerId, command, actor, taskExists);
+        atomicWriteJsonSync(this.path, data);
+        return result;
+      });
+    } catch (error) {
+      if (error instanceof LifecycleConflictError) throw new ManagerRecordError('Project records are busy. Retry the change.', 409);
+      throw error;
+    }
+  }
+}
+
+function validateSteps(plan: ManagerPlan): void {
+  const steps = new Map(plan.steps.map((step) => [step.id, step]));
+  if (plan.steps.length > 100 || steps.size !== plan.steps.length) throw new ManagerRecordError('Steps must have unique IDs and a plan may have up to 100 steps', 400);
+  const visited = new Set<string>();
+  const visiting = new Set<string>();
+  const visit = (id: string): void => {
+    if (visiting.has(id)) throw new ManagerRecordError('Step dependencies form a cycle', 400);
+    if (visited.has(id)) return;
+    const step = steps.get(id);
+    if (!step) throw new ManagerRecordError(`Unknown dependency: ${id}`, 400);
+    visiting.add(id);
+    step.dependsOn.forEach(visit);
+    visiting.delete(id);
+    visited.add(id);
+  };
+  for (const step of plan.steps) {
+    visit(step.id);
+    if (step.state === 'done' && (!step.evidence || step.dependsOn.some((id) => steps.get(id)?.state !== 'done'))) {
+      throw new ManagerRecordError('Completed steps need evidence and completed dependencies', 409);
+    }
+  }
+}
+
+function applyRecord(
+  data: ManagerRecords,
+  managerId: string,
+  command: ManagerRecordCommand,
+  actor: ManagerRecordActor,
+  taskExists: (id: string) => boolean,
+): ManagerPlan | ManagerNote {
+  const links = command.action === 'create-plan' ? command.steps.flatMap((step) => step.taskIds)
+    : command.action === 'update-plan' ? command.addSteps?.flatMap((step) => step.taskIds)
+    : command.action === 'update-step' ? command.taskIds : undefined;
+  if (links?.some((id) => !taskExists(id))) {
+    throw new ManagerRecordError('A linked task was not found in this project', 404);
+  }
+  const at = new Date().toISOString();
+  const entry = { at, actor, action: command.action };
+  const initial = { id: randomUUID(), managerId, revision: 1, history: [entry] };
+  if (command.action === 'create-plan') {
+    const { action: _, ...fields } = command;
+    const plan: ManagerPlan = { ...initial, ...fields, status: 'active' };
+    validateSteps(plan);
+    data.plans.push(plan);
+    return plan;
+  }
+  if (command.action === 'create-note') {
+    const { action: _, ...fields } = command;
+    if (fields.planId && !data.plans.some((plan) => plan.id === fields.planId && plan.managerId === managerId)) {
+      throw new ManagerRecordError('Plan not found', 404);
+    }
+    const note: ManagerNote = { ...initial, ...fields };
+    data.notes.push(note);
+    return note;
+  }
+  if (command.action === 'acknowledge-note' || command.action === 'resolve-note') {
+    const note = data.notes.find((item) => item.id === command.id && item.managerId === managerId);
+    if (!note) throw new ManagerRecordError('Note not found', 404);
+    const field = command.action === 'acknowledge-note' ? 'acknowledged' : 'resolved';
+    if (note[field]) return note;
+    if (note.revision !== command.revision) throw new ManagerRecordError('Note changed, reload it before updating', 409);
+    note[field] = { at, actor };
+    note.history.push({
+      ...entry,
+      ...(command.action === 'acknowledge-note' && command.ownerRequestMessageId
+        ? { detail: `Owner message ${command.ownerRequestMessageId}` } : {}),
+    });
+    note.revision++;
+    return note;
+  }
+  const plan = data.plans.find((item) => item.id === command.id && item.managerId === managerId);
+  if (!plan) throw new ManagerRecordError('Plan not found', 404);
+  if (plan.revision !== command.revision || plan.status === 'done') throw new ManagerRecordError('Plan changed or is complete', 409);
+  if (command.action === 'update-plan') {
+    if (command.nextAction !== undefined) plan.nextAction = command.nextAction;
+    if (command.status !== undefined) plan.status = command.status;
+    if (command.blocker !== undefined) plan.blocker = command.blocker;
+    if (plan.status === 'blocked' && !plan.blocker) throw new ManagerRecordError('A blocked plan needs a blocker', 400);
+    if (plan.status === 'active') delete plan.blocker;
+    if (command.decision) {
+      if (plan.decisions.length >= 100) throw new ManagerRecordError('Plan decision limit reached', 409);
+      plan.decisions.push(command.decision);
+    }
+    if (command.addSteps) plan.steps.push(...command.addSteps);
+  } else if (command.action === 'update-step') {
+    const step = plan.steps.find((item) => item.id === command.stepId);
+    if (!step) throw new ManagerRecordError('Plan step not found', 404);
+    if (command.state !== undefined) step.state = command.state;
+    if (command.taskIds !== undefined) step.taskIds = command.taskIds;
+    if (command.evidence !== undefined) step.evidence = command.evidence;
+  } else {
+    if (plan.steps.some((step) => step.state !== 'done')) throw new ManagerRecordError('Complete all plan steps first', 409);
+    plan.status = 'done';
+    plan.completionEvidence = command.evidence;
+    delete plan.blocker;
+  }
+  validateSteps(plan);
+  plan.history.push({
+    ...entry,
+    ...(command.action === 'update-plan' && command.decision ? { detail: command.decision } : {}),
+    ...(command.action === 'update-step' ? { detail: command.stepId } : {}),
+    ...(command.action === 'complete-plan' ? { detail: command.evidence } : {}),
+  });
+  plan.revision++;
+  return plan;
+}
+
+export function managerRecordPointers(projectId: string, data: ManagerRecords): string[] {
+  const plans = data.plans.filter((plan) => plan.status !== 'done').map((plan) => ({
+    projectId, plan: plan.id, revision: plan.revision, objective: plan.objective.slice(0, 160), status: plan.status,
+    nextAction: plan.nextAction?.slice(0, 200), blocker: plan.blocker?.slice(0, 160),
+    progress: `${plan.steps.filter((step) => step.state === 'done').length}/${plan.steps.length}`,
+  }));
+  const notes = data.notes.filter((note) => !note.resolved).map((note) => ({
+    projectId, note: note.id, revision: note.revision, title: note.title.slice(0, 160),
+    acknowledged: Boolean(note.acknowledged),
+  }));
+  return [...plans, ...notes].map((record) => JSON.stringify(record));
+}

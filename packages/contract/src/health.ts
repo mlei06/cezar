@@ -21,8 +21,10 @@ export const backendCheckSchema = z.object({
 });
 export type BackendCheck = z.infer<typeof backendCheckSchema>;
 
+/** Additive: `azure-devops` (spec 2026-11-24-azure-repos-forge-driver) joins `github`. */
+export const forgeKindSchema = z.enum(['github', 'azure-devops']);
 export const forgeInfoSchema = z.object({
-  kind: z.literal('github'),
+  kind: forgeKindSchema,
   /**
    * Whether the forge is reachable — **absent until the availability probe has warmed**.
    *
@@ -41,6 +43,7 @@ export const capabilitiesSchema = z.object({
   /** May this cockpit open an interactive terminal in a task worktree? Policy, not availability:
    *  the terminal family's own endpoint says whether the optional PTY binding loaded. */
   terminal: z.boolean(),
+  projectBrowser: z.boolean().optional(),
   /**
    * `true` means the task's Preview tab may offer Design Mode (spec
    * `.ai/specs/2026-10-09-design-mode.md`): click an element of the task's app and send a note

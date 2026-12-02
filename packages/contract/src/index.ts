@@ -39,6 +39,7 @@ export * from './e2e.ts';
 
 export * from './webhooks.ts';
 export * from './terminal.ts';
+export * from './browser-sessions.ts';
 export * from './agent-setup.ts';
 export * from './workspace-layouts.ts';
 export * from './artifacts.ts';
@@ -54,5 +55,8 @@ export * from './plan-usage.ts';
 export * from './tracker-operations.ts';
 export * from './transfer.ts';
 export * from './managers.ts';
+export * from './manager-records.ts';
 export * from './native-shell.ts';
 export * from './phones.ts';
+
+export * from './factory.ts';

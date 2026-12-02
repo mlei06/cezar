@@ -41,6 +41,7 @@ export const PROJECT_CONFIG_KEYS = Object.keys(bundleProjectConfigSchema.shape) 
 /** Every workspace key the bundle leaves out, and why — `config-bundle.test.ts` requires a reason for each. */
 export const WORKSPACE_EXCLUDED: Record<string, string> = {
   branding: 'names this instance',
+  factory: 'machine-local factory model settings',
   schemaVersion: 'migration cursor of this home',
   browseRoot: 'machine path',
   projectsDir: 'machine path',
@@ -48,12 +49,14 @@ export const WORKSPACE_EXCLUDED: Record<string, string> = {
   versionRetention: 'per-install cleanup of installed cezar versions',
   cezarId: 'install identity',
   telemetry: 'consent is per machine and never granted by a file',
+  operatorFullAccess: 'operator permissions are granted on the machine that runs the agent',
   lastActiveOn: 'telemetry bookkeeping',
   projects: 'absolute repo paths',
   relayAddress: 'phones are paired through this machine\'s relay',
 };
 
 export const PROJECT_EXCLUDED: Record<string, string> = {
+  factory: 'per-project factory policy is configured locally',
   worktreeLifecycle: 'local-only hook scripts',
   maxParallel: 'workspace-wide now (resources)',
   memoryLimitMb: 'workspace-wide now (resources)',

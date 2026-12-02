@@ -1,0 +1,7 @@
+name: harness-release
+description: Release the merged factory commit, testing only what its tree has not passed yet, then switch with a health check and automatic rollback.
+steps:
+  - id: schedule
+    name: Schedule the release
+    sideEffects: true
+    command: node scripts/schedule-harness-release.mjs

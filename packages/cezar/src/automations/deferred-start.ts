@@ -163,7 +163,7 @@ export type ResetResolver = (execution: Awaited<ReturnType<typeof resolveDeferre
 export async function previewDeferredStart(root: string, input: DeferredPreviewInput, enabled: boolean, resolveReset?: ResetResolver, now = Date.now()): Promise<{ preview: DeferredPreview; binding?: DeferredBinding; schedule?: AutomationSchedule }> {
   const unavailable = (reason: string, message: string) => ({ preview: { available: false as const, reason, message } });
   if (!enabled) return unavailable('automations-off', 'Scheduling is disabled on this server.');
-  if (input.task.images?.length) return unavailable('attachments', 'Remove attachments to schedule this task.');
+  if (input.task.images?.length || input.task.artifacts?.length) return unavailable('attachments', 'Remove attachments to schedule this task.');
   if (input.task.todoId) return unavailable('linked-todo', 'Tasks linked to a todo can only start now.');
   let execution: Awaited<ReturnType<typeof resolveDeferredExecution>>;
   try { execution = await resolveDeferredExecution(root, input.task); }
@@ -205,7 +205,7 @@ export async function deferredStartOptions(root: string, task: DeferredPreviewIn
   const timeZone = localTimeZone();
   const unavailable = (reason: string, message: string) => ({ timeZone, usageReset: { available: false as const, reason, message } });
   if (!enabled) return unavailable('automations-off', 'Scheduling is disabled on this server.');
-  if (task.images?.length || task.todoId) return unavailable('immediate-only', 'Attachments and linked todos can only start now.');
+  if (task.images?.length || task.artifacts?.length || task.todoId) return unavailable('immediate-only', 'Attachments and linked todos can only start now.');
   try {
     const plan = await resolveDeferredPlan(root, task);
     // Capability is independent of installation: unsupported runners need no profile check.

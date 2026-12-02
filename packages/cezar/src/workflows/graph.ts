@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { stepSecretsSchema } from '@open-mercato/cezar-contract';
+import { agentStepSecretsSchema, reasoningEffortSchema, stepSecretsSchema, workflowBudgetSchema } from '@open-mercato/cezar-contract';
 import { RUNNER_IDS } from '../core/agent-runner.ts';
 import type { WorkflowStepDef } from './types.ts';
 
@@ -57,9 +57,11 @@ export const graphNodeSchema = z.discriminatedUnion('type', [
     prompt: z.string().optional(),
     skill: z.string().optional(),
     model: z.string().optional(),
+    reasoningEffort: reasoningEffortSchema.optional(),
     runner: z.enum(RUNNER_IDS).optional(),
     allowedTools: z.array(z.string()).optional(),
     bashAllowlist: z.array(z.string()).optional(),
+    secrets: agentStepSecretsSchema.optional(),
     /** Author-declared outcomes (D10/D17). The agent picks one by ending its turn with
      *  `CEZ:VERDICT <name>`; each becomes an output port in place of `done`. */
     verdicts: z.array(verdictName).min(1).optional(),
@@ -75,6 +77,8 @@ export const graphNodeSchema = z.discriminatedUnion('type', [
     ...nodeBase,
     type: z.literal('check'),
     command: z.string().min(1),
+    sideEffects: z.boolean().optional(),
+    literalCommand: z.literal(true).optional(),
     /** v1 compatibility: only these non-zero exits are eligible for an onFail retry. */
     retryOn: z.array(z.number().int().positive()).optional(),
     /** The secrets this command may read (see `workflowStepSchema.secrets`). */
@@ -166,6 +170,7 @@ export const workflowGraphFileSchema = workflowGraphSchema.extend({
   version: z.literal(2),
   name: z.string().min(1),
   description: z.string().optional(),
+  budget: workflowBudgetSchema.optional(),
 });
 
 export type GraphNode = z.infer<typeof graphNodeSchema>;
@@ -464,7 +469,7 @@ export function templatedText(n: GraphNode): string[] {
     case 'agent':
       return [n.prompt ?? ''];
     case 'check':
-      return [n.command];
+      return n.literalCommand ? [] : [n.command];
     case 'gate.human':
       return [n.message];
     case 'ask-user':
@@ -513,8 +518,9 @@ function walkOrder(graph: WorkflowGraph): GraphNode[] {
 
 export function nodeToStep(node: Extract<GraphNode, { type: 'agent' | 'check' }>): WorkflowStepDef {
   if (node.type === 'check') {
-    const { type, ...rest } = node;
+    const { type, literalCommand, ...rest } = node;
     void type;
+    void literalCommand;
     return rest;
   }
   // Graph-only fields stay on the node; a v1 step never carries them.
@@ -547,11 +553,16 @@ export function compileV1(steps: readonly WorkflowStepDef[]): WorkflowGraph {
   const nodes: GraphNode[] = [{ id: startId, type: 'start' }];
   const out = (s: WorkflowStepDef) => `${s.id}.${s.command ? 'pass' : 'done'}`;
   steps.forEach((s, i) => {
-    const { onFail, command, ...rest } = s;
+    const { onFail, command, secrets, sideEffects, ...rest } = s;
     nodes.push(
       command
-        ? { ...rest, type: 'check', command, ...(onFail?.retryOn ? { retryOn: onFail.retryOn } : {}) }
-        : { ...rest, type: 'agent' },
+        ? {
+            ...rest, type: 'check', command,
+            ...(sideEffects !== undefined ? { sideEffects } : {}),
+            ...(secrets ? { secrets } : {}),
+            ...(onFail?.retryOn ? { retryOn: onFail.retryOn } : {}),
+          }
+        : { ...rest, type: 'agent', ...(secrets ? { secrets: secrets.filter((name) => typeof name === 'string') } : {}) },
     );
     edges.push({ from: i === 0 ? `${startId}.next` : out(steps[i - 1]!), to: s.id });
     if (command && onFail) {

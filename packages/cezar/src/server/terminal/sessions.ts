@@ -121,6 +121,8 @@ export interface CreateSessionInput {
   /** Run this one command instead of an interactive shell (a pinned service). Server-chosen —
    *  no route passes a request's text here except the service's own stored command. */
   command?: string;
+  /** Server-owned argv for interactive programs that do not need a shell. */
+  program?: { file: string; args: string[] };
   /** A fixed tab name. With it, the process table never renames the session. */
   label?: string;
   /** Layered over the server's own environment — what this task's shell is told that another
@@ -181,13 +183,14 @@ export class TerminalSessions {
     const cols = clampDimension(input.cols, 80);
     const rows = clampDimension(input.rows, 24);
     // The host decides what is openable; a request may only pick from that list (`shells.ts`).
-    const shell = resolveShell(input.shell);
+    const shell = input.program?.file ?? resolveShell(input.shell);
     if (shell === null) {
       return { ok: false, reason: `This host does not offer the shell ${JSON.stringify(input.shell)}.` };
     }
     let child: PtyProcess;
     try {
-      child = pty.module.spawn(shell, input.command === undefined ? [] : commandArgs(shell, input.command), {
+      const args = input.program?.args ?? (input.command === undefined ? [] : commandArgs(shell, input.command));
+      child = pty.module.spawn(shell, args, {
         name: 'xterm-256color',
         cols,
         rows,

@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 
 import { questionCardPartlyReasked, questionCardReplaces, questionCardSharedHeaders, TASK_ASKS_MAX, type QuestionClosed, type TaskAskRecord } from '@open-mercato/cezar-contract';
 
+import type { RunRecord } from './store.ts';
 import type { AskCloseMarker } from '../core/ask.ts';
 
 /**
@@ -15,6 +16,23 @@ export const ASK_ENDING_STATUSES: ReadonlySet<string> = new Set(['done', 'review
 
 export function isOpenAsk(ask: TaskAskRecord): boolean {
   return ask.closed === undefined;
+}
+
+/** The durable wait record survives a cockpit restart after the attention projection is cleared. */
+export function activeTaskRequestId(run: RunRecord | undefined): string | undefined {
+  const current = run?.attentionRequest?.requestId ?? run?.dispatch?.pendingAsk?.requestId;
+  if (current) return current;
+  if (run?.awaitingAnswerSince || run?.idleClosedAt) return run.asks?.slice().reverse().find(isOpenAsk)?.requestId;
+  return undefined;
+}
+
+/** The bundled PR workflow already delegates its review gate to the manager that started it. */
+export function managerMessageNeedsAnswer(run: RunRecord | undefined, managerId: string | undefined): boolean {
+  if (!activeTaskRequestId(run)) return false;
+  return !(
+    managerId && run?.startedByManager?.id === managerId && run.workflowDef?.source === 'built-in'
+    && run.workflowDef.name === 'implement-review-pr' && run.graphState?.cursor === 'gate'
+  );
 }
 
 /** The one refusal text for acting on a question that already closed (inbox, card, stale tab). */

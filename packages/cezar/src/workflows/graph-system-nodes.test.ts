@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { childSettleReport } from '../dispatch/engine.ts';
 import { taskAttention } from '../managers/snapshot.ts';
 import { RunStore, type RunRecord } from '../runs/store.ts';
+import { runHarnessVersion } from '../self-update/run-version.ts';
 import { graphIssues, graphRailSteps, graphToSteps, type WorkflowGraph } from './graph.ts';
 import { WorkspaceSemaphore } from '../workspace/semaphore.ts';
 import { RunManager } from './run.ts';
@@ -82,6 +83,38 @@ describe('graph system nodes', () => {
   const parkedAt = (node: string) => (r: RunRecord) =>
     r.status === 'waiting' && r.steps.find((s) => s.id === node)?.status === 'waiting';
 
+  it.skipIf(process.platform !== 'linux')('keeps external graph operations out of a replay', async () => {
+    const workflow = def({
+      nodes: [
+        { id: 'start', type: 'start' },
+        { id: 'push', type: 'git.push' },
+        { id: 'pr', type: 'github.draft-pr' },
+        { id: 'comment', type: 'github.issue-comment', issue: 1, body: 'fixture' },
+        { id: 'notice', type: 'notify.webhook', url: 'https://example.invalid/hook' },
+      ],
+      edges: [
+        { from: 'start.next', to: 'push' },
+        { from: 'push.done', to: 'pr' },
+        { from: 'pr.nothing', to: 'comment' },
+        { from: 'comment.done', to: 'notice' },
+      ],
+    });
+    const baseline = store.createRun({ title: 'Baseline', task: 'Repeat the workflow.', workflow: workflow.name, steps: [] });
+    store.updateRun(baseline.id, {
+      status: 'done', finishedAt: new Date().toISOString(), workflowDef: workflow,
+      startCommit: (await run('git', ['rev-parse', 'HEAD'], { cwd: repoRoot })).stdout.trim(),
+      harnessVersion: await runHarnessVersion(),
+    });
+    const result = await manager.startReplay(baseline.id, { times: 1 });
+    if ('error' in result) throw new Error(result.error);
+    const replay = result.runs[0]!;
+    const settled = await until(replay.id, terminal);
+    expect(settled.status).toMatch(/review|done/);
+    expect(settled.pullRequestUrl).toBeUndefined();
+    expect(store.readEvents(replay.id).filter((event) => event.message === 'External operation skipped during replay.')
+      .map((event) => event.stepId)).toEqual(['push', 'pr', 'comment', 'notice']);
+  });
+
   const GATE: WorkflowGraph = {
     nodes: [
       { id: 'start', type: 'start' },
@@ -113,6 +146,20 @@ describe('graph system nodes', () => {
       ['yes', 'done'],
       ['no', 'pending'],
     ]);
+  }, 30_000);
+
+  it.each(['Approve', 'Reject'])('executes a manager gate answer and records its actor (%s)', async (text) => {
+    const id = manager.startRun(def(GATE), { task: 'the fix', worktree: false }).id;
+    const parked = await until(id, parkedAt('gate'));
+    const requestId = parked.attentionRequest!.requestId;
+    const actor = { id: 'project-manager', name: 'Project manager' };
+    expect(parked.asks).toContainEqual(expect.objectContaining({ requestId, workflowNodeId: 'gate' }));
+    expect(store.reserveManagerAnswer(id, requestId, text, actor)).toBe(true);
+    expect(manager.sendMessage(id, [{ type: 'text', text }], { askRequestId: requestId, answeredByManager: actor })).toBe(true);
+    const final = await until(id, terminal);
+    expect(final.asks?.find((ask) => ask.requestId === requestId)?.closed).toMatchObject({ answer: text, answeredByManager: actor });
+    expect(readFileSync(join(repoRoot, 'gate.txt'), 'utf8')).toBe(text === 'Approve' ? 'approved: Approve\n' : 'rejected: Reject\n');
+    expect(store.pendingManagerAnswer(id)).toBeUndefined();
   }, 30_000);
 
   it('a click on the card ("<header>: Approve") approves — the card framing is not the answer', async () => {
@@ -245,7 +292,25 @@ describe('graph system nodes', () => {
     expect(readFileSync(join(repoRoot, 'resumed.txt'), 'utf8')).toBe('first-output / Approve\n');
   }, 40_000);
 
-  it('a restart mid-agent resumes the walk, so the later check still runs (#2001)', async () => {
+  it('recovers an accepted manager gate answer after restart', async () => {
+    const id = manager.startRun(def(GATE), { task: 'the fix', worktree: false }).id;
+    const parked = await until(id, parkedAt('gate'));
+    const requestId = parked.attentionRequest!.requestId;
+    const actor = { id: 'project-manager' };
+    expect(store.reserveManagerAnswer(id, requestId, 'Approve', actor)).toBe(true);
+    store.flush();
+    manager.dispose();
+    store = RunStore.open(join(repoRoot, '.ai/cezar'), { keepLive: true });
+    manager = new RunManager(store, repoRoot);
+    await manager.recover();
+    const final = await until(id, terminal);
+    expect(final.asks?.find((ask) => ask.requestId === requestId)?.closed).toMatchObject({ answer: 'Approve', answeredByManager: actor });
+    expect(final.steps.find((step) => step.id === 'yes')?.iterations).toBe(1);
+    expect(readFileSync(join(repoRoot, 'gate.txt'), 'utf8')).toBe('approved: Approve\n');
+    expect(store.pendingManagerAnswer(id)).toBeUndefined();
+  }, 30_000);
+
+  it('a restart mid-agent resumes the same task and delivers its pending manager steering', async () => {
     const graph: WorkflowGraph = {
       nodes: [
         { id: 'start', type: 'start' },
@@ -266,6 +331,13 @@ describe('graph system nodes', () => {
       graphState: { loops: {}, taken: [], cursor: 'work', outputs: {} },
     });
     store.updateStep(id, 'work', { status: 'running', sessionId: 'sess-1', backend: 'claude' });
+    const createdAt = new Date().toISOString();
+    store.updateRun(id, {
+      deferredManagerSteers: [
+        { id: 'steer-restart', managerId: 'manager-1', text: 'Check the new result.', createdAt },
+        { id: 'steer-unknown', managerId: 'manager-1', text: 'Do not replay a possibly accepted steer.', createdAt, submitting: true },
+      ],
+    });
 
     manager.dispose();
     store.flush();
@@ -276,6 +348,15 @@ describe('graph system nodes', () => {
     const final = await until(id, terminal);
     expect(final.status).not.toBe('failed');
     expect(final.steps.find((st) => st.id === 'verify')?.status).toBe('done');
+    expect(store.listRuns().map((task) => task.id)).toEqual([id]);
+    expect(final.managerSteerReceipts).toEqual([
+      expect.objectContaining({ id: 'steer-unknown', status: 'failed', reason: expect.stringContaining('acceptance was interrupted') }),
+      expect.objectContaining({ id: 'steer-restart', status: 'delivered' }),
+    ]);
+    expect(final.deferredManagerSteers).toEqual([]);
+    const messages = store.readEvents(id).filter((event) => event.type === 'user-message');
+    expect(messages.filter((event) => event.text === 'Check the new result.')).toHaveLength(1);
+    expect(messages.some((event) => event.text === 'Do not replay a possibly accepted steer.')).toBe(false);
   }, 40_000);
 
   it('ask-user feeds the answer into later nodes', async () => {
@@ -382,6 +463,41 @@ describe('graph system nodes', () => {
       ['ci', 'done'],
     ]);
   }, 40_000);
+
+  it('keeps the original CI head and timeout after a restart', async () => {
+    delete process.env.CEZ_DRY_RUN;
+    const workflow = def({
+      nodes: [
+        { id: 'start', type: 'start' },
+        { id: 'ci', type: 'github.wait-ci', timeoutMs: 60_000, pollMs: 10_000 },
+        { id: 'expired', type: 'check', command: 'echo "{{nodes.ci.status}}"' },
+      ],
+      edges: [{ from: 'start', to: 'ci' }, { from: 'ci.timeout', to: 'expired' }],
+    });
+    const { id } = store.createRun({
+      title: 'Wait for CI', workflow: workflow.name, task: 'Wait for CI',
+      steps: graphRailSteps(workflow.graph!),
+    });
+    store.updateRun(id, {
+      status: 'running',
+      activity: 'monitoring',
+      worktree: false,
+      workflowDef: workflow,
+      pullRequestUrl: 'https://github.com/example/project/pull/12',
+      graphState: { loops: {}, taken: [], cursor: 'ci' },
+      ciWait: { nodeId: 'ci', headSha: '1234567890abcdef', pr: 12, deadline: Date.now() - 1, transitionCount: 0 },
+    });
+    store.flush();
+    manager.dispose();
+    store = RunStore.open(join(repoRoot, '.ai/cezar'), { keepLive: true });
+    manager = new RunManager(store, repoRoot);
+    await manager.recover();
+    const final = await until(id, terminal, 12_000);
+    expect(final.graphState?.outputs?.ci?.status).toBe('timeout');
+    expect(final.steps.find(({ id }) => id === 'expired')?.status).toBe('done');
+    expect(final.ciWait).toBeUndefined();
+    expect(store.readEvents(id)).toContainEqual(expect.objectContaining({ message: 'CI on PR #12 at 12345678 timed out' }));
+  }, 20_000);
 
   it('wait-ci with no PR takes failed, not red; the rail lists system nodes as check rows', async () => {
     const graph: WorkflowGraph = {

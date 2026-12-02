@@ -370,12 +370,13 @@ export interface UiAskClosedEvent {
   detail?: string;
   replacedBy?: string;
   answer?: string;
+  answeredByManager?: { id: string; name?: string; reason?: string };
 }
 
 /** Build the `ask.closed` event for a closed task question; the answer is bounded like the record's. */
 export function askClosedEvent(
   requestId: string,
-  closed: { reason: UiAskClosedEvent['reason']; detail?: string; replacedBy?: string; answer?: string },
+  closed: Pick<UiAskClosedEvent, 'reason' | 'detail' | 'replacedBy' | 'answer' | 'answeredByManager'>,
 ): UiAskClosedEvent {
   return {
     type: 'ask.closed',
@@ -384,6 +385,7 @@ export function askClosedEvent(
     ...(closed.detail ? { detail: closed.detail } : {}),
     ...(closed.replacedBy ? { replacedBy: closed.replacedBy } : {}),
     ...(closed.answer ? { answer: closed.answer.slice(0, 4000) } : {}),
+    ...(closed.answeredByManager ? { answeredByManager: closed.answeredByManager } : {}),
   };
 }
 
@@ -402,6 +404,7 @@ export interface UiAskRequestedEvent {
   /** Who asks: absent = the agent (a `CEZ:ASK` marker); `'workflow'` = a graph gate or
    *  question node (spec 2026-09-30-workflow-node-editor) — the card says so. */
   source?: 'workflow';
+  managerMayAnswer?: true;
 }
 
 /**

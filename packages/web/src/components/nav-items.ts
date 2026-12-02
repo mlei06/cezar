@@ -1,18 +1,22 @@
 import {
   CircleDotIcon,
   GitBranchIcon,
+  FactoryIcon,
   InboxIcon,
   LayersIcon,
   ListChecksIcon,
   SettingsIcon,
+  NotebookTextIcon,
   SparklesIcon,
   TerminalIcon,
+  GlobeIcon,
   WorkflowIcon,
   ZapIcon,
   TicketIcon,
 } from 'lucide-react'
 import type { ComponentType, SVGProps } from 'react'
-import type { TrackerKind } from '@open-mercato/cezar-api-client'
+import type { ForgeInfo, TrackerKind } from '@open-mercato/cezar-api-client'
+import { forgeLabel } from '@/lib/active-forge'
 
 import { TRACKER_PROVIDERS } from '@/lib/tracker-providers'
 import { GithubIcon } from '@/components/icons'
@@ -46,6 +50,7 @@ export type NavItem = {
   /** Terminal-gated (#1526): the item exists only while `/api/health` reports
    *  `capabilities.terminal` — on locally, off in hosted mode unless `CEZ_TERMINAL=1`. */
   terminal?: boolean
+  projectBrowser?: boolean
 }
 
 /** The sidebar nav (redesign 2026-11, Proposal 1 "One sidebar, one project"), in mockup order.
@@ -62,11 +67,14 @@ export const NAV_ITEMS: NavItem[] = [
   { to: '/github', label: 'GitHub', icon: GithubIcon, match: ['/github'], forge: true },
   { to: '/tracker', label: 'Tracker', icon: TicketIcon, match: ['/tracker'], tracker: true },
   // After the repo group, before Automations — the approved mockup's order (spec 2026-10-22, Phase 3).
+  { to: '/plans-and-notes', label: 'Plans and notes', icon: NotebookTextIcon, match: ['/plans-and-notes'] },
   { to: '/assets', label: 'Assets', icon: LayersIcon, match: ['/assets'] },
+  { to: '/browser', label: 'Browser', icon: GlobeIcon, match: ['/browser'], projectBrowser: true },
   { to: '/terminal', label: 'Terminal', icon: TerminalIcon, match: ['/terminal'], terminal: true },
   { to: '/automations', label: 'Automations', icon: ZapIcon, match: ['/automations'], automations: true },
   { to: '/skills', label: 'Skills', icon: SparklesIcon, match: ['/skills'], badge: 'skills-update' },
   { to: '/workflows', label: 'Workflows', icon: WorkflowIcon, match: ['/workflows'] },
+  { to: '/factory', label: 'Factory', icon: FactoryIcon, match: ['/factory'] },
   { to: '/settings', label: 'Settings', icon: SettingsIcon, match: ['/settings'], group: 'workspace' },
 ]
 
@@ -74,6 +82,8 @@ export const NAV_ITEMS: NavItem[] = [
 export type NavAvailability = {
   /** `forge` non-null — a recognized remote (spec §"GitHub tab (forge tab)", #1412). */
   forge?: boolean
+  /** Which forge, so its tab carries the forge's own name (spec 2026-11-24-azure-repos-forge-driver). */
+  forgeKind?: ForgeInfo['kind']
   /** `capabilities.followups` — the opt-in global inbox (#471). */
   inbox?: boolean
   /** `capabilities.automations` — automations, default-on (spec 2026-09-14), `CEZ_AUTOMATIONS=0` off. */
@@ -82,6 +92,7 @@ export type NavAvailability = {
   tracker?: TrackerKind
   /** `capabilities.terminal` — a shell is allowed on this cockpit (#1526). */
   terminal?: boolean
+  projectBrowser?: boolean
 }
 
 /**
@@ -101,18 +112,22 @@ export type NavAvailability = {
  */
 export function visibleNavItems({
   forge = false,
+  forgeKind,
   inbox = false,
   automations = false,
   tracker,
   terminal = false,
+  projectBrowser = false,
 }: NavAvailability = {}): NavItem[] {
   return NAV_ITEMS.filter((item) =>
     (item.forge ? forge : true)
     && (item.inbox ? inbox : true)
     && (item.automations ? automations : true)
     && (item.terminal ? terminal : true)
+    && (item.projectBrowser ? projectBrowser : true)
     && (item.tracker ? tracker !== undefined : true))
     .map((item) => item.tracker ? { ...item, label: tracker ? TRACKER_PROVIDERS[tracker].label : item.label } : item)
+    .map((item) => (item.forge && forgeKind ? { ...item, label: forgeLabel(forgeKind) } : item))
 }
 
 /** Does `pathname` sit inside the area rooted at `prefix`?

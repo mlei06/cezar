@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { PENDING_ASK_MAX_QUESTIONS, type DispatchInput, type RunDispatch } from '@open-mercato/cezar-contract';
 import { runRecordSchema, RunStore, type RunRecord } from '../runs/store.ts';
+import { measuredRunInputTokens } from '../runs/task-metrics.ts';
 import { WorkspaceSemaphore, type WorkspaceResourceLimits } from '../workspace/semaphore.ts';
 import { RunManager } from './run.ts';
 import type { WorkflowDef } from './types.ts';
@@ -170,7 +171,7 @@ describe('the dispatch engine (spec 2026-09-10-dispatch)', () => {
     }, 40_000);
 
     it('creates a child forked off the parent branch, with its order, budget and tree files', async () => {
-      reboot({ maxParallel: 1, maxMonitoringSessions: 0 });
+      reboot({ maxParallel: 2, maxMonitoringSessions: 0 });
       const parent = await parkedRoot(20);
       const created = dispatchOk(parent.id, order('mock:done take the left flank', {
         title: 'Take the left flank',
@@ -181,11 +182,16 @@ describe('the dispatch engine (spec 2026-09-10-dispatch)', () => {
       }));
       const child = store.getRun(created.id);
       expect(child?.title).toBe('Take the left flank');
-      expect(child?.dispatch).toEqual({ rootRunId: parent.id, parentRunId: parent.id, budgetUsd: 2.5 });
+      expect(child?.dispatch).toEqual({ rootRunId: parent.id, parentRunId: parent.id });
+      expect(child?.budget).toMatchObject({ usd: 2.5, tokens: expect.any(Number), minutes: expect.any(Number) });
       expect(child?.autonomous).toBe(true);
       // The child forks off the PARENT's branch, which is what `execute()` reads.
       expect(child?.baseBranch).toBe(store.getRun(parent.id)?.branch);
       expect(child?.baseBranch).toMatch(/^cez\//);
+      await waitFor(created.id, (r) => Boolean(r?.startCommit));
+      const parentTip = await run('git', ['rev-parse', child!.baseBranch!], { cwd: repoRoot });
+      expect(store.getRun(created.id)?.startCommit).toBe(parentTip.stdout.trim());
+      expect(store.getRun(created.id)?.harnessVersion).toEqual(store.getRun(parent.id)?.harnessVersion);
       // The task order the child receives — its own scope, the fork point, its files.
       expect(child?.task).toContain('## Task order');
       expect(child?.task).toContain('- Scope: src/left/**');
@@ -271,10 +277,26 @@ describe('the dispatch engine (spec 2026-09-10-dispatch)', () => {
       expect(refusal(parent.id, order('too rich', { max_cost: 2.5 }))).toMatch(/only \$[\d.]+ of the budget is left/);
       const created = dispatchOk(parent.id, order('mock:done fits'));
       // The uncapped child gets the whole remainder — one child at a time, nobody to share with.
-      const remainder = store.getRun(created.id)?.dispatch?.budgetUsd ?? 0;
+      const remainder = store.getRun(created.id)?.budget?.usd ?? 0;
       expect(remainder).toBeGreaterThan(0.5);
       expect(remainder).toBeLessThanOrEqual(1);
       expect(refusal(parent.id, order('nothing left'))).toContain('no budget left');
+    }, 40_000);
+
+    it('carves token and active-minute ceilings without blocking the other child slots', async () => {
+      reboot({ maxParallel: 1, maxMonitoringSessions: 0 });
+      const parent = await parkedRoot();
+      const usage = measuredRunInputTokens(store.getRun(parent.id)!) ?? 0;
+      const activeMs = store.activeWorkMs(parent.id);
+      store.updateRun(parent.id, {
+        budget: { tokens: usage + 40000, minutes: activeMs / 60_000 + 8 },
+      });
+      const first = dispatchOk(parent.id, order('first', { title: 'first' }));
+      const second = dispatchOk(parent.id, order('second', { title: 'second' }));
+      expect(store.getRun(first.id)?.budget?.tokens).toBe(10000);
+      expect(store.getRun(second.id)?.budget?.tokens).toBe(10000);
+      expect(store.getRun(first.id)?.budget?.minutes).toBeCloseTo(2);
+      expect(store.getRun(second.id)?.budget?.minutes).toBeCloseTo(2);
     }, 40_000);
 
     it('releases a settled child’s unspent budget to the parent', async () => {
@@ -288,7 +310,7 @@ describe('the dispatch engine (spec 2026-09-10-dispatch)', () => {
       // The first child settled far under its cap (a dry run costs cents at most), so its
       // reservation flows back and a second child of the same size fits.
       const second = dispatchOk(parent.id, order('mock:done second', { max_cost: 3 }));
-      expect(store.getRun(second.id)?.dispatch?.budgetUsd).toBe(3);
+      expect(store.getRun(second.id)?.budget?.usd).toBe(3);
     }, 60_000);
 
     it('honours the user’s intent: a lower in-flight cap, a total cap, and child defaults', async () => {
@@ -311,7 +333,7 @@ describe('the dispatch engine (spec 2026-09-10-dispatch)', () => {
       // Defaults from the intent fill what the order left out.
       expect(record?.runner).toBe('codex');
       expect(record?.model).toBe('gpt-5');
-      expect(record?.dispatch?.budgetUsd).toBe(1.5);
+      expect(record?.budget?.usd).toBe(1.5);
       // A fourth breaks the total cap, whatever is in flight.
       store.updateRun(third.id, { status: 'done' });
       expect(refusal(parent.id, order('one too many'))).toContain('the user capped it at 3');
@@ -320,7 +342,7 @@ describe('the dispatch engine (spec 2026-09-10-dispatch)', () => {
       const explicit = dispatchOk(parent.id, order('explicit', { runner: 'claude', model: 'opus', max_cost: 3 }));
       expect(store.getRun(explicit.id)?.runner).toBe('claude');
       expect(store.getRun(explicit.id)?.model).toBe('opus');
-      expect(store.getRun(explicit.id)?.dispatch?.budgetUsd).toBe(3);
+      expect(store.getRun(explicit.id)?.budget?.usd).toBe(3);
     }, 40_000);
 
     it('a child on another runner does not inherit the parent’s or the intent’s model (telemetry 43bdda11)', async () => {
@@ -706,9 +728,34 @@ describe('the dispatch engine (spec 2026-09-10-dispatch)', () => {
 
   // ---- brakes -------------------------------------------------------------------------------
 
-  it('parks an over-budget run at waiting — no autonomous nudge, no wake timer', async () => {
+  it('records top-level input-token thresholds while letting the run continue', async () => {
+    const record = start('mock:monitoring keep going', undefined, { budget: { tokens: 100 }, autonomous: true });
+    await waitFor(record.id, (r) => r?.activity === 'monitoring');
+    const measured = store.getRun(record.id);
+    expect(measured?.status).toBe('running');
+    expect(measured?.onBudget).toBe('notify');
+    expect(measured?.budgetExceeded?.map(({ metric, multiple }) => [metric, multiple]))
+      .toEqual([['tokens', 1], ['tokens', 2], ['tokens', 4]]);
+  }, 40_000);
+
+  it('parks a task explicitly set to park on its input-token ceiling', async () => {
+    const record = start('mock:monitoring keep going', undefined, {
+      budget: { tokens: 100 }, onBudget: 'park', autonomous: true,
+    });
+    await waitFor(record.id, (r) => r?.status === 'waiting');
+    expect(store.getRun(record.id)?.budgetExceeded?.map(({ metric, multiple }) => [metric, multiple]))
+      .toEqual([['tokens', 1]]);
+    expect(activeState(record.id)?.monitoringWakeTimer).toBeUndefined();
+  }, 40_000);
+
+  it.each([
+    ['legacy zero ceiling', rootOf('m6', 0), undefined],
+    ['run budget', rootOf('m6'), { usd: 0.001 }],
+  ] as const)('parks a run at its %s — no autonomous nudge, no wake timer', async (_label, dispatch, budget) => {
     reboot({ maxParallel: 1, maxMonitoringSessions: 0 });
-    const record = start('mock:monitoring keep going', rootOf('m6', 0), { autonomous: true });
+    const record = start('mock:monitoring keep going', dispatch, {
+      autonomous: true, budget, ...(budget ? { onBudget: 'park' } : {}),
+    });
     await waitFor(record.id, (r) => r?.status === 'waiting');
     expect(store.getRun(record.id)?.dispatch?.overBudget).toBe(true);
     expect(store.getRun(record.id)?.activity).toBeUndefined();

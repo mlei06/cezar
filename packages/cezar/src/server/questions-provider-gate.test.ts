@@ -5,11 +5,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { questionKey } from '@open-mercato/cezar-contract';
 import { ProviderAuthService, type ProviderId } from '../core/provider-auth.ts';
 import { RunStore } from '../runs/store.ts';
-import type { RunManager } from '../workflows/run.ts';
+import { RunManager } from '../workflows/run.ts';
 import { defaultWorkspaceConfig, type WorkspaceConfig } from '../workspace/config.ts';
 import { clearProjectProbeCache, listProjects, registerProject } from '../workspace/projects.ts';
 import { apiRequest } from './loopback-request.testkit.ts';
-import { ProjectContexts, type ProjectContext } from './project-context.ts';
 import { createApp } from './server.ts';
 
 vi.mock('../core/backend-detect.ts', () => ({ detectEnvironment: async () => [] }));
@@ -35,9 +34,9 @@ describe('Questions inbox provider gate', () => {
   let home: string;
   let repoRoot: string;
   let store: RunStore;
-  let contexts: ProjectContexts;
+  let manager: RunManager;
   let app: ReturnType<typeof createApp>;
-  let ctx: ProjectContext;
+  let projectId: string;
 
   beforeEach(async () => {
     home = mkdtempSync(join(tmpdir(), 'cez-qgate-home-'));
@@ -48,23 +47,22 @@ describe('Questions inbox provider gate', () => {
     writeFileSync(join(repoRoot, '.ai/cezar', 'config.json'), '{"skillsRepos": []}\n', 'utf8');
     clearProjectProbeCache();
     store = RunStore.open(join(repoRoot, '.ai/cezar'), { keepLive: true });
-    contexts = new ProjectContexts({ listProjects });
+    manager = new RunManager(store, repoRoot);
     await registerProject(repoRoot);
     app = createApp({
       repoRoot,
       store,
-      manager: { isActive: () => false } as unknown as RunManager,
+      manager,
       version: '0.0.0-test',
-      contexts,
       providerAuth: providerAuth(),
       workspaceConfig: memoryWorkspaceConfig(['codex']),
     });
     const [project] = await listProjects();
-    ctx = await contexts.context(project!.id);
+    projectId = project!.id;
   });
 
   afterEach(() => {
-    contexts.disposeAll();
+    manager.dispose();
     store.flush();
     rmSync(home, { recursive: true, force: true });
     rmSync(repoRoot, { recursive: true, force: true });
@@ -76,11 +74,11 @@ describe('Questions inbox provider gate', () => {
 
   const parkedCodexRun = () => {
     const question = { header: 'Base', question: 'Which base?', options: [{ label: 'main' }, { label: 'dev' }] };
-    const run = ctx.store.createRun({ title: 't', workflow: 'quick-task', task: 't', runner: 'codex', steps: [{ id: 'task', name: 'Task', kind: 'agent' }] });
+    const run = store.createRun({ title: 't', workflow: 'quick-task', task: 't', runner: 'codex', steps: [{ id: 'task', name: 'Task', kind: 'agent' }] });
     const askedAt = new Date().toISOString();
-    ctx.store.updateRun(run.id, { status: 'waiting', attentionRequest: { requestId: 'ask-1', askedAt, questions: [{ question: question.question }] } });
-    ctx.store.recordTaskAsk(run.id, { requestId: 'ask-1', askedAt, questions: [question] });
-    return { runId: run.id, key: questionKey({ kind: 'task', projectId: ctx.id, runId: run.id, requestId: 'ask-1' }) };
+    store.updateRun(run.id, { status: 'waiting', attentionRequest: { requestId: 'ask-1', askedAt, questions: [{ question: question.question }] } });
+    store.recordTaskAsk(run.id, { requestId: 'ask-1', askedAt, questions: [question] });
+    return { runId: run.id, key: questionKey({ kind: 'task', projectId, runId: run.id, requestId: 'ask-1' }) };
   };
   const post = (path: string, body?: unknown) =>
     apiRequest(app, path, { method: 'POST', headers: { 'content-type': 'application/json' }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
@@ -90,14 +88,14 @@ describe('Questions inbox provider gate', () => {
     const res = await post(`/api/v1/workspace/questions/${encodeURIComponent(key)}/answer`, { text: 'main' });
     expect(res.status).toBe(409);
     expect(await res.json()).toEqual({ error: DISABLED_MESSAGE });
-    expect(ctx.store.getRun(runId)?.asks?.[0]?.closed).toBeUndefined();
+    expect(store.getRun(runId)?.asks?.[0]?.closed).toBeUndefined();
   });
 
   it('still dismisses, holding the note for the next Continue instead of waking the agent', async () => {
     const { runId, key } = parkedCodexRun();
     const res = await post(`/api/v1/workspace/questions/${encodeURIComponent(key)}/dismiss`);
     expect(res.status).toBe(200);
-    expect(ctx.store.getRun(runId)?.asks?.[0]?.closed?.reason).toBe('dismissed');
-    expect(ctx.store.getRun(runId)?.askNotes).toHaveLength(1);
+    expect(store.getRun(runId)?.asks?.[0]?.closed?.reason).toBe('dismissed');
+    expect(store.getRun(runId)?.askNotes).toHaveLength(1);
   });
 });

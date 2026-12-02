@@ -1,6 +1,8 @@
-import { RUN_PR_REF_RANK, stepToolPolicySchema, deferredBindingSchema, modelUsageSchema, queueWaitReasonSchema, runAgentSwitchSchema, taskAskRecordSchema, trackerAccessSchema, type QuestionClosed, type QuestionStale, type TaskAskRecord } from '@open-mercato/cezar-contract';
+import { RUN_PR_REF_RANK, runRecordSchema as runRecordContract, sessionSecretPolicySchema, stepToolPolicySchema, runIdParamSchema, deferredBindingSchema, modelUsageSchema, queueWaitReasonSchema, runAgentSwitchSchema, taskAskRecordSchema, trackerAccessSchema, questionClosedSchema, type QuestionClosed, type QuestionStale, type TaskAskRecord } from '@open-mercato/cezar-contract';
 import { EventEmitter } from 'node:events';
 import { runLifecycleSnapshot, type RunLifecycleObserver, type RunLifecycleSnapshot } from './lifecycle.ts';
+import { summarizeRunMetrics } from './task-metrics.ts';
+import { atomicWriteJsonSync } from '../workspace/config.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { cezarHomeDir } from '../paths.ts';
 import { threadId } from 'node:worker_threads';
@@ -49,6 +51,7 @@ import { foldReportedModel, foldRunModels } from './reported-model.ts';
 import { RUNNER_IDS } from '../core/agent-runner.ts';
 
 import type { RunnerId } from '../core/agent-runner.ts';
+import { PR_URL_RE } from '../server/forge/pr-url.ts';
 
 export type RunStatus = 'queued' | 'running' | 'waiting' | 'review' | 'done' | 'failed' | 'cancelled';
 /**
@@ -116,7 +119,10 @@ const stepStateSchema = z.object({
   usageTurnsStarted: usageCounterSchema.optional(),
   usageTurnsRecorded: usageCounterSchema.optional(),
   usageInvocationEpoch: usageCounterSchema.optional(),
+  taskStats: runRecordContract.shape.steps.element.shape.taskStats.catch(undefined),
   startedAt: z.string().optional(),
+  startCommit: runRecordContract.shape.steps.element.shape.startCommit.catch(undefined),
+  harnessVersion: runRecordContract.shape.steps.element.shape.harnessVersion.catch(undefined),
   finishedAt: z.string().optional(),
   error: z.string().optional(),
   /** Latest backend-owned session id, used for same-backend Continue. */
@@ -140,6 +146,8 @@ const stepStateSchema = z.object({
    *  the instruction held a secret. A longer one is never written (`FRESH_PROMPT_MAX`). */
   freshPrompt: z.string().max(FRESH_PROMPT_MAX).optional().catch(undefined),
   toolPolicy: stepToolPolicySchema.optional(),
+  sessionSecretPolicy: sessionSecretPolicySchema.optional(),
+  capabilityPrompt: z.string().optional(),
   /** Canonical provider/model identity resolved for this step. Optional so older runs.json files
    *  remain readable and auto-model steps can retain an absent identity. */
   modelIdentity: z.string().optional(),
@@ -216,6 +224,21 @@ export const runRecordSchema = z.object({
    *  deliberately NOT in `redactPatch`'s field list — scrubbing it would corrupt
    *  the run the same way scrubbing `task` would. */
   queuedMessages: z.array(queuedMessageSchema).optional(),
+  deferredManagerSteers: z.array(queuedMessageSchema.extend({ managerId: z.string(), submitting: z.boolean().optional() })).optional(),
+  managerSteerReceipts: z.array(z.object({
+    id: z.string(),
+    managerId: z.string(),
+    at: z.string(),
+    status: z.enum(['delivered', 'failed']),
+    reason: z.string().optional(),
+  })).optional(),
+  ciWait: z.object({
+    nodeId: z.string(),
+    headSha: z.string(),
+    pr: z.number(),
+    deadline: z.number(),
+    transitionCount: z.number().optional(),
+  }).optional(),
   /** URLs of images attached to the initial task prompt, for the thread's first bubble
    *  (#image-display) — persisted like agent screenshots, served from `/images/`. */
   taskImages: z.array(z.string()).optional(),
@@ -291,7 +314,7 @@ export const runRecordSchema = z.object({
       automationId: z.string(),
       automationRevision: z.number().int().positive(),
       receiptId: z.string(),
-      trigger: z.enum(['schedule', 'catch-up', 'manual']),
+      trigger: runRecordContract.shape.automationTrigger.unwrap().shape.trigger,
       occurrenceAt: z.string(),
     })
     .optional(),
@@ -410,6 +433,12 @@ export const runRecordSchema = z.object({
     .catch(undefined),
   /** The PR head came from a fork the automation admitted (`allowForkHeads`): untrusted code, so
    *  its check steps never receive any secrets. */
+  secretNames: runRecordContract.shape.secretNames,
+  budget: runRecordContract.shape.budget,
+  onBudget: runRecordContract.shape.onBudget.catch(undefined),
+  budgetExceeded: runRecordContract.shape.budgetExceeded.catch(undefined),
+  activeMs: runRecordContract.shape.activeMs.catch(undefined),
+  scoreSummary: runRecordContract.shape.scoreSummary.catch(undefined),
   untrustedHead: z.boolean().optional().catch(undefined),
   /**
    * Exact deadline at which a run stopped by a provider USAGE LIMIT resumes itself
@@ -536,11 +565,16 @@ export const runRecordSchema = z.object({
   branch: z.string().optional(),
   /** Stable baseline for session git views: a worktree's fork ref, or an in-place run's starting commit. */
   baseBranch: z.string().optional(),
+  startCommit: runRecordContract.shape.startCommit.catch(undefined),
+  harnessVersion: runRecordContract.shape.harnessVersion.catch(undefined),
   /** Set when count-based retention (#483) reclaimed this run's worktree
    *  *directory* (the `cez/<id8>` branch is kept). Presence means "materialized
    *  dir gone, recoverable via `git worktree add`"; it excludes the run from the
    *  retention budget until the dir is re-materialized (resume clears it). */
   worktreeReclaimedAt: z.string().optional(),
+  replayOf: runRecordContract.shape.replayOf.catch(undefined),
+  replayChange: runRecordContract.shape.replayChange.catch(undefined),
+  improvementId: runRecordContract.shape.improvementId.catch(undefined),
   /** Parallel variants (spec 010): tasks sharing a groupId are one group. */
   groupId: z.string().optional(),
   /** Variant letter within the group — 'A' | 'B' | 'C' (kept as a string). */
@@ -662,8 +696,7 @@ const salvageHeaderSchema = z.object({
   archived: z.boolean().catch(false),
 });
 
-// Any host: GitHub Enterprise lives on arbitrary domains (`isGithubHost` can't be asked from a regex).
-const PR_URL_RE = /https:\/\/[^/\s]+\/[^/\s]+\/[^/\s]+\/pull\/\d+/;
+// PR_URL_RE: any host and both forges (server/forge/pr-url.ts).
 const ISSUE_URL_RE = /https:\/\/[^/\s]+\/[^/\s]+\/[^/\s]+\/issues\/\d+/;
 // The transcript auto-link is convenience only (the cockpit's own `gh pr create` path sets the
 // URL authoritatively). Adopt a PR URL ONLY when the agent actually CREATED one — a task that
@@ -1081,6 +1114,10 @@ export function authParkForAccount(run: Pick<RunRecord, 'status' | 'archived' | 
  * are marked failed so no ghost stays behind.
  */
 export function reconcileLoadedRun(run: RunRecord, opts?: { keepLive?: boolean }): RunRecord {
+  const legacyUsd = run.dispatch?.budgetUsd;
+  if (run.budget?.usd === undefined && legacyUsd !== undefined && legacyUsd > 0) {
+    run.budget = { ...run.budget, usd: legacyUsd };
+  }
   // A run that was live when the previous process exited can never finish —
   // surface that instead of a forever-"running" ghost. `review` survives
   // restarts on purpose: the gate is pure data (worktree + branch + record)
@@ -1345,6 +1382,25 @@ function lockRunIndex(dataDir: string): () => void {
   }
 }
 
+export function readRunEvents(filePath: string): RunEvent[] {
+  try {
+    const raw = readFileSync(filePath, 'utf8');
+    return raw
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => {
+        try {
+          return JSON.parse(line) as RunEvent;
+        } catch {
+          return null;
+        }
+      })
+      .filter((e): e is RunEvent => e !== null);
+  } catch {
+    return [];
+  }
+}
+
 /**
  * File-backed run store: `runs.json` index (atomic tmp+rename writes, the
  * pattern from @cezar/core's IssueStore) plus one append-only NDJSON event
@@ -1352,8 +1408,19 @@ function lockRunIndex(dataDir: string): () => void {
  * emits `('run', RunRecord)`, `('event', { runId, event: RunEvent })` and
  * `('artifacts', { runId, artifacts, truncated })`.
  */
+const managerAnswerReceiptSchema = z.object({
+  requestId: z.string(),
+  text: z.string().max(4000),
+  actor: questionClosedSchema.shape.answeredByManager.unwrap(),
+});
+
+type ManagerAnswerReceipt = z.infer<typeof managerAnswerReceiptSchema>;
+
 export class RunStore extends EventEmitter {
   private runs = new Map<string, RunRecord>();
+  private activeWorkSince = new Map<string, number>();
+  private activeWorkSuspended = new Set<string>();
+  private metricsCheckpoint = new Map<string, string>();
   private lifecycleObserver?: RunLifecycleObserver;
   private lifecycleSnapshots = new Map<string, RunLifecycleSnapshot>();
 
@@ -2037,6 +2104,9 @@ export class RunStore extends EventEmitter {
       ...closed,
       ...(closed.detail ? { detail: this.redactText(closed.detail, runId).slice(0, 300) } : {}),
       ...(closed.answer ? { answer: this.redactText(closed.answer, runId).slice(0, 4000) } : {}),
+      ...(closed.answeredByManager?.reason ? {
+        answeredByManager: { ...closed.answeredByManager, reason: this.redactText(closed.answeredByManager.reason, runId).slice(0, 300) },
+      } : {}),
     };
     const done: TaskAskRecord[] = [];
     run.asks = run.asks.map((ask) => {
@@ -2069,6 +2139,46 @@ export class RunStore extends EventEmitter {
     return flagged;
   }
 
+  private managerAnswerPath(runId: string): string {
+    return join(this.dataDir, 'runs', `${runId}.manager-answer.json`);
+  }
+
+  pendingManagerAnswer(runId: string): ManagerAnswerReceipt | undefined {
+    if (!this.runs.has(runId)) return undefined;
+    try {
+      return managerAnswerReceiptSchema.parse(JSON.parse(readFileSync(this.managerAnswerPath(runId), 'utf8')));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      throw error;
+    }
+  }
+
+  reserveManagerAnswer(runId: string, requestId: string, text: string, actor: ManagerAnswerReceipt['actor']): boolean {
+    if (!this.runs.has(runId) || this.pendingManagerAnswer(runId)?.requestId === requestId) return false;
+    const clean = this.redactText(text, runId);
+    if (clean !== text) return false;
+    const receipt = managerAnswerReceiptSchema.parse({
+      requestId, text, actor: { ...actor, ...(actor.reason ? { reason: this.redactText(actor.reason, runId) } : {}) },
+    });
+    atomicWriteJsonSync(this.managerAnswerPath(runId), receipt);
+    return true;
+  }
+
+  settleManagerAnswer(runId: string, requestId: string): void {
+    if (this.pendingManagerAnswer(runId)?.requestId === requestId) rmSync(this.managerAnswerPath(runId), { force: true });
+  }
+
+  runsWithManagerAnswerReceipts(): string[] {
+    try {
+      const suffix = '.manager-answer.json';
+      return readdirSync(join(this.dataDir, 'runs')).filter((name) => name.endsWith(suffix))
+        .map((name) => name.slice(0, -suffix.length)).filter((id) => this.runs.has(id));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+      throw error;
+    }
+  }
+
   /** Queue a note for the next Continue, or take (and clear) every queued one. */
   pushAskNote(runId: string, note: string): void {
     const run = this.runs.get(runId);
@@ -2089,9 +2199,11 @@ export class RunStore extends EventEmitter {
   /** A run that reached done, review or cancelled, or was archived, ends its open asks. `failed`
    *  does not: idle-closed and awaiting-answer runs can still be answered (#2286). */
   private endTaskAsks(run: RunRecord): void {
-    if (!run.asks?.some(isOpenAsk)) return;
     const how = run.archived ? 'archived' : ASK_ENDING_STATUSES.has(run.status) ? run.status : undefined;
-    if (!how) return;
+    if (!how || !run.asks?.length) return;
+    const answerPath = this.managerAnswerPath(run.id);
+    if (existsSync(answerPath)) rmSync(answerPath, { force: true });
+    if (!run.asks.some(isOpenAsk)) return;
     this.closeTaskAsks(run.id, () => true, { reason: 'ended', at: new Date().toISOString(), detail: `Task ${how === 'review' ? 'ready for review' : how}` });
   }
 
@@ -2364,6 +2476,12 @@ export class RunStore extends EventEmitter {
   /** Capture safe text before asynchronous derived work can outlive this run's registry. */
   redactRunText(runId: string, text: string): string { return this.redactText(text, runId); }
 
+  /** A derived export can run after teardown clears the task's live secret registry. */
+  captureRunRedaction(runId: string): <T>(value: T, additional?: readonly string[]) => T {
+    const secrets = this.secretsForRun(runId);
+    return (value, additional = []) => redactDeep(value, [...secrets, ...additional]);
+  }
+
   private readonly runSecrets = new Map<string, readonly string[]>();
 
   /** Memory only: register before spawn; retain through the final event drain. */
@@ -2389,22 +2507,7 @@ export class RunStore extends EventEmitter {
   }
 
   readEvents(runId: string): RunEvent[] {
-    try {
-      const raw = readFileSync(this.eventsPath(runId), 'utf8');
-      return raw
-        .split('\n')
-        .filter(Boolean)
-        .map((line) => {
-          try {
-            return JSON.parse(line) as RunEvent;
-          } catch {
-            return null;
-          }
-        })
-        .filter((e): e is RunEvent => e !== null);
-    } catch {
-      return [];
-    }
+    return readRunEvents(this.eventsPath(runId));
   }
 
   deleteRun(id: string): boolean {
@@ -2548,12 +2651,64 @@ export class RunStore extends EventEmitter {
     this.emit('artifacts', { runId, ...listing });
   }
 
+  activeWorkMs(runId: string, now = Date.now()): number {
+    const since = this.activeWorkSince.get(runId);
+    return (this.runs.get(runId)?.activeMs ?? 0) + (since === undefined ? 0 : Math.max(0, now - since));
+  }
+
+  /** A Continue can look running in the UI while it still waits for the repository lease. */
+  suspendActiveWork(runId: string, suspended: boolean): void {
+    const run = this.runs.get(runId);
+    if (!run) return;
+    if (suspended) this.activeWorkSuspended.add(runId);
+    else this.activeWorkSuspended.delete(runId);
+    this.touch(run);
+  }
+
+  private checkpointActiveWork(run: RunRecord): void {
+    const now = Date.now();
+    if (this.activeWorkSince.has(run.id)) run.activeMs = this.activeWorkMs(run.id, now);
+    const active = run.status === 'running' && run.activity !== 'monitoring' && !this.activeWorkSuspended.has(run.id)
+      && run.steps.some((step) => step.id === run.currentStepId && step.status === 'running')
+      && !run.workflowDef?.graph?.nodes.some((node) => node.id === run.currentStepId && node.type === 'gate.human');
+    if (active) {
+      this.activeWorkSince.set(run.id, now);
+      run.activeMs ??= 0;
+    } else {
+      this.activeWorkSince.delete(run.id);
+    }
+  }
+
   private touch(run: RunRecord): void {
+    this.checkpointActiveWork(run);
     // Every status and archive write passes here, so no settle path can forget to end a question.
     this.endTaskAsks(run);
     this.observeLifecycle(run.id, run);
     this.scheduleSave();
     this.emit('run', run);
+    this.checkpointFinalMetrics(run);
+  }
+
+  private metricsPath(id: string): string {
+    return join(this.dataDir, 'runs', `${id}.metrics.json`);
+  }
+
+  /** The event log is the source. A failed or missing checkpoint can be rebuilt on demand. */
+  private checkpointFinalMetrics(run: RunRecord): void {
+    const { finishedAt, status } = run;
+    if (!finishedAt || !['done', 'review', 'failed', 'cancelled'].includes(status)) return;
+    if (!runIdParamSchema.safeParse({ id: run.id }).success) return;
+    const key = `${status}:${finishedAt}`;
+    if (this.metricsCheckpoint.get(run.id) === key) return;
+    this.metricsCheckpoint.set(run.id, key);
+    setImmediate(() => {
+      if (this.runs.get(run.id) !== run || run.finishedAt !== finishedAt || run.status !== status || this.metricsCheckpoint.get(run.id) !== key) return;
+      try {
+        atomicWriteJsonSync(this.metricsPath(run.id), summarizeRunMetrics(run, this.readEvents(run.id)));
+      } catch {
+        this.metricsCheckpoint.delete(run.id);
+      }
+    });
   }
 
   /** Forget a run, and remember that we did. Every removal path funnels through this boundary,
@@ -2567,6 +2722,9 @@ export class RunStore extends EventEmitter {
     this.forgotten.add(id);
     if (this.runs.has(id)) this.observeLifecycle(id, undefined);
     this.sessionBackends.delete(id);
+    this.activeWorkSince.delete(id);
+    this.activeWorkSuspended.delete(id);
+    this.metricsCheckpoint.delete(id);
     this.persisted.delete(id);
     const existed = this.runs.delete(id);
     if (existed) this.emit('deleted', id);
@@ -2625,6 +2783,11 @@ export class RunStore extends EventEmitter {
         rmSync(join(this.dataDir, 'dispatch', tree), { recursive: true, force: true });
       }
       rmSync(this.eventsPath(id), { force: true });
+      rmSync(this.managerAnswerPath(id), { force: true });
+      if (runIdParamSchema.safeParse({ id }).success) {
+        rmSync(this.metricsPath(id), { force: true });
+        rmSync(join(this.dataDir, 'runs', `${id}.scores.json`), { force: true });
+      }
       rmSync(this.handoffPath(id), { force: true }); // spec 007: the journal goes with the task
       rmSync(this.imagesDir(id), { recursive: true, force: true }); // agent screenshots
       rmSync(artifactsDir(this.dataDir, id), { recursive: true, force: true });
@@ -2660,6 +2823,11 @@ export class RunStore extends EventEmitter {
       // lock BEFORE reading. A unique temp protects payload identity but cannot prevent a
       // later rename from overwriting another writer's acknowledged additions.
       release = lockRunIndex(this.dataDir);
+      // Persist only elapsed work. An interrupted process never leaves an open clock on disk.
+      for (const id of this.activeWorkSince.keys()) {
+        const run = this.runs.get(id);
+        if (run) this.checkpointActiveWork(run);
+      }
       const merged = this.mergeWithIndexOnDisk(indexPath);
       writeFileSync(tmpPath, JSON.stringify(merged, null, pretty ? 2 : undefined), 'utf8');
       renameSyncWithRetry(tmpPath, indexPath);

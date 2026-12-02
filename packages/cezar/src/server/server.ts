@@ -5,7 +5,9 @@ import { webhooksEnabled } from '../webhooks/service.ts';
 import { listServerInstances } from '../server-install/state.ts';
 import { resolveDeferredReset, deferredHoldUntil } from '../automations/deferred-reset.ts';
 import { deferredStartOptions, previewDeferredStart, digest, validateDeferredBinding } from '../automations/deferred-start.ts';
+import { saveWorkflowInputSchema, saveWorkflowGraphInputSchema } from '@open-mercato/cezar-contract';
 import { deferredOptionsInputSchema, deferredPreviewInputSchema, deferredCreateInputSchema, deferredMutationQuerySchema } from '@open-mercato/cezar-contract';
+import { automationRunQuerySchema } from '@open-mercato/cezar-contract';
 import { answerQuestionInputSchema, messageInputSchema, questionKeyParamSchema } from '@open-mercato/cezar-contract';
 import { DEFAULT_PHONE_PUSH_PREFS, attentionOverrideClearInputSchema, attentionOverrideInputSchema, phonePushPrefsSchema, phonePushSettingsSchema, type AttentionResponse, type GitStatusResponse } from '@open-mercato/cezar-contract';
 import { buildAttentionList, currentTaskPr, managerNeedsYou, phoneBadgeCount } from '../attention/list.ts';
@@ -19,7 +21,7 @@ import {
   trackerCandidatesQuerySchema, trackerListQuerySchema, trackerSearchQuerySchema, trackerItemQuerySchema, trackerReadScope,
   trackerCredentialsSchema, trackerItemParamsSchema, trackerAssociationInputSchema, type TrackerChangedEvent,
   trackerContextSchema, trackerOperationInputSchema, trackerOperationResultSchema,
-  secretParamsSchema, secretValueInputSchema, type SecretsList, type SecretValueInput,
+  secretDescriptionInputSchema, secretParamsSchema, secretValueInputSchema, type SecretsList, type SecretValueInput,
   e2eSetupInputSchema, type E2eStatus, taskActionSurfaceSchema,
 } from '@open-mercato/cezar-contract';
 import { sendSystemNotification } from '../managers/system-notify.ts';
@@ -40,7 +42,10 @@ import {
   createManagerInputSchema,
   managerActionDecisionInputSchema,
   managerActionParamSchema,
+  managerAgentsQuerySchema,
   managerCreateTaskInputSchema,
+  managerProjectRecordCommandSchema,
+  managerRecordCommandSchema,
   managerIdParamSchema,
   managerMemoryParamSchema,
   putManagerMemoryInputSchema,
@@ -49,10 +54,13 @@ import {
   managerProposeActionInputSchema,
   managerTaskDetailQuerySchema,
   managerTaskMessageInputSchema,
+  managerTaskAnswerInputSchema,
   managerFollowTaskInputSchema,
   managerCancelTaskInputSchema,
+  managerFinishTaskInputSchema,
   managerRetryTaskInputSchema,
   managerSwitchTaskInputSchema,
+  managerTaskBudgetInputSchema,
   runsListQuerySchema,
   managerAttachmentParamSchema,
   sendManagerMessageInputSchema,
@@ -62,14 +70,15 @@ import {
   workspaceLayoutsResponseSchema,
   workspaceLayoutsSchema,
 } from '@open-mercato/cezar-contract';
-import { describeAction, ManagerEngine, MANAGER_INACTIVE, type ManagerEngineDeps } from '../managers/engine.ts';
+import { describeAction, ensureManagerShim, ManagerEngine, MANAGER_INACTIVE, type ManagerEngineDeps } from '../managers/engine.ts';
+import { ManagerRecordError, ProjectManagerRecords } from '../managers/records.ts';
 import { readColdRuns, type ManagerProjectSource } from '../managers/snapshot.ts';
 import { ManagerStore } from '../managers/store.ts';
 import { watchAutomationReports } from '../managers/automation-reports.ts';
 import { watchTaskReports } from '../managers/task-reports.ts';
 import { createManagerQuestionProvider, openAsk } from '../managers/questions.ts';
 import { createTaskQuestionProvider } from '../runs/questions.ts';
-import { askAlreadyClosed, QUESTION_ALREADY_CLOSED } from '../runs/task-asks.ts';
+import { activeTaskRequestId, askAlreadyClosed, managerMessageNeedsAnswer, QUESTION_ALREADY_CLOSED } from '../runs/task-asks.ts';
 import { createQuestionInbox } from '../questions/inbox.ts';
 import { questionsTopic } from '../questions/topic.ts';
 import type { QuestionProvider } from '../questions/types.ts';
@@ -83,6 +92,8 @@ import { DetectedUrls } from './terminal/detected-urls.ts';
 import { processSnapshot } from './terminal/foreground.ts';
 import { loadPty } from './terminal/pty-module.ts';
 import { discoverShells } from './terminal/shells.ts';
+import { projectBrowserActionSchema, projectBrowserControlSchema, projectBrowserCreateSchema, projectBrowserNavigateSchema, projectBrowserSessionParamsSchema } from '@open-mercato/cezar-contract';
+import { BrowserSessionError, ProjectBrowserSessions } from './browser/project-sessions.ts';
 import { TerminalSessions, projectTerminalOwner, type TerminalSessionInfo } from './terminal/sessions.ts';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { AutomationStore } from '../automations/store.ts';
@@ -109,11 +120,13 @@ import {
 } from '../automations/types.ts';
 import { trackerAutomationOptionsSchema, trackerAutomationOptionsQuerySchema, schedulesOf, nextScheduleOccurrence, localTimeZone } from '@open-mercato/cezar-contract';
 import type { IncomingMessage } from 'node:http';
-import { access, constants as fsConstants, lstat, mkdir, readFile, realpath, stat, unlink, writeFile } from 'node:fs/promises';
+import { access, constants as fsConstants, lstat, mkdir, readdir, readFile, realpath, stat, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, dirname, join, posix, resolve, sep } from 'node:path';
+import { basename, delimiter, dirname, extname, join, posix, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Hono, type Context } from 'hono';
+import { createMiddleware } from 'hono/factory';
+import type { TypedResponse } from 'hono';
 import type { HonoBase } from 'hono/hono-base';
 import type { BlankEnv, MergeSchemaPath, Next, Schema } from 'hono/types';
 import { serve, type ServerType } from '@hono/node-server';
@@ -132,6 +145,7 @@ import {
   setWorkspaceUiStateInputSchema,
   setWorkspaceConfigInputSchema,
   type GroupResponse,
+  type CreateRunResponse,
   type GroupVariant,
   type PickVariantResponse,
   type RunIndexEntry,
@@ -155,6 +169,20 @@ import {
   type AttachmentInput,
   continueInputSchema,
   switchRunAgentInputSchema,
+  runBudgetSchema,
+  scoreRunInputSchema,
+  replayRunInputSchema,
+  type ReplayRunResponse,
+  scoresQuerySchema,
+  managerScoresQuerySchema,
+  type FactoryCheckResponse,
+  type WorkspaceScoresResponse,
+  type CauseQueueResponse,
+  type ScoreRunResponse,
+  type ScoresResponse,
+  type RunScoresResponse,
+  type RunBudgetExceededEvent,
+  runBudgetUsd,
   cancelRunInputSchema,
   createRunInputSchema,
   type ContinueResponse,
@@ -167,6 +195,9 @@ import {
   uploadIdParamSchema,
   modelDiscoveryRunnerSchema,
   openProjectInSchema,
+  workspaceOperatorOpenInputSchema,
+  workspaceOperatorPermissionsInputSchema,
+  type WorkspaceOperatorOpenInput,
   perRunner,
   startTodoInputSchema,
   registerProjectInputSchema,
@@ -227,8 +258,8 @@ import {
   removeManagedAccountDir,
   sweepPendingAccounts,
 } from '../workspace/managed-accounts.ts';
-import { WORKFLOWS_DIR, loadWorkflows } from '../workflows/load.ts';
-import { readOnlyWorkflowRefusal, workflowCapabilities } from '../workflows/capabilities.ts';
+import { WORKFLOWS_DIR, loadWorkflows, modelAlias, resolveWorkflowModelAlias } from '../workflows/load.ts';
+import { hasPrPublishStep, readOnlyWorkflowRefusal, workflowCapabilities } from '../workflows/capabilities.ts';
 import {
   NODE_CATALOG,
   graphIssues,
@@ -245,13 +276,16 @@ import {
   skillsToSteps,
   stepsIssue,
   workflowFileSchema,
-  workflowStepSchema,
   type WorkflowDef,
 } from '../workflows/types.ts';
 import { planChain, slugify } from '../planner.ts';
 import { discoverSkills } from '../skills.ts';
 import { SkillsUpdateConflictError, SkillsUpdateCoordinator, SkillsUpdateService, type SkillsUpdateState } from '../skills-update.ts';
-import { selfUpdateApplyRequestSchema, selfUpdateChannelRequestSchema, selfUpdateDevelopmentQuerySchema } from '@open-mercato/cezar-contract';
+import {
+  harnessReleaseReportSchema, type HarnessReleaseReportDelivery,
+  releaseHoldInputSchema, releaseHoldParamSchema, type ReleaseHoldStatus,
+  selfUpdateApplyRequestSchema, selfUpdateChannelRequestSchema, selfUpdateDevelopmentQuerySchema,
+} from '@open-mercato/cezar-contract';
 import { SelfUpdateBusyError, SelfUpdateService } from '../self-update/service.ts';
 import { BUILD_HEADER, readWebBuildId } from './build-identity.ts';
 import { StarCountReader } from './star-count.ts';
@@ -260,7 +294,8 @@ import { getTeamSkillsCached, isSafeRef, refreshTeamSkills, safeRemoteFor, waitF
 import { appendHandoffHeartbeat, handoffProgressExcerpt, readHandoff } from '../handoff.ts';
 import { markStarted, onTodosChanged, readTodos, removeTodo, todoTaskText, type TodoItem } from '../todos.ts';
 import type { RunEvent, RunRecord, RunStatus, RunStore } from '../runs/store.ts';
-import { artifactsDir, authParkForAccount, isIdleParked } from '../runs/store.ts';
+import { readStagedReplayDiff } from '../workflows/staged-replay.ts';
+import { artifactsDir, authParkForAccount, isIdleParked, readRunEvents } from '../runs/store.ts';
 import { artifactsCdnEnabled, existingVersionDir, findArtifact, scanArtifacts } from '../runs/artifacts.ts';
 import {
   appendToStream,
@@ -270,10 +305,15 @@ import {
   artifactsBaseUrl,
   artifactsFrame,
   openArtifact,
+  readSelectedArtifacts,
   type ArtifactsBusPayload,
 } from './artifacts.ts';
 import { newestSubjectRun, parseSubjectQuery, resolveImpactSubject, subjectStale } from '../impact/launch.ts';
 import { listProjectAssets } from '../runs/project-assets.ts';
+import {
+  getPublishedArtifact, listPublishedArtifacts, openPublishedArtifact, publishArtifact,
+  removePublishedArtifact,
+} from '../runs/published-artifacts.ts';
 import type { RunArtifact } from '@open-mercato/cezar-contract';
 import { ASSESS_IMPACT_WORKFLOW } from '../workflows/templates.ts';
 import { onRunFrames } from './run-frames.ts';
@@ -286,6 +326,21 @@ import {
   validateLiveCursor,
 } from '../runs/event-history.ts';
 import { readRunUserMessages } from '../runs/user-messages.ts';
+import { summarizeRunMetrics } from '../runs/task-metrics.ts';
+import { ScoringService, type ScoringProject, type SettledScore } from '../scoring/service.ts';
+import { readRunScores } from '../scoring/store.ts';
+import { aggregateScores, groupScoreColumns } from '../scoring/summary.ts';
+import { benchmarkAddInputSchema, benchmarkAddResponseSchema, benchmarkHistoryResponseSchema, benchmarkMatrixParamsSchema,
+  type FactorySummaryResponse, factorySummaryResponseSchema, factoryWeeklyMetricsSchema, benchmarkMatrixRunSchema, benchmarkResultsResponseSchema, benchmarkRunInputSchema, benchmarkSuiteParamsSchema, benchmarkSuitesResponseSchema } from '@open-mercato/cezar-contract';
+import { addBenchmarkTask, loadBenchmarkSuites } from '../benchmarks/suites.ts';
+import { benchmarkResults, readBenchmarkBatches, runBenchmarkSuite } from '../benchmarks/run-suite.ts';
+import { checkFactory } from '../factory/check.ts';
+import { factoryReportsDir, writeFactoryReport } from '../factory/report.ts';
+import { projectCharterProgress } from '../managers/project-charter.ts';
+import { harnessImprovementRecordsPath, projectImprovementRecordsPath, readImprovementRecords } from '../improvement/bookkeeping.ts';
+import { ensureCredentialHealthAutomation, watchCredentialHealth } from '../factory/credential-health.ts';
+import { ensureFixCiAutomation } from '../factory/ci-trigger.ts';
+import { detectHarnessProject, harnessCauseQueuePath, projectCauseQueuePath, readCauseQueue, recordCauses, routeCauses } from '../factory/causes.ts';
 import { byLastActivityDesc, compareIsoDesc, lastActivityAt, readRunIndexDiagnostic, readRunIndexFromDisk } from '../runs/run-index.ts';
 import { isV2WireEventType } from '../runs/ui-event-sink.ts';
 import { onRunDeleted, onRunEvent } from './sse-subscriptions.ts';
@@ -307,7 +362,10 @@ import {
   type RunEventsTruncatedFrame,
   runHistoryQuerySchema,
   runIdParamSchema,
+  ARTIFACT_PATH_RE,
   artifactNameParamSchema,
+  type RunArtifactsResponse,
+  publishedArtifactIdSchema,
   artifactNestedParamSchema,
   artifactFileQuerySchema,
   artifactsBySubjectQuerySchema,
@@ -316,7 +374,8 @@ import {
   repoFileQuerySchema,
   type DeleteDraftResponse,
 } from '@open-mercato/cezar-contract';
-import { setFallbackProviderCheck, toPastedContent, type PastedContent, type RunManager } from '../workflows/run.ts';
+import { resolveTaskModelAliases, setFallbackProviderCheck, toPastedContent, type PastedContent, type RunManager } from '../workflows/run.ts';
+import { checkTaskBudget } from '../workflows/task-budget.ts';
 import {
   foldedLength,
   imageChars,
@@ -340,7 +399,8 @@ import { resolveTagRefs } from '../workspace/task-tags.ts';
 import { readLifecycleConfigOrDefault, readLifecycleConfigRaw, lifecycleConfigFromRaw, withLifecycleConfigLock, applyLifecycleConfigUpdate, isLifecycleConfigTracked, LifecycleConfigError, TRACKED_CONFIG_ERROR } from '../worktree-lifecycle/config.ts';
 import { atomicLifecycleWrite, LifecycleStoreError } from '../worktree-lifecycle/store.ts';
 import { validateLifecycleCommand } from '../worktree-lifecycle/templates.ts';
-import { setConfigInputSchema, type WorktreeLifecycleInvalidation } from '@open-mercato/cezar-contract';
+import { patchImprovementSettings } from '../improvement/settings.ts';
+import { factoryImprovementOverridesSchema, setConfigInputSchema, type WorktreeLifecycleInvalidation } from '@open-mercato/cezar-contract';
 import { getBranches, getCommit, getDiff, getLog, getRepoInfo, getStatus } from './git.ts';
 import {
   collectChanges,
@@ -419,7 +479,7 @@ import {
   setManagerTaskAccountsLookup,
 } from '../workspace/agent-fallback.ts';
 import { mergeWriteWorkspaceUiState, readWorkspaceUiState } from '../workspace/ui-state.ts';
-import { checkoutRepo, type CloneRunner } from './checkout.ts';
+import { checkoutRef, checkoutRepo, type CloneRunner } from './checkout.ts';
 import { createProjectInputSchema } from '@open-mercato/cezar-contract';
 import { createProject, listGithubOwners, type CommandRunner } from './create-project.ts';
 import { initGitInFolder } from './init-git.ts';
@@ -443,8 +503,14 @@ import { parseRemote, resolveForge, type ForgeAvailability } from './forge/index
 import { isGithubHost } from '../github-hosts.ts';
 import { createGithubDriver } from './forge/github.ts';
 import { onPrClosed, reportPrClosed } from './forge/pr-closed.ts';
+import { hasOpenImprovementPr, hasOpenImprovementPrAt, settleImprovementPr, watchImprovementRuns } from '../improvement/lifecycle.ts';
+import { ensureFactoryAutomation, FACTORY_AUTOMATION, runFactoryAutomation } from '../automations/factory-source.ts';
+import { ensureDataGitignore } from '../data-gitignore.ts';
 import { fetchGithub, fetchGithubChecks, fetchGithubComments, fetchGithubPrDiff, fetchGithubRefStatus, forgetRefStatus, readCachedPrEnds, readCachedRefStatuses, refNumberFromUrl, searchGithubItems, GithubPrNotFoundError, GH_CHECKS_MAX, GH_SEARCH_MAX, GH_REF_STATUS_MAX, forgetGithubListCache } from './github.ts';
 import { ensureLaunchKey } from './launch-key.ts';
+import { resolveClaudeExecutable } from '../core/claude-cli-runner.ts';
+import { resolveCodexExecutable } from '../core/codex-app-server-transport.ts';
+import { prepareWorkspaceOperator } from '../workspace/operator.ts';
 import { openInTerminal } from './open-in-terminal.ts';
 import { AGENT_SETUP_OWNER, agentSetupRoutes, withoutHostPaths } from './agent-setup-routes.ts';
 import { countActiveRuns } from './agent-active-runs.ts';
@@ -456,7 +522,17 @@ import {
   openInApp,
   withResolvedClaudeBin,
 } from './open-in-app.ts';
-import { createDraftPr, type DraftPrOutcome } from './pr.ts';
+import { type DraftPrOutcome } from './pr.ts';
+import { createTaskPr } from './forge/task-pr.ts';
+import {
+  azureChecks,
+  azureComments,
+  azureDriverFor,
+  azureGithubData,
+  azurePrChanges,
+  azureRefStatus,
+  azureSearch,
+} from './forge/azure-routes.ts';
 import { findBranchPr, peekPrHeadSha, resolvePrTarget } from './forge/github.ts';
 import {
   DEFAULT_TELEMETRY_URL,
@@ -504,6 +580,9 @@ import {
 export interface ServerDeps {
   /** Register app-owned cleanup for the hosting server lifecycle. */
   onDispose?: (cleanup: () => void) => void;
+  projectBrowserSessions?: ProjectBrowserSessions;
+  enableFactoryScoring?: boolean;
+  factoryScoringRecoveredSince?: number;
   repoRoot: string;
   store: RunStore;
   manager: RunManager;
@@ -674,7 +753,7 @@ async function legacyWorktreeMutation<T>(project: ProjectContext, runId: string,
 
 /** Hono env for the mirrored project-route table: the scope resolver puts the
  *  request's `ProjectContext` on the context, handlers read `c.get('project')`. */
-type ProjectApiEnv = { Variables: { project: ProjectContext } };
+type ProjectApiEnv = { Variables: { project: ProjectContext; browserActor?: string } };
 
 /** `projectId` gate at the route boundary (spec "Project identity"): the slug
  *  shape or the reserved `default` alias — validated BEFORE touching any map
@@ -919,6 +998,9 @@ export type WorkspaceEventName =
   | 'manager-change'
   | 'manager-message'
   | 'manager-delta'
+  | 'budget.exceeded'
+  | 'score.recorded'
+  | 'score.changed'
   | 'phone-pairing'
   /** The attention list may have changed (spec 2026-11-23-needs-you-triage): payload `{}`, re-read it. */
   | 'attention-change';
@@ -969,22 +1051,28 @@ const planSchema = z.object({
   task: z.string().trim().min(1).max(100_000, 'must be at most 100000 characters'),
 });
 
-// A saved workflow carries full `steps` OR the builder's `skills` stack
-// (spec 012). `overwrite: true` is the builder's Save on an existing file —
-// the GUI asks first; a plain POST still refuses to clobber.
-const saveWorkflowSchema = z
-  .object({
-    name: z.string().trim().min(1).max(80),
-    // Written into a YAML file on disk (#429) — a workflow description is a
-    // short blurb, so a 2k cap is generous without allowing a file-bloat write.
-    description: z.string().max(2_000, 'must be at most 2000 characters').optional(),
-    steps: z.array(workflowStepSchema).min(1).max(8).optional(),
-    skills: z.array(z.string().trim().min(1)).min(1).max(8).optional(),
-    overwrite: z.boolean().optional(),
-  })
-  .refine((b) => Boolean(b.steps) !== Boolean(b.skills), {
-    message: 'provide either "steps" or "skills", not both',
-  });
+async function workflowCatalog(repoRoot: string) {
+  const { workflows, issues } = await loadWorkflows(repoRoot);
+  return { workflows: workflows.map((w) => ({ ...w, capabilities: workflowCapabilities(w, workflows) })), issues };
+}
+
+// Give both mounts a named response so declaration emit doesn't inline the full catalog twice.
+interface WorkflowCatalogBody extends Awaited<ReturnType<typeof workflowCatalog>> {}
+interface FactoryCheckBody extends FactoryCheckResponse {}
+interface ScoresBody extends ScoresResponse {}
+interface WorkspaceScoresBody extends WorkspaceScoresResponse {}
+interface GroupCompareBody extends GroupResponse {}
+interface CreatedRunBody extends RunRecord {}
+interface CreatedVariantsBody extends Extract<CreateRunResponse, { runs: unknown }> {}
+interface CauseQueueBody extends CauseQueueResponse {}
+interface RunScoresBody extends RunScoresResponse {}
+interface ScoreRunBody extends ScoreRunResponse {}
+interface ReleaseHoldBody extends ReleaseHoldStatus {}
+interface HarnessReleaseReportBody extends HarnessReleaseReportDelivery {}
+interface ReplayRunBody extends ReplayRunResponse {}
+interface RunWithUsageBody extends RunRecord {
+  usage?: ReturnType<typeof currentUsage>;
+}
 
 // A NAMED body type: the inlined graph union tips `AppType` past TS7056's serialization limit.
 // Validation is unchanged — this is the same schema object.
@@ -1730,6 +1818,8 @@ export function createAppParts(deps: ServerDeps) {
   const accountsVisible = () => accountsEnabled() || phoneAccounts();
   // The task terminal's registry (spec `2026-10-07-task-workspace` §6): one per server, because a
   // shell outlives the request that opened it and belongs to the host, not to a project context.
+  const projectBrowsers = deps.projectBrowserSessions ?? new ProjectBrowserSessions();
+  deps.onDispose?.(() => { void projectBrowsers.dispose(); });
   const detectedUrls = new DetectedUrls();
   const terminalSessions = deps.terminalSessions ?? new TerminalSessions(undefined, detectedUrls);
   deps.onDispose?.(() => terminalSessions.closeAll());
@@ -1788,14 +1878,18 @@ export function createAppParts(deps: ServerDeps) {
   // Workspace-level, shared by the managers family and the automation report link.
   const managerStore = new ManagerStore();
   // A manager task's fallback follows the manager's list as it is now (deleted or Automatic = withdrawn).
-  setManagerTaskAccountsLookup((managerId) => {
+  setManagerTaskAccountsLookup((managerId, grantAccount) => {
     const manager = managerStore.get(managerId);
-    if (!manager?.taskAgents) return null;
-    return {
-      agents: manager.taskAgents,
-      ...(manager.taskLimitSwitch ? { limitSwitch: manager.taskLimitSwitch } : {}),
-      ...(manager.taskBusyAt !== undefined ? { maxRunning: manager.taskBusyAt } : {}),
-    };
+    if (manager?.taskAgents) {
+      return {
+        agents: manager.taskAgents,
+        ...(manager.taskLimitSwitch ? { limitSwitch: manager.taskLimitSwitch } : {}),
+        ...(manager.taskBusyAt !== undefined ? { maxRunning: manager.taskBusyAt } : {}),
+      };
+    }
+    if (!grantAccount) return null;
+    if (!manager) return [];
+    return manager.taskRunner ? [{ runner: manager.taskRunner, agentProfile: grantAccount.profileId }] : null;
   });
   const contextProjects = async () => {
     const selector = capabilities().singleProject
@@ -1840,6 +1934,31 @@ export function createAppParts(deps: ServerDeps) {
   // Workspace-level SSE bus (step 2.8) — the registry mutators and the
   // checkout flow (Phase 4) emit here; /api/workspace/events relays.
   const workspaceEvents = deps.workspaceEvents ?? new WorkspaceEventBus();
+  const secretStore = deps.secrets ?? new SecretStore();
+  const routeSavedScores = (project: ScoringProject, scores: readonly SettledScore[]) => {
+    void loadWorkspaceConfig().then((config) => {
+      const harnessId = detectHarnessProject(config.projects, config.factory?.harnessProject);
+      for (const { run, score } of scores) {
+        const latest = readRunScores(project.dataDir, run.id)[score.scorer];
+        if (latest?.status !== 'scored' || latest.score.at !== score.at || latest.finishedAt !== run.finishedAt) continue;
+        const origin = {
+          projectId: project.id, runId: run.id, workflowSource: run.workflowDef?.source,
+          harness: harnessId === project.id,
+          improvement: run.workflow === 'improve-factory',
+          replay: run.replayOf !== undefined,
+        };
+        const queues = routeCauses(score, origin);
+        recordCauses(projectCauseQueuePath(project.dataDir), origin, score.scorer, queues.project);
+        recordCauses(harnessCauseQueuePath(), origin, score.scorer, queues.harness);
+        for (const entry of queues.infra) managerEngine.reportInfrastructureCause(entry, run.startedByManager?.id);
+      }
+    }).catch(() => console.warn('[cezar] score saved, but its cause queue could not be updated'));
+  };
+  const scoring = new ScoringService((event, project, run) => {
+    workspaceEvents.emit('score.recorded', event);
+    routeSavedScores(project, [{ run, score: event.score }]);
+  }, undefined, secretStore, routeSavedScores, (event) => workspaceEvents.emit('score.changed', event));
+  deps.onDispose?.(() => scoring.dispose());
   const emitAutomationChange = (
     project: ProjectContext,
     automationId: string,
@@ -3595,6 +3714,7 @@ export function createAppParts(deps: ServerDeps) {
       // Its terminals live in the app-level registry, which no project route reaches once it is gone.
       for (const run of contexts.peek(id)?.store.listRuns() ?? []) stopTaskProcesses(run.id);
       stopTaskProcesses(projectTerminalOwner(entry.root));
+      void projectBrowsers.closeProject(entry.root);
       contexts.dispose(id);
       workspaceEvents.emit('project-removed', { id });
       const body: RemoveProjectResponse = { removed: true, id, ...(webhookWarning ? { warning: webhookWarning } : {}) };
@@ -3683,12 +3803,14 @@ export function createAppParts(deps: ServerDeps) {
       return c.json(body);
     })
 
-    .post('/projects/checkout', jsonZodValidator(() => checkoutSchema, { message: 'url must be a GitHub repository' }), async (c) => {
+    .post('/projects/checkout', jsonZodValidator(() => checkoutSchema, { message: 'url must identify a GitHub or Azure Repos repository' }), async (c) => {
       if (capabilities().singleProject) {
         return c.json(singleProjectRefusal('adding projects'), 409);
       }
       const parsed = { data: c.req.valid('json') };
       const { url, name, checkoutId } = parsed.data;
+      const azure = checkoutRef(url)?.cloneUrl.startsWith('https://dev.azure.com/');
+      const azureEnv = azure ? await azureCheckoutEnv() : undefined;
       const result = await checkoutRepo({
         url,
         name,
@@ -3699,6 +3821,7 @@ export function createAppParts(deps: ServerDeps) {
         // killed and its partial directory removed rather than left running.
         signal: c.req.raw.signal,
         ...(deps.cloneRunner ? { run: deps.cloneRunner } : {}),
+        ...(azureEnv ? { azureEnv } : {}),
       });
       if (!result.ok) {
         // `reason` rides along on the 503 (`gh` unavailable) — the spec's
@@ -3718,8 +3841,7 @@ export function createAppParts(deps: ServerDeps) {
         const error = 'error' in body && body.error ? body.error : 'could not register the checkout';
         return c.json({ error: `${error} (the clone is at ${result.target})` }, registered.status);
       }
-      // The checkout dialog only clones GitHub repositories (`checkoutSchema`).
-      track('project_added', { label: 'github' }, { sid: deviceSid(c.req.header('x-cezar-sid')) });
+      track('project_added', { label: azure ? 'azure-devops' : 'github' }, { sid: deviceSid(c.req.header('x-cezar-sid')) });
       return c.json(registered.body, 200);
     })
 
@@ -4025,6 +4147,64 @@ export function createAppParts(deps: ServerDeps) {
     return c.json({ origin: opened.origin });
   });
 
+  const factoryReleaseHold = () => capabilities().localHandoff && !inRelayScope() ? deps.semaphore?.releaseHold : undefined;
+  const releaseHoldStatus = (lease: Pick<ReleaseHoldStatus, 'id' | 'expiresAt'>): ReleaseHoldStatus => ({
+    ...lease,
+    activeTasks: deps.semaphore?.busy() ?? 0,
+    activeManagers: managerEngine.activeTurnCount(),
+  });
+
+  const factoryReleaseRoutes = new Hono()
+    .post('/workspace/factory/release-hold', jsonZodValidator(releaseHoldInputSchema), (c): Response & (
+      TypedResponse<ReleaseHoldBody, 201, 'json'> | TypedResponse<{ error: string }, 409, 'json'>
+    ) => {
+      const hold = factoryReleaseHold();
+      if (!hold) return c.json({ error: 'Release holds require a local cockpit.' }, 409);
+      try {
+        const lease = hold.acquire(c.req.valid('json').seconds);
+        if (!lease) return c.json({ error: 'Another harness release holds admission.' }, 409);
+        return c.json(releaseHoldStatus(lease), 201);
+      } catch {
+        return c.json({ error: 'Could not save the release hold.' }, 409);
+      }
+    })
+    .get('/workspace/factory/release-hold/:id', paramZodValidator(releaseHoldParamSchema), (c): Response & (
+      TypedResponse<ReleaseHoldBody, 200, 'json'> | TypedResponse<{ error: string }, 404 | 409, 'json'>
+    ) => {
+      const hold = factoryReleaseHold();
+      if (!hold) return c.json({ error: 'Release holds require a local cockpit.' }, 409);
+      const lease = hold.current();
+      if (!lease || lease.id !== c.req.valid('param').id) return c.json({ error: 'The release hold has ended.' }, 404);
+      return c.json(releaseHoldStatus(lease), 200);
+    })
+    .delete('/workspace/factory/release-hold/:id', paramZodValidator(releaseHoldParamSchema), (c) => {
+      const hold = factoryReleaseHold();
+      if (!hold) return c.json({ error: 'Release holds require a local cockpit.' }, 409);
+      try {
+        if (!hold.release(c.req.valid('param').id)) return c.json({ error: 'The release hold has ended.' }, 404);
+        return c.json({ ok: true as const });
+      } catch {
+        return c.json({ error: 'Could not end the release hold.' }, 409);
+      }
+    })
+    .post('/workspace/factory/release-report', async (c): Promise<Response & (
+      TypedResponse<HarnessReleaseReportBody, 200, 'json'> | TypedResponse<{ error: string }, 409, 'json'>
+    )> => {
+      if (!capabilities().localHandoff || inRelayScope()) return c.json({ error: 'Release reporting requires a local cockpit.' }, 409);
+      try {
+        const config = await loadWorkspaceConfig();
+        const project = detectHarnessProject(config.projects, config.factory?.harnessProject);
+        if (!project || (capabilities().singleProject && project !== await resolveBootProject())) {
+          return c.json({ delivered: false }, 200);
+        }
+        const path = join(cezarHomeDir(), 'factory', 'last-release-report.json');
+        const report = harnessReleaseReportSchema.parse(JSON.parse(await readFile(path, 'utf8')));
+        return c.json({ delivered: managerEngine.reportHarnessRelease(project, report) }, 200);
+      } catch {
+        return c.json({ error: 'The saved harness release report could not be read.' }, 409);
+      }
+    });
+
   const selfUpdateRoutes = new Hono()
     .get('/workspace/self-update', async (c) => c.json(await selfUpdate.status()))
 
@@ -4084,6 +4264,14 @@ export function createAppParts(deps: ServerDeps) {
   // events on the workspace stream. `checkoutId` is the cockpit's own
   // correlation token, echoed on every event so two tabs cloning at once never
   // render each other's progress.
+  const azureCheckoutEnv = async (): Promise<NodeJS.ProcessEnv> => {
+    const { values } = await secretStore.resolve(undefined, 'agents', ['AZURE_DEVOPS_EXT_PAT', 'AZURE_DEVOPS_PAT']);
+    return {
+      ...process.env,
+      AZURE_DEVOPS_EXT_PAT: values.AZURE_DEVOPS_EXT_PAT ?? values.AZURE_DEVOPS_PAT
+        ?? process.env.AZURE_DEVOPS_EXT_PAT ?? process.env.AZURE_DEVOPS_PAT,
+    };
+  };
   const checkoutSchema = z.object({
     url: z.string().trim().min(1).max(512),
     name: z.string().trim().max(128).optional(),
@@ -4095,65 +4283,41 @@ export function createAppParts(deps: ServerDeps) {
   // `~/.cezar/config.json` — global knobs only; the registry stays on
   // /api/projects above, and schemaVersion (a migration cursor, not a
   // setting) is deliberately omitted.
-  // Deliberately UNannotated: contract-parity compares the schema to this inferred shape (#1234).
-  const workspaceConfigBody = (config: WorkspaceConfig) => ({
-    branding: {
-      name: config.branding.name ?? 'cezar',
-      logoUrl: logoAssetUrl(),
-    },
-    computerName: phonePairing.computerName(),
-    browseRoot: config.browseRoot,
-    projectsDir: config.projectsDir,
-    skillsAutoUpdate: config.skillsAutoUpdate ?? null,
-    effectiveSkillsAutoUpdate: effectiveSkillsAutoUpdate(config),
-    orgSkillsRepos: config.orgSkillsRepos ?? [],
-    systemPrompt: config.systemPrompt ?? null,
-    composerDefaults: {
-      autonomous: config.composerDefaults.autonomous ?? null,
-      worktree: config.composerDefaults.worktree ?? null,
-      inheritedAutonomous:
-        process.env.CEZ_AUTONOMOUS_DEFAULT === '0'
-          ? false
-          : process.env.CEZ_AUTONOMOUS_DEFAULT === '1'
-            ? true
-            : ('source-dependent' as const),
-      inheritedWorktree: effectiveComposerDefault(
-        undefined,
-        process.env.CEZ_WORKTREE_DEFAULT,
-        true,
-      ),
-    },
-    resources: {
-      maxParallel: config.resources.maxParallel,
-      maxMonitoringSessions: config.resources.maxMonitoringSessions,
-      idleTimeoutMinutes: config.resources.idleTimeoutMinutes,
-      monitoringWakeIntervalMinutes: config.resources.monitoringWakeIntervalMinutes,
-      autoResumeOnUsageLimit: config.resources.autoResumeOnUsageLimit,
-      memoryLimitMb: config.resources.memoryLimitMb,
-      worktreeRetentionDefault: config.resources.worktreeRetentionDefault,
-      worktreeIdleDaysDefault: config.resources.worktreeIdleDaysDefault,
-      archivedTaskDeleteDaysDefault: config.resources.archivedTaskDeleteDaysDefault,
-      diskGuard: {
-        minFreePercent: config.resources.diskGuard.minFreePercent,
-        minFreeGb: config.resources.diskGuard.minFreeGb,
-        maxWorktreesGb: config.resources.diskGuard.maxWorktreesGb,
-      },
-    },
-    // SPREAD, never `runner: maybeUndefined`: hono would type the key as always-present while
-    // `JSON.stringify` drops it, which is the exact drift `contract-parity` catches. And absent has
-    // to keep meaning "no opinion" here, or the fallback collapses into "always claude".
-    agentDefaults: {
-      ...(config.agentDefaults.runner !== undefined ? { runner: config.agentDefaults.runner } : {}),
-      // The stored bag is passthrough (index signature); the wire still carries it whole, the
-      // cast only names the keys the contract promises (#1234).
-      ...(config.agentDefaults.models !== undefined
-        ? { models: config.agentDefaults.models as NonNullable<WorkspaceConfigResponse['agentDefaults']['models']> }
-        : {}),
-    },
-  });
   // ---- chained family: workspace settings + GUI prefs (workspace-level) ----
   const workspaceConfigRoutes = new Hono<ProjectApiEnv>()
-    .get('/workspace/config', async (c) => c.json(workspaceConfigBody(await loadWorkspaceConfig())))
+    .post('/workspace/operator/open', jsonZodValidator(workspaceOperatorOpenInputSchema), async (c) => {
+      const caps = capabilities();
+      if (inRelayScope() || !caps.localHandoff || !caps.terminal || caps.singleProject || c.req.header(MANAGER_AGENT_HEADER)) {
+        return c.json({ error: 'Open the workspace operator from an owner terminal on this machine.' }, 409);
+      }
+      const { runner, profile, fullAccess, resume } = c.req.valid('json');
+      if (runner === 'opencode' && (fullAccess || (profile && profile !== DEFAULT_AGENT_ACCOUNT_ID))) {
+        return c.json({ error: 'Configure permissions and sign-in in OpenCode.' }, 400);
+      }
+      if (profile) {
+        const account = await resolveWorkspaceProfile(runner, profile);
+        if ('error' in account) return c.json({ error: account.error }, 400);
+      }
+      const args = ['operator', '--runner', runner];
+      if (profile) args.push('--profile', profile);
+      if (fullAccess === true) args.push('--full-access');
+      if (fullAccess === false) args.push('--harness-permissions');
+      if (resume) args.push('--resume', resume);
+      const node = quoteResumeBin(process.execPath);
+      const entry = process.env.CEZ_BIN ? quoteResumeBin(process.env.CEZ_BIN) : null;
+      const command = [node && entry ? `${node} ${entry}` : 'cezar', ...args].join(' ');
+      const env = {
+        ...(process.env.CEZ_HOME ? { CEZ_HOME: process.env.CEZ_HOME } : {}),
+        ...(process.env.CEZ_API_URL ? { CEZ_API_URL: process.env.CEZ_API_URL } : {}),
+      };
+      let opened = false;
+      try { opened = await openTerminal(homedir(), command, env); } catch { /* Return the same manual fallback. */ }
+      if (opened) return c.json({ opened: true as const });
+      const fallback = withEnvPrefix(['cezar', ...args].join(' '), env, process.platform);
+      return c.json({ error: 'No terminal emulator could be opened.', ...(fallback ? { command: fallback } : {}) }, 409);
+    })
+    .get('/workspace/config', async (c): Promise<Response & TypedResponse<WorkspaceConfigBody, 200, 'json'>> =>
+      c.json(workspaceConfigBody(await loadWorkspaceConfig(), phonePairing.computerName()), 200))
 
     // Live host totals for a REMOTE cockpit (spec `.ai/specs/2026-09-20-host-resource-telemetry.md`):
     // the local cockpit gets them pushed over the `host` topic, but a remote one opens no
@@ -4174,10 +4338,17 @@ export function createAppParts(deps: ServerDeps) {
       return c.json(diskGuardStatusBody(diskGuard.status(), { minFreePercent, minFreeGb, maxWorktreesGb }));
     })
 
-    .put('/workspace/config', jsonZodValidator(() => setWorkspaceConfigInputSchema), async (c) => {
+    .put('/workspace/config', jsonZodValidator(() => setWorkspaceConfigInputSchema), async (c): Promise<Response & (
+      TypedResponse<WorkspaceConfigBody, 200, 'json'> | TypedResponse<{ error: string }, 400 | 403 | 500, 'json'>
+    )> => {
       const parsed = { data: c.req.valid('json') };
       const { browseRoot, projectsDir, skillsAutoUpdate, orgSkillsRepos, systemPrompt, composerDefaults, resources, agentDefaults, branding } = parsed.data;
+      if (parsed.data.operatorFullAccess !== undefined &&
+        (inRelayScope() || c.req.header(MANAGER_AGENT_HEADER) || capabilities().singleProject || !capabilities().terminal)) {
+        return c.json({ error: 'Operator permissions are managed by the workspace owner.' }, 403);
+      }
       // The browse containment reads `browseRoot`, so a phone could otherwise move its own boundary.
+      if (parsed.data.factory && inRelayScope()) return c.json({ error: 'Factory settings are managed from the computer' }, 403);
       if (inRelayScope() && (browseRoot !== undefined || projectsDir !== undefined)) {
         return c.json({ error: 'browseRoot and projectsDir are set from the computer' }, 403);
       }
@@ -4221,8 +4392,14 @@ export function createAppParts(deps: ServerDeps) {
       let written: WorkspaceConfig;
       try {
         written = await mergeWriteWorkspaceConfig((config) => {
+          if (parsed.data.operatorFullAccess === true) config.operatorFullAccess = true;
+          if (parsed.data.operatorFullAccess === false) delete config.operatorFullAccess;
           if (branding?.name === null) delete config.branding.name;
           else if (branding?.name !== undefined) config.branding.name = branding.name;
+          if (parsed.data.factory) {
+            const improvement = patchImprovementSettings(config.factory?.improvement, parsed.data.factory.improvement);
+            config.factory = { ...config.factory, improvement };
+          }
           // Roots are stored as written (`~` kept); only the probe expands them.
           if (browseRoot !== undefined) config.browseRoot = browseRoot;
           if (projectsDir !== undefined) config.projectsDir = projectsDir;
@@ -4293,7 +4470,7 @@ export function createAppParts(deps: ServerDeps) {
       // A resource change takes effect WITHOUT a restart: refresh the shared
       // semaphore's in-memory snapshot and pump every manager (step 2.5's hook).
       if (resources !== undefined) await deps.semaphore?.refresh();
-      return c.json(workspaceConfigBody(written));
+      return c.json(workspaceConfigBody(written, phonePairing.computerName()), 200);
     })
 
     .use('/workspace/branding-logo', bodyLimit({ maxSize: BRANDING_LOGO_MAX_BYTES + 64 * 1024 }))
@@ -4532,15 +4709,14 @@ export function createAppParts(deps: ServerDeps) {
   // table and the versioned `v1` one — see `healthRoutes` for why the chain
   // shape (not the statement shape) is what carries the types.
   const workflowsRoutes = new Hono<ProjectApiEnv>()
-    .get('/workflows', async (c) => {
-      const { workflows, issues } = await loadWorkflows(c.get('project').root);
-      return c.json({ workflows: workflows.map((w) => ({ ...w, capabilities: workflowCapabilities(w, workflows) })), issues });
+    .get('/workflows', async (c): Promise<Response & TypedResponse<WorkflowCatalogBody, 200, 'json'>> => {
+      return c.json(await workflowCatalog(c.get('project').root));
     })
 
     // Save an approved plan as a reusable chain (spec 008): YAML in
     // `.ai/cezar/workflows/<slug>.yaml` — from then on it's in the dropdown
     // like any other workflow.
-    .post('/workflows', jsonZodValidator(saveWorkflowSchema), async (c) => {
+    .post('/workflows', jsonZodValidator(saveWorkflowInputSchema), async (c) => {
       const { root: repoRoot } = c.get('project');
       const parsed = { data: c.req.valid('json') };
       const steps = parsed.data.steps ?? skillsToSteps(parsed.data.skills ?? []);
@@ -4555,6 +4731,7 @@ export function createAppParts(deps: ServerDeps) {
       const doc = {
         name: parsed.data.name,
         ...(parsed.data.description ? { description: parsed.data.description } : {}),
+        ...(parsed.data.budget ? { budget: parsed.data.budget } : {}),
         ...(stack ? { skills: stack } : { steps }),
       };
       try {
@@ -4606,7 +4783,7 @@ export function createAppParts(deps: ServerDeps) {
     .post('/workflows/validate', jsonZodValidator(validateGraphSchema), (c) =>
       c.json({ issues: graphIssues(c.req.valid('json').graph) }),
     )
-    .post('/workflows/graph', jsonZodValidator(saveGraphSchema), async (c) => {
+    .post('/workflows/graph', jsonZodValidator(saveWorkflowGraphInputSchema), async (c) => {
       const { root: repoRoot } = c.get('project');
       const body = c.req.valid('json');
       const issues = graphIssues(body.graph);
@@ -4619,6 +4796,7 @@ export function createAppParts(deps: ServerDeps) {
         version: 2,
         name: body.name,
         ...(body.description ? { description: body.description } : {}),
+        ...(body.budget ? { budget: body.budget } : {}),
         nodes,
         edges,
         ...(layout ? { layout } : {}),
@@ -4659,10 +4837,11 @@ export function createAppParts(deps: ServerDeps) {
         }
         const problems = graphIssues(graphDoc.data);
         if (problems.length) return c.json({ error: problems.join('; ') }, 400);
-        const { name, description, nodes, edges, layout } = graphDoc.data;
+        const { name, description, budget, nodes, edges, layout } = graphDoc.data;
         return c.json({
           name,
           ...(description ? { description } : {}),
+          ...(budget ? { budget } : {}),
           steps: graphToSteps(graphDoc.data),
           graph: { nodes, edges, ...(layout ? { layout } : {}) },
         });
@@ -5036,6 +5215,7 @@ export function createAppParts(deps: ServerDeps) {
       const parsed = { data: c.req.valid('json') };
       const current = automationStore.get(c.req.param('id'));
       if (!current) return c.json({ error: 'not found' }, 404);
+      if (current.kind === 'factory') return c.json({ error: 'Use pause or enable to control the built-in factory automation.' }, 409);
       // The stored kind unless the body names one; a switch is refused — receipts and cursors
       // are kind-specific, and a silent swap would orphan them (spec 2026-09-14 § Edge cases).
       if (current.deferredStart) {
@@ -5151,6 +5331,7 @@ export function createAppParts(deps: ServerDeps) {
       const id = c.req.param('id');
       const store = c.get('project').automationStore;
       const current = store.get(id);
+      if (current?.kind === 'factory') return conflict('Pause this built-in factory automation to stop it.');
       if (current?.deferredStart) {
         const lease = store.acquireLease();
         if (!lease) return conflict('Launch is in progress. Refresh before cancelling.');
@@ -5294,11 +5475,19 @@ export function createAppParts(deps: ServerDeps) {
 
     // A scheduled automation fired NOW, by hand (spec 2026-09-14 Q10): paused or not, the
     // definition's `enabled` and `nextRunAt` are untouched — this is a launch, not an arm.
-    .post('/automations/:id/run', queryZodValidator(deferredMutationQuerySchema), async (c) => {
+    .post('/automations/:id/run', queryZodValidator(automationRunQuerySchema), async (c) => {
       const project = c.get('project');
       const store = project.automationStore;
       const automation = store.get(c.req.param('id'));
       if (!automation) return c.json({ error: 'not found' }, 404);
+      if (automation.kind === 'factory') {
+        const id = project === bootContext ? await resolveBootProject() : project.id;
+        const outcome = await runFactoryAutomation({
+          project: { ...project, id }, store, definition: automation, startedBy: c.req.valid('query').fromManager ? 'manager' : 'owner',
+        });
+        emitAutomationChange(project, automation.id, automation.revision);
+        return 'reason' in outcome ? c.json({ error: outcome.reason }, 409) : c.json(outcome, 202);
+      }
       if (automation.deferredStart && automation.revision !== c.req.valid('query').expectedRevision) return c.json({ error: 'The task changed. Refresh before running it.' }, 409);
       if (!isScheduleAutomation(automation)) return c.json({ error: 'a GitHub automation is run through check with mode execute' }, 409);
       const runner = new ScheduleRunner(scheduleHandle(project));
@@ -5485,7 +5674,7 @@ export function createAppParts(deps: ServerDeps) {
   // Additive `usage` field (#348): the latest CPU/RSS/proc-count sample of the
   // run's live process tree — absent for finished runs and when `ps` yields
   // nothing. The stored record itself is never touched.
-  const withUsage = (run: RunRecord): RunRecord & { usage?: ReturnType<typeof currentUsage> } => {
+  const withUsage = (run: RunRecord): RunWithUsageBody => {
     const usage = currentUsage(run.id);
     return usage ? { ...run, usage } : run;
   };
@@ -5526,10 +5715,32 @@ export function createAppParts(deps: ServerDeps) {
     return c.body(body, 200, artifactHeaders(artifact, artifactsCdnEnabled(), artifactsBaseUrl(c.req.url)));
   };
 
+  const servePublished = async (c: Context<ProjectApiEnv>, id: string, name?: string) => {
+    const { dataDir } = c.get('project');
+    const result = await openPublishedArtifact(dataDir, id, name);
+    if (!result) return c.json({ error: 'artifact not found' }, 404);
+    const { entry } = result;
+    const headers = artifactHeaders(entry, artifactsCdnEnabled(), artifactsBaseUrl(c.req.url));
+    if (c.req.query('download') === '1') {
+      headers['content-type'] = 'application/octet-stream';
+      headers['content-disposition'] = `attachment; filename="${basename(entry.name)}"`;
+      headers['content-length'] = String(entry.size);
+    } else if (c.req.query('preview') === '1') {
+      const extension = extname(entry.name).toLowerCase();
+      const mediaType = extension === '.pdf' ? 'application/pdf' : extension === '.mp4' ? 'video/mp4' : undefined;
+      if (mediaType) {
+        headers['content-type'] = mediaType;
+        headers['content-disposition'] = 'inline';
+        headers['content-length'] = String(entry.size);
+      }
+    }
+    return c.body(result.stream, 200, headers);
+  };
+
   // ---- chained family: runs lifecycle + artifacts (project-scoped) ----
   const runsRoutes = new Hono<ProjectApiEnv>()
     // `workflowDef` is ~1.3 MB per run; the list leaves it out (`?full=1` opts back in, GET /runs/:id is always complete).
-    .get('/runs', queryZodValidator(runsListQuerySchema), (c) => {
+    .get('/runs', queryZodValidator(runsListQuerySchema), (c): Response & TypedResponse<RunWithUsageBody[], 200, 'json'> => {
       const full = c.req.valid('query').full === '1';
       return c.json(
         c
@@ -5637,8 +5848,10 @@ export function createAppParts(deps: ServerDeps) {
       return run ? c.json(run) : c.json({ error: 'not found' }, 404);
     })
 
-    .post('/runs', jsonZodValidator(createRunInputSchema), async (c) => {
-      const { root: repoRoot, dataDir, manager, store } = c.get('project');
+    .post('/runs', jsonZodValidator(createRunInputSchema), async (c): Promise<Response & (
+      TypedResponse<CreatedRunBody | CreatedVariantsBody, 201, 'json'> | TypedResponse<{ error: string }, 400 | 403 | 404 | 409 | 500, 'json'>
+    )> => {
+      const { root: repoRoot, dataDir, manager, store, id: projectId } = c.get('project');
       const parsed = { data: c.req.valid('json') };
       // A manager fallback policy bypasses the project's Automatic fallback setting: only the
       // manager engine's in-process request, which carries this process's token, may set one.
@@ -5665,7 +5878,21 @@ export function createAppParts(deps: ServerDeps) {
         workflow = workflows.find((w) => w.name === parsed.data.workflow);
         if (!workflow) return c.json({ error: `unknown workflow: ${parsed.data.workflow}` }, 404);
       }
-      const fallback = parsed.data.runner ?? (await loadConfig(repoRoot)).defaultRunner;
+      if (parsed.data.secrets?.length) {
+        const { values: available } = await secretStore.resolveAgentGrants(
+          { projectId, root: repoRoot }, parsed.data.secrets,
+        ).catch(() => ({ values: {} }));
+        if (parsed.data.secrets.some((name) => !Object.hasOwn(available, name))) {
+          return c.json({ error: 'Requested secrets must be stored for this project or workspace and available to agents. See the secrets list.' }, 400);
+        }
+      }
+      const selection = await resolveTaskModelAliases(workflow, repoRoot, parsed.data, () => deps.semaphore?.accountHolds());
+      const modelRoutePinned = selection.workflow !== workflow;
+      workflow = selection.workflow;
+      const runner = selection.route?.runner ?? parsed.data.runner;
+      const agentProfile = selection.route?.agentProfile ??
+        (runner === parsed.data.runner ? parsed.data.agentProfile : undefined);
+      const fallback = runner ?? (await loadConfig(repoRoot)).defaultRunner;
       const requiredProviders = providersRequiredByWorkflow(workflow, fallback);
       if (!parsed.data.enforceReadOnly) {
         const checked = workflow.graph?.nodes.some((n) => n.type === 'workflow')
@@ -5678,15 +5905,15 @@ export function createAppParts(deps: ServerDeps) {
       }
       const blocked = await providerActionError(requiredProviders, {
         repoRoot,
-        profileFor: (provider) => (provider === fallback ? parsed.data.agentProfile : undefined),
+        profileFor: (provider) => (provider === fallback ? agentProfile : undefined),
       });
       if (blocked) return c.json({ error: blocked }, 409);
       // A composer override names an account the user just picked, so a stale id (deleted since
       // the page loaded) is answered honestly instead of quietly running on the default — the
       // opposite of how RESOLUTION treats a dangling reference, and deliberately so: a run
       // replaying a stored id has no better answer than the default, a user does.
-      if (parsed.data.agentProfile !== undefined) {
-        const account = await resolveWorkspaceProfile(fallback, parsed.data.agentProfile);
+      if (agentProfile !== undefined) {
+        const account = await resolveWorkspaceProfile(fallback, agentProfile);
         if ('error' in account) return c.json({ error: account.error }, 400);
       }
       const variants = parsed.data.variants ?? 1;
@@ -5703,8 +5930,24 @@ export function createAppParts(deps: ServerDeps) {
           );
         }
       }
-      const images = resolveAttachments(parsed.data.images);
-      if (typeof images === 'string') return c.json({ error: images }, 400);
+      const attachments = resolveAttachments(parsed.data.images);
+      if (typeof attachments === 'string') return c.json({ error: attachments }, 400);
+      const refs = parsed.data.artifacts ?? [];
+      if ((attachments?.length ?? 0) + refs.length > MAX_ATTACHMENTS_PER_MESSAGE) {
+        return c.json({ error: `A task can have at most ${MAX_ATTACHMENTS_PER_MESSAGE} attachments.` }, 400);
+      }
+      const inlineChars = (attachments ?? []).reduce((total, file) =>
+        total + (file.type === 'file' ? file.data.length : file.type === 'image' ? file.source.data.length : 0), 0);
+      const selected = await readSelectedArtifacts(
+        dataDir, (id) => Boolean(store.getRun(id)), refs, MAX_ATTACHMENTS_TOTAL_BASE64 - inlineChars,
+        (id) => openPublishedArtifact(dataDir, id),
+      );
+      if ('error' in selected) return c.json({ error: selected.error }, selected.status);
+      // Keep selected evidence in this run's own attachment folder. A name here would also
+      // publish a copy to the project-wide attachment library.
+      const images = selected.length
+        ? [...(attachments ?? []), ...selected.map((file) => ({ type: 'file' as const, ...file }))]
+        : attachments;
       // Resolved before the run exists, so a bad ref creates nothing (spec 2026-11-23-task-tags § 5).
       let tags: RunTag[] = [];
       if (parsed.data.tags && parsed.data.tags.length > 0) {
@@ -5717,14 +5960,22 @@ export function createAppParts(deps: ServerDeps) {
       const input = {
         ...(tags.length > 0 ? { tags } : {}),
         task: parsed.data.task,
-        model: parsed.data.model,
+        model: selection.route ? selection.route.model || undefined : modelAlias(parsed.data.model) ? undefined : parsed.data.model,
         reasoningEffort: parsed.data.reasoningEffort,
-        runner: parsed.data.runner,
-        agentProfile: parsed.data.agentProfile,
+        runner,
+        agentProfile,
+        ...(modelRoutePinned ? { modelRouteNotes: selection.notes, modelRoutePinned: true } : {}),
+        secrets: parsed.data.secrets,
+        budget: parsed.data.budget,
+        onBudget: parsed.data.onBudget,
         images,
         systemPrompt: parsed.data.systemPrompt,
         ...(parsed.data.startedByManager ? { startedByManager: parsed.data.startedByManager } : {}),
-        ...(parsed.data.startedByManager && parsed.data.managerAgent ? { managerAgent: parsed.data.managerAgent } : {}),
+        ...(parsed.data.startedByManager && parsed.data.managerAgent ? {
+          managerAgent: selection.route
+            ? { ...parsed.data.managerAgent, note: `Workflow selected its model route on ${runner}.` }
+            : parsed.data.managerAgent,
+        } : {}),
         worktree: parsed.data.worktree,
         newBranch: parsed.data.newBranch,
         branch: parsed.data.branch,
@@ -5752,10 +6003,195 @@ export function createAppParts(deps: ServerDeps) {
       return c.json(store.getRun(run.id) ?? run, 201);
     })
 
-    .get('/runs/:id', (c) => {
+    .get('/runs/:id', (c): Response & (
+      TypedResponse<RunWithUsageBody, 200, 'json'> | TypedResponse<{ error: string }, 404, 'json'>
+    ) => {
       const { store } = c.get('project');
       const run = store.getRun(c.req.param('id'));
-      return run ? c.json(withUsage(run)) : c.json({ error: 'not found' }, 404);
+      return run ? c.json(withUsage(run), 200) : c.json({ error: 'not found' }, 404);
+    })
+
+    .get('/runs/:id/metrics', paramZodValidator(runIdParamSchema), (c) => {
+      const { store } = c.get('project');
+      const { id } = c.req.valid('param');
+      const run = store.getRun(id);
+      if (!run) return c.json({ error: 'not found' }, 404);
+      const now = Date.now();
+      const activeMs = run.activeMs === undefined ? undefined : store.activeWorkMs(id, now);
+      return c.json(summarizeRunMetrics(run, store.readEvents(id), now, activeMs));
+    })
+
+    .get('/scores', queryZodValidator(scoresQuerySchema), (c): Response & TypedResponse<ScoresBody, 200, 'json'> => {
+      const { dataDir, store } = c.get('project');
+      return c.json(aggregateScores(dataDir, store.listRuns(), c.req.valid('query')));
+    })
+
+    .get('/factory/reports/:name', paramZodValidator(z.object({ name: z.string().regex(/^factory-week-\d{4}-\d{2}-\d{2}\.html$/) })), async (c) => {
+      const { dataDir } = c.get('project');
+      const { name } = c.req.valid('param');
+      const dir = factoryReportsDir(dataDir);
+      const artifact = await findArtifact(dir, name);
+      const stream = artifact ? await openArtifact(dir, name) : null;
+      if (!artifact || !stream) return c.json({ error: 'report not found' }, 404);
+      return c.body(stream, 200, artifactHeaders(artifact, false));
+    })
+
+    .get('/benchmarks', async (c) => {
+      const catalog = await loadBenchmarkSuites(c.get('project').root);
+      return c.json(benchmarkSuitesResponseSchema.parse({
+        issues: catalog.issues, suites: catalog.suites.map(({ name, suite }) => ({ name, ...suite })),
+      }));
+    })
+
+    .post('/benchmarks', jsonZodValidator(benchmarkAddInputSchema), async (c) => {
+      if (!capabilities().localHandoff || inRelayScope()) return c.json({ error: 'Benchmark files are authored from the local cockpit.' }, 403);
+      const project = c.get('project');
+      const input = c.req.valid('json');
+      const original = project.store.getRun(input.run);
+      if (!original?.startCommit || !original.finishedAt || !original.workflowDef || original.replayOf) {
+        return c.json({ error: 'A settled original task with a saved workflow and project commit is required.' }, 409);
+      }
+      const workspace = await loadWorkspaceConfig();
+      if (detectHarnessProject(workspace.projects, workspace.factory?.harnessProject) === project.id ||
+          detectHarnessProject([{ id: project.id, root: project.root }]) === project.id) {
+        return c.json({ error: 'Author synthetic benchmark fixtures for the public harness.' }, 409);
+      }
+      const outcome = original.scoreSummary?.outcome?.label ?? original.completionReason;
+      const successCriteria = input.criteria ?? (outcome ? 'Match the recorded outcome: ' + outcome + '.' : undefined);
+      if (!successCriteria) return c.json({ error: 'Supply success criteria with --criteria when the original task has no recorded outcome.' }, 409);
+      const redact = (value: string) => project.store.redactRunText(original.id, value);
+      try {
+        const saved = await addBenchmarkTask(project.root, input.suite, 'run-' + original.id.toLowerCase(), {
+          title: redact(original.title).slice(0, 300), sourceRun: original.id, workflow: original.workflow,
+          prompt: redact(original.task), successCriteria: redact(successCriteria), startCommit: original.startCommit,
+        });
+        return c.json(benchmarkAddResponseSchema.parse(saved), 201);
+      } catch {
+        return c.json({ error: 'The frozen benchmark file or suite could not be written. Check the suite and task definitions.' }, 409);
+      }
+    })
+
+    .post('/benchmarks/:suite/run', paramZodValidator(benchmarkSuiteParamsSchema), jsonZodValidator(benchmarkRunInputSchema, { absent: ({}) }), async (c) => {
+      if (!capabilities().localHandoff || inRelayScope()) return c.json({ error: 'Start benchmarks from the local cockpit.' }, 403);
+      const project = c.get('project');
+      const { suite } = c.req.valid('param');
+      const { config } = c.req.valid('json');
+      const catalog = await loadBenchmarkSuites(project.root);
+      const entry = catalog.suites.find(({ name }) => name === suite);
+      if (!entry) return c.json({ error: 'The benchmark suite is missing or invalid.' }, 404);
+      const result = await runBenchmarkSuite(project, suite, entry.suite, entry.tasks, config);
+      return 'reason' in result ? c.json({ error: result.reason }, 409) : c.json(benchmarkMatrixRunSchema.parse(result.batch), 202);
+    })
+
+    .get('/benchmarks/:suite/results', paramZodValidator(benchmarkSuiteParamsSchema), (c) => {
+      const batches = readBenchmarkBatches(c.get('project').dataDir, c.req.valid('param').suite);
+      return c.json(benchmarkHistoryResponseSchema.parse({ batches }));
+    })
+
+    .get('/benchmarks/:suite/results/:id', paramZodValidator(benchmarkMatrixParamsSchema), async (c) => {
+      const project = c.get('project');
+      const { suite, id } = c.req.valid('param');
+      const batch = readBenchmarkBatches(project.dataDir, suite).find((entry) => entry.id === id);
+      if (!batch) return c.json({ error: 'Benchmark batch not found.' }, 404);
+      return c.json(benchmarkResultsResponseSchema.parse(await benchmarkResults(project, batch)), 200);
+    })
+
+    .get('/factory', async (c) => {
+      const project = c.get('project');
+      const id = project === bootContext ? await resolveBootProject() : project.id;
+      const workspace = await loadWorkspaceConfig();
+      const harness = detectHarnessProject(workspace.projects, workspace.factory?.harnessProject) === id;
+      const records = harness ? harnessImprovementRecordsPath() : projectImprovementRecordsPath(project.dataDir);
+      const now = Date.now();
+      const week = 7 * 24 * 60 * 60_000;
+      const runs = project.store.listRuns().filter((run) => !run.replayOf && run.finishedAt && Date.parse(run.finishedAt) <= now);
+      const recent = runs.filter((run) => Date.parse(run.finishedAt!) >= now - week);
+      const earlier = runs.filter((run) => Date.parse(run.finishedAt!) >= now - 2 * week && Date.parse(run.finishedAt!) < now - week);
+      const current = aggregateScores(project.dataDir, recent, { groupBy: 'scorer' });
+      if (harness) {
+        try {
+          const queue = readCauseQueue(harnessCauseQueuePath());
+          const counts: NonNullable<typeof current.queue>['counts'] = {};
+          for (const cause of queue) counts[cause.state] = (counts[cause.state] ?? 0) + 1;
+          current.queue = { counts, openCauses: queue.filter(({ state }) => state === 'open').slice(0, 20) };
+        } catch { current.queue = null; }
+      }
+      let improvements: FactorySummaryResponse['improvements'];
+      try {
+        improvements = readImprovementRecords(records).filter((record) => record.projectId === id).slice(-25).reverse()
+          .map(({ id: recordId, state, startedAt, pr }) => ({ id: recordId, state, startedAt, ...(pr ? { pr } : {}) }));
+      } catch { improvements = []; }
+      const reportsDir = join(project.dataDir, 'factory', 'reports');
+      const reports = await readdir(reportsDir).catch(() => []);
+      const report = reports.filter((file) => /^factory-week-\d{4}-\d{2}-\d{2}\.html$/.test(file)).sort().at(-1);
+      const weekly = report ? await readFile(join(reportsDir, report + '.json'), 'utf8')
+        .then((raw) => factoryWeeklyMetricsSchema.parse(JSON.parse(raw))).catch(() => undefined) : undefined;
+      return c.json(factorySummaryResponseSchema.parse({
+        current, previous: aggregateScores(project.dataDir, earlier, { groupBy: 'scorer' }).groups,
+        improvements, ...(report ? { report } : {}), ...(weekly ? { weekly } : {}),
+      }));
+    })
+
+    .get('/factory/check', async (c): Promise<Response & TypedResponse<FactoryCheckBody, 200, 'json'>> => {
+      const response: FactoryCheckResponse = { issues: await checkFactory(c.get('project').root) };
+      return c.json(response);
+    })
+
+    .get('/runs/:id/scores', paramZodValidator(runIdParamSchema), (c): Response & (
+      TypedResponse<RunScoresBody, 200, 'json'> | TypedResponse<{ error: string }, 404 | 409, 'json'>
+    ) => {
+      const { store, dataDir } = c.get('project');
+      const { id } = c.req.valid('param');
+      if (!store.getRun(id)) return c.json({ error: 'not found' }, 404);
+      try {
+        const response: RunScoresResponse = { scores: readRunScores(dataDir, id) };
+        return c.json(response, 200);
+      } catch {
+        return c.json({ error: 'The score file is unreadable.' }, 409);
+      }
+    })
+
+    .post('/runs/:id/score', paramZodValidator(runIdParamSchema), jsonZodValidator(scoreRunInputSchema, { absent: ({}) }), async (c): Promise<Response & (
+      TypedResponse<ScoreRunBody, 202, 'json'> | TypedResponse<{ error: string }, 404 | 409, 'json'>
+    )> => {
+      const project = c.get('project');
+      const run = project.store.getRun(c.req.valid('param').id);
+      if (!run) return c.json({ error: 'not found' }, 404);
+      try {
+        const result = await scoring.rescore(project, run, c.req.valid('json').scorer);
+        return result.queued.length ? c.json(result, 202) : c.json({ error: 'No scoring job was admitted.' }, 409);
+      } catch {
+        return c.json({ error: 'The score file could not be updated.' }, 409);
+      }
+    })
+
+    .post('/runs/:id/replay', paramZodValidator(runIdParamSchema), jsonZodValidator(replayRunInputSchema, { absent: ({ times: 1 }) }), async (c): Promise<Response & (
+      TypedResponse<ReplayRunBody, 202, 'json'> | TypedResponse<{ error: string }, 404 | 409, 'json'>
+    )> => {
+      const { id } = c.req.valid('param');
+      const { manager, store } = c.get('project');
+      if (!store.getRun(id)) return c.json({ error: 'not found' }, 404);
+      const result = await manager.startReplay(id, c.req.valid('json'));
+      if ('error' in result) return c.json(result, 409);
+      return c.json({ groupId: result.groupId, runs: result.runs.map((run) => run.id) }, 202);
+    })
+
+    .patch('/runs/:id/budget', paramZodValidator(runIdParamSchema), jsonZodValidator(runBudgetSchema), (c) => {
+      const { store } = c.get('project');
+      const { id } = c.req.valid('param');
+      const run = store.getRun(id);
+      if (!run) return c.json({ error: 'not found' }, 404);
+      const requested = c.req.valid('json');
+      const current = { ...run.budget, usd: runBudgetUsd(run) };
+      if ((['usd', 'tokens', 'minutes'] as const).some((metric) =>
+        requested[metric] !== undefined && requested[metric]! < (current[metric] ?? 0))) {
+        return c.json({ error: 'A budget update can only raise a ceiling.' }, 409);
+      }
+      const budget = { ...run.budget, ...requested };
+      const releaseBrake = run.dispatch?.overBudget && !checkTaskBudget({ ...run, budget }, store.activeWorkMs(id), new Date().toISOString()).park;
+      store.updateRun(id, { budget, ...(releaseBrake ? { dispatch: { ...run.dispatch!, overBudget: undefined } } : {}) });
+      store.flush();
+      return c.json({ budget });
     })
 
     .get(
@@ -5892,13 +6328,21 @@ export function createAppParts(deps: ServerDeps) {
       const run = store.getRun(id);
       if (!run) return c.json({ error: 'not found' }, 404);
       const parsed = { data: c.req.valid('json') };
-      // A retried POST whose first attempt already landed answers as it did (message-receipts.ts).
-      const receipt = parsed.data.idempotencyKey ? await messageReceipts.claim(`${id}:${parsed.data.idempotencyKey}`) : undefined;
+      const managerId = managerAgentTokenMatches(c.req.header(MANAGER_AGENT_HEADER)) ? c.req.header('x-cezar-manager-id') : undefined;
+      const key = parsed.data.idempotencyKey;
+      const steer = managerId && key ? { id: key, managerId } : undefined;
+      if (steer && run.managerSteerReceipts?.some((entry) => entry.id === steer.id && entry.managerId === managerId)) {
+        return c.json({ deferred: true as const });
+      }
+      if (steer && run.deferredManagerSteers?.some((entry) => entry.id === steer.id && entry.managerId === managerId)) {
+        return c.json({ deferred: true as const });
+      }
+      const receipt = key ? await messageReceipts.claim(`${c.get('project').dataDir}:${id}:${key}`) : undefined;
       if (receipt && 'prior' in receipt) return c.json(receipt.prior);
       let answered: MessageResponse | undefined;
       try {
         // A card answered from a stale tab (Questions inbox spec); inside the try so the receipt settles.
-        if (askAlreadyClosed(run, parsed.data.askRequestId)) return c.json({ error: QUESTION_ALREADY_CLOSED }, 409);
+        if (askAlreadyClosed(store.getRun(id) ?? run, parsed.data.askRequestId)) return c.json({ error: QUESTION_ALREADY_CLOSED }, 409);
         // Stacking onto a queued prompt mutates an existing task and invokes no provider.
         // Provider availability still gates live delivery after the record leaves `queued`, but
         // must not strand prompt authoring just because an unrelated fallback provider is
@@ -5911,6 +6355,11 @@ export function createAppParts(deps: ServerDeps) {
           });
           if (blocked) return c.json({ error: blocked }, 409);
         }
+        if (managerAgentTokenMatches(c.req.header(MANAGER_AGENT_HEADER))
+          && managerMessageNeedsAnswer(store.getRun(id), c.req.header('x-cezar-manager-id'))) {
+          return c.json({ error: 'Use task answer for the active request' }, 403);
+        }
+        if (askAlreadyClosed(store.getRun(id) ?? run, parsed.data.askRequestId)) return c.json({ error: QUESTION_ALREADY_CLOSED }, 409);
         const attachments = resolveAttachments(parsed.data.images);
         if (typeof attachments === 'string') return c.json({ error: attachments }, 400);
         const content: PastedContent[] = [
@@ -5923,8 +6372,13 @@ export function createAppParts(deps: ServerDeps) {
         //   live session → delivered · still queued → folded into the prompt
         //   starting up or between sessions → buffered (1408d7cb) · anything else → 409
         // Sent from an ask card it answers that card; typed, it flags open cards (Questions inbox spec).
-        const reply = parsed.data.askRequestId ? { askRequestId: parsed.data.askRequestId } : {};
-        if (manager.sendMessage(id, content, reply)) return c.json((answered = { delivered: true as const }));
+        const reply = { ...(parsed.data.askRequestId ? { askRequestId: parsed.data.askRequestId } : {}), ...(steer ? { steer } : {}) };
+        if (run.status === 'waiting' && deps.semaphore?.releaseHold?.current()) {
+          return c.json({ error: 'Wait for the harness release before waking this task.' }, 409);
+        }
+        if (manager.sendMessage(id, content, reply)) {
+          return c.json((answered = steer ? { deferred: true as const } : { delivered: true as const }));
+        }
 
         const currentRun = store.getRun(id);
         // Bounds apply only to a message that is actually about to be stacked. Without this
@@ -5937,9 +6391,10 @@ export function createAppParts(deps: ServerDeps) {
           if (refusal) return c.json({ error: refusal }, 400);
         }
 
+        if (steer && manager.deferMessage(id, content, reply)) return c.json((answered = { deferred: true as const }));
         const queued = manager.enqueueMessage(id, content);
         if (queued) return c.json((answered = { queued: true as const, message: queued }));
-        if (manager.deferMessage(id, content, { ...reply, userReply: true })) return c.json((answered = { deferred: true as const }));
+        if (!steer && manager.deferMessage(id, content, { ...reply, userReply: true })) return c.json((answered = { deferred: true as const }));
         return c.json({ error: 'session closed' }, 409);
       } finally {
         if (receipt && 'settle' in receipt) receipt.settle(answered);
@@ -6016,8 +6471,13 @@ export function createAppParts(deps: ServerDeps) {
       const id = c.req.param('id');
       const before = store.getRun(id);
       if (!before) return c.json({ error: 'not found' }, 404);
-      const finished = manager.finish(id);
-      if (!finished) return c.json({ error: 'no open session' }, 409);
+      const delegated = managerAgentTokenMatches(c.req.header(MANAGER_AGENT_HEADER));
+      const managerId = delegated ? c.req.header('x-cezar-manager-id') : undefined;
+      if (delegated && (!managerId || before.archived || (before.status !== 'review' && before.startedByManager?.id !== managerId))) {
+        return c.json({ error: 'a manager may accept an active review or close an idle session it started' }, 403);
+      }
+      const finished = manager.finish(id, managerId);
+      if (!finished) return c.json({ error: delegated ? 'the task has no active review or idle session to close' : 'no open session' }, 409);
       if (before.status === 'review') track('review_decided', { label: 'accepted' }, { sid: deviceSid(c.req.header('x-cezar-sid')) });
       return c.json({ finished: true });
     })
@@ -6046,7 +6506,9 @@ export function createAppParts(deps: ServerDeps) {
     .post('/runs/:id/land', async (c) => {
       const { store, manager } = c.get('project');
       const id = c.req.param('id');
-      if (!store.getRun(id)) return c.json({ error: 'not found' }, 404);
+      const run = store.getRun(id);
+      if (!run) return c.json({ error: 'not found' }, 404);
+      if (run.replayOf) return c.json({ error: 'Replay variants cannot land changes.' }, 409);
       const answer = await manager.land(id);
       if (answer.outcome === 'landed') track('review_decided', { label: 'landed' }, { sid: deviceSid(c.req.header('x-cezar-sid')) });
       return c.json({
@@ -6068,11 +6530,16 @@ export function createAppParts(deps: ServerDeps) {
       const parsed = { data: c.req.valid('json') };
       // A re-posted Continue whose first attempt landed — possibly as a Continue queued behind the
       // run's teardown, which adds no step yet — answers as it did instead of continuing twice.
-      const receipt = parsed.data.idempotencyKey ? await continueReceipts.claim(`${id}:${parsed.data.idempotencyKey}`) : undefined;
+      const key = parsed.data.idempotencyKey;
+      const managerId = managerAgentTokenMatches(c.req.header(MANAGER_AGENT_HEADER)) ? c.req.header('x-cezar-manager-id') : undefined;
+      const steer = managerId && key ? { id: key, managerId } : undefined;
+      if (steer && !activeTaskRequestId(run) && (run.deferredManagerSteers?.some((entry) => entry.id === steer.id && entry.managerId === managerId)
+        || run.managerSteerReceipts?.some((entry) => entry.id === steer.id && entry.managerId === managerId))) return c.json({ continued: true as const });
+      const receipt = key ? await continueReceipts.claim(`${c.get('project').dataDir}:${id}:${key}`) : undefined;
       if (receipt && 'prior' in receipt) return c.json(receipt.prior);
       let answered: ContinueResponse | undefined;
       try {
-        if (askAlreadyClosed(run, parsed.data.askRequestId)) return c.json({ error: QUESTION_ALREADY_CLOSED }, 409);
+        if (askAlreadyClosed(store.getRun(id) ?? run, parsed.data.askRequestId)) return c.json({ error: QUESTION_ALREADY_CLOSED }, 409);
         if (agentModelsLocked(repoRoot) && (parsed.data.model?.trim() || parsed.data.reasoningEffort?.trim())) {
           return c.json({ error: AGENT_MODELS_LOCKED_ERROR }, 409);
         }
@@ -6092,9 +6559,14 @@ export function createAppParts(deps: ServerDeps) {
           const account = await resolveWorkspaceProfile(provider, parsed.data.agentProfile);
           if ('error' in account) return c.json({ error: account.error }, 400);
         }
+        if (managerAgentTokenMatches(c.req.header(MANAGER_AGENT_HEADER))
+          && managerMessageNeedsAnswer(store.getRun(id), c.req.header('x-cezar-manager-id'))) {
+          return c.json({ error: 'Use task answer for the active request' }, 403);
+        }
+        if (askAlreadyClosed(store.getRun(id) ?? run, parsed.data.askRequestId)) return c.json({ error: QUESTION_ALREADY_CLOSED }, 409);
         const images = resolveAttachments(parsed.data.images);
         if (typeof images === 'string') return c.json({ error: images }, 400);
-        const result = manager.continueRun(id, {
+        const options = {
           text: parsed.data.text,
           images,
           runner: parsed.data.runner,
@@ -6104,7 +6576,10 @@ export function createAppParts(deps: ServerDeps) {
           ...(parsed.data.freshContext ? { freshContext: true } : {}),
           // The user's own Continue: answers its card, or flags open cards as replied in chat.
           reply: parsed.data.askRequestId ? { askRequestId: parsed.data.askRequestId } : {},
-        });
+        };
+        const result = steer && !activeTaskRequestId(store.getRun(id))
+          ? manager.continueManagerSteer(id, options, steer)
+          : manager.continueRun(id, options);
         if (!result.ok) return c.json({ error: result.error }, 409);
         return c.json((answered = { continued: true as const }));
       } finally {
@@ -6119,6 +6594,7 @@ export function createAppParts(deps: ServerDeps) {
       const id = c.req.param('id');
       const run = store.getRun(id);
       if (!run) return c.json({ error: 'not found' }, 404);
+      if (run.replayOf) return c.json({ error: 'Replay variants cannot open an ordinary agent.' }, 409);
       if (c.get('project').manager.lifecycle?.isBlocked(id)) return c.json({ error: 'Resolve the pending worktree lifecycle operation before opening its environment' }, 409);
       // Hosted mode: there is no "my machine" to open a terminal on. The UI
       // hides the button when localHandoff is false — this is defense in depth.
@@ -6246,6 +6722,7 @@ export function createAppParts(deps: ServerDeps) {
       // and what the client's cliTargetResumes now labels. Resume-after-finish is untouched.
       const cliRunner = agentCliRunner(target);
       if (cliRunner) {
+        if (run.replayOf) return c.json({ error: 'Replay variants cannot open an ordinary agent.' }, 409);
         const engineOwnsSession = (run.status === 'running' || run.status === 'queued' || run.status === 'waiting') && !isIdleParked(run);
         const sessionStep = engineOwnsSession ? undefined : [...run.steps].reverse().find((s) => s.sessionId);
         const sessionId = sessionStep?.sessionId;
@@ -6311,21 +6788,29 @@ export function createAppParts(deps: ServerDeps) {
 
     // Task diff (spec 006): what this run changed — its worktree vs its base.
     .get('/runs/:id/diff', async (c) => {
-      const { root: repoRoot, store } = c.get('project');
+      const { root: repoRoot, store, dataDir } = c.get('project');
       const run = store.getRun(c.req.param('id'));
       if (!run) return c.json({ error: 'not found' }, 404);
+      if (run.replayOf && !run.worktreePath) {
+        const snapshot = await readStagedReplayDiff(dataDir, run.id);
+        if (snapshot) return c.text(snapshot.patch);
+      }
       const kept = await reclaimedBranchOf(run, repoRoot);
       if (kept) return c.text(await branchDiff(repoRoot, run.baseBranch ?? 'HEAD', kept));
       if (!run.worktreePath || !existsSync(run.worktreePath)) {
         return c.text(run.worktreeReclaimedAt ? `(${RECLAIMED_WORKTREE})` : '(no worktree — this task ran directly in the repo working tree)');
       }
-      return c.text(await worktreeDiff(run.worktreePath, run.baseBranch ?? 'HEAD'));
+      return c.text(await worktreeDiff(run.worktreePath, run.baseBranch ?? 'HEAD', undefined, !!run.replayOf));
     })
 
     .get('/runs/:id/changes', async (c) => {
-      const { root: repoRoot, store } = c.get('project');
+      const { root: repoRoot, store, dataDir } = c.get('project');
       const run = store.getRun(c.req.param('id'));
       if (!run) return c.json({ error: 'not found' }, 404);
+      if (run.replayOf && !run.worktreePath) {
+        const snapshot = await readStagedReplayDiff(dataDir, run.id);
+        if (snapshot) return c.json(snapshot.changes);
+      }
       const workingDirectory = workingDirectoryOf(run, repoRoot);
       if (!workingDirectory) return c.json({ error: run.worktreeReclaimedAt ? RECLAIMED_WORKTREE : NO_WORKTREE }, 409);
       const result = await collectChanges(workingDirectory, run.baseBranch ?? 'HEAD', {
@@ -6333,7 +6818,8 @@ export function createAppParts(deps: ServerDeps) {
         // Anchors a repointed worktree at the branch as this run found it (#751).
         runStartedAt: run.startedAt,
         // A read-only GET against the user's real checkout must never modify its index.
-        intentToAdd: run.worktreePath ? undefined : false,
+        intentToAdd: run.worktreePath && !run.replayOf ? undefined : false,
+        replay: !!run.replayOf,
         excludeCezarData: !run.worktreePath,
       });
       if (!result.ok) return c.json({ error: result.error }, 409);
@@ -6390,7 +6876,27 @@ export function createAppParts(deps: ServerDeps) {
       const { dataDir, store } = c.get('project');
       const { id } = c.req.valid('param');
       if (!store.getRun(id)) return c.json({ error: 'not found' }, 404);
-      return c.json(await scanArtifacts(artifactsDir(dataDir, id)));
+      const outputDirectory = artifactsDir(dataDir, id);
+      const listing = await scanArtifacts(outputDirectory);
+      return c.json<RunArtifactsResponse>({ ...listing, outputDirectory });
+    })
+
+    .post('/runs/:id/artifacts/reveal', paramZodValidator(runIdParamSchema), jsonZodValidator(z.object({
+      name: z.string().regex(ARTIFACT_PATH_RE),
+      version: z.number().int().positive().optional(),
+    })), async (c) => {
+      if (!capabilities().localHandoff || inRelayScope()) return c.json({ error: 'opening folders requires a local cockpit' }, 409);
+      const { dataDir, store } = c.get('project');
+      const { id } = c.req.valid('param');
+      const { name, version } = c.req.valid('json');
+      if (!store.getRun(id)) return c.json({ error: 'source task not found' }, 404);
+      const runDir = artifactsDir(dataDir, id);
+      const [root, run] = await Promise.all([lstat(dirname(runDir)), lstat(runDir)]).catch(() => []);
+      if (!root?.isDirectory() || !run?.isDirectory()) return c.json({ error: 'source artifact not found' }, 404);
+      const dir = version === undefined ? runDir : await existingVersionDir(runDir, version);
+      if (!dir || !(await findArtifact(dir, name))) return c.json({ error: 'source artifact not found' }, 404);
+      const opened = await openInApp('finder', dirname(join(dir, name)));
+      return opened ? c.json({ opened }, 200) : c.json({ error: 'could not open the file manager' }, 409);
     })
 
     // One artifact's bytes. `findArtifact` (the scan's own rules, uncapped) is the traversal guard:
@@ -6473,6 +6979,49 @@ export function createAppParts(deps: ServerDeps) {
         subjectStale(repoRoot, subject, { prHeadSha: async (root, number) => peekPrHeadSha(root, number) ?? null }),
       );
       return c.json(listing);
+    })
+
+    .get('/published-artifacts', queryZodValidator(z.object({ runId: z.string().optional() })), async (c) => {
+      const { dataDir, store } = c.get('project');
+      const { runId } = c.req.valid('query');
+      const artifacts = await listPublishedArtifacts(dataDir, { sourceRunId: runId });
+      return c.json(artifacts.map((entry) => ({ ...entry, sourceAvailable: Boolean(store.getRun(entry.sourceRunId)) })));
+    })
+    .post('/published-artifacts', jsonZodValidator(z.object({
+      runId: z.string(),
+      name: z.string(),
+      label: z.string().trim().min(1).max(200).optional(),
+      version: z.number().int().positive().optional(),
+      supportingFiles: z.array(z.string().regex(ARTIFACT_PATH_RE)).max(20).optional(),
+    })), async (c) => {
+      const { dataDir, store } = c.get('project');
+      const { runId, name, label, version, supportingFiles } = c.req.valid('json');
+      if (!store.getRun(runId)) return c.json({ error: 'source task not found' }, 404);
+      const published = await publishArtifact(dataDir, runId, name, { label, version, supportingFiles });
+      return published ? c.json(published, 201) : c.json({ error: 'source artifact not found' }, 404);
+    })
+    .get('/published-artifacts/:id/file', paramZodValidator(z.object({ id: publishedArtifactIdSchema })), (c) =>
+      servePublished(c, c.req.valid('param').id))
+    .get('/published-artifacts/:id/files/:name', paramZodValidator(artifactNameParamSchema.extend({ id: publishedArtifactIdSchema })), (c) => {
+      const { id, name } = c.req.valid('param');
+      return servePublished(c, id, name);
+    })
+    .get('/published-artifacts/:id/files/:dir/:name', paramZodValidator(artifactNestedParamSchema.extend({ id: publishedArtifactIdSchema })), (c) => {
+      const { id, dir, name } = c.req.valid('param');
+      return servePublished(c, id, `${dir}/${name}`);
+    })
+    .post('/published-artifacts/:id/reveal', paramZodValidator(z.object({ id: publishedArtifactIdSchema })), async (c) => {
+      if (!capabilities().localHandoff || inRelayScope()) return c.json({ error: 'opening folders requires a local cockpit' }, 409);
+      const { dataDir } = c.get('project');
+      const entry = await getPublishedArtifact(dataDir, c.req.valid('param').id);
+      if (!entry || entry.removed) return c.json({ error: 'artifact not found' }, 404);
+      const opened = await openInApp('finder', dirname(entry.localPath));
+      return opened ? c.json({ opened }, 200) : c.json({ error: 'could not open the file manager' }, 409);
+    })
+    .delete('/published-artifacts/:id', paramZodValidator(z.object({ id: publishedArtifactIdSchema })), async (c) => {
+      const { dataDir } = c.get('project');
+      const removed = await removePublishedArtifact(dataDir, c.req.valid('param').id);
+      return removed ? c.json({ removed }, 200) : c.json({ error: 'artifact not found' }, 404);
     })
 
     // Files tab: directory listing (path omitted or a dir) or file content
@@ -6587,6 +7136,7 @@ export function createAppParts(deps: ServerDeps) {
       const { store } = c.get('project');
       const run = store.getRun(c.req.param('id'));
       if (!run) return c.json({ error: 'not found' }, 404);
+      if (run.replayOf) return c.json({ error: 'Replay variants cannot commit changes.' }, 409);
       const worktree = worktreeOf(run);
       if (!worktree) return c.json({ error: NO_WORKTREE }, 409);
       const parsed = { data: c.req.valid('json') };
@@ -6601,6 +7151,7 @@ export function createAppParts(deps: ServerDeps) {
       const { root: repoRoot, store } = c.get('project');
       const run = store.getRun(c.req.param('id'));
       if (!run) return c.json({ error: 'not found' }, 404);
+      if (run.replayOf) return c.json({ error: 'Replay variants cannot push changes.' }, 409);
       const worktree = worktreeOf(run);
       if (!worktree) return c.json({ error: NO_WORKTREE }, 409);
       let result;
@@ -6627,6 +7178,7 @@ export function createAppParts(deps: ServerDeps) {
       const { store } = c.get('project');
       const run = store.getRun(c.req.param('id'));
       if (!run) return c.json({ error: 'not found' }, 404);
+      if (run.replayOf) return c.json({ error: 'Replay variants use the read-only Changes view.' }, 409);
       const worktree = worktreeOf(run);
       // An in-place write task answers for the checkout itself, against its upstream (spec
       // 2026-10-20-trunk-based-projects) — its git step is Commit to the base branch.
@@ -6655,8 +7207,17 @@ export function createAppParts(deps: ServerDeps) {
       const { root: repoRoot, dataDir, store, manager } = c.get('project');
       const draft = c.req.valid('json').draft ?? true;
       const id = c.req.param('id');
-      if (!store.getRun(id)) return c.json({ error: 'not found' }, 404);
-      if (manager.isActive(id)) return c.json({ error: 'run is still active — wait for the review gate' }, 409);
+      const activeRun = store.getRun(id);
+      if (!activeRun) return c.json({ error: 'not found' }, 404);
+      if (activeRun.replayOf) return c.json({ error: 'Replay variants cannot publish pull requests.' }, 409);
+      if (activeRun.improvementId) return c.json({ error: 'The improvement workflow owns its validated pull request.' }, 409);
+      if (manager.isActive(id)) {
+        return c.json({
+          error: hasPrPublishStep(activeRun.workflowDef)
+            ? 'run is still active — finish the agent step so the workflow can publish the PR'
+            : 'run is still active — wait for the review gate',
+        }, 409);
+      }
       const run = (await withRestoredWorktree(c.get('project'), store.getRun(id)))!;
       // A pull-request head run's branch holds the whole foreign PR under this run's changes: a
       // draft PR from it into the default base would re-propose that PR (spec
@@ -6688,7 +7249,7 @@ export function createAppParts(deps: ServerDeps) {
         const branch = run.branch;
         publish = (async () => {
           const outcome = await withWorktreeMutation(c.get('project'), id, () =>
-            createDraftPr({ repoRoot, run, handoffText: readHandoff(dataDir, id), draft }),
+            createTaskPr({ repoRoot, run, handoffText: readHandoff(dataDir, id), draft }),
           );
           if (!outcome.ok) return outcome;
           // A number the cockpit asked about BEFORE the pull request existed is cached as "this
@@ -6731,6 +7292,7 @@ export function createAppParts(deps: ServerDeps) {
       const id = c.req.param('id');
       const run = store.getRun(id);
       if (!run) return c.json({ error: 'not found' }, 404);
+      if (run.replayOf) return c.json({ error: 'Replay variants cannot adopt pull requests.' }, 409);
       if (run.pullRequestUrl) return c.json({ found: true as const, url: run.pullRequestUrl });
       // A reclaimed task's branch is still in the repo: its remotes and `gh` answer from the root.
       const worktree = worktreeOf(run) ?? (await reclaimedBranchOf(run, repoRoot) ? repoRoot : null);
@@ -6951,32 +7513,44 @@ export function createAppParts(deps: ServerDeps) {
 
   // ---- chained family: variant groups (project-scoped) ----
   const groupsRoutes = new Hono<ProjectApiEnv>()
-    .get('/groups/:groupId', async (c) => {
+    .get('/groups/:groupId', async (c): Promise<Response & (
+      TypedResponse<GroupCompareBody, 200, 'json'> | TypedResponse<{ error: string }, 404, 'json'>
+    )> => {
       const { dataDir, store } = c.get('project');
       const runs = groupRuns(store, c.req.param('groupId'));
       if (runs.length === 0) return c.json({ error: 'not found' }, 404);
+      const replay = runs.some((run) => run.replayOf !== undefined);
       const detailed = await Promise.all(
-        runs.map(async (r): Promise<GroupVariant> => ({
-          id: r.id,
-          variant: r.variant ?? '?',
-          title: r.title,
-          status: r.status,
-          archived: r.archived,
-          tokensUsed: r.tokensUsed,
-          ...(r.inputTokens !== undefined ? { inputTokens: r.inputTokens } : {}),
-          ...(r.outputTokens !== undefined ? { outputTokens: r.outputTokens } : {}),
-          ...(r.costUsd !== undefined ? { costUsd: r.costUsd } : {}),
-          diffStat:
-            r.worktreePath && existsSync(r.worktreePath)
-              ? await worktreeDiffStat(r.worktreePath, r.baseBranch ?? 'HEAD')
-              : '',
-          handoffExcerpt: handoffProgressExcerpt(readHandoff(dataDir, r.id)),
-        })),
+        runs.map(async (r): Promise<GroupVariant> => {
+          const scores = groupScoreColumns(dataDir, r);
+          return {
+            id: r.id,
+            variant: r.variant ?? '?',
+            title: r.title,
+            status: r.status,
+            archived: r.archived,
+            tokensUsed: r.tokensUsed,
+            ...(r.inputTokens !== undefined ? { inputTokens: r.inputTokens } : {}),
+            ...(r.outputTokens !== undefined ? { outputTokens: r.outputTokens } : {}),
+            ...(r.costUsd !== undefined ? { costUsd: r.costUsd } : {}),
+            ...(r.activeMs !== undefined ? { activeMs: r.activeMs } : {}),
+            ...(scores.length ? { scores } : {}),
+            ...(r.replayChange ? { replayChange: r.replayChange } : {}),
+            diffStat:
+              r.worktreePath && existsSync(r.worktreePath)
+                ? await worktreeDiffStat(r.worktreePath, r.baseBranch ?? 'HEAD', !!r.replayOf)
+                : r.replayOf && r.diffStat?.files
+                  ? `${r.diffStat.files} files changed, ${r.diffStat.adds} insertions(+), ${r.diffStat.dels} deletions(-)`
+                  : '',
+            handoffExcerpt: handoffProgressExcerpt(readHandoff(dataDir, r.id)),
+          };
+        }),
       );
       return c.json({
         groupId: c.req.param('groupId'),
         runs: detailed,
-      } satisfies GroupResponse);
+        ...(replay ? { replay: true as const } : {}),
+      } satisfies GroupResponse, 200);
     })
 
     // "Pick this one": the winner rests at `review` (spec 009 takes it from
@@ -6986,6 +7560,9 @@ export function createAppParts(deps: ServerDeps) {
       const { root: repoRoot, dataDir, store, manager } = c.get('project');
       const runs = groupRuns(store, c.req.param('groupId'));
       if (runs.length === 0) return c.json({ error: 'not found' }, 404);
+      if (runs.some((run) => run.replayOf !== undefined)) {
+        return c.json({ error: 'Replay comparisons do not choose a winner.' }, 409);
+      }
       const parsed = { data: c.req.valid('json') };
       const winner = runs.find((r) => r.id === parsed.data.runId);
       if (!winner) return c.json({ error: 'runId is not part of this group' }, 404);
@@ -7213,6 +7790,24 @@ export function createAppParts(deps: ServerDeps) {
 
   // ---- chained family: follow-up inbox / todos (project-scoped) ----
   const todosRoutes = new Hono<ProjectApiEnv>()
+    .get('/manager-records', (c) => c.json(new ProjectManagerRecords(c.get('project').dataDir).list()))
+    .post('/manager-records/:id', paramZodValidator(managerIdParamSchema), jsonZodValidator(managerRecordCommandSchema), async (c) => {
+      const command = c.req.valid('json');
+      if (command.action !== 'acknowledge-note' && command.action !== 'resolve-note') {
+        return c.json({ error: 'Use the manager to edit plans or create notes' }, 403);
+      }
+      if (command.action === 'acknowledge-note' && command.ownerRequestMessageId) {
+        return c.json({ error: 'An owner action does not take a message ID' }, 400);
+      }
+      try {
+        return c.json({ record: await new ProjectManagerRecords(c.get('project').dataDir).apply(
+          c.req.valid('param').id, command, { type: 'owner' }, () => false,
+        ) });
+      } catch (error) {
+        if (error instanceof ManagerRecordError) return c.json({ error: error.message }, error.status);
+        throw error;
+      }
+    })
     .get('/todos', async (c) => c.json(capabilities().followups ? await readTodos(c.get('project').dataDir) : []))
 
     // Check off = delete the entry.
@@ -7277,8 +7872,9 @@ export function createAppParts(deps: ServerDeps) {
           workflow = workflows.find((w) => w.name === 'quick-task') ?? QUICK_TASK_WORKFLOW;
         }
 
+        const preflightWorkflow = (await resolveWorkflowModelAlias(workflow, repoRoot)).workflow;
         const fallback = parsed.data?.runner ?? (await loadConfig(repoRoot)).defaultRunner;
-        const blocked = await providerActionError(providersRequiredByWorkflow(workflow, fallback), { repoRoot });
+        const blocked = await providerActionError(providersRequiredByWorkflow(preflightWorkflow, fallback), { repoRoot });
         if (blocked) return c.json({ error: blocked }, 409);
 
         const run = manager.startRun(workflow, {
@@ -7599,7 +8195,11 @@ export function createAppParts(deps: ServerDeps) {
   const mergeForge = async (root: string) => resolveForge(await getRepoInfo(root))
     ?? (process.env.CEZ_DRY_RUN === '1' ? createGithubDriver(root, { host: 'github.com', owner: 'mock', repo: 'repo' }) : null);
   const prChangesParams = z.object({ number: z.coerce.number().int().positive().safe() });
-  const prChangesQuery = z.object({ refresh: queryValue.refine((v) => v === undefined || v === '1') });
+  // `target=merge` (B30): read from the repository and host a merge would target, not gh's default.
+  const prChangesQuery = z.object({
+    refresh: queryValue.refine((v) => v === undefined || v === '1'),
+    target: queryValue.refine((v) => v === undefined || v === 'merge'),
+  });
   // Serialize validation and persistence per project: a slow Connect cannot resurrect a
   // connection after a subsequent Disconnect. Reads remain independent and demand-driven.
   const trackerMutations = new Map<string, Promise<unknown>>();
@@ -7628,8 +8228,7 @@ export function createAppParts(deps: ServerDeps) {
   // keyed by the same project id the run manager reads with, so the reserved boot alias of an
   // unregistered boot project is refused rather than written somewhere nothing reads. The
   // workspace scope has its own single-mount family below (`workspaceSecretsRoutes`), the same
-  // three handlers over the `workspace` scope.
-  const secretStore = deps.secrets ?? new SecretStore();
+  // operations over the `workspace` scope.
   const unregisteredSecrets = { error: 'this project is not registered; project secrets need a project id' };
   const secretsList = async (scope: SecretScopeRef): Promise<SecretsList> => {
     const [listed, keyBackend] = await Promise.all([secretStore.list(scope), secretStore.keyBackend()]);
@@ -7637,12 +8236,21 @@ export function createAppParts(deps: ServerDeps) {
   };
   const putSecret = async (scope: SecretScopeRef, name: string, input: SecretValueInput) => {
     try {
-      await secretStore.set(scope, name, input.value, input.audiences);
+      await secretStore.set(scope, name, input.value, input.audiences, input.description);
     } catch (error) {
       if (error instanceof SecretsError) return { status: 400 as const, error: error.message };
       return { status: 409 as const, error: 'Could not save the secret. Check local storage permissions.' };
     }
     return null;
+  };
+  const describeSecret = async (scope: SecretScopeRef, name: string, description: string) => {
+    try {
+      if (await secretStore.describe(scope, name, description)) return null;
+      return { status: 404 as const, error: 'no secret with that name' };
+    } catch (error) {
+      if (error instanceof SecretsError) return { status: 400 as const, error: error.message };
+      return { status: 409 as const, error: 'Could not update the description. Check local storage permissions.' };
+    }
   };
   const deleteSecret = async (scope: SecretScopeRef, name: string) => {
     let removed: boolean;
@@ -7662,6 +8270,13 @@ export function createAppParts(deps: ServerDeps) {
       const project = c.get('project');
       if (project.id === 'default') return c.json(unregisteredSecrets, 409);
       const failed = await putSecret({ kind: 'project', projectId: project.id, root: project.root }, c.req.valid('param').name, c.req.valid('json'));
+      if (failed) return c.json({ error: failed.error }, failed.status);
+      return c.body(null, 204);
+    })
+    .patch('/secrets/:name', paramZodValidator(secretParamsSchema), jsonZodValidator(secretDescriptionInputSchema), async (c) => {
+      const project = c.get('project');
+      if (project.id === 'default') return c.json(unregisteredSecrets, 409);
+      const failed = await describeSecret({ kind: 'project', projectId: project.id, root: project.root }, c.req.valid('param').name, c.req.valid('json').description);
       if (failed) return c.json({ error: failed.error }, failed.status);
       return c.body(null, 204);
     })
@@ -7730,6 +8345,11 @@ export function createAppParts(deps: ServerDeps) {
     .get('/workspace/secrets', async (c) => c.json(await secretsList({ kind: 'workspace' }), 200))
     .put('/workspace/secrets/:name', paramZodValidator(secretParamsSchema), jsonZodValidator(secretValueInputSchema), async (c) => {
       const failed = await putSecret({ kind: 'workspace' }, c.req.valid('param').name, c.req.valid('json'));
+      if (failed) return c.json({ error: failed.error }, failed.status);
+      return c.body(null, 204);
+    })
+    .patch('/workspace/secrets/:name', paramZodValidator(secretParamsSchema), jsonZodValidator(secretDescriptionInputSchema), async (c) => {
+      const failed = await describeSecret({ kind: 'workspace' }, c.req.valid('param').name, c.req.valid('json').description);
       if (failed) return c.json({ error: failed.error }, failed.status);
       return c.body(null, 204);
     })
@@ -7957,6 +8577,8 @@ export function createAppParts(deps: ServerDeps) {
         const { root: repoRoot } = c.get('project');
         const query = c.req.valid('query');
         const limit = Number.parseInt(query.limit ?? '', 10);
+        const azure = await azureDriverFor(repoRoot);
+        if (azure) return c.json(await azureGithubData(azure, query.refresh === '1', Number.isFinite(limit) ? limit : 50));
         return c.json(await fetchGithub(repoRoot, query.refresh === '1', Number.isFinite(limit) ? limit : 50, {
           issuesCursor: query.issuesCursor,
           prsCursor: query.prsCursor,
@@ -7973,6 +8595,7 @@ export function createAppParts(deps: ServerDeps) {
         number: c.req.param('number'),
       });
       if (!parsed.success) return c.json({ error: 'invalid kind or number' }, 400);
+      if (await azureDriverFor(repoRoot)) return c.json(azureComments());
       return c.json(
         await fetchGithubComments(repoRoot, parsed.data.kind, parsed.data.number, c.req.valid('query').refresh === '1'),
       );
@@ -7996,7 +8619,8 @@ export function createAppParts(deps: ServerDeps) {
         if (!Number.isInteger(n) || n <= 0 || String(n) !== part) return c.json({ error: 'invalid prs query' }, 400);
         numbers.push(n);
       }
-      return c.json(await fetchGithubChecks(repoRoot, numbers));
+      const azure = await azureDriverFor(repoRoot);
+      return c.json(azure ? await azureChecks(azure, numbers) : await fetchGithubChecks(repoRoot, numbers));
     })
 
     // Search across ALL states (#730). Additive sibling of `/github`, which lists the OPEN set
@@ -8017,7 +8641,8 @@ export function createAppParts(deps: ServerDeps) {
       async (c) => {
         const { root: repoRoot } = c.get('project');
         const { kind, q, limit } = c.req.valid('query');
-        return c.json(await searchGithubItems(repoRoot, kind, q, limit));
+        const azure = await azureDriverFor(repoRoot);
+        return c.json(azure ? await azureSearch(azure, kind, q, limit) : await searchGithubItems(repoRoot, kind, q, limit));
       },
     )
 
@@ -8038,6 +8663,8 @@ export function createAppParts(deps: ServerDeps) {
         if (parsedPrs.length === 0 && parsedIssues.length === 0) {
           return c.json({ error: 'missing prs or issues query' }, 400);
         }
+        const azure = await azureDriverFor(repoRoot);
+        if (azure) return c.json(await azureRefStatus(azure, parsedPrs));
         return c.json(await fetchGithubRefStatus(repoRoot, { prs: parsedPrs, issues: parsedIssues }));
       },
     )
@@ -8060,18 +8687,30 @@ export function createAppParts(deps: ServerDeps) {
       paramZodValidator(mergeNumberParams, { message: 'invalid pull request number' }),
       jsonZodValidator(() => mergeBodySchema, { message: 'invalid merge request' }),
       async (c) => {
-        const { root: repoRoot } = c.get('project');
+        const project = c.get('project');
+        const { root: repoRoot, dataDir } = project;
         const parsedNumber = { data: c.req.valid('param') };
         const body = { data: c.req.valid('json') };
         const forge = await mergeForge(repoRoot);
         if (!forge?.mergePR) return c.json({ error: 'GitHub merge is unavailable' }, 409);
-        const result = await forge.mergePR(parsedNumber.data.number, body.data);
+        // B30: a tracked improvement squashes under its PR title, not the branch's autosave subject.
+        // Matched against the fresh PR the driver is about to merge, by full identity, never the number alone.
+        const projectId = project === bootContext ? await resolveBootProject() : project.id;
+        const squashSubjectFromPrTitle = forge.kind !== 'github' || body.data.method !== 'squash' ? undefined : (url: string) => {
+          try { return hasOpenImprovementPrAt(dataDir, projectId, url); }
+          catch { return false; } // unreadable records: merge as an ordinary PR
+        };
+        const result = await forge.mergePR(parsedNumber.data.number, { ...body.data, ...(squashSubjectFromPrTitle ? { squashSubjectFromPrTitle } : {}) });
         if (result.merged) {
           // We just changed this pull request, so what the ref-status cache holds about it is now
           // known-stale — and its TTL would keep every chip showing the PRE-merge status for up to
           // a minute after the user watched this server merge it. Forget it; the next reader asks
           // the forge, gets `merged`, and then stops polling it at all.
           forgetRefStatus(repoRoot, parsedNumber.data.number);
+          if (result.mergeCommitSha) {
+            try { settleImprovementPr(dataDir, result.url, { at: new Date(), mergedCommit: result.mergeCommitSha, projectId }); }
+            catch { console.warn('[cezar] improvement merge recording deferred'); }
+          }
           return c.json(result);
         }
         return c.json(
@@ -8096,9 +8735,16 @@ export function createAppParts(deps: ServerDeps) {
       async (c) => {
         const { root: repoRoot } = c.get('project');
         const parsed = { data: c.req.valid('param') };
+        if (await azureDriverFor(repoRoot)) return c.json(azurePrChanges());
+        const query = c.req.valid('query');
         try {
+          if (query.target === 'merge') {
+            const forge = await mergeForge(repoRoot);
+            if (!forge?.prDiff) return c.json({ available: false as const, reason: 'GitHub merge target is unavailable' });
+            return c.json(await forge.prDiff(parsed.data.number, { refresh: query.refresh === '1', mergeTarget: true }));
+          }
           return c.json(
-            await fetchGithubPrDiff(repoRoot, parsed.data.number, c.req.valid('query').refresh === '1'),
+            await fetchGithubPrDiff(repoRoot, parsed.data.number, query.refresh === '1'),
           );
         } catch (err) {
           if (err instanceof GithubPrNotFoundError) return c.json({ error: err.message }, 404);
@@ -8375,6 +9021,7 @@ export function createAppParts(deps: ServerDeps) {
     const nativeModels = await readAgentModelDefaults(repoRoot);
     const modelsLocked = agentModelsLocked(repoRoot);
     return {
+      ...(config.factory?.improvement ? { factory: { improvement: factoryImprovementOverridesSchema.parse(config.factory.improvement) } } : {}),
       baseBranch: config.baseBranch ?? null,
       defaultRunner: config.defaultRunner,
       systemPrompt: config.systemPrompt ?? null,
@@ -8435,6 +9082,7 @@ export function createAppParts(deps: ServerDeps) {
     .put('/config', jsonZodValidator(setConfigInputSchema), async (c) => {
       const { root: repoRoot, dataDir } = c.get('project');
       const parsed = { data: c.req.valid('json') };
+      if (parsed.data.factory && inRelayScope()) return c.json({ error: 'Factory settings are managed from the computer' }, 403);
       // The auto override is a model choice too (#906), so the fixed-model
       // policy refuses it on exactly the same terms as a preset.
       if (
@@ -8472,6 +9120,12 @@ export function createAppParts(deps: ServerDeps) {
               if (scripts > 0 && await isLifecycleConfigTracked(repoRoot)) throw new LifecycleConfigError(TRACKED_CONFIG_ERROR);
             }
             raw = applyLifecycleConfigUpdate(raw, parsed.data.worktreeLifecycle, parsed.data.worktreeLifecycleRevision);
+          }
+          if (parsed.data.factory) {
+            const factory = raw.factory && typeof raw.factory === 'object' && !Array.isArray(raw.factory)
+              ? { ...raw.factory } as Record<string, unknown> : {};
+            factory.improvement = patchImprovementSettings(factory.improvement, parsed.data.factory.improvement);
+            raw.factory = factory;
           }
           if (parsed.data.baseBranch !== undefined) {
             if (parsed.data.baseBranch === null) delete raw.baseBranch;
@@ -8762,6 +9416,7 @@ export function createAppParts(deps: ServerDeps) {
       const { root: repoRoot, store } = c.get('project');
       const run = store.getRun(c.req.param('id'));
       if (!run) return c.json({ error: 'not found' }, 404);
+      if (run.replayOf) return c.json({ error: 'Replay variants cannot open an ordinary terminal.' }, 409);
       const refusal = terminalPolicyRefusal(capabilities());
       if (refusal) return c.json({ error: refusal }, 409);
       // The task's OWN tree or nothing. Falling back to the repo root the way open-in-cli
@@ -8952,6 +9607,176 @@ export function createAppParts(deps: ServerDeps) {
       return c.json({ stopped: true });
     });
 
+  const operatorOwner = 'workspace-operator';
+  const operatorTerminalRefusal = (header: string | undefined) => {
+    const caps = capabilities();
+    return inRelayScope() || caps.singleProject || header
+      ? 'The workspace operator is only available to the workspace owner.'
+      : terminalPolicyRefusal(caps);
+  };
+  const operatorTerminal = (id: string) => terminalSessions.get(id)?.runId === operatorOwner;
+  const operatorLaunches = new Map<string, WorkspaceOperatorOpenInput>();
+  const launchOperator = async (input: WorkspaceOperatorOpenInput) => {
+    let launch: Awaited<ReturnType<typeof prepareWorkspaceOperator>>;
+    try {
+      launch = await prepareWorkspaceOperator(input);
+    } catch (error) {
+      return { ok: false as const, status: 400 as const, error: error instanceof Error ? error.message : String(error) };
+    }
+    const env = Object.fromEntries(Object.entries(launch.env).filter((entry): entry is [string, string] =>
+      entry[1] !== undefined && entry[1] !== process.env[entry[0]]));
+    env.CEZ_API_URL = launch.env.CEZ_API_URL ?? '';
+    env.CEZ_PROJECT_ID = '';
+    const result = await terminalSessions.create({
+      runId: operatorOwner, cwd: homedir(), label: `Operator · ${input.runner} · ${launch.fullAccess ? 'Full access' : 'Harness permissions'}`,
+      program: { file: launch.command, args: launch.args }, env,
+    });
+    if (!result.ok) return { ok: false as const, status: 409 as const, error: result.reason };
+    const id = result.session.id;
+    operatorLaunches.set(id, input);
+    terminalSessions.subscribe(id, () => {
+      if (!terminalSessions.get(id)) operatorLaunches.delete(id);
+    });
+    registerTerminalTopic(id);
+    return { ok: true as const, session: terminalSessionSchema.parse(withTopic(result.session)) };
+  };
+  const operatorTerminalRoutes = new Hono<ProjectApiEnv>()
+    .get('/workspace/operator/terminal', async (c) => {
+      c.header('Cache-Control', 'no-store');
+      const refusal = operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
+      if (refusal) return c.json(terminalStateSchema.parse({ available: false, reason: refusal, sessions: [] }));
+      return c.json(await terminalStateFor(operatorOwner));
+    })
+    .post('/workspace/operator/terminal', jsonZodValidator(workspaceOperatorOpenInputSchema), async (c) => {
+      const refusal = operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
+      if (refusal) return c.json({ error: refusal }, 409);
+      const result = await launchOperator(c.req.valid('json'));
+      return result.ok ? c.json(result.session, 201) : c.json({ error: result.error }, result.status);
+    })
+    .post('/workspace/operator/terminal/:sessionId/permissions', paramZodValidator(projectTerminalSessionParamsSchema),
+      jsonZodValidator(workspaceOperatorPermissionsInputSchema), async (c) => {
+        const refusal = operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
+        if (refusal) return c.json({ error: refusal }, 409);
+        const { sessionId } = c.req.valid('param');
+        const prior = operatorLaunches.get(sessionId);
+        const session = terminalSessions.get(sessionId);
+        if (!session || !prior) return c.json({ error: 'operator session not found' }, 404);
+        if (session.exitCode === null) return c.json({ error: 'Exit the native harness before resuming with different permissions.' }, 409);
+        if (prior.runner === 'opencode') return c.json({ error: 'Configure permissions in OpenCode.' }, 400);
+        // Consume the old session's launch options while resuming so two tabs cannot resume it twice.
+        operatorLaunches.delete(sessionId);
+        let result: Awaited<ReturnType<typeof launchOperator>>;
+        try {
+          result = await launchOperator({ ...prior, ...c.req.valid('json') });
+        } finally {
+          if (terminalSessions.get(sessionId)) operatorLaunches.set(sessionId, prior);
+        }
+        if (!result.ok) return c.json({ error: result.error }, result.status);
+        if (!terminalSessions.get(sessionId)) {
+          terminalSessions.kill(result.session.id);
+          return c.json({ error: 'The original operator session was closed.' }, 409);
+        }
+        terminalSessions.kill(sessionId);
+        return c.json(result.session, 201);
+      })
+    .get('/workspace/operator/terminal/:sessionId/output', paramZodValidator(projectTerminalSessionParamsSchema),
+      queryZodValidator(terminalOutputQuerySchema), (c) => {
+        const refusal = operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
+        if (refusal) return c.json({ error: refusal }, 409);
+        const { sessionId } = c.req.valid('param');
+        const result = operatorTerminal(sessionId) ? terminalSessions.read(sessionId, c.req.valid('query').cursor ?? 0) : null;
+        if (!result) return c.json({ error: 'terminal session not found' }, 404);
+        c.header('Cache-Control', 'no-store');
+        return c.json(terminalOutputSchema.parse(result));
+      })
+    .post('/workspace/operator/terminal/:sessionId/input', paramZodValidator(projectTerminalSessionParamsSchema),
+      jsonZodValidator(terminalInputSchema), (c) => {
+        const refusal = operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
+        if (refusal) return c.json({ error: refusal }, 409);
+        const { sessionId } = c.req.valid('param');
+        if (!operatorTerminal(sessionId)) return c.json({ error: 'terminal session not found' }, 404);
+        return c.json({ delivered: terminalSessions.write(sessionId, c.req.valid('json').data) });
+      })
+    .post('/workspace/operator/terminal/:sessionId/resize', paramZodValidator(projectTerminalSessionParamsSchema),
+      jsonZodValidator(terminalResizeSchema), (c) => {
+        const refusal = operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
+        if (refusal) return c.json({ error: refusal }, 409);
+        const { sessionId } = c.req.valid('param');
+        if (!operatorTerminal(sessionId)) return c.json({ error: 'terminal session not found' }, 404);
+        const { cols, rows } = c.req.valid('json');
+        return c.json({ resized: terminalSessions.resize(sessionId, cols, rows) });
+      })
+    .delete('/workspace/operator/terminal/:sessionId', paramZodValidator(projectTerminalSessionParamsSchema), (c) => {
+      if (inRelayScope() || c.req.header(MANAGER_AGENT_HEADER)) return c.json({ error: 'Owner access required' }, 403);
+      const { sessionId } = c.req.valid('param');
+      if (!operatorTerminal(sessionId)) return c.json({ error: 'terminal session not found' }, 404);
+      terminalSessions.kill(sessionId);
+      return c.json({ stopped: true });
+    });
+
+  const browserSessionAccess = createMiddleware<ProjectApiEnv>(async (c, next) => {
+    if (process.env.CEZ_PROJECT_BROWSER !== '1' || inRelayScope() || c.req.header(MANAGER_AGENT_HEADER)) {
+      return c.json({ error: 'Project browser sessions are unavailable on this connection.' }, 409);
+    }
+    const credential = c.req.header('authorization');
+    if (credential && /^Bearer\b/i.test(credential)) {
+      const task = c.get('project').manager.browserTaskForCapability(credential.match(/^Bearer (\S+)$/i)?.[1]);
+      if (!task) return c.json({ error: 'This task has no active browser grant for this project.' }, 403);
+      c.set('browserActor', task.id);
+    }
+    await next();
+  });
+  const projectBrowserRoutes = new Hono<ProjectApiEnv>()
+    .use('/browser-sessions', browserSessionAccess)
+    .use('/browser-sessions/*', browserSessionAccess)
+    .get('/browser-sessions', (c) => {
+      c.header('Cache-Control', 'no-store');
+      return c.json({ sessions: projectBrowsers.list(c.get('project').root) });
+    })
+    .post('/browser-sessions', jsonZodValidator(projectBrowserCreateSchema), async (c) => {
+      try { return c.json(await projectBrowsers.create(c.get('project').root, c.req.valid('json'), c.get('browserActor') ?? null), 201); }
+      catch (error) { if (!(error instanceof BrowserSessionError)) throw error; return c.json({ error: error.message }, error.status); }
+    })
+    .post('/browser-sessions/:sessionId/navigate', paramZodValidator(projectBrowserSessionParamsSchema),
+      jsonZodValidator(projectBrowserNavigateSchema), async (c) => {
+        try {
+          return c.json(await projectBrowsers.navigate(c.get('project').root, c.req.valid('param').sessionId, c.req.valid('json').url, c.get('browserActor') ?? null));
+        } catch (error) { if (!(error instanceof BrowserSessionError)) throw error; return c.json({ error: error.message }, error.status); }
+      })
+    .post('/browser-sessions/:sessionId/action', paramZodValidator(projectBrowserSessionParamsSchema),
+      jsonZodValidator(projectBrowserActionSchema), async (c) => {
+        try {
+          return c.json(await projectBrowsers.act(c.get('project').root, c.req.valid('param').sessionId, c.req.valid('json'), c.get('browserActor') ?? null));
+        } catch (error) { if (!(error instanceof BrowserSessionError)) throw error; return c.json({ error: error.message }, error.status); }
+      })
+    .post('/browser-sessions/:sessionId/control', paramZodValidator(projectBrowserSessionParamsSchema),
+      jsonZodValidator(projectBrowserControlSchema), async (c) => {
+        if (c.get('browserActor')) return c.json({ error: 'Only the workspace owner can hand over control.' }, 403);
+        const project = c.get('project');
+        const { taskId } = c.req.valid('json');
+        if (taskId) {
+          const task = project.store.getRun(taskId);
+          if (!task || !['running', 'waiting'].includes(task.status) || task.readOnly || task.replayOf) {
+            return c.json({ error: 'Choose a running or waiting writable task in this project.' }, 409);
+          }
+        }
+        try {
+          return c.json(await projectBrowsers.setController(project.root, c.req.valid('param').sessionId, taskId));
+        } catch (error) { if (!(error instanceof BrowserSessionError)) throw error; return c.json({ error: error.message }, error.status); }
+      })
+    .get('/browser-sessions/:sessionId/screenshot', paramZodValidator(projectBrowserSessionParamsSchema), async (c) => {
+      try {
+        const png = await projectBrowsers.screenshot(c.get('project').root, c.req.valid('param').sessionId);
+        return c.body(png, 200, { 'Content-Type': 'image/png', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+      } catch (error) { if (!(error instanceof BrowserSessionError)) throw error; return c.json({ error: error.message }, error.status); }
+    })
+    .delete('/browser-sessions/:sessionId', paramZodValidator(projectBrowserSessionParamsSchema), async (c) => {
+      try {
+        await projectBrowsers.close(c.get('project').root, c.req.valid('param').sessionId, c.get('browserActor') ?? null);
+        return c.json({ closed: true as const });
+      } catch (error) { if (!(error instanceof BrowserSessionError)) throw error; return c.json({ error: error.message }, error.status); }
+    });
+
   // Installing an agent changes the host and signing in changes its credentials, so setup follows
   // the provider login and the GitHub sign-in: never hosted, never in a single-project workspace.
   const latestAgentVersions = deps.latestAgentVersions ?? new LatestVersions();
@@ -9030,7 +9855,8 @@ export function createAppParts(deps: ServerDeps) {
     .route('/', repoRoutes)
     .route('/', configRoutes)
     .route('/', agentConfigRoutes)
-    .route('/', terminalRoutes);
+    .route('/', terminalRoutes)
+    .route('/', projectBrowserRoutes);
 
   // ---- chained family: the cross-project run index (workspace-level) -------
   /**
@@ -9125,6 +9951,7 @@ export function createAppParts(deps: ServerDeps) {
       : {}),
     ...(run.markerRefs !== undefined ? { markerRefs: run.markerRefs } : {}),
     ...(run.costUsd !== undefined ? { costUsd: run.costUsd } : {}),
+    ...(run.scoreSummary?.finishedAt === run.finishedAt && run.scoreSummary ? { scoreSummary: run.scoreSummary } : {}),
     ...(run.model !== undefined ? { model: run.model } : {}),
     ...(run.actualModel !== undefined ? { actualModel: run.actualModel } : {}),
     ...(run.peakRssBytes !== undefined ? { peakRssBytes: run.peakRssBytes } : {}),
@@ -9147,6 +9974,31 @@ export function createAppParts(deps: ServerDeps) {
    * search box must not resume work; see `runs/run-index.ts`.
    */
   const runsIndexRoutes = new Hono()
+    .get('/workspace/factory/harness-queue', async (c): Promise<Response & (
+      TypedResponse<CauseQueueBody, 200, 'json'> | TypedResponse<{ error: string }, 409, 'json'>
+    )> => {
+      try {
+        const causes = readCauseQueue(harnessCauseQueuePath());
+        const projectId = capabilities().singleProject ? await resolveBootProject() : undefined;
+        return c.json({ causes: projectId ? causes.filter((cause) => cause.projectId === projectId) : causes }, 200);
+      } catch {
+        return c.json({ error: 'The harness cause queue is unreadable.' }, 409);
+      }
+    })
+    .get('/workspace/scores', queryZodValidator(scoresQuerySchema), async (c): Promise<Response & TypedResponse<WorkspaceScoresBody, 200, 'json'>> => {
+      const selector = capabilities().singleProject ? { projectId: await resolveBootProject() } : undefined;
+      const projects = await listProjects(selector).catch(() => []);
+      const bootId = await resolveBootProject(projects);
+      const query = c.req.valid('query');
+      const response: WorkspaceScoresResponse = { projects: projects.flatMap((project) => {
+        if (project.status === 'missing') return [];
+        const owned = project.id === bootId ? bootContext : contexts.peek(project.id);
+        const dataDir = owned?.dataDir ?? join(project.root, '.ai/cezar');
+        const runs = owned ? owned.store.listRuns() : readRunIndexFromDisk(dataDir);
+        return [{ projectId: project.id, ...aggregateScores(dataDir, runs, query) }];
+      }) };
+      return c.json(response);
+    })
     .get('/workspace/runs-index', async (c) => {
       let projects: ProjectListEntry[] = [];
       try {
@@ -9340,6 +10192,7 @@ export function createAppParts(deps: ServerDeps) {
         id: project.id,
         name: project.name || basename(project.root),
         root: project.root,
+        dataDir: owned?.dataDir,
         available: existsSync(project.root),
         runs: () => {
           if (owned) return owned.store.listRuns();
@@ -9362,8 +10215,32 @@ export function createAppParts(deps: ServerDeps) {
   deps.onDispose?.(() => phonePairing.dispose());
   const managerEngine = new ManagerEngine({
     store: managerStore,
+    // Every manager acts like the user's own agent, and every project gets one (opt out with 0).
+    autonomousDefault: process.env.CEZ_MANAGER_AUTONOMOUS_DEFAULT !== '0',
+    autoProjectManagers: process.env.CEZ_AUTO_PROJECT_MANAGERS !== '0',
+    secrets: secretStore,
     emit: (event, data) => workspaceEvents.emit(event, data),
     projects: workspaceProjectSources,
+    factoryWeeklyReport: async (project, now) => {
+      const config = await loadWorkspaceConfig();
+      const dataDir = join(project.root, '.ai/cezar');
+      const forge = await mergeForge(project.root);
+      return writeFactoryReport({
+        dataDir, project: project.id, name: project.name, now, runs: project.runs(),
+        harness: detectHarnessProject(config.projects, config.factory?.harnessProject) === project.id,
+        charter: await projectCharterProgress(project.root),
+        isMerged: async (number, url) => {
+          const result = await forge?.prMergeState?.(number);
+          return result?.available && result.mergeState.url === url ? result.mergeState.state === 'merged' : undefined;
+        },
+        humanTouchpoints: (runId) => {
+          const path = join(dataDir, 'runs', `${runId}.ndjson`);
+          if (!existsSync(path)) return undefined;
+          return readRunEvents(path).filter((event) => event.type === 'user-message' && typeof event.text === 'string' &&
+            !event.text.startsWith('Sent automatically by cezar:')).length;
+        },
+      });
+    },
     github: {
       list: (root) => fetchGithub(root, false, 30),
       refStatus: (root, prs) => fetchGithubRefStatus(root, { prs: prs.slice(0, GH_REF_STATUS_MAX), issues: [] }),
@@ -9382,8 +10259,10 @@ export function createAppParts(deps: ServerDeps) {
       headers.set(MANAGER_AGENT_HEADER, MANAGER_AGENT_TOKEN);
       return managerLoopback.request(path, { ...init, headers });
     },
+    answerTaskQuestion: (key, text, options) => taskQuestions.answer(key, text, options),
     costVisible: () => capabilities().costMetrics,
     autoResume: () => deps.semaphore?.autoResumeOnUsageLimit() ?? true,
+    releaseHoldActive: () => deps.semaphore?.releaseHold?.current() !== undefined,
     notifySystem: (title, body) => {
       if (capabilities().managerSystemNotifications) sendSystemNotification(title, body);
     },
@@ -9404,6 +10283,8 @@ export function createAppParts(deps: ServerDeps) {
     },
   });
   deps.onManagerEngine?.(managerEngine);
+  const offReleaseHold = deps.semaphore?.onReleaseHoldEnded(() => managerEngine.resumeAfterReleaseHold());
+  if (offReleaseHold) deps.onDispose?.(offReleaseHold);
   // A manager's agent chain shares the usage limits it hits with the task queues (spec 2026-11-25-manager-agent-chain).
   const unregisterManagerHolds = deps.semaphore?.register({
     busySlots: () => 0,
@@ -9422,6 +10303,7 @@ export function createAppParts(deps: ServerDeps) {
   // managers off the manager provider is gated out and the inbox serves task questions only.
   const taskQuestions = createTaskQuestionProvider({
     contexts,
+    boot: { context: bootContext, projectId: resolveBootProject },
     // The gate the messages and Continue routes meet before an answer reaches the agent.
     providerBlocked: (ctx, run) => {
       const live = ['running', 'waiting'].includes(run.status) && run.idleClosedAt === undefined && run.awaitingAnswerSince === undefined;
@@ -9592,6 +10474,8 @@ export function createAppParts(deps: ServerDeps) {
     dataDir: project.dataDir,
     store: project.store,
     automation: (id) => project.automationStore.get(id),
+    factoryManager: (projectId) => managerStore.list().find(({ projects }) =>
+      projects !== 'all' && projects.length === 1 && projects[0] === projectId)?.id,
     report: (input) => managerEngine.reportAutomationRun(input),
     unlink: (automationId) => {
       try {
@@ -9612,7 +10496,52 @@ export function createAppParts(deps: ServerDeps) {
     engine: managerEngine,
     enabled: () => capabilities().managers !== false,
   });
-  const watchProject = (project: ProjectContext) => [watchReports(project), watchTasks(project)];
+  const watchProject = (project: ProjectContext) => {
+    const publishBudget = (runId: string, threshold: RunBudgetExceededEvent['threshold']) => {
+      void Promise.resolve(project === bootContext ? resolveBootProject() : project.id).then((projectId) => {
+        const payload: RunBudgetExceededEvent = { projectId, runId, threshold };
+        workspaceEvents.emit('budget.exceeded', payload);
+      }).catch((error: unknown) => console.warn('[cezar] budget event:', error));
+    };
+    project.store.on('budget.exceeded', publishBudget);
+    const detach = [watchReports(project), watchTasks(project), () => { project.store.off('budget.exceeded', publishBudget); }];
+    let stoppedImprovement = false;
+    let offImprovement: (() => void) | undefined;
+    const pendingPrReads = new Set<number>();
+    void Promise.resolve(project === bootContext ? resolveBootProject() : project.id).then((id) => {
+      if (stoppedImprovement) return;
+      const offRuns = watchImprovementRuns(project.dataDir, project.store, id);
+      const offCredentials = watchCredentialHealth(id, project.dataDir, project.store,
+        (cause) => managerEngine.reportInfrastructureCause(cause));
+      const offPr = onPrClosed((root, number) => {
+        if (root !== project.root || pendingPrReads.has(number) || !hasOpenImprovementPr(project.dataDir, id, number)) return;
+        pendingPrReads.add(number);
+        void (async () => {
+          const forge = await mergeForge(root);
+          const result = await forge?.prMergeState?.(number);
+          if (stoppedImprovement || !result?.available) return;
+          const pr = result.mergeState;
+          if (pr.state === 'closed') settleImprovementPr(project.dataDir, pr.url, { at: new Date(), projectId: id });
+          if (pr.state === 'merged' && pr.mergeCommitSha) {
+            const at = new Date(pr.mergedAt ?? Date.now());
+            settleImprovementPr(project.dataDir, pr.url, { at, mergedCommit: pr.mergeCommitSha, projectId: id });
+          }
+        })().catch(() => console.warn('[cezar] improvement PR reconciliation deferred'))
+          .finally(() => pendingPrReads.delete(number));
+      });
+      offImprovement = () => { offRuns(); offPr(); offCredentials(); };
+    }).catch(() => undefined);
+    detach.push(() => { stoppedImprovement = true; offImprovement?.(); });
+    if (deps.enableFactoryScoring) {
+      let stopped = false;
+      let offScoring: (() => void) | undefined;
+      void Promise.resolve(project === bootContext ? resolveBootProject() : project.id).then((id) => {
+        if (!stopped) offScoring = scoring.watch({ ...project, id }, deps.factoryScoringRecoveredSince);
+      }).catch(() => undefined);
+      detach.push(() => { stopped = true; offScoring?.(); });
+    }
+    return detach;
+  };
   const offReports = watchProject(bootContext);
   for (const id of contexts.ids()) {
     const ctx = contexts.peek(id);
@@ -9627,11 +10556,88 @@ export function createAppParts(deps: ServerDeps) {
   };
   const MANAGER_NOT_FOUND = { error: 'manager not found' } as const;
 
+  const managerTerminalOwner = (id: string) => `manager-native:${id}`;
+  const managerTerminalParams = managerIdParamSchema.extend({ sessionId: projectTerminalSessionParamsSchema.shape.sessionId });
+  const managerTerminalFor = (id: string, sessionId: string) =>
+    terminalSessions.get(sessionId)?.runId === managerTerminalOwner(id);
   const managersRoutes = new Hono()
     .use('/workspace/managers', requireManagers)
     .use('/workspace/managers/*', requireManagers)
-    // `needsYou`: what Now still lists per manager (not dismissed, snoozed or probably done; a muted
-    // manager's included), so the notch and the heads show what Now shows.
+    .get('/workspace/managers/:id/native-terminal', paramZodValidator(managerIdParamSchema), async (c) => {
+      c.header('Cache-Control', 'no-store');
+      const refusal = operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
+      if (refusal) return c.json(terminalStateSchema.parse({ available: false, reason: refusal, sessions: [] }));
+      return c.json(await terminalStateFor(managerTerminalOwner(c.req.valid('param').id)));
+    })
+    .post('/workspace/managers/:id/native-terminal', paramZodValidator(managerIdParamSchema),
+      queryZodValidator(z.object({ fullAccess: z.literal('1').optional() })), async (c) => {
+      const refusal = operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
+      if (refusal) return c.json({ error: refusal }, 409);
+      const { id } = c.req.valid('param');
+      const claim = await managerEngine.claimNativeChat(id);
+      if ('error' in claim) return c.json({ error: claim.error }, claim.status);
+      let sessionId: string | undefined;
+      try {
+        const profile = await handoffEnv(claim.runner, claim.profile);
+        if ('error' in profile) return c.json({ error: profile.error }, 409);
+        const fullAccess = c.req.valid('query').fullAccess === '1';
+        const program = claim.runner === 'codex'
+          ? { file: resolveCodexExecutable(), args: [
+            ...(fullAccess ? ['--sandbox', 'danger-full-access', '--ask-for-approval', 'never'] : []), 'resume', claim.sessionId,
+          ] }
+          : { file: resolveClaudeExecutable(), args: [
+            ...(fullAccess ? ['--permission-mode', 'bypassPermissions'] : []), '--resume', claim.sessionId,
+          ] };
+        const env = { ...profile.env, CEZ_MANAGER_ID: id, CEZ_MANAGER_TURN: 'chat', CEZ_PROJECT_ID: '',
+          PATH: `${ensureManagerShim()}${delimiter}${process.env.PATH ?? ''}`,
+        };
+        const result = await terminalSessions.create({
+          runId: managerTerminalOwner(id), cwd: claim.cwd, label: `Manager · ${claim.runner} · ${fullAccess ? 'Full access' : 'Harness permissions'}`,
+          program, env,
+        });
+        if (!result.ok) return c.json({ error: result.reason }, 409);
+        sessionId = result.session.id;
+        terminalSessions.subscribe(sessionId, () => {
+          const current = terminalSessions.get(result.session.id);
+          if (!current || current.exitCode !== null) claim.release();
+        });
+        if (result.session.exitCode !== null) claim.release();
+        registerTerminalTopic(sessionId);
+        return c.json(terminalSessionSchema.parse(withTopic(result.session)), 201);
+      } catch (error) {
+        return c.json({ error: error instanceof Error ? error.message : String(error) }, 409);
+      } finally {
+        if (!sessionId) claim.release();
+      }
+    })
+    .get('/workspace/managers/:id/native-terminal/:sessionId/output', paramZodValidator(managerTerminalParams),
+      queryZodValidator(terminalOutputQuerySchema), (c) => {
+        const refusal = operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
+        if (refusal) return c.json({ error: refusal }, 409);
+        const { id, sessionId } = c.req.valid('param');
+        const result = managerTerminalFor(id, sessionId) ? terminalSessions.read(sessionId, c.req.valid('query').cursor ?? 0) : null;
+        if (!result) return c.json({ error: 'terminal session not found' }, 404);
+        c.header('Cache-Control', 'no-store');
+        return c.json(terminalOutputSchema.parse(result));
+      })
+    .post('/workspace/managers/:id/native-terminal/:sessionId/input', paramZodValidator(managerTerminalParams),
+      jsonZodValidator(terminalInputSchema), (c) => {
+        const refusal = operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
+        if (refusal) return c.json({ error: refusal }, 409);
+        const { id, sessionId } = c.req.valid('param');
+        if (!managerTerminalFor(id, sessionId)) return c.json({ error: 'terminal session not found' }, 404);
+        return c.json({ delivered: terminalSessions.write(sessionId, c.req.valid('json').data) });
+      })
+    .post('/workspace/managers/:id/native-terminal/:sessionId/resize', paramZodValidator(managerTerminalParams),
+      jsonZodValidator(terminalResizeSchema), (c) => {
+        const refusal = operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
+        if (refusal) return c.json({ error: refusal }, 409);
+        const { id, sessionId } = c.req.valid('param');
+        if (!managerTerminalFor(id, sessionId)) return c.json({ error: 'terminal session not found' }, 404);
+        const { cols, rows } = c.req.valid('json');
+        return c.json({ resized: terminalSessions.resize(sessionId, cols, rows) });
+      })
+    // The manager list also includes its attention counts.
     .get('/workspace/managers', async (c) => {
       const [managers, list] = await Promise.all([managerEngine.list(), attention.list().catch(() => undefined)]);
       const items: typeof managers = list ? managers.map((manager) => ({ ...manager, needsYou: managerNeedsYou(list.items, manager.id) })) : managers;
@@ -9644,6 +10650,15 @@ export function createAppParts(deps: ServerDeps) {
       const created = await managerEngine.create(c.req.valid('json'), { sid: deviceSid(c.req.header('x-cezar-sid')) });
       return 'error' in created ? c.json({ error: created.error }, created.status) : c.json(created, 201);
     })
+    .get('/workspace/managers/:id/records', paramZodValidator(managerIdParamSchema), async (c) => {
+      const result = await managerEngine.records(c.req.valid('param').id, c.req.query('projectId'));
+      return 'error' in result ? c.json({ error: result.error }, result.status) : c.json(result);
+    })
+    .post('/workspace/managers/:id/records', paramZodValidator(managerIdParamSchema), jsonZodValidator(managerProjectRecordCommandSchema), async (c) => {
+      const { projectId, command } = c.req.valid('json');
+      const result = await managerEngine.changeRecord(c.req.valid('param').id, projectId, command);
+      return 'error' in result ? c.json({ error: result.error }, result.status) : c.json(result);
+    })
     .get('/workspace/managers/:id', paramZodValidator(managerIdParamSchema), async (c) => {
       const manager = await managerEngine.summary(c.req.valid('param').id);
       return manager ? c.json(manager) : c.json(MANAGER_NOT_FOUND, 404);
@@ -9652,8 +10667,11 @@ export function createAppParts(deps: ServerDeps) {
       const updated = await managerEngine.update(c.req.valid('param').id, c.req.valid('json'), { sid: deviceSid(c.req.header('x-cezar-sid')) });
       return 'error' in updated ? c.json({ error: updated.error }, updated.status) : c.json(updated);
     })
-    .delete('/workspace/managers/:id', paramZodValidator(managerIdParamSchema), async (c) =>
-      (await managerEngine.remove(c.req.valid('param').id, { sid: deviceSid(c.req.header('x-cezar-sid')) })) ? c.json({ ok: true as const }) : c.json(MANAGER_NOT_FOUND, 404))
+    .delete('/workspace/managers/:id', paramZodValidator(managerIdParamSchema), async (c) => {
+      const { id } = c.req.valid('param');
+      if (managerEngine.hasNativeChat(id)) return c.json({ error: 'Exit the manager terminal before removing the manager.' }, 409);
+      return (await managerEngine.remove(id, { sid: deviceSid(c.req.header('x-cezar-sid')) })) ? c.json({ ok: true as const }) : c.json(MANAGER_NOT_FOUND, 404);
+    })
     .get('/workspace/managers/:id/messages', paramZodValidator(managerIdParamSchema), queryZodValidator(managerMessagesQuerySchema), (c) => {
       const { id } = c.req.valid('param');
       return managerStore.get(id) ? c.json(managerEngine.messages(id, c.req.valid('query'))) : c.json(MANAGER_NOT_FOUND, 404);
@@ -9676,6 +10694,7 @@ export function createAppParts(deps: ServerDeps) {
           if (card && !openAsk(card)) return c.json({ error: 'question already closed' }, 409);
         }
         if (reactivate === true && managerStore.get(id)?.inactive) await managerEngine.update(id, { active: true });
+        if (deps.semaphore?.releaseHold?.current()) return c.json({ error: 'Wait for the harness release before sending a manager message.' }, 409);
         if (!managerEngine.send(id, text, attachments, askId)) return c.json(MANAGER_NOT_FOUND, 404);
         return c.json((answered = { ok: true as const, attachments: attachments.length }));
       } finally {
@@ -9734,14 +10753,38 @@ export function createAppParts(deps: ServerDeps) {
       return 'error' in outcome ? c.json({ error: outcome.error }, outcome.status) : c.json(outcome);
     })
     // The agent's tools (`cez manager`): scope and the watch refusal live in the engine.
+    .get('/workspace/managers/:id/projects', paramZodValidator(managerIdParamSchema), queryZodValidator(z.object({
+      all: z.literal('1').optional(),
+    })), async (c) => {
+      const listing = await managerEngine.projectListing(c.req.valid('param').id, c.req.valid('query').all === '1');
+      return 'error' in listing ? c.json({ error: listing.error }, listing.status) : c.json(listing);
+    })
     .get('/workspace/managers/:id/snapshot', paramZodValidator(managerIdParamSchema), async (c) => {
       const snapshot = await managerEngine.snapshot(c.req.valid('param').id);
       return snapshot ? c.json(snapshot) : c.json(MANAGER_NOT_FOUND, 404);
+    })
+    .get('/workspace/managers/:id/agents', paramZodValidator(managerIdParamSchema), queryZodValidator(managerAgentsQuerySchema), async (c) => {
+      const outcome = await managerEngine.taskAccounts(c.req.valid('param').id, c.req.valid('query').projectId);
+      return 'error' in outcome ? c.json({ error: outcome.error }, outcome.status) : c.json(outcome);
     })
     .get('/workspace/managers/:id/task', paramZodValidator(managerIdParamSchema), queryZodValidator(managerTaskDetailQuerySchema), async (c) => {
       const { projectId, runId } = c.req.valid('query');
       const detail = await managerEngine.taskDetail(c.req.valid('param').id, projectId, runId);
       return 'error' in detail ? c.json({ error: detail.error }, detail.status) : c.json(detail);
+    })
+    .get('/workspace/managers/:id/artifacts', paramZodValidator(managerIdParamSchema), queryZodValidator(managerAgentsQuerySchema), async (c) => {
+      const result = await managerEngine.publishedArtifacts(c.req.valid('param').id, c.req.valid('query').projectId);
+      return 'error' in result ? c.json({ error: result.error }, result.status) : c.json(result);
+    })
+    .get('/workspace/managers/:id/scores', paramZodValidator(managerIdParamSchema), queryZodValidator(managerScoresQuerySchema), async (c): Promise<Response & (
+      TypedResponse<ScoresBody, 200, 'json'> | TypedResponse<{ error: string }, 400 | 403 | 404 | 409 | 502, 'json'>
+    )> => {
+      const result = await managerEngine.scores(c.req.valid('param').id, c.req.valid('query'));
+      return 'error' in result ? c.json({ error: result.error }, result.status) : c.json(result, 200);
+    })
+    .post('/workspace/managers/:id/improve', paramZodValidator(managerIdParamSchema), jsonZodValidator(managerAgentsQuerySchema), async (c) => {
+      const result = await managerEngine.improve(c.req.valid('param').id, c.req.valid('json').projectId);
+      return 'error' in result ? c.json({ error: result.error }, result.status) : c.json(result, 202);
     })
     .post('/workspace/managers/:id/tasks', paramZodValidator(managerIdParamSchema), jsonZodValidator(managerCreateTaskInputSchema), async (c) => {
       const created = await managerEngine.createTask(c.req.valid('param').id, c.req.valid('json'));
@@ -9751,6 +10794,14 @@ export function createAppParts(deps: ServerDeps) {
       const sent = await managerEngine.taskMessage(c.req.valid('param').id, c.req.valid('json'));
       return 'error' in sent ? c.json({ error: sent.error }, sent.status) : c.json(sent);
     })
+    .post('/workspace/managers/:id/task-finish', paramZodValidator(managerIdParamSchema), jsonZodValidator(managerFinishTaskInputSchema), async (c) => {
+      const result = await managerEngine.finishTask(c.req.valid('param').id, c.req.valid('json'));
+      return 'error' in result ? c.json({ error: result.error }, result.status) : c.json(result);
+    })
+    .post('/workspace/managers/:id/task-answer', paramZodValidator(managerIdParamSchema), jsonZodValidator(managerTaskAnswerInputSchema), async (c) => {
+      const result = await managerEngine.answerTask(c.req.valid('param').id, c.req.valid('json'));
+      return 'error' in result ? c.json({ error: result.error }, result.status) : c.json(result);
+    })
     .post('/workspace/managers/:id/follows', paramZodValidator(managerIdParamSchema), jsonZodValidator(managerFollowTaskInputSchema), async (c) => {
       const followed = await managerEngine.followTask(c.req.valid('param').id, c.req.valid('json'));
       return 'error' in followed ? c.json({ error: followed.error }, followed.status) : c.json(followed);
@@ -9758,6 +10809,10 @@ export function createAppParts(deps: ServerDeps) {
     .post('/workspace/managers/:id/task-cancel', paramZodValidator(managerIdParamSchema), jsonZodValidator(managerCancelTaskInputSchema), async (c) => {
       const cancelled = await managerEngine.cancelTask(c.req.valid('param').id, c.req.valid('json'));
       return 'error' in cancelled ? c.json({ error: cancelled.error }, cancelled.status) : c.json(cancelled);
+    })
+    .post('/workspace/managers/:id/task-budget', paramZodValidator(managerIdParamSchema), jsonZodValidator(managerTaskBudgetInputSchema), async (c) => {
+      const result = await managerEngine.raiseTaskBudget(c.req.valid('param').id, c.req.valid('json'));
+      return 'error' in result ? c.json({ error: result.error }, result.status) : c.json(result);
     })
     .post('/workspace/managers/:id/task-switch', paramZodValidator(managerIdParamSchema), jsonZodValidator(managerSwitchTaskInputSchema), async (c) => {
       const switched = await managerEngine.switchTask(c.req.valid('param').id, c.req.valid('json'));
@@ -9982,9 +11037,11 @@ export function createAppParts(deps: ServerDeps) {
     .route('/', taskTagsWorkspaceRoutes({ projectRoots: taskTagProjectRoots }))
     .route('/', skillsUpdateRoutes)
     .route('/', selfUpdateRoutes)
+    .route('/', factoryReleaseRoutes)
     .route('/', starCountRoutes)
     .route('/', previewRoutes)
     .route('/', workspaceConfigRoutes)
+    .route('/', operatorTerminalRoutes)
     .route('/', workspaceSecretsRoutes)
     .route('/', transferRoutes)
     .route('/', githubLoginRoutes)
@@ -10063,6 +11120,66 @@ export function createApp(deps: ServerDeps): ServerApp {
   return routed as unknown as ServerApp;
 }
 
+// Deliberately UNannotated: contract-parity compares the schema to this inferred shape (#1234).
+const workspaceConfigBody = (config: WorkspaceConfig, computerName: string) => ({
+  ...(config.operatorFullAccess ? { operatorFullAccess: true } : {}),
+  ...(config.factory?.improvement ? { factory: { improvement: factoryImprovementOverridesSchema.parse(config.factory.improvement) } } : {}),
+  branding: {
+    name: config.branding.name ?? 'cezar',
+    logoUrl: logoAssetUrl(),
+  },
+  computerName,
+  browseRoot: config.browseRoot,
+  projectsDir: config.projectsDir,
+  skillsAutoUpdate: config.skillsAutoUpdate ?? null,
+  effectiveSkillsAutoUpdate: effectiveSkillsAutoUpdate(config),
+  orgSkillsRepos: config.orgSkillsRepos ?? [],
+  systemPrompt: config.systemPrompt ?? null,
+  composerDefaults: {
+    autonomous: config.composerDefaults.autonomous ?? null,
+    worktree: config.composerDefaults.worktree ?? null,
+    inheritedAutonomous:
+      process.env.CEZ_AUTONOMOUS_DEFAULT === '0'
+        ? false
+        : process.env.CEZ_AUTONOMOUS_DEFAULT === '1'
+          ? true
+          : ('source-dependent' as const),
+    inheritedWorktree: effectiveComposerDefault(
+      undefined,
+      process.env.CEZ_WORKTREE_DEFAULT,
+      true,
+    ),
+  },
+  resources: {
+    maxParallel: config.resources.maxParallel,
+    maxMonitoringSessions: config.resources.maxMonitoringSessions,
+    idleTimeoutMinutes: config.resources.idleTimeoutMinutes,
+    monitoringWakeIntervalMinutes: config.resources.monitoringWakeIntervalMinutes,
+    autoResumeOnUsageLimit: config.resources.autoResumeOnUsageLimit,
+    memoryLimitMb: config.resources.memoryLimitMb,
+    worktreeRetentionDefault: config.resources.worktreeRetentionDefault,
+    worktreeIdleDaysDefault: config.resources.worktreeIdleDaysDefault,
+    archivedTaskDeleteDaysDefault: config.resources.archivedTaskDeleteDaysDefault,
+    diskGuard: {
+      minFreePercent: config.resources.diskGuard.minFreePercent,
+      minFreeGb: config.resources.diskGuard.minFreeGb,
+      maxWorktreesGb: config.resources.diskGuard.maxWorktreesGb,
+    },
+  },
+  // SPREAD, never `runner: maybeUndefined`: hono would type the key as always-present while
+  // `JSON.stringify` drops it, which is the exact drift `contract-parity` catches. And absent has
+  // to keep meaning "no opinion" here, or the fallback collapses into "always claude".
+  agentDefaults: {
+    ...(config.agentDefaults.runner !== undefined ? { runner: config.agentDefaults.runner } : {}),
+    // The stored bag is passthrough (index signature); the wire still carries it whole, the
+    // cast only names the keys the contract promises (#1234).
+    ...(config.agentDefaults.models !== undefined
+      ? { models: config.agentDefaults.models as NonNullable<WorkspaceConfigResponse['agentDefaults']['models']> }
+      : {}),
+  },
+});
+interface WorkspaceConfigBody extends ReturnType<typeof workspaceConfigBody> {}
+
 /** The status route's body: the configured thresholds (the guard's own copy is from its last pass). */
 function diskGuardStatusBody(status: DiskGuardStatus, thresholds: { minFreePercent: number; minFreeGb: number; maxWorktreesGb: number }) {
   return {
@@ -10092,7 +11209,16 @@ export function startServer(deps: ServerDeps, port: number): ServerType & { shut
   // scheduled while the cockpit kept showing them enabled. Registered or not,
   // pinning is the same statement: this process is serving that project.
   const warnAutomations = (message: string) => console.warn(`[cezar] ${message}`);
-  const automationCoordinator = new AutomationCoordinator({ listProjects, pinned: bootProjectId, warn: warnAutomations });
+  const automationCoordinator = new AutomationCoordinator({
+    listProjects, pinned: bootProjectId, warn: warnAutomations,
+    configureStore: (store, project) => {
+      ensureCredentialHealthAutomation(store, project.root);
+      ensureFixCiAutomation(store, project.root);
+      if (process.env.CEZ_SELF_IMPROVEMENT === '0' || store.get(FACTORY_AUTOMATION)) return;
+      ensureDataGitignore(project.root);
+      ensureFactoryAutomation(store);
+    },
+  });
   const bootAutomationStore = automationCoordinator.store(bootProjectId, deps.repoRoot)!;
   const sharedContexts = deps.contexts ?? new ProjectContexts({
     listProjects,
@@ -10129,6 +11255,7 @@ export function startServer(deps: ServerDeps, port: number): ServerType & { shut
     skillsUpdate,
     socketHub,
     automationsChanged: () => rescheduleAutomations(),
+    enableFactoryScoring: true,
   });
   // SECURITY: default to loopback. This server executes agents locally and its endpoints are
   // same-origin-trusted (only /api/health is CORS-open); binding to a non-loopback host would
@@ -10169,7 +11296,7 @@ export function startServer(deps: ServerDeps, port: number): ServerType & { shut
       const contextOf = async () => {
         const bootId = deps.bootProjectId ?? 'default';
         return projectId === bootId
-          ? { root: deps.repoRoot, manager: deps.manager, store: deps.store }
+          ? { id: projectId, root: deps.repoRoot, dataDir: join(deps.repoRoot, '.ai/cezar'), manager: deps.manager, store: deps.store }
           : await sharedContexts.context(projectId);
       };
       const dispatchEnabled = resolveCapabilities(process.env, deps.bindHost).dispatch;
@@ -10177,6 +11304,17 @@ export function startServer(deps: ServerDeps, port: number): ServerType & { shut
         projectId,
         store,
         timeZone: localTimeZone(),
+        ...(process.env.CEZ_SELF_IMPROVEMENT === '0' ? {} : {
+          checkFactory: async (definition: AutomationDefinition) => {
+            const context = await contextOf();
+            const id = projectId === bootProjectId
+              ? (await listProjects()).find(({ root }) => root === context.root)?.id ?? context.id
+              : context.id;
+            const result = await runFactoryAutomation({ project: { ...context, id }, store, definition, startedBy: 'automation' });
+            workspaceEvents.emit('automation-change', { project: projectId, automationId: definition.id, revision: definition.revision });
+            return result;
+          },
+        }),
         ...(project.github ? { github: { ...project.github, poller: new GithubPoller({ host: project.github.host }), onPullRequestClosed: (number, state) => reportPrClosed(project.root, number, state, { verify: true }) } } : {}),
         // Present unconditionally (unlike `github`, precomputed above from a sync remote parse):
         // whether the project actually has a tracker connection is resolved lazily, at poll time,

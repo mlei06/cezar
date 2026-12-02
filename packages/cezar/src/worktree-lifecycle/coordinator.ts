@@ -92,11 +92,12 @@ export class WorktreeLifecycleCoordinator {
     return gate?.needsAttention === true || lifecycleBusy(gate);
   }
   async requiresGate(runId: string): Promise<boolean> {
+    const run = this.runs.getRun(runId);
+    if (run?.replayOf) return false;
     const record = await this.readRecord(runId);
     // A pending operation always gates; a settled record gates only while scripts exist, so a
     // hook-free variant discard (which enrolls a record) leaves the legacy routes unchanged.
     if (record?.activeOperationId) return true;
-    const run = this.runs.getRun(runId);
     if (!record && run && !run.worktreePath) return false;
     if (record) {
       try { const config = await readLifecycleConfig(this.root); return config.config.afterCreate.length > 0 || config.config.beforeRemove.length > 0; }
@@ -146,9 +147,10 @@ export class WorktreeLifecycleCoordinator {
     };
   }
   private async enroll(runId: string): Promise<WorktreeLifecycleRecord> {
+    const run = this.runs.getRun(runId);
+    if (run?.replayOf) throw new LifecycleConflict('Replay worktrees use cleanup without lifecycle scripts.');
     const prior = await this.store.readWorktree(runId);
     if (prior) { this.context(prior); return prior; }
-    const run = this.runs.getRun(runId);
     if (!run) throw new LifecycleNotFound('Unknown task');
     if (!run.worktreePath) throw new LifecycleConflict('Task has no managed worktree');
     const record: WorktreeLifecycleRecord = {schemaVersion: 1, worktreeId: randomUUID(), runId,
@@ -167,8 +169,18 @@ export class WorktreeLifecycleCoordinator {
   }
   /** Caller already holds normal task admission. No second slot is acquired for setup. */
   async prepare(runId: string, base: string, pendingLaunch: LifecyclePendingLaunch, signal?: AbortSignal, choice: LifecycleBranchChoice = {}): Promise<{ready: boolean; path: string; branch: string; baseBranch: string; operationId?: string; seeded?: string[]}> {
+    const onCreated = (startCommit: string) => {
+      if (!this.runs.getRun(runId)?.startCommit) this.runs.updateRun(runId, {startCommit});
+    };
     const initialBranch = choice.branch ?? branchFor(runId);
     this.runs.flush();
+    if (this.runs.getRun(runId)?.replayOf) {
+      if (signal?.aborted) throw new Error('Preparation cancelled before materialization');
+      const wt = await this.materialize(choice, branch => createWorktree(this.root, runId, base, {
+        branch, onCreated, isolatedReplay: true,
+      }));
+      return { ready: true, ...wt };
+    }
     const prior = await this.readRecord(runId);
     let configured: Awaited<ReturnType<typeof readLifecycleConfig>>;
     try { configured = prior ? await readLifecycleConfig(this.root) : await readLifecycleConfigOrDefault(this.root); }
@@ -187,7 +199,7 @@ export class WorktreeLifecycleCoordinator {
       });
     }
     if (!prior && !configured.config.afterCreate.length && !configured.config.beforeRemove.length) {
-      const wt = await this.materialize(choice, branch => createWorktree(this.root, runId, base, {branch}));
+      const wt = await this.materialize(choice, branch => createWorktree(this.root, runId, base, {branch, onCreated}));
       const seeded = await seedAgentConfigLocalLayer(this.root, wt.path).catch(() => []);
       return {ready: true, ...wt, seeded};
     }
@@ -219,7 +231,7 @@ export class WorktreeLifecycleCoordinator {
         if (signal?.aborted) throw new Error('Preparation cancelled before materialization');
         {
           // Dry run mocks agents and script execution only; git and the store stay real (#1358 review).
-          const wt = await this.materialize({...choice, branch: record.branch ?? choice.branch}, branch => createWorktreeWithOutcome(this.root, runId, base, {branch}));
+          const wt = await this.materialize({...choice, branch: record.branch ?? choice.branch}, branch => createWorktreeWithOutcome(this.root, runId, base, {branch, onCreated}));
           record.worktreePath = wt.path; record.branch = wt.branch;
           this.runs.updateRun(runId, {worktreePath: wt.path, branch: wt.branch, baseBranch: wt.baseBranch, worktreeReclaimedAt: undefined});
           await seedAgentConfigLocalLayer(this.root, wt.path).catch(() => []);

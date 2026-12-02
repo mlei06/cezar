@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { worktreeLifecycleConfigSchema } from './worktree-lifecycle.ts';
 import { type Runner, runnerSchema, perRunner } from './runners.ts';
+import { factoryImprovementOverridesSchema, factoryImprovementPatchSchema } from './factory.ts';
 import { managerConfirmSchema } from './managers.ts';
 import { MAX_SAVED_WORKSPACE_LAYOUTS, savedWorkspaceLayoutSchema } from './workspace-layouts.ts';
 
@@ -11,6 +12,17 @@ import { MAX_SAVED_WORKSPACE_LAYOUTS, savedWorkspaceLayoutSchema } from './works
  *
  * Node-free by construction (see README rule 1) — `zod` and the sibling contract modules only.
  */
+
+export const workspaceOperatorOpenInputSchema = z.object({
+  runner: z.enum(['codex', 'claude', 'opencode']),
+  profile: z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/).optional(),
+  fullAccess: z.boolean().optional(),
+  resume: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,199}$/).optional(),
+}).strict();
+export type WorkspaceOperatorOpenInput = z.infer<typeof workspaceOperatorOpenInputSchema>;
+
+export const workspaceOperatorPermissionsInputSchema = workspaceOperatorOpenInputSchema.pick({ fullAccess: true, resume: true }).required();
+export type WorkspaceOperatorPermissionsInput = z.infer<typeof workspaceOperatorPermissionsInputSchema>;
 
 // ---- workspace settings (`GET/PUT /api/v1/workspace/config`) --------------------------------
 
@@ -29,6 +41,8 @@ import { MAX_SAVED_WORKSPACE_LAYOUTS, savedWorkspaceLayoutSchema } from './works
  * was wider than the server has ever been.
  */
 export const workspaceConfigResponseSchema = z.object({
+  operatorFullAccess: z.boolean().optional(),
+  factory: z.object({ improvement: factoryImprovementOverridesSchema }).optional(),
   branding: z.object({
     name: z.string(),
     logoUrl: z.string().nullable(),
@@ -93,6 +107,8 @@ export type WorkspaceConfigResponse = z.infer<typeof workspaceConfigResponseSche
  * the next load's `.catch`.
  */
 export const setWorkspaceConfigInputSchema = z.object({
+  operatorFullAccess: z.boolean().optional(),
+  factory: z.strictObject({ improvement: factoryImprovementPatchSchema }).optional(),
   branding: z.object({
     name: z.string().trim().min(1).max(80).nullable().optional(),
   }).optional(),
@@ -440,6 +456,7 @@ export type RunnerModels = z.infer<typeof runnerModelsSchema>;
 
 /** `GET /api/v1/config` — every Settings → Agents knob in one read. */
 export const configResponseSchema = z.object({
+  factory: z.object({ improvement: factoryImprovementOverridesSchema }).optional(),
   worktreeLifecycle: worktreeLifecycleConfigSchema.optional(),
   worktreeLifecycleRevision: z.string().optional(),
   baseBranch: z.string().nullable(),
@@ -504,6 +521,7 @@ export type SetConfigResponse = z.infer<typeof setConfigResponseSchema>;
  * another runner's preset.
  */
 export const setConfigInputSchema = z.object({
+  factory: z.strictObject({ improvement: factoryImprovementPatchSchema }).optional(),
   worktreeLifecycle: worktreeLifecycleConfigSchema.nullable().optional(),
   worktreeLifecycleRevision: z.string().nullable().optional(),
   baseBranch: z.string().trim().min(1).max(200).nullable().optional(),

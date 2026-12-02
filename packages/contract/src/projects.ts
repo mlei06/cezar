@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { trackerKindSchema } from './tracker.ts';
+import { forgeKindSchema } from './health.ts';
 
 /**
  * The project-registry family: `GET/POST/PATCH/DELETE /api/v1/projects`, the folder picker
@@ -35,7 +36,7 @@ export const projectListEntrySchema = z.object({
   branch: z.string().optional(),
   /** Which forge this project's remote belongs to (#698) — classified server-side from the
    *  remote URL alone. Gates the project group's GitHub nav item; omitted = no forge remote. */
-  forge: z.literal('github').optional(),
+  forge: forgeKindSchema.optional(),
   /**
    * The remote's web root, `https://github.com/owner/repo`. Rebuilt server-side from the parsed
    * remote rather than passed through, so a remote carrying credentials cannot leak into the
@@ -165,8 +166,8 @@ export const updateProjectInputSchema = z
 export type UpdateProjectInput = z.infer<typeof updateProjectInputSchema>;
 
 /**
- * `POST /api/v1/projects/checkout` (multi-project spec, step 4.3) — the clone-from-GitHub body.
- * `name` defaults server-side to the repo name; `checkoutId` is the cockpit's own correlation
+ * `POST /api/v1/projects/checkout` (multi-project spec, step 4.3) — the GitHub or Azure Repos checkout body.
+ * `name` defaults server-side to the repo name (with spaces replaced by hyphens for Azure); `checkoutId` is the cockpit's own correlation
  * token, echoed on every `checkout-progress` event so two tabs cloning at once never render each
  * other's progress.
  */

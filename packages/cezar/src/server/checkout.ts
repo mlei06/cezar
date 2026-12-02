@@ -2,6 +2,8 @@ import { execFile, spawn } from 'node:child_process';
 import { ghEnv } from '../core/gh-env.ts';
 import { lstat, mkdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
+import { createAzureAuth } from './forge/azure/auth.ts';
+import { azureWebRoot, parseAzureRemote } from './forge/azure/remote.ts';
 import { isAbsolutePath } from '../paths.ts';
 
 /**
@@ -61,7 +63,7 @@ export type CheckoutFailure =
 
 export type CheckoutResult = { ok: true; target: string; name: string } | CheckoutFailure;
 
-/** A GitHub repo reference the clone flow accepts. */
+/** A normalized repository reference the clone flow accepts. */
 export interface RepoRef {
   owner: string;
   repo: string;
@@ -117,6 +119,21 @@ export function parseRepoRef(input: string): RepoRef | null {
     repo,
     slug: `${owner}/${repo}`,
     cloneUrl: `https://github.com/${owner}/${repo}.git`,
+  };
+}
+
+/** Normalize supported clone URLs before recording them in an approval card. */
+export function checkoutRef(input: string): RepoRef | null {
+  const github = parseRepoRef(input);
+  if (github) return github;
+  const azure = parseAzureRemote(input);
+  if (!azure || ![azure.org, azure.project, azure.repo].every((part) =>
+    part !== '.' && part !== '..' && !/[\\/?#\p{Cc}]/u.test(part))) return null;
+  return {
+    owner: azure.org,
+    repo: azure.repo.replaceAll(' ', '-'),
+    slug: `${azure.org}/${azure.project}/${azure.repo}`,
+    cloneUrl: azureWebRoot(azure),
   };
 }
 
@@ -308,8 +325,30 @@ export const dryRunCloneRunner: CloneRunner = async (ref, dir, onLine) => {
   return { ok: true };
 };
 
+function azureCloneRunner(env: NodeJS.ProcessEnv): CloneRunner {
+  return async (ref, dir, onLine, signal) => {
+    const remote = parseAzureRemote(ref.cloneUrl);
+    if (!remote) return { ok: false, error: 'Invalid Azure Repos checkout URL' };
+    const auth = await createAzureAuth(remote, { env }).get();
+    if (!auth.ok) return { ok: false, error: auth.reason };
+    onLine('Cloning Azure repository…');
+    return new Promise((done) => {
+      execFile('git', [
+        '-c', 'http.followRedirects=false',
+        '--config-env=http.https://dev.azure.com/.extraHeader=CEZ_AZURE_CLONE_AUTH',
+        'clone', '--', ref.cloneUrl, dir,
+      ], {
+        signal, timeout: CLONE_TIMEOUT_MS,
+        env: { ...env, GIT_TERMINAL_PROMPT: '0', CEZ_AZURE_CLONE_AUTH: `Authorization: ${auth.credential.header}` },
+      }, (error) => done(error
+        ? { ok: false, error: 'Azure clone failed. Check repository access and the Azure DevOps credential.' }
+        : { ok: true }));
+    });
+  };
+}
+
 export interface CheckoutOptions {
-  /** Raw user input: `owner/repo` or a GitHub URL. */
+  /** Raw user input: a GitHub reference or Azure Repos URL. */
   url: string;
   /** Target folder name; defaults to the repo name. */
   name?: string | undefined;
@@ -320,10 +359,11 @@ export interface CheckoutOptions {
   signal?: AbortSignal | undefined;
   /** Test seam; defaults to `gh` (or the dry-run fake under `CEZ_DRY_RUN=1`). */
   run?: CloneRunner;
+  azureEnv?: NodeJS.ProcessEnv;
 }
 
 /**
- * Clone a GitHub repo into `<projectsDir>/<name>`, streaming progress.
+ * Clone a supported repository into `<projectsDir>/<name>`, streaming progress.
  *
  * Answers only when the clone has finished (the spec's "long-running: answers
  * when the clone finishes"); the dialog's liveness comes from `onProgress`.
@@ -331,9 +371,9 @@ export interface CheckoutOptions {
  * registered — registration is the caller's job, and only on `ok: true`.
  */
 export async function checkoutRepo(opts: CheckoutOptions): Promise<CheckoutResult> {
-  const ref = parseRepoRef(opts.url);
+  const ref = checkoutRef(opts.url);
   if (!ref) {
-    return { ok: false, status: 400, error: `not a GitHub repository: ${opts.url.trim().slice(0, 200)}` };
+    return { ok: false, status: 400, error: 'Expected a GitHub or Azure Repos URL' };
   }
   const name = (opts.name ?? '').trim() === '' ? ref.repo : (opts.name ?? '').trim();
   if (!isValidCheckoutName(name)) {
@@ -370,7 +410,8 @@ export async function checkoutRepo(opts: CheckoutOptions): Promise<CheckoutResul
   const emit = (event: Omit<CheckoutProgressEvent, 'name' | 'checkoutId'>): void =>
     opts.onProgress({ ...event, name, ...(opts.checkoutId ? { checkoutId: opts.checkoutId } : {}) });
 
-  const run = opts.run ?? (process.env.CEZ_DRY_RUN === '1' ? dryRunCloneRunner : ghCloneRunner);
+  const run = opts.run ?? (process.env.CEZ_DRY_RUN === '1' ? dryRunCloneRunner
+    : parseAzureRemote(ref.cloneUrl) ? azureCloneRunner(opts.azureEnv ?? process.env) : ghCloneRunner);
   let outcome: Awaited<ReturnType<CloneRunner>>;
   try {
     outcome = await run(ref, target, (line) => emit({ phase: 'cloning', line }), opts.signal);

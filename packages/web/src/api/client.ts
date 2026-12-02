@@ -5,7 +5,7 @@ import type {
   lifecyclePreviewInputSchema, lifecycleListQuerySchema, LifecycleOutputResponse,
   LifecyclePreviewResponse, LifecycleActionInput, StartLifecycleRemovalInput,
 } from '@open-mercato/cezar-api-client'
-import { AGENT_SETUP_FORCE_HEADER, AGENT_SETUP_JOINED_HEADER, AGENT_SETUP_LATEST_HEADER, deferredAlreadyStartedSchema, trackerReadScope, resolveApiUrl, workspaceBrandingLogoResponseSchema } from '@open-mercato/cezar-api-client'
+import { AGENT_SETUP_FORCE_HEADER, AGENT_SETUP_JOINED_HEADER, AGENT_SETUP_LATEST_HEADER, deferredAlreadyStartedSchema, trackerReadScope, resolveApiUrl, runMetricsSchema, runScoresResponseSchema, workspaceBrandingLogoResponseSchema } from '@open-mercato/cezar-api-client'
 import type {
   DetectedUrlsResponse,
   DiscoveredCommandsResponse,
@@ -63,6 +63,8 @@ import type {
   CancelResponse,
   ChangesPayload,
   RunArtifactsResponse,
+  RunMetrics,
+  RunScoresResponse,
   ArtifactsBySubjectResponse,
   ProjectAssetsResponse,
   ImpactSubjectInput,
@@ -1114,12 +1116,20 @@ export async function saveProjectSecret(name: string, input: SecretValueInput): 
   await expectNoContent(await cez.api.v1.p[':projectId'].secrets[':name'].$put(
     { param: { projectId: queryScope(), name }, json: input }))
 }
+export async function describeProjectSecret(name: string, description: string): Promise<void> {
+  await expectNoContent(await cez.api.v1.p[':projectId'].secrets[':name'].$patch(
+    { param: { projectId: queryScope(), name }, json: { description } }))
+}
 export async function removeProjectSecret(name: string): Promise<void> {
   await expectNoContent(await cez.api.v1.p[':projectId'].secrets[':name'].$delete(
     { param: { projectId: queryScope(), name } }))
 }
 export async function saveWorkspaceSecret(name: string, input: SecretValueInput): Promise<void> {
   await expectNoContent(await cez.api.v1.workspace.secrets[':name'].$put({ param: { name }, json: input }))
+}
+export async function describeWorkspaceSecret(name: string, description: string): Promise<void> {
+  await expectNoContent(await cez.api.v1.workspace.secrets[':name'].$patch(
+    { param: { name }, json: { description } }))
 }
 export async function removeWorkspaceSecret(name: string): Promise<void> {
   await expectNoContent(await cez.api.v1.workspace.secrets[':name'].$delete({ param: { name } }))
@@ -1435,6 +1445,26 @@ export async function getRunArtifacts(id: string, opts?: ReadOptions): Promise<R
   )
 }
 
+export async function getRunScores(id: string, opts?: ReadOptions): Promise<RunScoresResponse> {
+  return runScoresResponseSchema.parse(await unwrap(
+    await cez.api.v1.p[':projectId'].runs[':id'].scores.$get(
+      { param: { projectId: queryScope(), id: encodeURIComponent(id) } },
+      init(opts),
+    ),
+    runPath(id, '/scores'),
+  ))
+}
+
+export async function getRunMetrics(id: string, opts?: ReadOptions): Promise<RunMetrics> {
+  return runMetricsSchema.parse(await unwrap(
+    await cez.api.v1.p[':projectId'].runs[':id'].metrics.$get(
+      { param: { projectId: queryScope(), id: encodeURIComponent(id) } },
+      init(opts),
+    ),
+    runPath(id, '/metrics'),
+  ))
+}
+
 /** A listed name (`file` or `folder/file`) as URL path segments, so a nested page's relative
  *  `<img src>` resolves inside its own folder. */
 function artifactPath(name: string): string {
@@ -1451,6 +1481,45 @@ export function getRunArtifactText(id: string, name: string, opts?: ReadOptions)
 export function runArtifactRawUrl(id: string, name: string, version?: number): string {
   const kept = version === undefined ? '' : `?v=${version}`
   return apiPath(runPath(id, `/artifacts/${artifactPath(name)}${kept}`))
+}
+
+export async function getPublishedArtifacts(runId?: string, opts?: ReadOptions) {
+  return unwrap(await cez.api.v1.p[':projectId']['published-artifacts'].$get({
+    param: { projectId: queryScope() }, query: { runId },
+  }, init(opts)), '/published-artifacts')
+}
+
+export async function publishTaskArtifact(input: { runId: string; name: string; version?: number; supportingFiles?: string[] }) {
+  return unwrap(await cez.api.v1.p[':projectId']['published-artifacts'].$post({
+    param: { projectId: queryScope() }, json: input,
+  }), '/published-artifacts')
+}
+
+export async function deletePublishedArtifact(id: string) {
+  return unwrap(await cez.api.v1.p[':projectId']['published-artifacts'][':id'].$delete({
+    param: { projectId: queryScope(), id },
+  }), '/published-artifacts')
+}
+
+export async function revealPublishedArtifact(id: string) {
+  return unwrap(await cez.api.v1.p[':projectId']['published-artifacts'][':id'].reveal.$post({
+    param: { projectId: queryScope(), id },
+  }), '/published-artifacts')
+}
+
+export async function revealTaskArtifact(runId: string, name: string, version?: number) {
+  return unwrap(await cez.api.v1.p[':projectId'].runs[':id'].artifacts.reveal.$post({
+    param: { projectId: queryScope(), id: runId }, json: { name, version },
+  }), runPath(runId, '/artifacts/reveal'))
+}
+
+export function publishedArtifactUrl(id: string, name: string, mode?: 'preview' | 'download'): string {
+  return apiPath(`/published-artifacts/${encodeURIComponent(id)}/files/${artifactPath(name)}${mode ? `?${mode}=1` : ''}`)
+}
+
+export function getPublishedArtifactText(id: string, name: string, opts?: ReadOptions): Promise<string> {
+  return requestText(`/published-artifacts/${encodeURIComponent(id)}/files/${artifactPath(name)}`,
+    { method: 'GET', signal: opts?.signal })
 }
 
 /** `pr:<n>` / `spec:<path>` — the `GET /artifacts?subject=` spelling of a subject. */
@@ -2105,6 +2174,68 @@ export async function getOpenTargets(opts?: ReadOptions): Promise<OpenTargetsRes
     ),
     '/open-targets',
   )
+}
+
+export async function openWorkspaceOperator(input: import('@open-mercato/cezar-api-client').WorkspaceOperatorOpenInput) {
+  return unwrap(await cez.api.v1.workspace.operator.open.$post({ json: input }), '/workspace/operator/open')
+}
+
+const managerNativeTerminal = cez.api.v1.workspace.managers[':id']['native-terminal']
+
+export async function getManagerNativeTerminal(id: string): Promise<TerminalState> {
+  return unwrap(await managerNativeTerminal.$get({ param: { id } }), '/workspace/managers/native-terminal')
+}
+
+export async function openManagerNativeTerminal(id: string, fullAccess: boolean): Promise<TerminalSession> {
+  return unwrap(await managerNativeTerminal.$post({ param: { id }, query: fullAccess ? { fullAccess: '1' } : {} }), '/workspace/managers/native-terminal')
+}
+
+export function managerNativeTerminalIo(id: string, sessionId: string) {
+  const route = managerNativeTerminal[':sessionId']
+  const param = { id, sessionId }
+  return {
+    read: async (cursor: number): Promise<TerminalOutput> => unwrap(
+      await route.output.$get({ param, query: { cursor: String(cursor) } }), '/workspace/managers/native-terminal/output'),
+    write: async (data: string): Promise<void> => {
+      await unwrap(await route.input.$post({ param, json: { data } }), '/workspace/managers/native-terminal/input')
+    },
+    resize: async (cols: number, rows: number): Promise<void> => {
+      await unwrap(await route.resize.$post({ param, json: { cols, rows } }), '/workspace/managers/native-terminal/resize')
+    },
+  }
+}
+
+const operatorTerminal = cez.api.v1.workspace.operator.terminal
+
+export async function getOperatorTerminal(): Promise<TerminalState> {
+  return unwrap(await operatorTerminal.$get(), '/workspace/operator/terminal')
+}
+
+export async function createOperatorTerminal(input: import('@open-mercato/cezar-api-client').WorkspaceOperatorOpenInput): Promise<TerminalSession> {
+  return unwrap(await operatorTerminal.$post({ json: input }), '/workspace/operator/terminal')
+}
+
+export async function resumeOperatorWithPermissions(sessionId: string, input: import('@open-mercato/cezar-api-client').WorkspaceOperatorPermissionsInput): Promise<TerminalSession> {
+  return unwrap(await operatorTerminal[':sessionId'].permissions.$post({ param: { sessionId }, json: input }), '/workspace/operator/terminal/permissions')
+}
+
+export async function stopOperatorTerminal(sessionId: string): Promise<void> {
+  await unwrap(await operatorTerminal[':sessionId'].$delete({ param: { sessionId } }), '/workspace/operator/terminal')
+}
+
+export function operatorTerminalIo(sessionId: string) {
+  const route = operatorTerminal[':sessionId']
+  const param = { sessionId }
+  return {
+    read: async (cursor: number): Promise<TerminalOutput> => unwrap(
+      await route.output.$get({ param, query: { cursor: String(cursor) } }), '/workspace/operator/terminal/output'),
+    write: async (data: string): Promise<void> => {
+      await unwrap(await route.input.$post({ param, json: { data } }), '/workspace/operator/terminal/input')
+    },
+    resize: async (cols: number, rows: number): Promise<void> => {
+      await unwrap(await route.resize.$post({ param, json: { cols, rows } }), '/workspace/operator/terminal/resize')
+    },
+  }
 }
 
 /** Open the ACTIVE PROJECT's own folder in the chosen local app (Settings → "Project folder").
@@ -3258,6 +3389,27 @@ export async function getRunTerminalCommands(id: string): Promise<DiscoveredComm
 }
 
 /* ── The project terminal (#1526): the same shells, opened in the project root ──────────────── */
+
+const projectBrowser = cez.api.v1.p[':projectId']['browser-sessions']
+
+export function projectBrowserClient(projectId: string) {
+  const param = { projectId }
+  return {
+    list: async () => unwrap(await projectBrowser.$get({ param }), '/browser-sessions'),
+    start: async (json: import('@open-mercato/cezar-api-client').ProjectBrowserCreateInput) =>
+      unwrap(await projectBrowser.$post({ param, json }), '/browser-sessions'),
+    close: async (sessionId: string) =>
+      unwrap(await projectBrowser[':sessionId'].$delete({ param: { projectId, sessionId } }), '/browser-sessions'),
+    navigate: async (sessionId: string, url: string) =>
+      unwrap(await projectBrowser[':sessionId'].navigate.$post({ param: { projectId, sessionId }, json: { url } }), '/browser-sessions/navigate'),
+    action: async (sessionId: string, json: import('@open-mercato/cezar-api-client').ProjectBrowserAction) =>
+      unwrap(await projectBrowser[':sessionId'].action.$post({ param: { projectId, sessionId }, json }), '/browser-sessions/action'),
+    control: async (sessionId: string, taskId: string | null) =>
+      unwrap(await projectBrowser[':sessionId'].control.$post({ param: { projectId, sessionId }, json: { taskId } }), '/browser-sessions/control'),
+    screenshot: (sessionId: string, frame: number) =>
+      `/api/v1/p/${encodeURIComponent(projectId)}/browser-sessions/${encodeURIComponent(sessionId)}/screenshot?frame=${frame}`,
+  }
+}
 
 export async function getProjectTerminal(): Promise<TerminalState> {
   return unwrap(await cez.api.v1.p[':projectId'].terminal.$get({ param: { projectId: queryScope() } }), '/terminal')

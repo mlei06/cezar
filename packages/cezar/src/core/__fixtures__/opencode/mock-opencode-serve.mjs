@@ -87,6 +87,12 @@ const info = (extra) => ({
   ...extra,
 });
 
+function recordCapabilityRequest(request) {
+  if (process.env.D3_MOCK_REQUESTS_FILE) {
+    appendFileSync(process.env.D3_MOCK_REQUESTS_FILE, JSON.stringify(request) + '\n');
+  }
+}
+
 const server = createServer((req, res) => {
   const url = req.url ?? '';
   if (process.env.MOCK_REQUESTS_FILE) appendFileSync(process.env.MOCK_REQUESTS_FILE, `${req.method} ${url}\n`);
@@ -107,6 +113,7 @@ const server = createServer((req, res) => {
     return;
   }
   if (req.method === 'GET' && url.startsWith('/session/') && !url.slice('/session/'.length).includes('/')) {
+    recordCapabilityRequest({ method: 'GET', url });
     // Reopening a session (#1193): only the mock's own session still exists.
     if (url !== `/session/${SESSION_ID}`) {
       res.writeHead(404, { 'content-type': 'application/json' });
@@ -188,6 +195,9 @@ const server = createServer((req, res) => {
           return '';
         }
       })();
+      recordCapabilityRequest({
+        method: 'POST', url, text: promptText, hasRevokedKey: Boolean(process.env.D3_REVOKED_KEY),
+      });
       if (process.env.MOCK_PROMPTS_FILE) appendFileSync(process.env.MOCK_PROMPTS_FILE, `${JSON.stringify(promptText)}\n`);
       const script = promptText.includes('#drop-then-die')
         ? 'drop-then-die'

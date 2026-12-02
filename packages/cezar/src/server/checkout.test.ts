@@ -11,13 +11,14 @@ import {
 } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { RunStore } from '../runs/store.ts';
 import type { RunManager } from '../workflows/run.ts';
 import { mergeWriteWorkspaceConfig } from '../workspace/config.ts';
 import { clearProjectProbeCache, registerProject } from '../workspace/projects.ts';
 import {
+  checkoutRef,
   checkoutRepo,
   cleanupCheckout,
   ghCloneArgs,
@@ -237,6 +238,35 @@ describe('checkoutRepo — clone, failure cleanup, existing target', () => {
       ...opts,
     });
   };
+
+  it('normalizes an Azure URL and gives the clone runner a credential-free target', async () => {
+    const url = 'https://user:password@dev.azure.com/example/Shop%20App/_git/Web%20UI';
+    const clone = vi.fn<CloneRunner>(async () => ({ ok: true }));
+    expect(await run({ url, run: clone })).toMatchObject({ ok: true, target: join(root, 'Web-UI') });
+    expect(clone.mock.calls[0]?.[0].cloneUrl).toBe('https://dev.azure.com/example/Shop%20App/_git/Web%20UI');
+    expect(checkoutRef('https://dev.azure.com/example/%2e%2e/_git/web')).toBeNull();
+  });
+
+  it.skipIf(process.platform === 'win32')('uses an ephemeral host-scoped Azure authorization header', async () => {
+    delete process.env.CEZ_DRY_RUN;
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    const record = join(root, 'git-call.json');
+    writeFileSync(join(bin, 'git'), [
+      `#!${process.execPath}`,
+      "const fs = require('node:fs');",
+      "fs.writeFileSync(process.env.CLONE_TEST_RECORD, JSON.stringify({ args: process.argv.slice(2), header: process.env.CEZ_AZURE_CLONE_AUTH }));",
+    ].join('\n'), { mode: 0o755 });
+    const url = 'https://dev.azure.com/example/shop/_git/web';
+    expect(await run({
+      url,
+      azureEnv: { ...process.env, PATH: bin + delimiter + process.env.PATH, AZURE_DEVOPS_EXT_PAT: 'sample-token', CLONE_TEST_RECORD: record },
+    })).toMatchObject({ ok: true });
+    expect(JSON.parse(readFileSync(record, 'utf8'))).toEqual({
+      args: ['-c', 'http.followRedirects=false', '--config-env=http.https://dev.azure.com/.extraHeader=CEZ_AZURE_CLONE_AUTH', 'clone', '--', url, join(root, 'web')],
+      header: `Authorization: Basic ${Buffer.from(':sample-token').toString('base64')}`,
+    });
+  });
 
   /** A runner that writes a plausible half-clone and then fails — the shape a
    *  killed `git clone` leaves behind. */

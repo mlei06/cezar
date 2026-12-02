@@ -1,3 +1,4 @@
+import { TaskBudgetMarker } from '@/components/task-budget-marker'
 import { ScheduledTasks } from '@/components/scheduled-tasks'
 import { useScheduledTasksGate } from '@/lib/scheduled-tasks-gate'
 import { runModelLine, titleWithModel } from '@/lib/actual-model'
@@ -323,12 +324,16 @@ export function TasksOverview({
   const strips = React.useMemo(() => compareGroups(matching, view), [matching, view])
   const finished = React.useMemo(() => finishedRunCount(all), [all])
   // The time column is headed for what it prints, which follows the sort.
-  const columns = React.useMemo(
+  const columnChoices = React.useMemo(
     () =>
       taskColumnsForCapabilities({ tokens: showTokens, cost: showCost }).map((column) =>
         column.id === 'started' ? { ...column, label: sortTimeLabel(sortBy) } : column,
       ),
     [showTokens, showCost, sortBy],
+  )
+  const columns = React.useMemo(
+    () => columnChoices.filter((column) => !column.hideWhileFolded || isColumnExpanded(column.id, expandedColumns)),
+    [columnChoices, expandedColumns],
   )
   const unread = React.useMemo(() => unreadDoneCount(all), [all])
   const tableWindow = useWindowedRows<HTMLTableSectionElement>(items.length)
@@ -428,7 +433,7 @@ export function TasksOverview({
             onSortByChange={setSortBy}
             columns={
               <TaskColumnsMenu
-                columns={columns}
+                columns={columnChoices}
                 expandedColumns={expandedColumns}
                 onToggle={onToggleColumn}
                 disabled={columnsPending}
@@ -1474,6 +1479,18 @@ function TaskTableCell({
           {cost || <Dash />}
         </td>
       )
+    case 'outcomeScore':
+    case 'efficiencyScore':
+    case 'mainCause': {
+      const summary = run.scoreSummary?.finishedAt === run.finishedAt ? run.scoreSummary : undefined
+      const score = column.id === 'outcomeScore' ? summary?.outcome : column.id === 'efficiencyScore' ? summary?.efficiency : undefined
+      const label = column.id === 'mainCause' ? summary?.mainCause : score?.label
+      return (
+        <td data-column-id={column.id} className={cn(TD_BASE, 'text-xs capitalize')}>
+          {label ? <span title={score ? score.pass ? 'Pass' : 'Fail' : undefined}>{label.replaceAll('-', ' ')}</span> : <Dash />}
+        </td>
+      )
+    }
     case 'planLimit': {
       const cell = planLimitCell(run, planWindows, defaultRunner)
       return (
@@ -1581,6 +1598,7 @@ function TitleCell({
         {quiet ? <StatusDescription id={statusId} attention={deriveAttention(run)} /> : null}
         {unread ? <UnreadMarker /> : null}
       </Link>
+      <TaskBudgetMarker run={run} />
       {/* One chip plus `+N`: the title keeps the cell's width. */}
       <RunTagChips tags={run.tags} max={1} className="shrink-0" />
       {/* What a DISPATCHED row is for — `review` or `implement` — so a tester can tell a child
@@ -1748,6 +1766,7 @@ const TaskCard = React.memo(function TaskCard({
       )}
     >
       {runTitle(run)}
+      <TaskBudgetMarker run={run} />
       {quiet ? <StatusDescription id={statusId} attention={attention} /> : null}
       {unread ? <UnreadMarker /> : null}
     </Link>

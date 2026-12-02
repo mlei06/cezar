@@ -65,6 +65,13 @@ afterEach(() => {
 })
 
 describe('ActionCard', () => {
+  it('shows the project and requested access before approving an attachment', () => {
+    renderCard(actionMessage(1, { action: { type: 'attach-project', projectId: 'alpha', access: 'write' } }))
+    const card = screen.getByRole('region', { name: 'Attach alpha with write access' })
+    expect(within(card).getByText('Meblohand')).toBeTruthy()
+    expect(within(card).getByText('Write')).toBeTruthy()
+  })
+
   it('fills the column with two equal 40 px buttons on a phone, natural width on a desktop', () => {
     renderCard(actionMessage(1))
     const card = screen.getByRole('region', { name: 'Merge #12 — Fix the thing' })

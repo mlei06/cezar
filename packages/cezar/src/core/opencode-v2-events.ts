@@ -18,9 +18,15 @@ export class OpencodeV2Events {
   normalize(value: unknown): OpencodeMappedEvent[] {
     if (!record(value) || typeof value.type !== 'string' || !record(value.data)) return [];
     const data = value.data;
-    if (data.sessionID !== this.sessionId) return [];
     const type = value.type;
     const event = (type: string, properties: Record<string, unknown>): OpencodeMappedEvent => ({ type, properties });
+    if (type === 'form.created') {
+      const form = data.form;
+      if (!record(form) || form.sessionID !== this.sessionId || !record(form.metadata) || form.metadata.kind !== 'question') return [];
+      return [event('question.asked', { id: form.id, sessionID: this.sessionId, fields: form.fields })];
+    }
+    if (data.sessionID !== this.sessionId) return [];
+    if (type === 'form.cancelled') return [event('question.cancelled', { id: data.id })];
     if (type === 'session.idle') return [event('session.idle', { sessionID: this.sessionId })];
     if (type === 'session.execution.failed') {
       return [event('session.error', { sessionID: this.sessionId, error: data.error })];

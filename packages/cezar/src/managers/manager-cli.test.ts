@@ -20,6 +20,10 @@ function harness(env: Record<string, string> = {}, manager: Record<string, unkno
     fetch: vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
       const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
       calls.push({ url: String(url), method: init?.method ?? 'GET', ...(body !== undefined ? { body } : {}) });
+      if (String(url).endsWith('/projects?all=1')) return Response.json({
+        projects: [{ id: 'alpha', name: 'Alpha', root: '/projects/alpha', status: 'ok', forge: 'github',
+          access: 'write', supervisors: [{ id: 'm1', name: 'Lead', access: 'write' }] }],
+      });
       if (String(url).endsWith('/snapshot')) return Response.json(snapshot);
       if (String(url).endsWith('/managers/m1')) return Response.json({ id: 'm1', ...manager });
       if (String(url).includes('/messages?pending=1')) return Response.json({ messages: pending, hasMore: false });
@@ -54,6 +58,30 @@ describe('cez manager', () => {
     const { run, calls } = harness();
     expect(await run('task', 'create', '--project', 'alpha', '--runner', 'claude', '--account', 'claude-second', 'Review it')).toBe(0);
     expect(calls.at(-1)?.body).toMatchObject({ runner: 'claude', agentProfile: 'claude-second', task: 'Review it' });
+  });
+
+  it('lists registered projects through the read-only manager endpoint', async () => {
+    const { run, calls, logs } = harness();
+    expect(await run('projects', '--all', '--json')).toBe(0);
+    expect(calls).toEqual([{ url: 'http://x/api/v1/workspace/managers/m1/projects?all=1', method: 'GET' }]);
+    expect(JSON.parse(logs.join(''))).toMatchObject({ projects: [{ id: 'alpha', access: 'write' }] });
+  });
+
+  it('submits validated project scope changes through manager actions', async () => {
+    const { run, calls } = harness();
+    expect(await run('projects', 'attach', 'beta')).toBe(0);
+    expect(await run('projects', 'detach', 'beta', '--reason', 'Done')).toBe(0);
+    expect(await run('projects', 'attach', 'beta', '--access', 'admin')).toBe(1);
+    expect(calls.filter(({ method }) => method === 'POST')).toEqual([
+      { url: 'http://x/api/v1/workspace/managers/m1/actions', method: 'POST', body: { action: { type: 'attach-project', projectId: 'beta', access: 'read' } } },
+      { url: 'http://x/api/v1/workspace/managers/m1/actions', method: 'POST', body: { action: { type: 'detach-project', projectId: 'beta' }, reason: 'Done' } },
+    ]);
+  });
+
+  it('proposes onboarding a folder with spaces as a single target', async () => {
+    const { run, calls } = harness();
+    expect(await run('projects', 'add', '/projects/Web UI', '--reason', 'Owner request')).toBe(0);
+    expect(calls.at(-1)?.body).toEqual({ action: { type: 'add-project', target: '/projects/Web UI' }, reason: 'Owner request' });
   });
 
   it('prints attention and tasks', async () => {
@@ -116,6 +144,33 @@ describe('cez manager', () => {
     expect(calls.at(-1)).toMatchObject({ method: 'POST', body: { action: { type: 'merge-pr', projectId: 'alpha', number: 4 }, reason: 'green' } });
     expect(calls.at(-1)?.url).toMatch(/\/workspace\/managers\/m1\/actions$/);
     expect(logs.join()).toContain('approval');
+  });
+
+  it('a reused card that settled reports its outcome, not the pending snapshot', async () => {
+    const reused = (reply: Record<string, unknown>) => harness({}, {}, [], {
+      fetch: (async (url: string | URL | Request) => {
+        if (String(url).endsWith('/snapshot')) return Response.json(snapshot);
+        if (String(url).includes('/messages?pending=1')) return Response.json({ messages: [{ id: 'a1', at: '2026-11-10T02:00:00.000Z' }], hasMore: false });
+        if (String(url).endsWith('/actions')) return Response.json({ actionId: 'a1', ...reply }, { status: 201 });
+        return Response.json({ ok: true });
+      }) as typeof fetch,
+    });
+    const done = reused({ status: 'done', result: 'Merged #4' });
+    expect(await done.run('merge', '--project', 'alpha', '4', '--head', 'c'.repeat(40))).toBe(0);
+    expect(done.logs.at(-1)).toBe('done a1: merging #4 — Merged #4');
+    const failed = reused({ status: 'failed', result: 'the head changed since the review' });
+    expect(await failed.run('merge', '--project', 'alpha', '4', '--head', 'c'.repeat(40))).toBe(0);
+    expect(failed.logs.at(-1)).toBe('failed a1: merging #4 did not happen — the head changed since the review');
+    expect([...done.logs, ...failed.logs].join()).not.toContain('already pending');
+  });
+
+  it('merge --head carries the reviewed SHA; without it the action has none', async () => {
+    const { run, calls } = harness();
+    const sha = 'c'.repeat(40);
+    expect(await run('merge', '--project', 'alpha', '4', '--head', sha)).toBe(0);
+    expect(calls.at(-1)?.body).toMatchObject({ action: { type: 'merge-pr', number: 4, headSha: sha } });
+    expect(await run('merge', '--project', 'alpha', '4')).toBe(0);
+    expect((calls.at(-1)?.body as { action: object }).action).not.toHaveProperty('headSha');
   });
 
   it('says so when the proposal is already waiting, instead of claiming a new card', async () => {
@@ -214,6 +269,14 @@ describe('cez manager', () => {
     expect(await run('job', 'add', '--name', 'Digest', '--every', '60', 'Summarize')).toBe(0);
     expect(calls.at(-1)).toMatchObject({ method: 'POST', body: { action: { type: 'add-job', name: 'Digest', everyMinutes: 60, prompt: 'Summarize' } } });
     expect(logs.join()).toContain('approval');
+  });
+
+  it('task create --skill attaches the skill as the composer does, with a leading /name', async () => {
+    const { run, calls, errors } = harness();
+    expect(await run('task', 'create', '--skill', 'write-cezar-workflow', '--runner', 'opencode', '--model', 'davy/mistral-large-4', 'Write', 'it')).toBe(0);
+    expect(calls.at(-1)?.body).toMatchObject({ task: '/write-cezar-workflow Write it', runner: 'opencode', model: 'davy/mistral-large-4' });
+    expect(await run('task', 'create', '--skill', 'two words', 'x')).toBe(1);
+    expect(errors.at(-1)).toContain('--skill takes one skill name');
   });
 
   it('task create prints the card', async () => {
@@ -420,6 +483,19 @@ describe('cez manager', () => {
       expect(calls).toHaveLength(before);
     });
 
+    it('raises a task budget through the scoped manager route', async () => {
+      const { run, calls, errors } = harness();
+      expect(await run('task', 'budget', 'r1', '--project', 'alpha', '--tokens', '75000', '--minutes', '2.5')).toBe(0);
+      expect(calls.at(-1)).toMatchObject({
+        url: 'http://x/api/v1/workspace/managers/m1/task-budget',
+        body: { projectId: 'alpha', runId: 'r1', budget: { tokens: 75000, minutes: 2.5 } },
+      });
+      const before = calls.length;
+      expect(await run('task', 'budget', 'r1', '--project', 'alpha', '--tokens', '1.5')).toBe(1);
+      expect(errors.at(-1)).toContain('whole number');
+      expect(calls).toHaveLength(before);
+    });
+
     it('task say --fresh asks for a fresh session; without it freshContext is absent', async () => {
       const { run, calls, logs } = harness();
       expect(await run('task', 'say', '--project', 'alpha', 'r1', '--fresh', 'Re-review PR 7')).toBe(0);
@@ -432,7 +508,7 @@ describe('cez manager', () => {
     it('an unknown subcommand fails instead of being read as a run id', async () => {
       const { run, calls, errors } = harness();
       expect(await run('task', 'foo')).toBe(1);
-      expect(errors.at(-1)).toContain("unknown subcommand 'foo' for 'task'. Valid: create, say, switch, cancel, retry, follow, unfollow, or a run id");
+      expect(errors.at(-1)).toContain("unknown subcommand 'foo' for 'task'. Valid: create, say, answer, finish, switch, cancel, retry, budget, follow, unfollow, or a run id");
       expect(await run('job', 'frob')).toBe(1);
       expect(errors.at(-1)).toContain("unknown subcommand 'frob' for 'job'. Valid: add, list, remove");
       expect(calls).toEqual([]);
@@ -448,7 +524,7 @@ describe('cez manager', () => {
     it('an unknown command or flag names what is valid', async () => {
       const { run, errors } = harness();
       expect(await run('frobnicate')).toBe(2);
-      expect(errors.at(-1)).toContain("unknown command 'frobnicate'. Valid: status, attention, tasks");
+      expect(errors.at(-1)).toContain("unknown command 'frobnicate'. Valid: status, attention, projects, tasks");
       expect(await run('task', 'cancel', '--project', 'alpha', 'r1', '--force')).toBe(1);
       expect(errors.at(-1)).toContain("unknown flag '--force' for 'task cancel'. Flags: --project, --reason. See: cez manager task cancel --help");
     });

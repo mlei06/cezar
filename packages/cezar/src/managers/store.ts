@@ -45,6 +45,9 @@ const sessionMetaSchema = z
     contextTokens: z.number().int().min(0).optional(),
     /** The open cards this transcript was last shown in full (`openCardsDigest`). */
     cardsDigest: z.string().optional(),
+    guidanceDigest: z.string().optional(),
+    recordsDigest: z.string().optional(),
+    recoverAfterNative: z.boolean().optional(),
   })
   .optional()
   .catch(undefined);
@@ -82,8 +85,6 @@ const stateSchema = z
     follows: z.record(z.string(), z.object({
       at: z.string(),
       created: z.boolean().optional(),
-      /** When its recent follow-up turns were owed: bounds a manager↔task ping-pong. */
-      turns: z.array(z.string()).optional(),
     })).catch({}),
     /** Tasks it created, `<projectId>/<runId>` → when: kept past an unfollow (the Tasks table's manager facet). */
     created: z.record(z.string(), z.string()).catch({}),
@@ -250,7 +251,13 @@ class ChatLog {
 export class ManagerStore {
   private readonly logs = new Map<string, ChatLog>();
   private readonly warned = new Set<string>();
-  private readonly secrets = collectSecretValues();
+  private secrets = collectSecretValues();
+
+  /** Stored secret values a turn was handed: redacted from every message from now on. */
+  addSecretValues(values: readonly string[]): void {
+    const fresh = values.filter((value) => value.length >= 8 && !this.secrets.includes(value));
+    if (fresh.length) this.secrets = [...this.secrets, ...fresh].sort((a, b) => b.length - a.length);
+  }
 
   constructor(private readonly warn: (message: string) => void = (message) => console.warn(message)) {}
 

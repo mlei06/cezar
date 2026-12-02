@@ -80,6 +80,33 @@ describe('task questions in the run manager (Questions inbox)', () => {
     expect(store.getRun(id)?.attentionRequest?.requestId).toBe(asks(id)[0]?.requestId);
   }, 40_000);
 
+  it('recovers a reserved manager answer after the cockpit exits before delivering it', async () => {
+    const actor = { id: 'release-manager', name: 'Release manager' };
+    const run = store.createRun({
+      title: 'Choose a library', workflow: 'quick-task', task: 'Choose', worktree: false,
+      steps: [{ id: 'task', name: 'Task', kind: 'agent' }],
+    });
+    currentId = run.id;
+    const requestId = 'library-choice';
+    store.recordTaskAsk(run.id, {
+      requestId, askedAt: new Date().toISOString(), managerMayAnswer: true,
+      questions: [{ header: 'Library', question: 'Which library?', options: [{ label: 'date-fns' }, { label: 'dayjs' }] }],
+    });
+    store.updateRun(run.id, { status: 'waiting', askParked: true, startedByManager: actor });
+    store.updateStep(run.id, 'task', { status: 'waiting', sessionId: 'printed-session', backend: 'claude' });
+    expect(store.reserveManagerAnswer(run.id, requestId, 'Use date-fns', actor)).toBe(true);
+    expect(store.reserveManagerAnswer(run.id, requestId, 'Use dayjs', actor)).toBe(false);
+    store.flush();
+    manager.dispose();
+    store = RunStore.open(join(repoRoot, '.ai/cezar'), { keepLive: true });
+    manager = new RunManager(store, repoRoot);
+    await manager.recover();
+    await waitFor(run.id, () => !store.pendingManagerAnswer(run.id));
+    expect(asks(run.id)[0]?.closed).toMatchObject({ reason: 'answered', answer: 'Use date-fns', answeredByManager: actor });
+    expect(events(run.id).filter((event) => event.type === 'ask.closed')).toHaveLength(1);
+    expect(events(run.id).some((event) => event.type === 'text' && String(event.text).includes('Use date-fns'))).toBe(true);
+  }, 40_000);
+
   it('a message sent from the card closes it as answered, with an ask.closed event', async () => {
     const id = await askAndPark();
     const requestId = asks(id)[0]!.requestId;

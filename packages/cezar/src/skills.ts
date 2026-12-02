@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import { join, resolve, basename, dirname, extname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parse as parseYaml } from 'yaml';
+import { splitMarkdownFrontmatter } from './markdown-frontmatter.ts';
 import { gatedSkillsRepos } from './config.ts';
 import { getTeamSkillsCached } from './skills-remote.ts';
 import { readUiState } from './ui-state.ts';
@@ -129,6 +130,18 @@ export async function discoverSkills(
   const merged = mergeByName(layerSkillExtensions([...lists, teamSkills, builtinSkills(), bundled], allTeam));
   merged.sort((a, b) => a.name.localeCompare(b.name));
   return merged;
+}
+
+/** A steering command can select a revision that exists only in the task checkout. */
+export async function discoverSteeringSkills(repoRoot: string, checkout: string, skillName: string): Promise<Skill[]> {
+  const project = await discoverSkills(repoRoot);
+  if (resolve(repoRoot) === resolve(checkout)) return project;
+  const local = await discoverLocalSkills(checkout);
+  const selected = local.find((skill) => skill.name === skillName && !skill.kind && !skill.missingShared);
+  if (!selected) return project;
+  const shared = project.find((skill) => skill.name === skillName && !skill.kind);
+  if (shared?.body === selected.body && shared.extension?.path === selected.extension?.path) return project;
+  return [selected, ...project.filter((skill) => skill.name !== skillName)];
 }
 
 /** The repo's and the user's own skill files, read from disk only: unlike `discoverSkills`, it
@@ -361,13 +374,9 @@ export function parseFrontmatter(raw: string): {
   frontmatter: Record<string, FrontmatterValue>;
   body: string;
 } {
-  // Normalize CRLF and lone CR, and strip a UTF-8 BOM — otherwise frontmatter is silently dropped.
-  const text = raw.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
-  const match = /^---\n([\s\S]*?)\n---[ \t]*(?:\n|$)/.exec(text);
-  if (!match) return { frontmatter: {}, body: raw };
-
-  const block = match[1] ?? '';
-  const body = text.slice(match[0].length);
+  const parts = splitMarkdownFrontmatter(raw);
+  if (!parts) return { frontmatter: {}, body: raw };
+  const { block, body } = parts;
   const legacy = parseLegacyFrontmatter(block);
   let parsed: unknown;
   try {

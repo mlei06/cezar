@@ -17,6 +17,7 @@ export const DATA_GITIGNORE_ENTRIES = [
   'runs.json',
   'runs.json.tmp',
   'runs/',
+  'factory/',
   'webhooks/', // project-private signing keys and delivery snapshots
   'dispatch/', // filesystem channel for dispatched task trees
   // The per-project attachment library (#929): every named file a user attaches to any task is
@@ -26,8 +27,10 @@ export const DATA_GITIGNORE_ENTRIES = [
   // `skills/` alongside it are meant to be committable), which means a new state directory that
   // is not named here is covered by nothing at all. `data-gitignore.test.ts` guards that rule.
   'attachments/',
+  'manager-records/',
   'worktrees/',
   'artifacts/', // agent-published pages per run (spec 2026-10-22-html-artifacts-and-impact)
+  'published-artifacts/', // project-owned files (factory spec D13)
   'lifecycle/', // independent durable worktree preparation/cleanup history
   'config.lifecycle.lock/',
   'config.json.*.tmp',

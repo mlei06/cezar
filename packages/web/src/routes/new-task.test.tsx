@@ -307,6 +307,17 @@ function serve(overrides: {
       if (url === '/api/v1/launch-key') return json({ key: data.launchKey })
       if (url === '/api/v1/ui-state' && method === 'GET') return json(data.uiState, data.uiStateStatus)
       if (url === '/api/v1/ui-state' && method === 'PUT') return json(body ?? {})
+      if (url === '/api/v1/assets') return json({
+        assets: [{
+          runId: 'prior', runTitle: 'Prior task', runStatus: 'done', name: 'evidence.md',
+          kind: 'markdown', size: 12, updatedAt: '2026-01-01T00:00:00.000Z', versionCount: 2, stale: null,
+        }],
+        truncated: false,
+      })
+      if (url === '/api/v1/runs/prior/artifacts') return json({
+        artifacts: [], truncated: false,
+        versions: [{ version: 1, updatedAt: '2026-01-01T00:00:00.000Z', files: ['evidence.md'] }],
+      })
       if (url === '/api/v1/runs' && method === 'POST') return json(data.createRun, data.createRunStatus)
       if (url === '/api/v1/config' && method === 'GET')
         return typeof data.config === 'function'
@@ -1265,6 +1276,30 @@ describe('submit', () => {
     await startTask()
 
     expect(postedBody()).toEqual({ task: 'Ship it', workflow: 'fix-and-verify' })
+  })
+
+  it('selects review evidence and a kept revision from this project’s assets', async () => {
+    draftSource({ source: 'workflow', ref: 'review-pr' })
+    serve({
+      workflows: {
+        ...WORKFLOWS,
+        workflows: [...WORKFLOWS.workflows, {
+          name: 'review-pr', source: 'built-in', steps: [],
+          capabilities: { push: false, openPr: false, postToGithub: false },
+        }],
+      },
+    })
+    renderNewTask()
+    await pillReady('review-pr')
+    fireEvent.keyDown(screen.getByLabelText('Review evidence'), { key: 'ArrowDown' })
+    fireEvent.click(await screen.findByRole('option', { name: 'Prior task · evidence.md' }))
+    fireEvent.keyDown(await screen.findByLabelText('Evidence revision'), { key: 'ArrowDown' })
+    fireEvent.click(await screen.findByRole('option', { name: 'Revision 1' }))
+    fireEvent.change(textarea(), { target: { value: 'Review PR #1' } })
+    await startTask()
+    expect(postedBody()).toEqual({
+      task: 'Review PR #1', workflow: 'review-pr', artifacts: [{ runId: 'prior', name: 'evidence.md', version: 1 }],
+    })
   })
 
   it('NO source posts the plain quick-task, records lastTask:null and no recency entry', async () => {

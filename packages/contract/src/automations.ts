@@ -1,5 +1,6 @@
 import { trackerAccessSchema } from './tracker-operations.ts';
 import { deferredStartStateSchema, deferredCreationRecordSchema } from './deferred-start-state.ts';
+import { deferredMutationQuerySchema } from './deferred-start.ts';
 import { z } from 'zod';
 import { trackerAssociationSchema, trackerAutomationEventSchema, trackerFailureSchema } from './tracker.ts';
 // An automation launches an ORDINARY cezar task, so the task it carries is the composer's own
@@ -41,6 +42,7 @@ export const automationEventSchema = z.enum([
   'pull_request.rereview_requested',
   'pull_request.closed',
   'pull_request.merged',
+  'workflow_run.failed',
 ]);
 export type AutomationEvent = z.infer<typeof automationEventSchema>;
 
@@ -83,6 +85,7 @@ export const automationFiltersSchema = z.object({
    *  requested reviewer for the two `review_requested` events. Optional: an empty filter means
    *  "any reviewer". */
   reviewers: z.array(z.string()).optional(),
+  ciBranch: z.string().trim().min(1).max(200).optional(),
   status: z.string().optional(),
   lookbackDays: z.number(),
   maxRecords: z.number(),
@@ -96,8 +99,9 @@ export type AutomationFilters = z.infer<typeof automationFiltersSchema>;
  *
  * Tracker definitions use trackerTrigger for provider history events and a captured association.
  */
-export const automationKindSchema = z.enum(['github', 'schedule', 'tracker']);
+export const automationKindSchema = z.enum(['github', 'schedule', 'tracker', 'factory']);
 export type AutomationKind = z.infer<typeof automationKindSchema>;
+export const FACTORY_IMPROVEMENT_AUTOMATION_ID = 'factory-improvement';
 
 /**
  * The automation's own dispatch setting (spec 2026-09-14 Q4): on, with a subtask ceiling, and
@@ -126,7 +130,7 @@ export type AutomationDispatch = z.infer<typeof automationDispatchSchema>;
  *    stores and answers it plainly, so it stays optional.
  */
 export const automationTaskSchema = createRunInputBaseSchema
-  .omit({ task: true, images: true, todoId: true, systemPrompt: true, tags: true })
+  .omit({ task: true, images: true, todoId: true, systemPrompt: true, tags: true, artifacts: true })
   .extend({
     /** The prompt template. `{{github.number}}`, `{{github.title}}`, `{{github.url}}` and
      *  `{{github.labels}}` are substituted per match; GitHub content is appended as untrusted
@@ -411,6 +415,7 @@ export type AutomationRetryResponse = z.infer<typeof automationRetryResponseSche
 
 /** `POST /automations/:id/run` (202) — a schedule automation fired now, by hand. */
 export const automationRunResponseSchema = z.object({ runId: z.string() });
+export const automationRunQuerySchema = deferredMutationQuerySchema.extend({ fromManager: z.literal('1').optional() });
 export type AutomationRunResponse = z.infer<typeof automationRunResponseSchema>;
 
 /** One live run in a tree the automation launched on its own (#1980). `rootRunId` is present
@@ -492,7 +497,7 @@ export const createAutomationInputSchema = automationDefinitionSchema
   .extend({
     task: automationTaskSchema,
     /** Omitted = `github`, the shape every pre-schedule client sends. */
-    kind: automationKindSchema.optional(),
+    kind: automationKindSchema.exclude(['factory']).optional(),
     enable: z.boolean().optional(),
   });
 export type CreateAutomationInput = z.input<typeof createAutomationInputSchema>;

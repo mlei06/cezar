@@ -62,6 +62,8 @@ import {
   getRunDiff,
   getRunDrafts,
   getRunArtifacts,
+  getRunMetrics,
+  getRunScores,
   getImpactForSubject,
   getProjectAssets,
   impactSubjectKey,
@@ -223,6 +225,8 @@ export const queryKeys = {
     },
     list: () => [queryScope(), 'runs', 'list'] as const,
     detail: (id: string) => [queryScope(), 'runs', 'detail', id] as const,
+    metrics: (id: string) => [queryScope(), 'runs', 'metrics', id] as const,
+    scores: (id: string) => [queryScope(), 'runs', 'scores', id] as const,
     diff: (id: string) => [queryScope(), 'runs', 'diff', id] as const,
     changes: (id: string) => [queryScope(), 'runs', 'changes', id] as const,
     gitStatus: (id: string) => [queryScope(), 'runs', 'git-status', id] as const,
@@ -1560,6 +1564,22 @@ export function useRunArtifacts(id: string | undefined) {
   })
 }
 
+export function useRunScores(id: string) {
+  return useQuery({
+    queryKey: queryKeys.runs.scores(id),
+    queryFn: ({ signal }) => getRunScores(id, { signal }),
+    retry: false,
+  })
+}
+
+export function useRunMetrics(id: string) {
+  return useQuery({
+    queryKey: queryKeys.runs.metrics(id),
+    queryFn: ({ signal }) => getRunMetrics(id, { signal }),
+    retry: false,
+  })
+}
+
 /** A markdown/JSON artifact's text, for the Assets view. */
 export function useRunArtifactText(id: string, name: string | undefined, updatedAt: string | undefined) {
   return useQuery({
@@ -1585,9 +1605,10 @@ export function useImpactForSubject(subject: ImpactSubjectInput | null) {
 
 /** Every artifact across the project's runs (the project Assets page). Event-driven, never a
  *  poll: the `artifacts` frame invalidates it, and it sits under `runs` for the reconnect reconcile. */
-export function useProjectAssets() {
+export function useProjectAssets(enabled = true) {
   return useQuery({
     queryKey: queryKeys.runs.projectAssets,
+    enabled,
     queryFn: ({ signal }) => getProjectAssets({ signal }),
     retry: false,
   })

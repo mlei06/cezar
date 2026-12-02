@@ -383,7 +383,7 @@ export function buildChildEnv(opts: BuildChildEnvOptions): NodeJS.ProcessEnv {
     const full: NodeJS.ProcessEnv = {};
     for (const [name, value] of Object.entries(source)) {
       // Task authority is per-launch even when full host inheritance is requested.
-      if (name.toUpperCase() === 'CEZ_TRACKER_CAPABILITY') continue;
+      if (['CEZ_TRACKER_CAPABILITY', 'CEZ_BROWSER_CAPABILITY'].includes(name.toUpperCase())) continue;
       if (!overridden.has(name.toUpperCase())) full[name] = value;
     }
     return { ...full, ...extra };
@@ -432,7 +432,7 @@ export function buildChildEnv(opts: BuildChildEnvOptions): NodeJS.ProcessEnv {
     const key = name.toUpperCase();
     // A nested cockpit must not pass its parent's task authority into unrelated
     // agents. Only an explicit per-launch extraEnv grant may cross this boundary.
-    if (key === 'CEZ_TRACKER_CAPABILITY') return false;
+    if (key === 'CEZ_TRACKER_CAPABILITY' || key === 'CEZ_BROWSER_CAPABILITY') return false;
     // cezar's own namespace (CEZ_DRY_RUN plumbing, mock hooks, run wiring).
     if (key.startsWith('CEZ_')) return true;
     // Backend auth + gh handoff + the cloud creds an active Bedrock/Vertex

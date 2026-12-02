@@ -1,16 +1,22 @@
 import { execFile } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { AgentEvent, AgentRunResult, AgentRunSpec } from '../core/agent-runner.ts';
-import { prCheckoutDir, RunStore } from '../runs/store.ts';
+import type { AgentEvent, AgentRunResult, AgentRunSpec, RunnerId } from '../core/agent-runner.ts';
+import { artifactsDir, prCheckoutDir, RunStore } from '../runs/store.ts';
 import { buildClaudeArgs } from '../core/claude-cli-runner.ts';
+import { compileCodexRestrictedPolicy } from '../core/codex-restricted-policy.ts';
+import { CodexReadBroker } from '../core/codex-restricted-tools.ts';
 import { cezarHomeDir } from '../paths.ts';
-import { RunManager } from './run.ts';
-import { REVIEW_PR } from './templates.ts';
+import { RunManager, replayMode } from './run.ts';
+import { graphToSteps, type WorkflowGraph } from './graph.ts';
+import { PLAN, REVIEW_PR } from './templates.ts';
 import { QUICK_TASK_WORKFLOW } from './types.ts';
+import { apiRequest } from '../server/loopback-request.testkit.ts';
+import { createApp } from '../server/server.ts';
+import { GIT_SHOW_AT_REF } from '../core/read-grants.ts';
 
 const run = promisify(execFile);
 const GIT_ID = ['-c', 'user.name=test', '-c', 'user.email=test@local'];
@@ -22,9 +28,10 @@ const captured = vi.hoisted(() => ({
   releaseHeld: undefined as (() => void) | undefined,
 }));
 
-// A capture stub: the backend refusal itself is `read-only-env.test.ts`'s business.
-vi.mock('../core/runner-factory.ts', () => ({
-  createRunner: (backend: string) => ({
+// Capture supported launches and use the real factory guard for the unsupported backend.
+vi.mock('../core/runner-factory.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../core/runner-factory.ts')>();
+  return { ...actual, createRunner: (backend: RunnerId) => backend === 'kimi' ? actual.createRunner(backend) : ({
     backend,
     run: async () => ({ text: '', toolCalls: [], tokensUsed: 0 }),
     startSession: (spec: AgentRunSpec, onEvent?: (event: AgentEvent) => void) => {
@@ -77,8 +84,8 @@ vi.mock('../core/runner-factory.ts', () => ({
       };
     },
     interrupt: async () => {},
-  }),
-}));
+  }) };
+});
 
 /** The read-only `review-pr` workflow keeps its tool limits on every launch, or does not launch. */
 describe('a read-only workflow', { timeout: 30_000 }, () => {
@@ -146,6 +153,88 @@ describe('a read-only workflow', { timeout: 30_000 }, () => {
     await run('git', ['branch', '-q', '-D', 'pr'], { cwd: repoRoot });
     return { origin, prSha };
   }
+
+  it('enforces plan policy at launch and Continue', async () => {
+    writeFileSync(join(repoRoot, '.ai/cezar/config.json'), JSON.stringify({ defaultRunner: 'codex' }));
+    const id = manager!.startRun(PLAN, { task: 'inspect the repo' }).id;
+    await terminal(id);
+    expect(store.getRun(id)?.status, store.getRun(id)?.error).not.toBe('failed');
+    expect(manager!.continueRun(id, { text: 'investigate further', runner: 'codex' })).toEqual({ ok: true });
+    await vi.waitFor(() => expect(captured.launches).toHaveLength(2), { timeout: 15_000 });
+    await terminal(id);
+    for (const { backend, spec } of captured.launches) {
+      expect(backend).toBe('codex');
+      expect(spec).toMatchObject({
+        enforceReadOnly: true, allowedTools: ['Read', 'Grep', 'Glob', 'Bash'], bashAllowlist: [GIT_SHOW_AT_REF], mcpServers: [],
+        env: { GH_TOKEN: '', GITHUB_TOKEN: '', GIT_TERMINAL_PROMPT: '0' },
+      });
+      expect(spec.bypassPermissions).toBeUndefined();
+    }
+  });
+
+  it('refuses plan launch and Continue when the selected backend cannot enforce read-only mode', async () => {
+    const graph: WorkflowGraph = {
+      ...PLAN.graph!,
+      nodes: PLAN.graph!.nodes.map((node) => node.type === 'agent' ? { ...node, runner: 'kimi', model: undefined } : node),
+    };
+    const first = manager!.startRun({ ...PLAN, graph, steps: graphToSteps(graph) }, { task: 'inspect' }).id;
+    await terminal(first);
+    expect(store.getRun(first)?.error).toContain('kimi cannot keep a read-only task');
+    expect(store.getRun(first)?.steps[0]?.sessionId).toBeUndefined();
+
+    const second = manager!.startRun(PLAN, { task: 'inspect' }).id;
+    await terminal(second);
+    expect(manager!.continueRun(second, { text: 'investigate further', runner: 'kimi' })).toEqual({ ok: true });
+    await vi.waitFor(() => {
+      expect(store.readEvents(second).some((event) =>
+        JSON.stringify(event).includes('kimi cannot keep a read-only task'))).toBe(true);
+    }, { timeout: 15_000 });
+    expect(store.getRun(second)?.steps.at(-1)?.sessionId).toBeUndefined();
+  });
+
+  it('keeps Plan\'s shell denied on Claude, and drops the Codex grant when a Codex Plan continues there', async () => {
+    const id = manager!.startRun(PLAN, { task: 'inspect the repo', runner: 'codex' }).id;
+    await terminal(id);
+    expect(manager!.continueRun(id, { text: 'investigate further', runner: 'claude' })).toEqual({ ok: true });
+    await vi.waitFor(() => expect(captured.launches).toHaveLength(2), { timeout: 15_000 });
+    await terminal(id);
+    const second = manager!.startRun(PLAN, { task: 'inspect the repo', runner: 'claude' }).id;
+    await vi.waitFor(() => expect(captured.launches).toHaveLength(3), { timeout: 15_000 });
+    await terminal(second);
+    expect(captured.launches.map(({ backend }) => backend)).toEqual(['codex', 'claude', 'claude']);
+    for (const { spec } of captured.launches.slice(1)) {
+      expect(spec).toMatchObject({ enforceReadOnly: true, allowedTools: ['Read', 'Grep', 'Glob'], mcpServers: [] });
+      expect(spec.bashAllowlist).toBeUndefined();
+      expect(spec.bypassPermissions).toBeUndefined();
+      // Claude's own read-only denial of Bash stays in force.
+      const args = buildClaudeArgs(spec);
+      expect(args[args.indexOf('--disallowedTools') + 1]!.split(',')).toContain('Bash');
+      expect(args[args.indexOf('--allowedTools') + 1]).toBe('Read,Grep,Glob');
+    }
+  });
+
+  it('attaches the grant at execution only: the saved Plan definition is unchanged and still replays', async () => {
+    const id = manager!.startRun(PLAN, { task: 'inspect the repo', runner: 'codex' }).id;
+    await terminal(id);
+    const record = store.getRun(id)!;
+    expect(record.steps[0]?.toolPolicy).toMatchObject({ allowedTools: ['Read', 'Grep', 'Glob', 'Bash'], bashAllowlist: [GIT_SHOW_AT_REF] });
+    const work = record.workflowDef!.graph!.nodes.find((node) => node.id === 'work')!;
+    expect(work).toMatchObject({ allowedTools: ['Read', 'Grep', 'Glob'] });
+    expect(work).not.toHaveProperty('bashAllowlist');
+    expect(record.workflowDef!.steps.every((step) => step.bashAllowlist === undefined)).toBe(true);
+    expect(replayMode(record.workflowDef!)).toBe('agent');
+  });
+
+  it('drops the grant name from any other workflow that names it', async () => {
+    const graph: WorkflowGraph = {
+      ...PLAN.graph!,
+      nodes: PLAN.graph!.nodes.map((node) => node.type === 'agent' ? { ...node, allowedTools: ['Read', 'Bash'], bashAllowlist: [GIT_SHOW_AT_REF] } : node),
+    };
+    manager!.startRun({ ...PLAN, name: 'custom-plan', source: 'file', graph, steps: graphToSteps(graph) }, { task: 'inspect', runner: 'codex' });
+    await vi.waitFor(() => expect(captured.launches).toHaveLength(1), { timeout: 15_000 });
+    expect(captured.launches[0]!.spec.allowedTools).toEqual(['Read']);
+    expect(captured.launches[0]!.spec.bashAllowlist).toBeUndefined();
+  });
 
   it('launches on Claude with a read-only shell and no private MCP', async () => {
     manager!.startRun(REVIEW_PR, { task: 'https://github.com/o/r/pull/1', runner: 'claude' });
@@ -241,6 +330,60 @@ describe('a read-only workflow', { timeout: 30_000 }, () => {
     expect(contGateArgs[contGateArgs.indexOf('--permission-mode') + 1]).toBe('dontAsk');
     expect(continued.allowedTools).toEqual(['Read', 'Grep', 'Glob', 'Bash']);
     expect(deniesOf(continued, { CEZ_APPROVAL_GATE: '1' })).toEqual(expect.arrayContaining(PROTECTED));
+  });
+
+  it('stages only a selected prior asset and gives every reviewer, the judge and Continue its path', async () => {
+    await preparePr({ 'a.txt': 'current PR file' });
+    const dataDir = join(repoRoot, '.ai/cezar');
+    const prior = store.createRun({ title: 'prior', workflow: 'quick-task', task: 'prior', steps: [] });
+    const sourceDir = artifactsDir(dataDir, prior.id);
+    mkdirSync(sourceDir, { recursive: true });
+    writeFileSync(join(sourceDir, 'evidence.md'), 'selected evidence');
+    writeFileSync(join(sourceDir, 'sibling.md'), 'unselected evidence');
+    const app = createApp({ repoRoot, store, manager: manager!, version: '0.0.0-test' });
+    const response = await apiRequest(app, '/api/v1/runs', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        task: 'https://github.com/o/r/pull/1',
+        workflow: 'review-pr',
+        runner: 'codex',
+        artifacts: [{ runId: prior.id, name: 'evidence.md' }],
+      }),
+    });
+    const created = await response.json() as { id: string; taskImages: string[] };
+    expect(response.status, JSON.stringify(created)).toBe(201);
+    expect(created.taskImages).toHaveLength(1);
+    const name = created.taskImages[0]!.split('/').at(-1)!;
+    const stagedDir = join(dataDir, 'runs', `${created.id}-images`);
+    const stagedPath = join(stagedDir, name);
+    expect(readdirSync(stagedDir)).toEqual([name]);
+    expect(readFileSync(stagedPath, 'utf8')).toBe('selected evidence');
+    expect(existsSync(join(dataDir, 'attachments'))).toBe(false);
+
+    await terminal(created.id);
+    expect(store.getRun(created.id)?.status, store.getRun(created.id)?.error).not.toBe('failed');
+    expect(captured.launches).toHaveLength(4);
+    expect(manager!.continueRun(created.id, { text: 'look again', runner: 'codex' })).toEqual({ ok: true });
+    await vi.waitFor(() => expect(captured.launches).toHaveLength(5), { timeout: 15_000 });
+    await terminal(created.id);
+    for (const { spec } of captured.launches) {
+      expect(spec.userPrompt).toContain(stagedPath);
+      expect(spec.userPrompt).not.toContain(sourceDir);
+      expect(spec.additionalDirectories).toContain(join(dataDir, 'runs'));
+      expect(spec.additionalDirectories).not.toContain(sourceDir);
+      expect(spec.readOnlyPaths).toContain(`${stagedDir}/**`);
+      const policy = compileCodexRestrictedPolicy(spec);
+      expect(policy).toBeDefined();
+      const broker = new CodexReadBroker(policy!, spec, {});
+      try {
+        const read = (path: string) => broker.call({ tool: 'cezar_read', arguments: { tool: 'Read', path } });
+        expect((await read(stagedPath)).contentItems[0]?.text).toBe('selected evidence');
+        expect((await read(join(sourceDir, 'sibling.md'))).success).toBe(false);
+      } finally {
+        broker.close();
+      }
+    }
   });
 
   it('still reviews when the checkout fails, through the gh fallback', async () => {

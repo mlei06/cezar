@@ -19,7 +19,7 @@ import { ManagerNewRoute, applySetupPatch, MANAGER_PRESETS, managerNameFrom } fr
 import { ManagerSidebar } from './manager-sidebar'
 
 interface Page { messages: ManagerMessage[]; hasMore: boolean }
-let server: { managers: ManagerSummary[]; messages: ManagerMessage[]; hasMore: boolean; pending: Page; pages?: (path: string) => Page }
+let server: { managers: ManagerSummary[]; messages: ManagerMessage[]; hasMore: boolean; pending: Page; pages?: (path: string) => Page; recordsPayload?: unknown }
 const calls: Array<{ method: string; path: string; body?: unknown }> = []
 
 const json = (body: unknown, status = 200) =>
@@ -32,6 +32,7 @@ function route(path: string, method: string, body: unknown): Response {
     server.managers = [created]
     return json(created)
   }
+  if (path.endsWith('/records') && method === 'GET') return json(server.recordsPayload ?? { projects: [] })
   if (/\/messages\?.*pending=1/.test(path)) return json(server.pending)
   if (/\/messages\?/.test(path)) return json(server.pages?.(path) ?? { messages: server.messages, hasMore: server.hasMore })
   if (method === 'PATCH') return json({ ...server.managers[0], ...(body as object) })
@@ -358,6 +359,34 @@ describe('/manager/:id', () => {
     expect(screen.queryByRole('region', { name: 'Needs you' })).toBeNull()
     expect((screen.getByRole('button', { name: 'Attach files' }) as HTMLButtonElement).disabled).toBe(false)
     expect(composer().getAttribute('placeholder')).toBe('Message Global Manager, or / for commands')
+  })
+
+  it('keeps unread notes collapsed beside the usable conversation', async () => {
+    seedChat()
+    server.recordsPayload = {
+      projects: [{ projectId: 'alpha', plans: [], notes: [{
+        id: 'note-1', managerId: 'global', revision: 1, history: [],
+        title: 'Release verified', body: 'The exact candidate passed.', evidence: ['Browser recording'],
+      }] }],
+    }
+    renderAt('/manager/global')
+    const heading = await screen.findByText('Unread notes')
+    const disclosure = heading.closest('details')!
+    expect(disclosure.open).toBe(false)
+    expect(heading.textContent).toContain('Release verified')
+    expect(composer().disabled).toBe(false)
+    fireEvent.click(heading)
+    expect(disclosure.open).toBe(true)
+    expect(screen.getByRole('button', { name: 'Mark as read' })).toBeTruthy()
+    expect(screen.queryByRole('region', { name: 'Needs you' })).toBeNull()
+  })
+
+  it('keeps the chat usable when the records response has an unexpected shape', async () => {
+    server.recordsPayload = { ok: true }
+    const client = renderAt('/manager/global')
+    await waitFor(() => expect(client.getQueryState(['manager-records', 'manager', 'global'])?.status).toBe('error'))
+    expect(screen.getByRole('heading', { name: 'Global Manager' })).toBeTruthy()
+    expect(composer().disabled).toBe(false)
   })
 
   it('puts the manager list in a rail beside the chat, with the open one marked', async () => {

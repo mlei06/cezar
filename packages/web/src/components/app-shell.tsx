@@ -39,7 +39,7 @@ import {
 } from '@/components/ui/dropdown-menu'
 import { Sheet, SheetTrigger } from '@/components/ui/sheet'
 import { activeNavItem, activeNavPath, visibleNavItems, type NavItem } from '@/components/nav-items'
-import type { TrackerKind } from '@open-mercato/cezar-api-client'
+import type { ForgeInfo, TrackerKind } from '@open-mercato/cezar-api-client'
 import { FOLD_ARIA_KEYS, SidebarDrawer, SidebarFoldButton, SidebarFrame, useDesktopShell, useSidebarFolded, useSidebarWidth, type SidebarResize } from '@/components/sidebar-frame'
 import { cn } from '@/lib/utils'
 import { exitSidebarRail, useSidebarRail } from '@/lib/sidebar-rail'
@@ -123,6 +123,8 @@ export type AppShellProps = {
    *  Defaults to shown so the presentational shell stays renderable alone; the container
    *  passes the health payload's truth. */
   forgeAvailable?: boolean
+  /** Which forge the project is on, so its tab carries the forge's own name (spec 2026-11-24-azure-repos-forge-driver). */
+  forgeKind?: ForgeInfo['kind']
   /** Inbox gating (#471): `false` drops the Inbox nav item and its badge — the global inbox is
    *  opt-in via `CEZ_FOLLOWUPS=1`. Defaults to shown for the same reason as `forgeAvailable`. */
   inboxAvailable?: boolean
@@ -133,6 +135,7 @@ export type AppShellProps = {
   /** `capabilities.terminal` (#1526): `false` drops the Terminal nav item. Defaults hidden — the
    *  nav must not offer a shell before the server has said one is allowed. */
   terminalAvailable?: boolean
+  projectBrowserAvailable?: boolean
   tracker?: TrackerKind
   /** Single-project capability gating: hides workspace-expansion affordances. Defaults off so
    *  standalone and older callers preserve the multi-project shell. */
@@ -273,9 +276,11 @@ export const AppShell = React.memo(function AppShell({
   phonesLink,
   phonesRail,
   forgeAvailable = true,
+  forgeKind,
   inboxAvailable = true,
   automationsAvailable = true,
   terminalAvailable = false,
+  projectBrowserAvailable = false,
   tracker,
   singleProject = false,
   banner,
@@ -359,12 +364,14 @@ export const AppShell = React.memo(function AppShell({
   const items = React.useMemo(
     () => visibleNavItems({
       forge: forgeAvailable,
+      forgeKind,
       inbox: inboxAvailable,
       automations: automationsAvailable,
       terminal: terminalAvailable,
+      projectBrowser: projectBrowserAvailable,
       tracker,
     }),
-    [forgeAvailable, inboxAvailable, automationsAvailable, terminalAvailable, tracker],
+    [forgeAvailable, forgeKind, inboxAvailable, automationsAvailable, terminalAvailable, projectBrowserAvailable, tracker],
   )
 
   const nav = {

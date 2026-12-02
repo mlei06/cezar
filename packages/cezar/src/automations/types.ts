@@ -24,6 +24,7 @@ export const automationEventSchema = z.enum([
   'pull_request.rereview_requested',
   'pull_request.closed',
   'pull_request.merged',
+  'workflow_run.failed',
 ]);
 
 const boundedString = z.string().trim().min(1).max(200);
@@ -38,6 +39,7 @@ export const automationFiltersSchema = z
     excludeLabels: stringList,
     changedLabels: stringList,
     reviewers: stringList,
+    ciBranch: boundedString.optional(),
     lookbackDays: z.number().int().min(1).max(90).default(7),
     maxRecords: z.number().int().min(1).max(100).default(25),
     /** Tracker kind only: the vendor workflow status a matching item must currently be in
@@ -100,6 +102,7 @@ export const automationTaskSchema = z
 const fillGithubDefaults = (raw: unknown): unknown => {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
   const record = raw as Record<string, unknown>;
+  if (record.kind === 'factory') return { ...record, intervalSeconds: record.intervalSeconds ?? 3600 };
   if (record.kind === 'schedule') return { ...record, schedule: record.schedule ?? (Array.isArray(record.schedules) ? record.schedules[0] : undefined) };
   return {
     ...record,
@@ -117,7 +120,7 @@ export const automationDefinitionObjectSchema = z
     description: z.string().max(2_000).optional(),
     enabled: z.boolean().default(false),
     /** A definition written before schedules (spec 2026-09-14) has no `kind`: it is a poll. */
-    kind: z.enum(['github', 'schedule', 'tracker']).default('github'),
+    kind: z.enum(['github', 'schedule', 'tracker', 'factory']).default('github'),
     events: z.array(automationEventSchema).min(1).max(9).optional(),
     intervalSeconds: z.number().int().min(60).max(86_400).optional(),
     filters: automationFiltersSchema.optional(),
@@ -170,6 +173,12 @@ export const automationDefinitionObjectSchema = z
     }
     if (definition.deferredStart && (definition.kind !== 'schedule' || definition.schedule?.type !== 'once')) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['deferredStart'], message: 'a composer start requires a one-time schedule' });
+    }
+    if (definition.kind === 'factory') {
+      if (definition.id !== 'factory-improvement' || definition.task.workflow !== 'improve-factory' || definition.intervalSeconds !== 3600) {
+        ctx.addIssue({ code: 'custom', path: ['kind'], message: 'the built-in factory automation has a fixed workflow and hourly interval' });
+      }
+      return;
     }
     if (definition.kind === 'schedule') {
       if (!definition.schedule) {

@@ -23,6 +23,7 @@ import { ScreenLoading } from './components/loading-state'
 import { AutomationsLoading } from './routes/automations/automations-loading'
 import { CompareLoading } from './routes/compare-loading'
 import { GithubLoading } from './routes/github/github-loading'
+import { ProjectManagerRecordsRoute } from './routes/manager/manager-records'
 import { AssetsRoute } from './routes/assets/assets-route'
 import { InboxRoute } from './routes/inbox'
 import { ManagerChatLoading, ManagerIndexLoading } from './routes/manager/manager-loading'
@@ -45,6 +46,10 @@ import { NowRoute, nowScopeFromState } from './routes/now/now'
 import { GlobalTasksRoute } from './routes/global-tasks'
 
 // Dashboard charts, drag controls and exports are paid for only on this route.
+const FactoryRoute = lazyRoute('factory', () =>
+  import('./routes/factory').then((m) => ({ default: m.FactoryRoute })),
+)
+
 const DashboardRoute = lazyRoute('dashboard', () =>
   import('./routes/dashboard').then((m) => ({ default: m.DashboardRoute })),
 )
@@ -90,6 +95,9 @@ const WorkflowGraphRoute = lazyRoute('workflow-graph', () =>
 )
 
 /** Lazy: xterm is the heaviest chunk a page can pull in (#1526). */
+const ProjectBrowserRoute = lazyRoute('browser', () =>
+  import('./routes/project-browser/project-browser').then((m) => ({ default: m.ProjectBrowserRoute })),
+)
 const ProjectTerminalRoute = lazyRoute('terminal', () =>
   import('./routes/project-terminal/project-terminal').then((m) => ({ default: m.ProjectTerminalRoute })),
 )
@@ -415,7 +423,9 @@ const PAGE_TITLE_ROUTES = [
   { pattern: '/git/*', pageLabel: 'Git' },
   { pattern: '/github/*', pageLabel: 'GitHub' },
   { pattern: '/tracker/*', pageLabel: 'Tracker' },
+  { pattern: '/plans-and-notes', pageLabel: 'Plans and notes' },
   { pattern: '/assets', pageLabel: 'Assets' },
+  { pattern: '/browser', pageLabel: 'Browser' },
   { pattern: '/terminal', pageLabel: 'Terminal' },
   { pattern: '/automations/*', pageLabel: 'Automations' },
   { pattern: '/skills', pageLabel: 'Skills' },
@@ -698,6 +708,7 @@ export const AppRoutes = memo(function AppRoutes() {
             </Suspense>
           }
         />
+        <Route path="factory" element={<Suspense fallback={<ScreenLoading label="Loading factory…" />}><FactoryRoute /></Suspense>} />
         <Route
           path="automations"
           element={
@@ -748,7 +759,9 @@ export const AppRoutes = memo(function AppRoutes() {
 
         {/* The project Assets page (spec 2026-10-22-html-artifacts-and-impact, Phase 3): a table, no
             preview — light enough to ride the main bundle like the inbox. */}
+        <Route path="plans-and-notes" element={<ProjectManagerRecordsRoute />} />
         <Route path="assets" element={<AssetsRoute />} />
+        <Route path="browser" element={<Suspense fallback={<ScopeResolving />}><ProjectBrowserRoute /></Suspense>} />
         <Route path="terminal" element={<Suspense fallback={<ScopeResolving />}><ProjectTerminalRoute /></Suspense>} />
 
         {/* The workflow node editor (spec 2026-09-30-workflow-node-editor): /workflows opens a new

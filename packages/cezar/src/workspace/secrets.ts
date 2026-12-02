@@ -6,6 +6,7 @@ import { z } from 'zod';
 import {
   SECRET_AUDIENCES,
   secretAudienceSchema,
+  secretDescriptionSchema,
   secretNameIssue,
   secretValueIssue,
   type SecretAudience,
@@ -22,7 +23,7 @@ import { osKeychain, KEYCHAIN_ACCOUNT, type DataKeyring } from './secret-keyring
  *
  * One JSON file per scope holder under `~/.cezar/secrets/`: `<projectId>.json` for a project,
  * `workspace.json` for the user's whole workspace. The file carries every secret's METADATA in
- * the clear (name, audiences, timestamps) and its VALUE as AES-256-GCM ciphertext under one
+ * the clear (name, audiences, description, timestamps) and its VALUE as AES-256-GCM ciphertext under one
  * per-home data key (legacy homes retain their shared key). The data key lives in the OS keychain when one is usable
  * (`secret-keyring.ts`) and in `~/.cezar/secrets/.key` (`0600`) otherwise — in which case the
  * store is exactly as strong as a private plaintext file, and `keyBackend()` says so.
@@ -46,21 +47,45 @@ const FILE_MAX_BYTES = 1024 * 1024;
 const CIPHER = 'aes-256-gcm';
 const FILE_VERSION = 1;
 const KEY_FILE = '.key';
-const DEFAULT_AUDIENCES: readonly SecretAudience[] = ['checks'];
+const DEFAULT_AUDIENCES: readonly SecretAudience[] = ['checks', 'agents'];
+
+function descriptionIssue(description: string | undefined, value: string): string | undefined {
+  if (!description) return undefined;
+  if (/[\p{Cc}\p{Zl}\p{Zp}]/u.test(description)) {
+    return 'A description must be one line without control characters.';
+  }
+  if (value && description.includes(value)) {
+    return 'A description must not contain its own secret value.';
+  }
+  return undefined;
+}
+
+function refuseUnsafeDescription(description: string | undefined, value: string): void {
+  const issue = descriptionIssue(description, value);
+  if (issue) throw new SecretsError(issue);
+}
 
 export class SecretsError extends Error {}
 
 /** Which file a call addresses. A project's identity is its slug AND its root (see above). */
 export type SecretScopeRef = { kind: 'project'; projectId: string; root: string } | { kind: 'workspace' };
 
+function validateDescription(description: string | undefined): void {
+  const parsed = secretDescriptionSchema.optional().safeParse(description);
+  if (!parsed.success) throw new SecretsError(parsed.error.issues[0]?.message);
+}
+
 const storedSecretSchema = z.object({
   audiences: z.array(secretAudienceSchema).min(1),
   createdAt: z.string(),
   updatedAt: z.string(),
+  description: secretDescriptionSchema.optional(),
   iv: z.string(),
   data: z.string(),
   tag: z.string(),
 });
+type SecretMetadata = Omit<SecretEntry, 'name'>;
+type ReadSecret = SecretMetadata & { value: string };
 type StoredSecret = z.infer<typeof storedSecretSchema>;
 
 const secretFileSchema = z.object({
@@ -79,13 +104,14 @@ type SecretFile = z.infer<typeof secretFileSchema>;
  * to inspect and compare. The caller turns this into one note on the run.
  */
 export interface SecretsRead {
-  values: Record<string, { value: string; audiences: SecretAudience[] }>;
+  values: Record<string, { value: string; audiences: SecretAudience[]; description?: string }>;
   skipped?: string;
 }
 
 /** What a consumer gets back: the variables it may see, and what it should tell the user. */
 export interface ResolvedSecrets {
   values: Record<string, string>;
+  descriptions: Record<string, string | undefined>;
   /** One line each: a skipped store, a bound name that is not stored, a name the audience may not read. */
   notes: string[];
 }
@@ -162,12 +188,14 @@ export class SecretStore {
     // Undecryptable entries still list by name, so they can be unset after a lost key.
     const entries = read.skipped ? await this.storedMetadata(scope) : read.values;
     const secrets = Object.entries(entries)
-      .map(([name, entry]) => ({ name, audiences: entry.audiences, updatedAt: entry.updatedAt }))
+      .map(([name, { audiences, updatedAt, description }]) => ({
+        name, audiences, updatedAt, ...(description !== undefined ? { description } : {}),
+      }))
       .sort((a, b) => a.name.localeCompare(b.name));
     return read.skipped ? { secrets, skipped: read.skipped } : { secrets };
   }
 
-  private async storedMetadata(scope: SecretScopeRef): Promise<Record<string, { audiences: SecretAudience[]; updatedAt: string }>> {
+  private async storedMetadata(scope: SecretScopeRef): Promise<Record<string, SecretMetadata>> {
     const id = fileId(scope);
     if (!id) return {};
     try {
@@ -182,7 +210,7 @@ export class SecretStore {
    * the next check rather than one already running. Every failure reads as empty: a check
    * without its credential fails on its own terms, and a corrupt store must not stop runs.
    */
-  async read(scope: SecretScopeRef): Promise<SecretsRead & { values: Record<string, { value: string; audiences: SecretAudience[]; updatedAt: string }> }> {
+  async read(scope: SecretScopeRef): Promise<SecretsRead & { values: Record<string, ReadSecret> }> {
     const id = fileId(scope);
     if (!id) return { values: {} };
     let file: SecretFile;
@@ -216,32 +244,60 @@ export class SecretStore {
       return { values: {}, skipped: 'the data key metadata is unreadable or invalid — restore the keychain account marker and its private permissions' };
     }
     if (!dataKey) return { values: {}, skipped: await this.missingKeyReason() };
-    const values: Record<string, { value: string; audiences: SecretAudience[]; updatedAt: string }> = {};
+    const values: Record<string, ReadSecret> = {};
     for (const [name, stored] of Object.entries(file.secrets)) {
       if (secretNameIssue(name)) continue;
       const value = decrypt(dataKey.key, aad(id, name), stored);
       if (value === null) {
         return { values: {}, skipped: 'the data key does not decrypt this store — it was written under another key (a reset keychain, a replaced key file); store the secrets again' };
       }
-      values[name] = { value, audiences: stored.audiences, updatedAt: stored.updatedAt };
+      const { audiences, updatedAt, description } = stored;
+      values[name] = { value, audiences, updatedAt, ...(description !== undefined ? { description } : {}) };
     }
     return { values };
   }
 
-  async set(scope: SecretScopeRef, name: string, value: string, audiences: readonly SecretAudience[] = DEFAULT_AUDIENCES): Promise<void> {
+  async set(scope: SecretScopeRef, name: string, value: string, audiences: readonly SecretAudience[] = DEFAULT_AUDIENCES, description?: string): Promise<void> {
     const issue = secretNameIssue(name) ?? secretValueIssue(value);
     if (issue) throw new SecretsError(issue);
+    validateDescription(description);
     const admitted = [...new Set(audiences)].filter((a): a is SecretAudience => (SECRET_AUDIENCES as readonly string[]).includes(a));
     if (admitted.length === 0) throw new SecretsError(`a secret names at least one audience (${SECRET_AUDIENCES.join(', ')})`);
     const dataKey = await this.loadOrCreateDataKey();
     await this.update(scope, (file, id) => {
       const now = new Date().toISOString();
+      const previous = file.secrets[name];
+      const nextDescription = description ?? previous?.description;
+      refuseUnsafeDescription(nextDescription, Buffer.from(value, 'utf8').toString('utf8'));
       file.secrets[name] = {
         audiences: admitted,
-        createdAt: file.secrets[name]?.createdAt ?? now,
+        ...(nextDescription ? { description: nextDescription } : {}),
+        createdAt: previous?.createdAt ?? now,
         updatedAt: now,
         ...encrypt(dataKey.key, aad(id, name), value),
       };
+      return true;
+    });
+  }
+
+  /** Replace validated metadata. Clearing it requires no decryption. */
+  async describe(scope: SecretScopeRef, name: string, description: string): Promise<boolean> {
+    const issue = secretNameIssue(name);
+    if (issue) throw new SecretsError(issue);
+    validateDescription(description);
+    return this.update(scope, async (file, id) => {
+      const entry = file.secrets[name];
+      if (!entry) return false;
+      if (description === '') {
+        delete entry.description;
+      } else {
+        const dataKey = await this.loadDataKey().catch(() => null);
+        const value = dataKey && decrypt(dataKey.key, aad(id, name), entry);
+        if (value === null) throw new SecretsError('The secret value is unavailable for validating its description.');
+        refuseUnsafeDescription(description, value);
+        entry.description = description;
+      }
+      entry.updatedAt = new Date().toISOString();
       return true;
     });
   }
@@ -255,6 +311,15 @@ export class SecretStore {
     });
   }
 
+  async resolveAgentGrants(
+    project: { projectId: string; root: string } | undefined,
+    names: readonly string[],
+  ): Promise<ResolvedSecrets> {
+    if (names.length === 0) return { values: {}, descriptions: {}, notes: [] };
+    const resolved = await this.resolve(project, 'agents', names, { requireReadableProject: true });
+    return { ...resolved, values: withoutAgentLogins(resolved.values) };
+  }
+
   /**
    * What ONE consumer may see: the secrets of `project` (when given) and of the workspace that
    * admit `audience`, the project's winning on a shared name. With `bindings`, exactly the
@@ -266,12 +331,17 @@ export class SecretStore {
     project: { projectId: string; root: string } | undefined,
     audience: SecretAudience,
     bindings?: readonly StepSecretBinding[],
+    options?: { requireReadableProject?: boolean },
   ): Promise<ResolvedSecrets> {
     const notes: string[] = [];
     const sources: Array<{ label: string; read: SecretsRead }> = [{ label: 'workspace', read: await this.read({ kind: 'workspace' }) }];
     if (project) sources.push({ label: 'project', read: await this.read({ kind: 'project', ...project }) });
     for (const source of sources) {
       if (source.read.skipped) notes.push(`${source.label} secrets skipped — ${source.read.skipped}`);
+    }
+    // An unreadable project may hold the winning binding. Don't read through it to the workspace.
+    if (options?.requireReadableProject && sources.some(({ label, read }) => label === 'project' && read.skipped)) {
+      return { values: {}, descriptions: {}, notes };
     }
     const lookup = (name: string) => {
       for (const source of [...sources].reverse()) {
@@ -281,13 +351,19 @@ export class SecretStore {
       return undefined;
     };
     const values: Record<string, string> = {};
+    const descriptions: ResolvedSecrets['descriptions'] = {};
+    const descriptionFor = ({ description, value }: SecretsRead['values'][string]) =>
+      audience === 'agents' && descriptionIssue(description, value) ? undefined : description;
+
     if (!bindings) {
       for (const source of sources) {
         for (const [name, entry] of Object.entries(source.read.values)) {
-          if (entry.audiences.includes(audience)) values[name] = entry.value;
+          if (!entry.audiences.includes(audience)) continue;
+          values[name] = entry.value;
+          descriptions[name] = descriptionFor(entry);
         }
       }
-      return { values, notes };
+      return { values, descriptions, notes };
     }
     for (const binding of bindings) {
       const name = typeof binding === 'string' ? binding : binding.name;
@@ -302,15 +378,16 @@ export class SecretStore {
         continue;
       }
       values[as] = entry.value;
+      descriptions[as] = descriptionFor(entry);
     }
-    return { values, notes };
+    return { values, descriptions, notes };
   }
 
   private file(id: string): string {
     return join(this.directory, `${id}.json`);
   }
 
-  private async update(scope: SecretScopeRef, mutate: (file: SecretFile, id: string) => boolean): Promise<boolean> {
+  private async update(scope: SecretScopeRef, mutate: (file: SecretFile, id: string) => boolean | Promise<boolean>): Promise<boolean> {
     const id = fileId(scope);
     if (!id) throw new SecretsError('invalid project id');
     const owner = scope.kind === 'project' ? await canonicalRoot(scope.root) : undefined;
@@ -325,8 +402,12 @@ export class SecretStore {
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT' && !(error instanceof SecretsError)) throw error;
       }
-      if (!mutate(file, id)) return false;
-      await this.save(this.file(id), `${JSON.stringify(file, null, 2)}\n`);
+      if (!(await mutate(file, id))) return false;
+      const serialized = `${JSON.stringify(file, null, 2)}\n`;
+      if (Buffer.byteLength(serialized, 'utf8') > FILE_MAX_BYTES) {
+        throw new SecretsError(`a secret store is at most ${FILE_MAX_BYTES} bytes`);
+      }
+      await this.save(this.file(id), serialized);
       return true;
     });
   }
@@ -585,4 +666,12 @@ async function canonicalRoot(root: string): Promise<string> {
   } catch {
     return resolve(root);
   }
+}
+
+/** Names that would switch an agent's own login (API billing, another account): a secret by one of
+ *  these names stays with checks, so storing a key for an e2e runner never re-bills the agents. */
+const AGENT_LOGIN_NAMES = /^(ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|CLAUDE_CODE_OAUTH_TOKEN|CLAUDE_CONFIG_DIR|OPENAI_API_KEY|CODEX_HOME|CODEX_API_KEY)$/;
+
+export function withoutAgentLogins(values: Record<string, string>): Record<string, string> {
+  return Object.fromEntries(Object.entries(values).filter(([name]) => !AGENT_LOGIN_NAMES.test(name)));
 }

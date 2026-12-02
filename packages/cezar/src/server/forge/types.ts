@@ -10,7 +10,7 @@ import type { GithubItem } from '@open-mercato/cezar-contract';
  * driver file behind `resolveForge`, no route or UI changes.
  */
 
-export type ForgeKind = 'github';
+export type ForgeKind = 'github' | 'azure-devops';
 
 /** Availability probe result — mirrors the tab's quiet degradation contract:
  *  no CLI, no remote, offline all land on `available:false` + a human hint. */
@@ -170,6 +170,8 @@ export interface ForgePrMergeState {
   headRef: string;
   baseRef: string;
   headSha: string;
+  mergeCommitSha?: string;
+  mergedAt?: string;
   mergeable: 'mergeable' | 'conflicting' | 'unknown';
   reviewDecision: 'approved' | 'changes-requested' | 'review-required' | 'not-required' | 'unknown';
   checks: ForgePrCheck[];
@@ -204,6 +206,9 @@ export interface ForgeMergeInput {
   method: ForgeMergeMethod;
   expectedHeadSha: string;
   overrideRules?: boolean;
+  /** Server-set, never from a request body: asked with the FRESH PR's URL, true makes a squash take
+   *  its subject from the fresh PR title (B30 — GitHub otherwise reuses an autosave message). */
+  squashSubjectFromPrTitle?: (freshPrUrl: string) => boolean;
 }
 
 export type ForgeMergeResult =
@@ -256,6 +261,12 @@ export interface DraftPrInput {
   run: RunRecord;
   /** The task's handoff.md — becomes the PR body (goal + progress skim). */
   handoffText: string;
+  /** Already prepared and redacted by the factory improvement workflow. */
+  body?: string;
+  /** Check-generated paths to leave in the worktree during the final autosave. */
+  excludedPaths?: readonly string[];
+  /** The exact task commit the improvement workflow validated. */
+  expectedHead?: string;
   /** Open it as a draft. Absent = draft — what every caller got before this flag existed. */
   draft?: boolean;
   /** Push the task branch to its existing PR without trying to create a second PR. */
@@ -299,7 +310,8 @@ export interface ForgeDriver {
   prMergeState?(number: number, opts?: { refresh?: boolean }): Promise<ForgePrMergeStateResult>;
   mergePR?(number: number, input: ForgeMergeInput): Promise<ForgeMergeResult>;
   /** Bounded, read-only file changes for a pull request. */
-  prDiff?(number: number, opts?: { refresh?: boolean }): Promise<ForgePrDiffResult>;
+  /** `mergeTarget`: read from the repository a merge targets, not gh's default (B30). */
+  prDiff?(number: number, opts?: { refresh?: boolean; mergeTarget?: boolean }): Promise<ForgePrDiffResult>;
   /** Web URL for a ref on the forge, or null when the remote isn't parseable. */
   viewUrl(kind: ForgeRefKind, ref: string | number): string | null;
 }
