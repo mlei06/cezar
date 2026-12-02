@@ -75,7 +75,7 @@ export function jobPrompt(name: string, prompt: string, questions = ''): string 
 export function followupPrompt(events: string[], notes: string[], questions = ''): string {
   // `questions` stays ahead of the tasks' words, for the same swap as in `chatPrompt`.
   return `${notesBlock(notes)}${questions}${turnMarker('followup')}
-Cezar posted these task or release updates in the chat. Keep assigned work moving. ${fencedTasks(events)}
+Cezar posted these task or release updates in the chat. Keep assigned work moving. Check the current task and request state before acting on an earlier update. ${fencedTasks(events)}
 
 Act on it now, following your follow-up rules.`;
 }

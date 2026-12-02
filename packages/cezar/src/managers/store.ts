@@ -85,8 +85,6 @@ const stateSchema = z
     follows: z.record(z.string(), z.object({
       at: z.string(),
       created: z.boolean().optional(),
-      /** When its recent follow-up turns were owed: bounds a manager↔task ping-pong. */
-      turns: z.array(z.string()).optional(),
     })).catch({}),
     /** Tasks it created, `<projectId>/<runId>` → when: kept past an unfollow (the Tasks table's manager facet). */
     created: z.record(z.string(), z.string()).catch({}),

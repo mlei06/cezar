@@ -317,15 +317,12 @@ const FOLLOWUP_COALESCE_MS = 2_000;
 const FOLLOW_LIMIT = 200;
 /** Its history of created tasks; only the oldest goes past this. */
 const CREATED_LIMIT = 2_000;
-const PENDING_FOLLOWUP_LIMIT = 20;
+const FOLLOWUP_BATCH_SIZE = 20;
 /** Enough for a task's questions and its summary; the card keeps the whole message. */
 const FOLLOWUP_EXCERPT_LIMIT = 4_000;
 const FINAL_MESSAGE_MARK = '\nIts final message:\n';
 const BUDGET_REPORT_MARK = '\nIts budget metrics:\n';
 const followupHeadline = (entry: string): string => entry.split(FINAL_MESSAGE_MARK)[0]?.split(BUDGET_REPORT_MARK)[0] ?? entry;
-/** At most this many events owed a follow-up turn per followed task per window; past it, cards and notes only. */
-const FOLLOWUP_TURNS_PER_TASK = 5;
-const FOLLOWUP_TURN_WINDOW_MS = 60 * 60_000;
 /** A follow-up another cockpit's long turn kept waiting tries again this much later. */
 const FOLLOWUP_LEASE_RETRY_MS = 60_000;
 
@@ -1840,27 +1837,30 @@ export class ManagerEngine {
     if (item.kind === 'chat') {
       // Only the session the user talks to needs them, and only a turn that landed has heard them.
       // Task events still owed a follow-up ride along: the user asking first answers them too.
-      const { notes, followups } = store.state(id);
+      const { notes, followups: pending } = store.state(id);
+      const followups = pending.slice(0, FOLLOWUP_BATCH_SIZE);
       turn.sourceTasks = [...item.messageIds.flatMap((messageId) => store.message(id, messageId)?.sourceTasks ?? []), ...taskSources([item.text, ...notes, ...followups.map((entry) => entry.line)].join('\n'))];
       const heard = (await this.visibleTurn(id, manager, chatPrompt(item.text, notes, item.paths, item.messageIds, followups.map((entry) => entry.line), this.openCards(id, turn)), 'chat', turn, undefined, item)) === 'heard';
       if (heard) this.consumeNotes(id, notes, followups);
       return;
     }
     if (item.kind === 'followup') {
-      const { notes, followups, resume } = store.state(id);
+      const { notes, followups: pending, resume } = store.state(id);
+      const followups = pending.slice(0, FOLLOWUP_BATCH_SIZE);
       // Nothing left (a chat took them up), or a usage limit holds: `tick` brings it back after.
       if (followups.length === 0 || (resume && msOf(resume.at) > this.now())) return;
       turn.sourceTasks = taskSources(followups.map((entry) => entry.line).join('\n'));
       const outcome = await this.visibleTurn(id, manager, followupPrompt(followups.map((entry) => entry.line), notes, this.openCards(id, turn)), 'chat', turn);
       if (outcome === 'heard') this.consumeNotes(id, notes, followups);
       // Failed: no retry that could bill in a loop; the next chat hears them instead.
-      else if (outcome === 'failed' && store.get(id)) {
+      else if (outcome === 'failed' && store.get(id) && !this.disposed) {
         store.updateState(id, (state) => ({
           ...state,
           // Only the status line: notes reach every later prompt unfenced, the task's words must not.
           notes: [...state.notes, ...followups.map((entry) => followupHeadline(entry.line))].slice(-20),
           followups: withoutHeard(state.followups, followups),
         }));
+        if (store.state(id).followups.length > 0) this.scheduleFollowup(id);
       }
       return;
     }
@@ -1906,6 +1906,7 @@ export class ManagerEngine {
       notes: state.notes.slice(notes.length),
       followups: withoutHeard(state.followups, followups),
     }));
+    if (this.deps.store.state(id).followups.length > 0) this.scheduleFollowup(id);
   }
 
   private addNote(id: string, note: string): void {
@@ -2411,7 +2412,7 @@ export class ManagerEngine {
       const key = followKey(projectId, runId);
       const kept = Object.entries(state.follows).filter(([other]) => other !== key)
         .sort(([, a], [, b]) => msOf(a.at) - msOf(b.at)).slice(-(FOLLOW_LIMIT - 1));
-      // Re-following keeps the entry whole: its `turns` bound must not reset.
+      // Re-following retains the original event boundary.
       return {
         ...state,
         follows: Object.fromEntries([...kept, [key, { ...state.follows[key], at: state.follows[key]?.at ?? at, ...(created ? { created } : {}) }]]),
@@ -2479,7 +2480,7 @@ export class ManagerEngine {
           const follow = key ? follows[key] : undefined;
           if (!key || !follow || msOf(event.at) < msOf(follow.at)) continue;
           try {
-            this.postTaskEvent(manager, projectId, dataDir, run, event, key, rootId !== run.id ? getRun(rootId) ?? { id: rootId } : undefined);
+            this.postTaskEvent(manager, projectId, dataDir, run, event, rootId !== run.id ? getRun(rootId) ?? { id: rootId } : undefined);
           } catch (error) {
             console.warn(`[cezar] manager ${manager.id} task card: ${error instanceof Error ? error.message : String(error)}`);
           }
@@ -2489,7 +2490,7 @@ export class ManagerEngine {
   }
 
   /** The card at once; then one follow-up turn per burst of events, unless the manager turned them off. */
-  private postTaskEvent(manager: Manager, projectId: string, dataDir: string, run: RunRecord, event: TaskEvent, follow: string, root?: Pick<RunRecord, 'id'> & Partial<RunRecord>): boolean {
+  private postTaskEvent(manager: Manager, projectId: string, dataDir: string, run: RunRecord, event: TaskEvent, root?: Pick<RunRecord, 'id'> & Partial<RunRecord>): boolean {
     const { store } = this.deps;
     const id = manager.id;
     const messageId = `task-report:${event.ledger}`;
@@ -2509,6 +2510,22 @@ export class ManagerEngine {
     const clipped = final && final.length > TASK_REPORT_TEXT_LIMIT ? `${final.slice(0, TASK_REPORT_TEXT_LIMIT)}…` : final;
     const important = event.state === 'failed' || event.state === 'needs-you';
     const switched = run.agentSwitch?.summary;
+    const askId = event.state === 'needs-you' ? openTaskAskId(run) : undefined;
+    // The id a relayed card names, so the inbox shows one question, not two (Questions inbox spec).
+    const relay = askId ? ` Its open question's id is "${askId}": a card that asks it for the task declares "about":[{"task":"${projectId}/${run.id}","ask":"${askId}"}].` : '';
+    const line = `${card} "${title}": ${state}${clipped && !isBudget ? ' Its final message is on the card; `cez-manager task` reads the rest.' : ''}${relay}`;
+    // The follow-up acts on what the task said, so it gets the words, not just the state.
+    const excerpt = final ? (final.length > FOLLOWUP_EXCERPT_LIMIT ? `${final.slice(0, FOLLOWUP_EXCERPT_LIMIT)}…` : final) : undefined;
+    const followup = excerpt ? `${line}${isBudget ? BUDGET_REPORT_MARK : FINAL_MESSAGE_MARK}${excerpt}` : line;
+    const shouldWake = manager.followUp !== false && event.state !== 'cancelled' && !resumes && !this.inactive(id);
+    if (shouldWake) {
+      store.updateState(id, (current) => ({
+        ...current,
+        followups: current.followups.some((entry) => entry.ledger === event.ledger)
+          ? current.followups
+          : [...current.followups, { ledger: event.ledger, line: followup }],
+      }));
+    }
     this.postDirect(id, {
       messageId,
       turn: 'watch',
@@ -2517,32 +2534,8 @@ export class ManagerEngine {
       fields: { taskReport: { projectId, runId: run.id, state: event.state, ...(root ? { rootRunId: root.id } : {}) } },
       attentionKeys: event.attentionKeys,
     });
-    const askId = event.state === 'needs-you' ? openTaskAskId(run) : undefined;
-    // The id a relayed card names, so the inbox shows one question, not two (Questions inbox spec).
-    const relay = askId ? ` Its open question's id is "${askId}": a card that asks it for the task declares "about":[{"task":"${projectId}/${run.id}","ask":"${askId}"}].` : '';
-    const line = `${card} "${title}": ${state}${clipped && !isBudget ? ' Its final message is on the card; `cez-manager task` reads the rest.' : ''}${relay}`;
-    // The follow-up acts on what the task said, so it gets the words, not just the state.
-    const excerpt = final ? (final.length > FOLLOWUP_EXCERPT_LIMIT ? `${final.slice(0, FOLLOWUP_EXCERPT_LIMIT)}…` : final) : undefined;
-    const followup = excerpt ? `${line}${isBudget ? BUDGET_REPORT_MARK : FINAL_MESSAGE_MARK}${excerpt}` : line;
-    // A cancel is the user's own doing, and an auto-resume will report again: neither needs a turn.
-    // Nor does an inactive manager take one: it hears the note on its next chat (spec 2026-11-19-manager-deactivate).
-    if (manager.followUp === false || event.state === 'cancelled' || resumes || this.inactive(id)) {
-      this.addNote(id, `Task update, posted to the chat by cezar: ${line}`);
-      return true;
-    }
-    // A manager and a task answering each other is one turn per round: past the bound, the user decides.
-    const now = this.now();
-    const recent = (store.state(id).follows[follow]?.turns ?? []).filter((at) => now - msOf(at) < FOLLOWUP_TURN_WINDOW_MS);
-    if (recent.length >= FOLLOWUP_TURNS_PER_TASK) {
-      this.addNote(id, `Task update, posted to the chat by cezar (no follow-up turn: this task already had ${FOLLOWUP_TURNS_PER_TASK} follow-ups within the hour): ${line}`);
-      return true;
-    }
-    store.updateState(id, (current) => ({
-      ...current,
-      follows: current.follows[follow] ? { ...current.follows, [follow]: { ...current.follows[follow], turns: [...recent, this.iso()] } } : current.follows,
-      followups: [...current.followups.filter((entry) => entry.ledger !== event.ledger), { ledger: event.ledger, line: followup }].slice(-PENDING_FOLLOWUP_LIMIT),
-    }));
-    this.scheduleFollowup(id);
+    if (shouldWake) this.scheduleFollowup(id);
+    else this.addNote(id, `Task update, posted to the chat by cezar: ${line}`);
     return true;
   }
 
@@ -4297,7 +4290,7 @@ export class ManagerEngine {
     }
     this.deps.store.updateState(manager.id, (state) => ({
       ...state,
-      followups: [...state.followups, { ledger: messageId, line: text }].slice(-PENDING_FOLLOWUP_LIMIT),
+      followups: [...state.followups, { ledger: messageId, line: text }],
     }));
     this.scheduleFollowup(manager.id);
   }
@@ -4325,8 +4318,7 @@ export class ManagerEngine {
     }
     this.deps.store.updateState(manager.id, (state) => ({
       ...state,
-      followups: [...state.followups, { ledger: messageId, line: text.slice(0, FOLLOWUP_EXCERPT_LIMIT) }]
-        .slice(-PENDING_FOLLOWUP_LIMIT),
+      followups: [...state.followups, { ledger: messageId, line: text.slice(0, FOLLOWUP_EXCERPT_LIMIT) }],
     }));
     this.scheduleFollowup(manager.id);
     return true;

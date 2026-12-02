@@ -5843,21 +5843,20 @@ describe('ManagerEngine', () => {
       expect(store.state(id).followups).toEqual([]);
     });
 
-    it('bounds the follow-up turns one task can buy in an hour', async () => {
+    it('retains a burst above the prompt batch size and deduplicates repeated events', async () => {
       const engine = followedEngine();
       const id = await started(engine);
-      for (let index = 1; index <= 6; index += 1) {
-        engine.taskChanged('alpha', dataDir(), run({ id: 'new-run', status: 'waiting', waitingSince: later(index) }), () => undefined);
+      for (let index = 1; index <= 25; index += 1) {
+        const waiting = run({ id: 'new-run', status: 'waiting', waitingSince: later(index) });
+        engine.taskChanged('alpha', dataDir(), waiting, () => undefined);
+        engine.taskChanged('alpha', dataDir(), waiting, () => undefined);
       }
-      expect(cards(id)).toHaveLength(6);
-      expect(store.state(id).followups).toHaveLength(5);
-      expect(store.state(id).notes.join()).toContain('no follow-up turn: this task already had 5 follow-ups within the hour');
-      // Following it again does not reset the bound.
-      runs = [run({ id: 'new-run' })];
-      await engine.followTask(id, { projectId: 'alpha', runId: 'new-run' });
-      engine.taskChanged('alpha', dataDir(), run({ id: 'new-run', status: 'waiting', waitingSince: later(7) }), () => undefined);
-      expect(store.state(id).followups).toHaveLength(5);
-      await engine.shutdown();
+      expect(cards(id)).toHaveLength(25);
+      expect(store.state(id).followups).toHaveLength(25);
+      backend.scripts.push(say('Checked the first batch.'), say('Checked the rest.'));
+      await vi.waitFor(() => expect(backend.specs).toHaveLength(2), { timeout: 8_000 });
+      await settled(engine);
+      expect(store.state(id).followups).toEqual([]);
     });
 
     it('an inactive manager still gets the card and the note, but no follow-up turn and no alert (spec 2026-11-19-manager-deactivate)', async () => {
