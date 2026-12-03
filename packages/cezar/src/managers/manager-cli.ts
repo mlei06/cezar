@@ -164,6 +164,7 @@ cez manager records --project <id> --apply '<JSON>'
   update-plan: id, revision, objective?, acceptance?, nextAction?, status?, blocker?, decision?, addSteps?
   update-step: id, revision, stepId, state?, taskIds?, evidence?
   withdraw-plan: id, revision, instruction (quote the client's withdrawal), finishInFlight (true to let running workers finish, false to stop them)
+  wait-for-credential: id, revision, name (the project vault variable only). A replacement wakes the manager to verify access and finish this plan.
   complete-plan: id, revision, evidence
   create-note: title, body, requestId?, planId?, evidence?
   acknowledge-note: id, revision (the client must currently ask /ack-note <id> or Mark note <id> as read)

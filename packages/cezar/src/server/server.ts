@@ -8288,6 +8288,10 @@ export function createAppParts(deps: ServerDeps) {
       if (project.id === 'default') return c.json(unregisteredSecrets, 409);
       const failed = await putSecret({ kind: 'project', projectId: project.id, root: project.root }, c.req.valid('param').name, c.req.valid('json'));
       if (failed) return c.json({ error: failed.error }, failed.status);
+      if (capabilities().managers) {
+        // The value is already committed. A busy manager retries from vault metadata on its next check.
+        await managerEngine.reconcileCredentialWaits(project).catch(() => undefined);
+      }
       return c.body(null, 204);
     })
     .patch('/secrets/:name', paramZodValidator(secretParamsSchema), jsonZodValidator(secretDescriptionInputSchema), async (c) => {

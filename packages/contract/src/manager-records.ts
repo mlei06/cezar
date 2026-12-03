@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { secretNameSchema } from './secrets.ts';
 
 const id = z.string().min(1).max(200);
 const title = z.string().trim().min(1).max(300);
@@ -32,6 +33,7 @@ const record = z.object({ id, managerId: id, revision, history });
 export const managerPlanSchema = record.extend(planFields.shape).extend({
   status: z.enum(['active', 'blocked', 'done', 'withdrawn']),
   blocker: title.optional(),
+  credentialWait: z.object({ name: secretNameSchema, id: z.uuid(), previousWrite: z.string().nullable() }).optional(),
   completionEvidence: description.optional(),
   finishInFlight: z.literal(true).optional(),
 });
@@ -59,6 +61,7 @@ export const managerRecordCommandSchema = z.discriminatedUnion('action', [
     action: z.literal('withdraw-plan'), id, revision, instruction: description,
     finishInFlight: z.boolean({ error: 'Set finishInFlight to true when the client lets running workers finish, or false to stop them.' }),
   }),
+  z.object({ action: z.literal('wait-for-credential'), id, revision, name: secretNameSchema }),
   z.object({ action: z.literal('complete-plan'), id, revision, evidence: description }),
   noteFields.extend({ action: z.literal('create-note') }),
   z.object({ action: z.literal('acknowledge-note'), id, revision, ownerRequestMessageId: id.optional() }),

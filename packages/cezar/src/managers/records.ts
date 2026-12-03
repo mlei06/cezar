@@ -82,14 +82,27 @@ export class ProjectManagerRecords {
     return owned;
   }
 
+  async withCurrentCredentialWait(planId: string, waitId: string, enqueue: () => void): Promise<void> {
+    await withLifecycleFileLock(`${this.path}.lock`, async () => {
+      const plan = this.read().plans.find(plan => plan.id === planId);
+      if (plan?.status === 'blocked' && plan.credentialWait?.id === waitId) enqueue();
+    });
+  }
+
   async apply(
     managerId: string, command: ManagerRecordCommand, actor: ManagerRecordActor, taskExists: (id: string) => boolean,
     afterWrite?: (record: ManagerPlan | ManagerNote) => Promise<void>,
+    readCredentialWrite?: (name: string) => Promise<string | null>,
   ): Promise<ManagerPlan | ManagerNote> {
     try {
       return await withLifecycleFileLock(`${this.path}.lock`, async () => {
         const data = this.read();
-        const result = applyRecord(data, managerId, command, actor, taskExists);
+        let previousWrite: string | null = null;
+        if (command.action === 'wait-for-credential') {
+          if (!readCredentialWrite) throw new ManagerRecordError('Project vault is unavailable', 409);
+          previousWrite = await readCredentialWrite(command.name);
+        }
+        const result = applyRecord(data, managerId, command, actor, taskExists, previousWrite);
         atomicWriteJsonSync(this.path, data);
         await afterWrite?.(result);
         return result;
@@ -130,6 +143,7 @@ function applyRecord(
   command: ManagerRecordCommand,
   actor: ManagerRecordActor,
   taskExists: (id: string) => boolean,
+  previousWrite: string | null,
 ): ManagerPlan | ManagerNote {
   const links = command.action === 'create-plan' ? command.steps.flatMap((step) => step.taskIds)
     : command.action === 'update-plan' ? command.addSteps?.flatMap((step) => step.taskIds)
@@ -183,6 +197,8 @@ function applyRecord(
   if (!plan) throw new ManagerRecordError('Plan not found', 404);
   if (plan.status === 'withdrawn' && command.action === 'withdraw-plan' && plan.history.at(-1)?.detail === command.instruction
     && Boolean(plan.finishInFlight) === command.finishInFlight) return plan;
+  if (command.action === 'wait-for-credential' && plan.status === 'blocked' && plan.credentialWait?.name === command.name
+    && plan.credentialWait.previousWrite === previousWrite) return plan;
   if (plan.revision !== command.revision || plan.status === 'done' || plan.status === 'withdrawn') throw new ManagerRecordError('Plan changed or is closed', 409);
   if (command.action === 'update-plan') {
     if (command.objective !== undefined) plan.objective = command.objective;
@@ -191,6 +207,7 @@ function applyRecord(
     if (command.status !== undefined) plan.status = command.status;
     if (command.blocker !== undefined) plan.blocker = command.blocker;
     if (plan.status === 'blocked' && !plan.blocker) throw new ManagerRecordError('A blocked plan needs a blocker', 400);
+    if (command.status === 'active' || command.blocker !== undefined) delete plan.credentialWait;
     if (plan.status === 'active') delete plan.blocker;
     if (command.decision) {
       if (plan.decisions.length >= 100) throw new ManagerRecordError('Plan decision limit reached', 409);
@@ -203,6 +220,10 @@ function applyRecord(
     if (command.state !== undefined) step.state = command.state;
     if (command.taskIds !== undefined) step.taskIds = command.taskIds;
     if (command.evidence !== undefined) step.evidence = command.evidence;
+  } else if (command.action === 'wait-for-credential') {
+    plan.status = 'blocked';
+    plan.blocker = `Waiting for a project vault update to ${command.name}`;
+    plan.credentialWait = { name: command.name, id: randomUUID(), previousWrite };
   } else if (command.action === 'withdraw-plan') {
     plan.status = 'withdrawn';
     if (command.finishInFlight) plan.finishInFlight = true;
@@ -213,6 +234,7 @@ function applyRecord(
     plan.completionEvidence = command.evidence;
     delete plan.blocker;
   }
+  if (plan.status === 'withdrawn' || plan.status === 'done') delete plan.credentialWait;
   validateSteps(plan);
   plan.history.push({
     ...entry,

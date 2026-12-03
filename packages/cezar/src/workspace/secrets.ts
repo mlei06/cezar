@@ -1,4 +1,4 @@
-import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto';
 import { promises as fs, constants } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { renameWithRetry } from '../fs-rename.ts';
@@ -309,6 +309,24 @@ export class SecretStore {
       delete file.secrets[name];
       return true;
     });
+  }
+
+  /** Each value write generates a new random IV. A metadata edit retains it, including for older vault files. */
+  async agentCredentialWrite(project: { projectId: string; root: string }, name: string): Promise<string | null> {
+    if (AGENT_LOGIN_NAMES.test(name)) throw new SecretsError('Agent login credentials use account reconnect.');
+    const id = fileId({ kind: 'project', ...project });
+    if (!id) throw new SecretsError('Invalid project id');
+    let file: SecretFile;
+    try {
+      await this.checkDirectory();
+      file = parseSecretFile(await this.readFile(this.file(id)));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw error;
+    }
+    const entry = file.secrets[name];
+    if (file.root !== await canonicalRoot(project.root) || !entry?.audiences.includes('agents')) return null;
+    return createHash('sha256').update(entry.iv).digest('hex');
   }
 
   async resolveAgentGrants(

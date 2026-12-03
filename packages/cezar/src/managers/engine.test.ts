@@ -6,6 +6,7 @@ import lockfile from 'proper-lockfile';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mergeWriteAgentAccounts } from '../workspace/agent-accounts.ts';
 import { mergeWriteWorkspaceConfig } from '../workspace/config.ts';
+import { SecretStore } from '../workspace/secrets.ts';
 import { FACTORY_REPORT_JOB } from '../factory/report.ts';
 import { projectImprovementRecordsPath } from '../improvement/bookkeeping.ts';
 import { appendLedger } from '../usage-ledger/store.ts';
@@ -260,6 +261,64 @@ describe('ManagerEngine', () => {
     expect(restarted.answerAsk(id, 'orphaned-native-card', 'Scope: Small')).toMatchObject({ status: 409 });
     expect(store.message(id, 'orphaned-native-card')).toMatchObject({ askClosed: { reason: 'expired' } });
   });
+
+  it('wakes a blocked plan once for its project credential, including a replacement written offline', async () => {
+    const project = { ...connected, root: home, dataDir: join(home, 'project-data') };
+    const scope = { kind: 'project', projectId: project.id, root: home } as const;
+    const secrets = new SecretStore({ CEZ_HOME: home }, { keychain: async () => null });
+    const deps = { projects: async () => [project], secrets };
+    let engine = makeEngine(deps);
+    const id = await create(engine, 0);
+    const other = await create(engine, 0);
+    const apply = (command: unknown) => engine.changeRecord(id, project.id, managerRecordCommandSchema.parse(command));
+    const created = await apply({ action: 'create-plan', objective: 'Resume sales', acceptance: 'Totals verified', nextAction: 'Read supplier', steps: [{ id: 'read', title: 'Read supplier' }] });
+    if ('error' in created) throw new Error(created.error);
+    const planId = created.record.id;
+    const name = 'SUPPLIER_TOKEN';
+    await secrets.set(scope, name, 'revoked-fixture');
+    const arm = (revision: number) => apply({ action: 'wait-for-credential', id: planId, revision, name });
+    expect(await arm(1)).toMatchObject({ record: { status: 'blocked', revision: 2 } });
+    expect(await arm(1)).toMatchObject({ record: { revision: 2 } });
+    await secrets.describe(scope, name, 'Supplier access');
+    await secrets.set(scope, 'OTHER_TOKEN', 'other-fixture');
+    await secrets.set({ kind: 'workspace' }, name, 'workspace-fixture');
+    await secrets.set({ ...scope, projectId: 'beta' }, name, 'other-project-fixture');
+    await engine.reconcileCredentialWaits(project);
+    expect(store.state(id).followups).toEqual([]);
+    await secrets.set(scope, name, 'checks-only-fixture', ['checks']);
+    await engine.reconcileCredentialWaits(project);
+    expect(store.state(id).followups).toEqual([]);
+
+    await engine.shutdown();
+    await secrets.set(scope, name, 'replacement-fixture', ['agents']);
+    engine = makeEngine(deps);
+    engine.start();
+    await vi.waitFor(() => expect(store.state(id).followups).toHaveLength(1));
+    await engine.reconcileCredentialWaits(project);
+    expect(store.state(id).followups[0]?.line).toContain(planId);
+    expect(store.state(other).followups).toEqual([]);
+    expect(JSON.stringify(store.state(id))).not.toContain('replacement-fixture');
+    await vi.waitFor(() => expect(backend.specs).toHaveLength(1), { timeout: 8000 });
+    await settled(engine);
+    expect(backend.specs[0]?.userPrompt).toContain(name);
+    expect(backend.specs[0]?.userPrompt).not.toContain('replacement-fixture');
+    await engine.reconcileCredentialWaits(project);
+    expect(store.state(id).followups).toEqual([]);
+
+    expect(await arm(2)).toMatchObject({ record: { revision: 3 } });
+    // The standalone CLI writes this same store without making a cockpit request.
+    await secrets.set(scope, name, 'second-replacement');
+    await vi.waitFor(() => expect(store.state(id).followups).toHaveLength(1), { timeout: 5000 });
+    await apply({ action: 'update-plan', id: planId, revision: 3, blocker: 'Awaiting the reporting date instead' });
+    expect(store.state(id).followups).toEqual([]);
+    expect(await arm(4)).toMatchObject({ record: { revision: 5 } });
+    await secrets.set(scope, name, 'third-replacement');
+    await engine.reconcileCredentialWaits(project);
+    expect(store.state(id).followups).toHaveLength(1);
+    await apply({ action: 'withdraw-plan', id: planId, revision: 5, instruction: 'Stop sales reporting', finishInFlight: true });
+    await engine.reconcileCredentialWaits(project);
+    expect(store.state(id).followups).toEqual([]);
+  }, 15000);
 
   it('delivers manager-owned plan and note pointers on fresh and changed turns', async () => {
     const engine = makeEngine({ projects: async () => [{ ...connected, dataDir: join(home, 'project-data') }] });
