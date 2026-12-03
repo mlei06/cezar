@@ -1,7 +1,8 @@
 import { useMutation, useQuery } from '@tanstack/react-query'
-import { lazy, Suspense, useEffect, useState } from 'react'
+import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import { TerminalIcon } from 'lucide-react'
 import { connectManagerTerminal, getManagerNativeTerminal, managerNativeTerminalIo, openManagerNativeTerminal } from '@/api/client'
+import { isCezarShell, isPhone } from '@/lib/phone-app'
 import { useHealth } from '@/api/queries'
 import { Switch } from '@/components/ui/switch'
 import { Button } from '@/components/ui/button'
@@ -9,14 +10,16 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 
 const TerminalPane = lazy(() => import('../task-workspace/terminal-pane').then((module) => ({ default: module.TerminalPane })))
 
-export function ManagerNativeTerminal({ id }: { id: string }) {
+export function ManagerNativeTerminal({ id, preferChat }: { id: string; preferChat: boolean }) {
   const caps = useHealth().data?.capabilities
   const [open, setOpen] = useState(false)
   const [fullAccess, setFullAccess] = useState(false)
+  const phone = isPhone() || isCezarShell()
+  const mayAutoOpen = useRef(!phone && !preferChat)
   const connection = useQuery({
     queryKey: ['manager', id, 'connect-terminal'],
     queryFn: () => connectManagerTerminal(id),
-    enabled: !!caps?.terminal && !caps.singleProject,
+    enabled: !!caps?.terminal && !caps.singleProject && !phone,
     retry: false,
     refetchOnWindowFocus: false,
     refetchOnReconnect: query => query.state.data?.kind === 'waiting',
@@ -25,8 +28,11 @@ export function ManagerNativeTerminal({ id }: { id: string }) {
     gcTime: 0,
   })
   useEffect(() => {
-    if (connection.data?.kind === 'terminal' && connection.data.created) setOpen(true)
-  }, [connection.data])
+    if (preferChat) mayAutoOpen.current = false
+    if (!connection.data || connection.data.kind === 'waiting' || !mayAutoOpen.current) return
+    mayAutoOpen.current = false
+    if (connection.data.kind === 'terminal' && connection.data.created && !document.activeElement?.closest('[data-slot="composer"]')) setOpen(true)
+  }, [connection.data, preferChat])
   const state = useQuery({
     queryKey: ['manager', id, 'native-terminal'],
     queryFn: () => getManagerNativeTerminal(id),

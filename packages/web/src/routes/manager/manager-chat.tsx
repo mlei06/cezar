@@ -746,7 +746,8 @@ function ManagerChat({ manager }: { manager: ManagerSummary }) {
             </span>
           ) : null}
         </Button>}
-        {manager.autonomous && !manager.inactive && <ManagerNativeTerminal id={manager.id} />}
+        {manager.autonomous && !manager.inactive && <ManagerNativeTerminal id={manager.id}
+          preferChat={waiting > 0 || !!draft || focusComposer || !!location.hash || !!location.search || opensManagerSettings(location.state)} />}
         <ManagerSettings ref={settings} manager={manager} onPatch={onPatch} />
       </header>
 
