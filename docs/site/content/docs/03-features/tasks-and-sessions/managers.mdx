@@ -73,7 +73,7 @@ Use `/quit` or Ctrl+C to detach. The manager keeps following its tasks and runni
 
 On Linux, open the registered project root and run `cezar manager terminal open`. This path supports a project with one active, autonomous manager that has write access. It uses your native Codex terminal and permission settings. Review the project hook when Codex prompts. The hook restores the manager's role after `/clear`. With the local cockpit running, a message you send from manager chat reaches this terminal, and both surfaces show the reply.
 
-To use plain `codex` for the same project, run `cezar manager terminal install` in the project root and `eval "$(cezar manager terminal shell)"` in your Bash or Zsh session. Start `codex` normally. The shell integration also accepts the native model, profile, sandbox and approval options. Pass other interactive options to `cezar manager terminal open`. Run `cezar manager terminal remove` in the root to remove Cezar's project hook.
+Add `eval "$(cezar manager terminal shell)"` to your Bash or Zsh startup file. Start `codex` in a registered project root. The first eligible launch installs the project hook and claims the manager. Complete any trust prompt shown by Codex. The shell integration also accepts the native model, profile, sandbox and approval options. Pass other interactive options to `cezar manager terminal open`. Run `cezar manager terminal remove` in the root to opt that project out. Use `cezar manager terminal install` there to opt back in.
 
 ### Read the project brief
 

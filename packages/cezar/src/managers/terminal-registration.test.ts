@@ -1,0 +1,51 @@
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { configureTerminalHook, terminalProject } from './terminal-cli.ts';
+import { hasTerminalHook } from './terminal-hook.ts';
+import { ManagerStore } from './store.ts';
+
+let home: string;
+let root: string;
+beforeEach(() => {
+  home = mkdtempSync(join(tmpdir(), 'cezar-shell-'));
+  root = join(home, 'sales project');
+  mkdirSync(root);
+  vi.stubEnv('CEZ_HOME', home);
+});
+afterEach(() => { vi.unstubAllEnvs(); rmSync(home, { recursive: true, force: true }); });
+
+it('automatically enrolls once, preserves user hooks and honors opt-out across launches', async () => {
+  const path = join(root, '.codex', 'hooks.json');
+  const original = { hooks: { SessionStart: [{ matcher: 'startup', hooks: [{ type: 'command', command: 'echo client' }] }],
+    Stop: [{ hooks: [{ type: 'command', command: 'echo finished' }] }] } };
+  mkdirSync(join(root, '.codex'));
+  writeFileSync(path, JSON.stringify(original));
+  const read = () => JSON.parse(readFileSync(path, 'utf8'));
+  await Promise.all([configureTerminalHook(root, 'auto'), configureTerminalHook(root, 'auto')]);
+  expect(hasTerminalHook(root)).toBe(true);
+  expect(read().hooks.SessionStart).toHaveLength(2);
+  await configureTerminalHook(root, 'remove');
+  expect(await configureTerminalHook(root, 'auto')).toBe(false);
+  expect(read()).toEqual(original);
+  expect(await configureTerminalHook(root, 'install')).toBe(true);
+  expect(hasTerminalHook(root)).toBe(true);
+  expect(read().hooks.Stop).toEqual(original.hooks.Stop);
+});
+
+it('leaves a linked worker worktree ordinary even if it is listed in the project registry', async () => {
+  execFileSync('git', ['init', '-q', root]);
+  execFileSync('git', ['-C', root, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'fixture']);
+  const worker = join(home, 'worker');
+  execFileSync('git', ['-C', root, 'worktree', 'add', '-qd', worker]);
+  const register = (path: string) => writeFileSync(join(home, 'config.json'), JSON.stringify({ projects: [{ root: path, id: 'sales', name: 'Sales' }] }));
+  const now = new Date().toISOString();
+  new ManagerStore().mutate(() => [{ id: 'lead', name: 'Lead', instructions: '', avatar: 0, projects: ['sales'], autonomous: true,
+    cronMinutes: 15, jobs: [], createdAt: now, updatedAt: now }]);
+  register(root);
+  expect((await terminalProject(root))?.manager.id).toBe('lead');
+  register(worker);
+  expect(await terminalProject(worker)).toBeUndefined();
+});

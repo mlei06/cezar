@@ -1,14 +1,17 @@
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { lstat, readFile, realpath, writeFile } from 'node:fs/promises';
+import { lstat, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { promisify } from 'node:util';
 import { commandPrefix, hookCommand, hasTerminalHook } from './terminal-hook.ts';
 import { z } from 'zod';
 import { managerAccessOf } from '@open-mercato/cezar-contract';
 import { resolveCodexExecutable } from '../core/codex-app-server-transport.ts';
 import { shellQuote } from '../core/shell-env.ts';
 import { cezarHomeDir } from '../paths.ts';
+import { shouldRegisterProject } from '../workspace/projects.ts';
 import { localCockpitOrigin } from '../workspace/operator.ts';
 import { atomicWriteJsonSync, loadWorkspaceConfig } from '../workspace/config.ts';
 import { withLifecycleFileLock } from '../worktree-lifecycle/store.ts';
@@ -30,7 +33,12 @@ export async function terminalProject(cwd: string) {
   const config = await loadWorkspaceConfig();
   const projects = config.projects.filter((p) => p.root === root);
   const project = projects.length === 1 ? projects[0] : undefined;
-  if (!project) return;
+  if (!project || !await shouldRegisterProject(root)) return;
+  if ((await lstat(join(root, '.git')).catch(() => undefined))?.isFile()) {
+    const probe = await promisify(execFile)('git', ['rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir'], { cwd: root }).catch(() => undefined);
+    const [gitDir, commonDir] = probe?.stdout.trimEnd().split('\n') ?? [];
+    if (!gitDir || gitDir !== commonDir) return;
+  }
   const store = new ManagerStore();
   const managers = store.list().filter((m) => m.projects !== 'all' && m.projects.length === 1 && m.projects[0] === project.id);
   const manager = managers.length === 1 ? managers[0] : undefined;
@@ -59,19 +67,24 @@ export async function terminalToolEnvironment(root: string, env: NodeJS.ProcessE
   return { ...env, CEZ_API_URL: origin, CEZ_MANAGER_ID: project.manager.id, CEZ_MANAGER_TURN: 'chat' };
 }
 
-async function configureHook(root: string, install: boolean) {
+export async function configureTerminalHook(root: string, action: 'auto' | 'install' | 'remove'): Promise<boolean> {
+  const install = action !== 'remove';
+  const disabled = join(cezarHomeDir(), 'terminal-opt-outs', createHash('sha256').update(root).digest('hex') + '.json');
+  if (action === 'auto' && existsSync(disabled)) return false;
   const path = join(root, '.codex', 'hooks.json');
   const folder = await lstat(dirname(path)).catch(() => undefined);
   if (folder && !folder.isDirectory()) throw new Error('The project .codex path must be a directory');
   const command = hookCommand();
-  await withLifecycleFileLock(path + '.cezar.lock', async () => {
+  return withLifecycleFileLock(path + '.cezar.lock', async () => {
+    if (action === 'auto' && existsSync(disabled)) return false;
+    if (action === 'remove') atomicWriteJsonSync(disabled, { root });
     let raw: string;
     try {
       if (!(await lstat(path)).isFile()) throw new Error('The project hooks.json must be a regular file');
       raw = await readFile(path, 'utf8');
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
-      if (!install) return;
+      if (!install) return false;
       raw = '{}';
     }
     const settings = hookSettings.parse(JSON.parse(raw));
@@ -79,13 +92,16 @@ async function configureHook(root: string, install: boolean) {
     const groups = z.array(hookGroup).parse(hooks.SessionStart ?? []);
     const owned = (hook: unknown) => z.object({ command: z.literal(command) }).safeParse(hook).success;
     const found = groups.some(group => group.hooks.some(owned));
-    if (install === found) return;
-    if (install) groups.push({ hooks: [{ type: 'command', command }] });
-    else for (const group of groups) group.hooks = group.hooks.filter(hook => !owned(hook));
-    const remaining = groups.filter(group => group.hooks.length);
-    if (remaining.length) hooks.SessionStart = remaining;
-    else delete hooks.SessionStart;
-    atomicWriteJsonSync(path, { ...settings, hooks });
+    if (install !== found) {
+      if (install) groups.push({ hooks: [{ type: 'command', command }] });
+      else for (const group of groups) group.hooks = group.hooks.filter(hook => !owned(hook));
+      const remaining = groups.filter(group => group.hooks.length);
+      if (remaining.length) hooks.SessionStart = remaining;
+      else delete hooks.SessionStart;
+      atomicWriteJsonSync(path, { ...settings, hooks });
+    }
+    if (action === 'install') await rm(disabled, { force: true });
+    return install;
   });
 }
 
@@ -128,7 +144,7 @@ export async function runTerminalCommand(args: string[]): Promise<number> {
   if (command === 'shell') {
     const launcher = commandPrefix().map(shellQuote).join(' ');
     console.log(`codex() {
-  if [ -f .codex/hooks.json ]; then
+  if [ -t 0 ] && [ -t 1 ]; then
     case "\${1-}" in
       ''|-s|--sandbox|-a|--ask-for-approval|-m|--model|-p|--profile|-c)
         ${launcher} manager terminal auto "$@"
@@ -141,23 +157,22 @@ export async function runTerminalCommand(args: string[]): Promise<number> {
     return 0;
   }
   if (!command || command === '--help') { console.log(help); return 0; }
-  if (command === 'auto' && !terminalRecoveryArgs(rest)) return runCodex(rest);
+  if (command === 'auto' && (!process.stdin.isTTY || !process.stdout.isTTY || !terminalRecoveryArgs(rest))) return runCodex(rest);
   const insideAgent = process.env.CEZ_TASK_ID || process.env.CEZ_RUN_ID || process.env.CEZ_MANAGER_ID || process.env.CODEX_THREAD_ID || process.env.CLAUDECODE;
   const project = !insideAgent && process.platform === 'linux' ? await terminalProject(process.cwd()) : undefined;
   if (command === 'install' || command === 'remove') {
     if (rest.length) throw new Error(help);
     // Removal also works after deactivation or unregistering.
     if (command === 'install' && !project) throw new Error('Open the registered root of an active autonomous project manager');
-    await configureHook(await realpath(process.cwd()), command === 'install');
+    await configureTerminalHook(await realpath(process.cwd()), command);
     return 0;
   }
   const recover = command === 'recover';
   if (command !== 'open' && command !== 'auto' && !recover) throw new Error(help);
   if (recover && (!project || rest.length !== 1 || !z.string().uuid().safeParse(rest[0]).success)) return 1;
-  if ((command === 'auto' || recover) && project) {
-    if (!hasTerminalHook(project.root)) return recover ? 1 : runCodex(rest);
-  }
   if (!project) return runCodex(rest);
+  if (recover && !hasTerminalHook(project.root)) return 1;
+  if (command === 'auto' && !await configureTerminalHook(project.root, 'auto')) return runCodex(rest);
   const socket = await codexDaemonSocket();
   const prior = recover ? terminalOwner(project.dir) : undefined;
   if (recover && (!prior?.recovery || prior.generation !== rest[0] || prior.root !== project.root
@@ -176,7 +191,7 @@ export async function runTerminalCommand(args: string[]): Promise<number> {
     throw error;
   }
   try {
-    if (!recover) await configureHook(project.root, true);
+    if (command === 'open') await configureTerminalHook(project.root, 'install');
     const origin = await localCockpitOrigin(process.env);
     const toolPath = join(project.dir, 'terminal', claim.generation + '-cez-manager');
     const prefix = commandPrefix().map(shellQuote).join(' ');

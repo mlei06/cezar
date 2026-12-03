@@ -84,7 +84,7 @@ describe('cez manager', () => {
   });
 
   it('acknowledges the requested note at its current revision', async () => {
-    const fetchRecords = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => Response.json(init?.method === 'POST' ? {} : {
+    const fetchRecords = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => Response.json(init?.method === 'POST' ? {} : {
       projects: [{ projectId: 'alpha', plans: [], notes: [{ id: 'n1', managerId: 'm1', revision: 3,
         history: [], title: 'Timing', body: 'Sales appear tomorrow.' }] }],
     }));
