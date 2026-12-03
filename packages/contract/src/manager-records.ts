@@ -34,7 +34,7 @@ export const managerPlanSchema = record.extend(planFields.shape).extend({
   blocker: title.optional(),
   completionEvidence: description.optional(),
 });
-const noteFields = z.object({ title, body: description, planId: id.optional(), evidence: z.array(description).max(30).default([]) });
+const noteFields = z.object({ requestId: id.optional(), title, body: description, planId: id.optional(), evidence: z.array(description).max(30).default([]) });
 export const managerNoteSchema = record.extend(noteFields.shape).extend({
   acknowledged: z.object({ at: z.string(), actor }).optional(),
   resolved: z.object({ at: z.string(), actor }).optional(),

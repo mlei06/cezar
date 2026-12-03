@@ -1962,8 +1962,8 @@ describe('notes tab', () => {
     stubFetch()
     renderHeader(run('done'))
     const tabs = within(document.querySelector('[data-slot="run-tabs"]') as HTMLElement)
-    expect(tabs.getByRole('link', { name: 'Notes' }).getAttribute('href')).toBe('/tasks/r1/notes')
-    expect(screen.queryByRole('button', { name: 'Notes' })).toBeNull()
+    expect(tabs.getByRole('link', { name: 'Handoff' }).getAttribute('href')).toBe('/tasks/r1/notes')
+    expect(screen.queryByRole('button', { name: 'Handoff' })).toBeNull()
   })
 })
 
@@ -1974,7 +1974,7 @@ describe('preview tab', () => {
     const tabs = within(document.querySelector('[data-slot="run-tabs"]') as HTMLElement)
     expect(tabs.getByRole('link', { name: 'Preview' }).getAttribute('href')).toBe('/tasks/r1/preview')
     const names = tabs.getAllByRole('link').map((link) => link.textContent)
-    expect(names).toEqual(['Chat', 'Changes', 'Commits', 'Files', 'Notes', 'Preview', 'Assets'])
+    expect(names).toEqual(['Chat', 'Changes', 'Commits', 'Files', 'Handoff', 'Preview', 'Assets'])
     // Chat | Changes · Commits · Files | Notes · Preview · Assets: two hairlines.
     expect(tabs.getAllByRole('separator')).toHaveLength(2)
   })

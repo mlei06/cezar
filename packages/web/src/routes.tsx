@@ -423,7 +423,7 @@ const PAGE_TITLE_ROUTES = [
   { pattern: '/git/*', pageLabel: 'Git' },
   { pattern: '/github/*', pageLabel: 'GitHub' },
   { pattern: '/tracker/*', pageLabel: 'Tracker' },
-  { pattern: '/plans-and-notes', pageLabel: 'Plans and notes' },
+  { pattern: '/plans-and-notes', pageLabel: 'Project brief' },
   { pattern: '/assets', pageLabel: 'Assets' },
   { pattern: '/browser', pageLabel: 'Browser' },
   { pattern: '/terminal', pageLabel: 'Terminal' },

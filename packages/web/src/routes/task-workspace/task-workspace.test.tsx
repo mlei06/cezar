@@ -712,7 +712,7 @@ describe('the grouped view strip (design 2026-11, Proposal 3)', () => {
     const row = [...strip.querySelectorAll('[data-strip-item], [data-strip-separator]')].map((node) =>
       node.hasAttribute('data-strip-separator') ? '|' : text(node),
     )
-    expect(row).toEqual(['Chat', '|', 'Changes', 'Commits', 'Files', '|', 'Notes', 'Preview', 'Assets', 'Terminal'])
+    expect(row).toEqual(['Chat', '|', 'Changes', 'Commits', 'Files', '|', 'Handoff', 'Preview', 'Assets', 'Terminal'])
     expect(strip.querySelectorAll('[role="separator"]')).toHaveLength(2)
   })
 

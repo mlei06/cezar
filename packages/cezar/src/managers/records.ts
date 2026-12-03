@@ -101,6 +101,14 @@ function applyRecord(
   }
   if (command.action === 'create-note') {
     const { action: _, ...fields } = command;
+    const prior = fields.requestId && data.notes.find((note) => note.managerId === managerId && note.requestId === fields.requestId);
+    if (prior) {
+      if (prior.title !== fields.title || prior.body !== fields.body || prior.planId !== fields.planId
+        || JSON.stringify(prior.evidence) !== JSON.stringify(fields.evidence)) {
+        throw new ManagerRecordError('This request ID was already used for a different note', 409);
+      }
+      return prior;
+    }
     if (fields.planId && !data.plans.some((plan) => plan.id === fields.planId && plan.managerId === managerId)) {
       throw new ManagerRecordError('Plan not found', 404);
     }

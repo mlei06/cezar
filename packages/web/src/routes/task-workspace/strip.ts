@@ -60,7 +60,7 @@ export interface StripEntry {
 
 export function stripEntries(views: readonly ViewId[]): StripEntry[] {
   return stripTabs(views).map((tab) =>
-    tab === 'notes' ? { id: 'view:notes', label: 'Notes' } : { id: `view:${tab}`, label: viewLabel(tab) },
+    tab === 'notes' ? { id: 'view:notes', label: 'Handoff' } : { id: `view:${tab}`, label: viewLabel(tab) },
   )
 }
 

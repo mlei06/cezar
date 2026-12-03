@@ -11,7 +11,7 @@ const recordKeys = ['manager-records'] as const
 const projectRecords = () => cez.api.v1.p[':projectId']['manager-records']
 const managerRecords = () => cez.api.v1.workspace.managers[':id'].records
 
-function NoteRows({ projectId, notes, showProject = false, preview = false }: { projectId: string; notes: ManagerNote[]; showProject?: boolean; preview?: boolean }) {
+function NoteRows({ projectId, notes }: { projectId: string; notes: ManagerNote[] }) {
   const cache = useQueryClient()
   const update = useMutation({
     mutationFn: async ({ note, action }: { note: ManagerNote; action: 'acknowledge-note' | 'resolve-note' }) =>
@@ -29,8 +29,6 @@ function NoteRows({ projectId, notes, showProject = false, preview = false }: { 
           <details className="group min-w-0">
             <summary className="cursor-pointer break-words text-sm font-medium focus-visible:outline-ring">
               {note.title}
-              {showProject ? <span className="ml-2 font-normal text-muted-foreground">{projectId}</span> : null}
-              {preview ? <span className="mt-1 block truncate font-normal text-muted-foreground group-open:hidden">{note.body.split('\n', 1)[0]}</span> : null}
             </summary>
             <div className="mt-2 min-w-0 space-y-2 break-words text-sm">
               <Markdown>{note.body}</Markdown>
@@ -110,22 +108,35 @@ export function ProjectManagerRecordsRoute() {
   })
   const plans = records.data?.plans ?? []
   const notes = records.data?.notes ?? []
+  const unread = notes.filter((note) => !note.acknowledged && !note.resolved)
+  const history = notes.filter((note) => note.acknowledged || note.resolved)
   const active = plans.filter((plan) => plan.status !== 'done')
   const completed = plans.filter((plan) => plan.status === 'done')
   return (
     <main className="mx-auto grid min-w-0 max-w-3xl gap-5 p-4 md:p-6">
-      <h1 className="sr-only text-lg font-semibold md:not-sr-only">Plans and notes</h1>
-      {records.isPending ? <p role="status">Loading plans and notes…</p> : null}
+      <h1 className="sr-only text-lg font-semibold md:not-sr-only">Project brief</h1>
+      {records.isPending ? <p role="status">Loading project brief…</p> : null}
       {records.isError ? <p role="alert">{records.error.message}</p> : null}
       {records.data && !plans.length && !notes.length ? <p className="text-sm text-muted-foreground">No plans or notes yet.</p> : null}
       {active.length ? <section><h2 className="text-sm font-semibold">Active plans</h2><PlanRows projectId={id} plans={active} /></section> : null}
+      {notes.length ? (
+        <section id="manager-notes">
+          <h2 className="text-sm font-semibold">Notes from your manager</h2>
+          <NoteRows projectId={id} notes={unread} />
+          {history.length ? (
+            <details>
+              <summary className="cursor-pointer py-2 text-sm">Earlier notes ({history.length})</summary>
+              <NoteRows projectId={id} notes={history} />
+            </details>
+          ) : null}
+        </section>
+      ) : null}
       {completed.length ? (
         <details>
           <summary className="cursor-pointer text-sm font-medium focus-visible:outline-ring">Completed plans <span className="ml-1 text-muted-foreground">{completed.length}</span></summary>
           <PlanRows projectId={id} plans={completed} />
         </details>
       ) : null}
-      {notes.length ? <section><h2 className="text-sm font-semibold">Notes</h2><NoteRows projectId={id} notes={notes} /></section> : null}
     </main>
   )
 }
@@ -141,20 +152,14 @@ export function ManagerReturnCards({ managerId }: { managerId: string }) {
   const projects = records.data?.projects
     .map(({ projectId, notes }) => ({ projectId, notes: notes.filter((note) => !note.acknowledged && !note.resolved) }))
     .filter(({ notes }) => notes.length > 0) ?? []
-  const unread = projects.flatMap(({ notes }) => notes).sort((a, b) => (b.history[0]?.at ?? '').localeCompare(a.history[0]?.at ?? ''))
-  const latest = unread[0]
-  if (!latest) return null
+  if (!projects.length) return null
   return (
-    <aside aria-label="Unread notes" className="min-w-0 shrink-0 border-b border-border px-3 py-2 md:px-5">
-      <details>
-        <summary className="cursor-pointer text-sm font-medium focus-visible:outline-ring">
-          Unread notes <span className="ml-1 text-muted-foreground">{unread.length}</span>
-          <span className="ml-2 inline-block max-w-[55%] truncate align-bottom font-normal text-muted-foreground">{latest.title}</span>
-        </summary>
-        <div className="mt-2 max-h-[28vh] overflow-auto">
-          {projects.map(({ projectId, notes }) => <NoteRows key={projectId} projectId={projectId} notes={notes} showProject={projects.length > 1} preview />)}
-        </div>
-      </details>
+    <aside aria-label="Unread notes" className="flex flex-wrap gap-x-4 border-b border-border px-3 py-2 text-sm md:px-5">
+      {projects.map(({ projectId, notes }) => (
+        <Link key={projectId} className="underline underline-offset-2" to={`/p/${encodeURIComponent(projectId)}/plans-and-notes#manager-notes`}>
+          {projects.length > 1 ? `${projectId} · ` : ''}{notes.length} unread {notes.length === 1 ? 'note' : 'notes'}
+        </Link>
+      ))}
     </aside>
   )
 }

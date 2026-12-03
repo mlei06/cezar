@@ -287,7 +287,7 @@ export function LayoutCards({
               <TabIcon hint={showKeyHints ? keyHints.get('view:notes') : undefined}>
                 <NotebookTextIcon aria-hidden="true" className="size-3.5 shrink-0" />
               </TabIcon>
-              Notes
+              Handoff
             </Link>
           )
         }
@@ -375,7 +375,7 @@ export function LayoutCards({
                   <DropdownMenuItem key="notes" asChild>
                     <Link to={notesHref!}>
                       <NotebookTextIcon aria-hidden="true" />
-                      <span className="truncate">Notes</span>
+                      <span className="truncate">Handoff</span>
                       {keyHints.get('view:notes') ? <DropdownMenuShortcut>{keyHints.get('view:notes')}</DropdownMenuShortcut> : null}
                     </Link>
                   </DropdownMenuItem>

@@ -144,7 +144,7 @@ describe('AppShell', () => {
       'Tasks',
       'Git',
       'GitHub',
-      'Plans and notes',
+      'Project brief',
       'Assets',
       'Automations',
       'Skills',

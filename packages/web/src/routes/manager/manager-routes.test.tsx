@@ -361,7 +361,7 @@ describe('/manager/:id', () => {
     expect(composer().getAttribute('placeholder')).toBe('Message Global Manager, or / for commands')
   })
 
-  it('keeps unread notes collapsed beside the usable conversation', async () => {
+  it('links unread notes to the project brief beside the usable conversation', async () => {
     seedChat()
     server.recordsPayload = {
       projects: [{ projectId: 'alpha', plans: [], notes: [{
@@ -370,14 +370,10 @@ describe('/manager/:id', () => {
       }] }],
     }
     renderAt('/manager/global')
-    const heading = await screen.findByText('Unread notes')
-    const disclosure = heading.closest('details')!
-    expect(disclosure.open).toBe(false)
-    expect(heading.textContent).toContain('Release verified')
+    const link = await screen.findByRole('link', { name: '1 unread note' })
+    expect(link.getAttribute('href')).toContain('/p/alpha/plans-and-notes#manager-notes')
+    expect(screen.queryByText('Release verified')).toBeNull()
     expect(composer().disabled).toBe(false)
-    fireEvent.click(heading)
-    expect(disclosure.open).toBe(true)
-    expect(screen.getByRole('button', { name: 'Mark as read' })).toBeTruthy()
     expect(screen.queryByRole('region', { name: 'Needs you' })).toBeNull()
   })
 

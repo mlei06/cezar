@@ -67,7 +67,7 @@ export const NAV_ITEMS: NavItem[] = [
   { to: '/github', label: 'GitHub', icon: GithubIcon, match: ['/github'], forge: true },
   { to: '/tracker', label: 'Tracker', icon: TicketIcon, match: ['/tracker'], tracker: true },
   // After the repo group, before Automations — the approved mockup's order (spec 2026-10-22, Phase 3).
-  { to: '/plans-and-notes', label: 'Plans and notes', icon: NotebookTextIcon, match: ['/plans-and-notes'] },
+  { to: '/plans-and-notes', label: 'Project brief', icon: NotebookTextIcon, match: ['/plans-and-notes'] },
   { to: '/assets', label: 'Assets', icon: LayersIcon, match: ['/assets'] },
   { to: '/browser', label: 'Browser', icon: GlobeIcon, match: ['/browser'], projectBrowser: true },
   { to: '/terminal', label: 'Terminal', icon: TerminalIcon, match: ['/terminal'], terminal: true },

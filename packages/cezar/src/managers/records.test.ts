@@ -47,6 +47,16 @@ describe('project manager records', () => {
     expect(store.list().plans[0]?.decisions).toHaveLength(1);
   });
 
+  it('replays note creation after a restart without losing the client acknowledgement', async () => {
+    const command = { action: 'create-note', title: 'Report timing', body: 'Sales arrive tomorrow morning.', requestId: 'sales:daily' };
+    const note = await apply(command);
+    await apply({ action: 'acknowledge-note', id: note.id, revision: 1 }, owner);
+    store = new ProjectManagerRecords(directory);
+    expect(await apply(command)).toMatchObject({ id: note.id, revision: 2, acknowledged: { actor: owner } });
+    await expect(apply({ ...command, body: 'Sales arrive next week.' })).rejects.toMatchObject({ status: 409 });
+    expect(store.list().notes).toHaveLength(1);
+  });
+
   it('keeps acknowledged notes in context until resolution and deduplicates acknowledgements', async () => {
     const note = await apply({ action: 'create-note', title: 'Rehearsal verified', body: 'Browser screenshots saved' });
     const command = { action: 'acknowledge-note', id: note.id, revision: 1 };

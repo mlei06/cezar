@@ -683,7 +683,7 @@ function FallbackTabs({ run, tab, terminalAvailable }: { run: ApiRun; tab: RunTa
           {group.map((view) =>
             view === 'notes' ? (
               <TabLink key="notes" to={`/tasks/${run.id}/notes`} active={activeView === 'notes'}>
-                Notes
+                Handoff
               </TabLink>
             ) : (
               <TabLink key={view} to={view === 'session' ? `/tasks/${run.id}` : `/tasks/${run.id}/${VIEW_PATHS[view]}`} active={activeView === view}>
