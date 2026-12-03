@@ -1,0 +1,148 @@
+import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { Agent, request } from 'undici';
+import { z } from 'zod';
+import { resolveModelIdentity } from '../core/model-identity.ts';
+import { resolveOpencodeExecutable } from '../core/opencode-model-catalog.ts';
+
+const run = promisify(execFile);
+const cliSettings = z.looseObject({ plugins: z.array(z.unknown()).optional() });
+const created = z.object({ data: z.object({ id: z.string().startsWith('ses_'), location: z.object({ directory: z.string() }) }) });
+const endpoint = z.object({ url: z.url(), password: z.string().min(1) });
+const promptReceipt = z.object({ sessionID: z.string(), id: z.string() });
+const nativeMessage = z.object({
+  type: z.string(), id: z.string(), text: z.string().optional(),
+  time: z.object({ created: z.number() }).optional(),
+  content: z.array(z.object({ type: z.string(), text: z.string().optional() })).optional(),
+});
+const page = z.object({ data: z.array(nativeMessage), cursor: z.object({ next: z.string().nullish() }) });
+
+export function openCodeInputId(id: string) {
+  return 'msg_cezar_' + createHash('sha256').update(id).digest('hex');
+}
+
+export interface OpenCodeTerminalMessage {
+  id: string;
+  kind: 'user' | 'assistant';
+  text: string;
+  at?: number;
+}
+
+async function terminalSettings(env: NodeJS.ProcessEnv) {
+  const inline = cliSettings.parse(JSON.parse(env.OPENCODE_CLI_CONFIG_CONTENT || '{}'));
+  if (inline.plugins) return inline;
+  const config = env.OPENCODE_CONFIG_DIR ?? join(env.XDG_CONFIG_HOME ?? join(env.HOME ?? homedir(), '.config'), 'opencode');
+  try {
+    const global = cliSettings.parse(JSON.parse(await readFile(join(config, 'cli.json'), 'utf8')));
+    return { ...inline, plugins: global.plugins };
+  } catch (error) {
+    if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
+    return inline;
+  }
+}
+
+/** Prepare under the manager lease, then pass program and env to the owning PTY. */
+export async function prepareOpenCodeTerminal(options: {
+  cwd: string; role: string; title: string; model?: string; resume?: string; env?: Record<string, string>; bin?: string;
+}) {
+  const cwd = await realpath(options.cwd);
+  const bin = resolveOpencodeExecutable(options.bin);
+  const env = { ...process.env, ...options.env };
+  const api = async (operation: string, ...args: string[]): Promise<unknown> => {
+    try {
+      const { stdout } = await run(bin, ['api', operation, ...args], { cwd, env, timeout: 15_000, maxBuffer: 16_000_000 });
+      return stdout.trim() ? JSON.parse(stdout) : undefined;
+    } catch {
+      throw new Error(`OpenCode could not complete ${operation}.`);
+    }
+  };
+  const identity = resolveModelIdentity('opencode', options.model);
+  const [modelId, variant] = identity?.model.split('#', 2) ?? [];
+  const model = identity && { providerID: identity.provider, id: modelId, ...(variant ? { variant } : {}) };
+  const settings = await terminalSettings(env);
+  const session = created.parse(options.resume
+    ? await api('session.get', '--param', 'sessionID=' + options.resume)
+    : await api('session.create', '--data', JSON.stringify({ location: { directory: cwd }, title: options.title, model }))).data;
+  if (options.resume && options.resume !== session.id) throw new Error('OpenCode returned a different saved session.');
+  if (await realpath(session.location.directory) !== cwd) throw new Error('OpenCode created a session outside this project.');
+  const sessionId = session.id;
+  const state = env.XDG_STATE_HOME ?? join(env.HOME ?? homedir(), '.local/state');
+  const service = endpoint.parse(JSON.parse(await readFile(join(state, 'opencode/service.json'), 'utf8')));
+  const origin = new URL(service.url);
+  if (origin.protocol !== 'http:' || !['127.0.0.1', '[::1]', 'localhost'].includes(origin.hostname) ||
+    origin.username || origin.password) throw new Error('The managed OpenCode service must be local.');
+  const headers = { authorization: 'Basic ' + Buffer.from('opencode:' + service.password).toString('base64'), 'content-type': 'application/json' };
+  const sessionPath = '/api/session/' + encodeURIComponent(sessionId);
+  const serviceRequest = async (path: string, method: 'GET' | 'PUT' | 'POST', body?: unknown): Promise<unknown> => {
+    const response = await fetch(new URL(path, origin), { method, headers, body: JSON.stringify(body),
+      redirect: 'error', signal: AbortSignal.timeout(15_000) });
+    if (!response.ok) throw new Error(`The managed OpenCode service returned HTTP ${response.status}.`);
+    if (method === 'GET') return response.json();
+    await response.body?.cancel();
+  };
+  if (options.resume && model) await serviceRequest(sessionPath + '/model', 'POST', { model });
+  await serviceRequest('/api/experimental/session/' + encodeURIComponent(sessionId) + '/instructions/entries/cezar-manager',
+    'PUT', { value: options.role });
+  if (!options.resume) {
+    const firstPage = page.parse(await serviceRequest(sessionPath + '/message?limit=1', 'GET'));
+    if (firstPage.data.length) throw new Error('OpenCode received an input before the manager terminal was ready.');
+  }
+
+  const dir = await mkdtemp(join(tmpdir(), 'cez-oc-'));
+  const socket = join(dir, 'tui.sock');
+  const bridge = new Agent({ connect: { socketPath: socket } });
+  const plugin = { package: fileURLToPath(new URL('./opencode-tui/', import.meta.url)), options: { socket, sessionId, cwd } };
+  let closed = false;
+  return {
+    sessionId,
+    program: { file: bin, args: ['--session', sessionId] },
+    env: { ...options.env, OPENCODE_CLI_CONFIG_CONTENT: JSON.stringify({ ...settings, plugins: [...settings.plugins ?? [], plugin] }) },
+    async foreground() {
+      if (closed) return false;
+      try {
+        const response = await request('http://localhost/foreground', { dispatcher: bridge, signal: AbortSignal.timeout(2000) });
+        await response.body.dump();
+        return response.statusCode === 204;
+      } catch { return false; }
+    },
+    async deliver(input: { id: string; text: string }) {
+      if (closed) throw new Error('The managed OpenCode terminal has closed.');
+      const id = openCodeInputId(input.id);
+      const response = await request('http://localhost/prompt', { dispatcher: bridge, method: 'POST',
+        body: JSON.stringify({ id, text: input.text }), signal: AbortSignal.timeout(15_000) });
+      const body = await response.body.text();
+      if (response.statusCode !== 200) throw new Error(response.statusCode === 409 ?
+        'The managed OpenCode session is not in the foreground.' : 'OpenCode did not confirm delivery.');
+      const receipt = promptReceipt.parse(JSON.parse(body));
+      if (receipt.id !== id || receipt.sessionID !== sessionId) throw new Error('OpenCode returned a receipt for another input.');
+      return id;
+    },
+    async messages(): Promise<OpenCodeTerminalMessage[]> {
+      const result: OpenCodeTerminalMessage[] = [];
+      let cursor: string | null | undefined;
+      do {
+        const query = new URLSearchParams(cursor ? { cursor } : { order: 'asc' });
+        const next = page.parse(await serviceRequest(sessionPath + '/message?' + query, 'GET'));
+        for (const row of next.data) {
+          if (row.type !== 'user' && row.type !== 'assistant') continue;
+          const text = row.type === 'user' ? row.text : row.content?.filter(p => p.type === 'text').map(p => p.text).join('\n');
+          if (text) result.push({ kind: row.type, id: row.id, text, at: row.time?.created });
+        }
+        cursor = next.cursor.next;
+      } while (cursor);
+      return result;
+    },
+    async close() {
+      closed = true;
+      await bridge.destroy();
+      await rm(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+export type OpenCodeTerminal = Awaited<ReturnType<typeof prepareOpenCodeTerminal>>;

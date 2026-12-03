@@ -159,7 +159,7 @@ export async function syncTerminalDelivery(
       const pendingWake = store.state(id).terminalWake;
       if (pendingWake?.threadId) threads.add(pendingWake.threadId);
       for (const message of store.messages(id)) {
-        if (message.kind === 'user' && message.terminalDelivery?.threadId && message.terminalDelivery.status !== 'delivered') {
+        if (message.kind === 'user' && message.terminalDelivery?.threadId && !message.terminalDelivery.threadId.startsWith('ses_') && message.terminalDelivery.status !== 'delivered') {
           threads.add(message.terminalDelivery.threadId);
         }
       }
@@ -178,7 +178,7 @@ export async function syncTerminalDelivery(
       for (const message of store.messages(id)) {
         if (message.kind !== 'user' || !message.terminalDelivery) continue;
         const delivery = message.terminalDelivery;
-        if (delivery.status === 'delivered') continue;
+        if (delivery.status === 'delivered' || delivery.threadId?.startsWith('ses_')) continue;
         if (paused && delivery.status !== 'queued' && delivery.threadId) {
           const receiptId = await terminal.queuedReceipt(delivery.threadId, message.id);
           verifyOwner();

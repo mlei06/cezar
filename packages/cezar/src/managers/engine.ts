@@ -207,6 +207,7 @@ export type ManagerRefusal = { error: string; status: 400 | 403 | 404 | 409 | 50
 type LoopbackRequest = (path: string, init?: RequestInit) => Response | Promise<Response>;
 
 export interface ManagerEngineDeps {
+  openCodeScreens?: import('./opencode-screens.ts').OpenCodeScreens;
   store: ManagerStore;
   emit: (event: 'manager-change' | 'manager-message' | 'manager-delta', data: unknown) => void;
   /** Every project this cockpit can see, read without building contexts. */
@@ -1107,7 +1108,7 @@ export class ManagerEngine {
     return !runtime?.active && !runtime?.queue.length && !this.nativeChats.has(id) && !this.deps.store.state(id).resume;
   }
 
-  hasNativeChat(id: string): boolean { return this.nativeChats.has(id); }
+  hasNativeChat(id: string): boolean { return this.nativeChats.has(id) || !!this.deps.openCodeScreens?.get(this.deps.store.get(id)); }
 
   /** Claim a saved native chat with the same lease used by cockpit turns. */
   async claimNativeChat(id: string): Promise<ManagerRefusal | {
@@ -1600,6 +1601,26 @@ export class ManagerEngine {
       return;
     }
     const maySubmit = () => !this.disposed && !this.deps.releaseHoldActive?.() && !this.deps.restartGate?.holding;
+    const openCode = this.deps.openCodeScreens;
+    const screen = openCode?.get(manager);
+    if (openCode && screen) {
+      this.syncingTerminals.add(id);
+      const sync = (async () => {
+        const sources = await this.sources(manager);
+        if (!sources.some(s => s.available && s.id === screen.projectId && s.root === screen.root)) return;
+        await this.agentSecretEnv(sources);
+        await openCode.sync(this.deps.store, id, message => {
+          this.publish(id, message, true);
+          this.emitChange(id);
+        }, maySubmit);
+      })();
+      this.settling.add(sync);
+      void sync.catch(() => { /* The same input ID can be reconciled when the TUI returns. */ }).finally(() => {
+        this.syncingTerminals.delete(id);
+        this.settling.delete(sync);
+      });
+      return;
+    }
     const dir = this.deps.store.dir(id);
     const live = eligibleTerminalOwner(manager, dir);
     const reopen = this.deps.reopenTerminal;
@@ -1687,9 +1708,12 @@ export class ManagerEngine {
     const terminal = !native && eligibleTerminalOwner(manager, this.deps.store.dir(id), 'registered');
     const launching = manager.autonomous && !manager.inactive && manager.projects !== 'all' && manager.projects.length === 1
       && managerAccessOf(manager, manager.projects[0]!) === 'write' ? openingTerminal : undefined;
-    const generation = !native && (terminal ? terminal.generation : launching);
+    const screens = this.deps.openCodeScreens;
+    const preferCodex = !screens?.get(manager) && (openingTerminal || eligibleTerminalOwner(manager, this.deps.store.dir(id)));
+    const openCode = preferCodex ? undefined : screens?.registered(manager, this.deps.store.dir(id));
+    const generation = !native && (openCode?.generation ?? (terminal ? terminal.generation : launching));
     this.publish(id, {
-      ...(generation ? { terminalDelivery: { status: 'queued' as const, generation } } : {}),
+      ...(generation ? { terminalDelivery: { status: 'queued' as const, generation, ...(openCode ? { threadId: openCode.sessionId } : {}) } } : {}),
       id: messageId,
       seq,
       at: this.iso(),

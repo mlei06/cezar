@@ -1,0 +1,68 @@
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { openCodeInputId, prepareOpenCodeTerminal } from './opencode-terminal.ts';
+import tui from './opencode-tui/tui.ts';
+
+const dirs: string[] = [];
+const servers: ReturnType<typeof createServer>[] = [];
+afterEach(() => { for (const server of servers.splice(0)) server.close(); });
+afterEach(async () => { await Promise.all(dirs.splice(0).map(dir => rm(dir, { recursive: true, force: true }))); });
+
+describe('managed OpenCode terminal', () => {
+  async function fixture() {
+    const dir = await mkdtemp(join(tmpdir(), 'cez-opencode-test-'));
+    dirs.push(dir);
+    const bin = join(dir, 'api');
+    const config = join(dir, 'config');
+    await mkdir(config);
+    await writeFile(join(config, 'cli.json'), JSON.stringify({ plugins: ['existing-plugin'] }));
+    await writeFile(bin, `#!${process.execPath}
+const cwd = process.cwd(), op = process.argv[3];
+if (op === 'session.create' || op === 'session.get') {
+  console.log(JSON.stringify({ data: { id: 'ses_fixture', location: { directory: cwd } } }));
+} else if (op === 'session.message.list') {
+  console.log(JSON.stringify({ data: [], cursor: {} }));
+} else if (op !== 'experimental.session.instructions.entry.put') process.exit(2);
+`, { mode: 0o700 });
+    const server = createServer((_req, res) => res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ data: [], cursor: {} })));
+    servers.push(server);
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (!address || typeof address === 'string') throw Error('Missing fixture address.');
+    await mkdir(join(dir, 'opencode'));
+    await writeFile(join(dir, 'opencode/service.json'), JSON.stringify({ url: 'http://127.0.0.1:' + address.port, password: 'fixture' }));
+    return { cwd: dir, title: 'Project', role: 'Scoped role', bin, env: { OPENCODE_CONFIG_DIR: config, XDG_STATE_HOME: dir } };
+  }
+
+  it('accepts the live route only and preserves existing terminal plugins', async () => {
+    const inputOptions = await fixture();
+    const handle = await prepareOpenCodeTerminal(inputOptions);
+    let route = { type: 'session', sessionID: 'ses_other' };
+    const { plugins } = JSON.parse(handle.env.OPENCODE_CLI_CONFIG_CONTENT);
+    expect(plugins[0]).toBe('existing-plugin');
+    expect(handle.program.args).toEqual(['--session', handle.sessionId]);
+    const prompt = vi.fn(async (input: { sessionID: string; id: string; text: string }) => input);
+    const stop = tui.setup({ options: plugins[1].options, ui: { router: { current: () => route } }, client: { session: { prompt, get: async () => ({ location: { directory: inputOptions.cwd } }) } } });
+    try {
+      const input = { id: 'cockpit-request', text: 'Hello' };
+      route.sessionID = handle.sessionId;
+      await vi.waitFor(async () => expect(await handle.foreground()).toBe(true));
+      expect(await handle.deliver(input)).toBe(openCodeInputId(input.id));
+      route = { type: 'home', sessionID: '' };
+      expect(await handle.foreground()).toBe(false);
+      await expect(handle.deliver(input)).rejects.toThrow('foreground');
+      expect(prompt).toHaveBeenCalledTimes(1);
+      expect(prompt).toHaveBeenCalledWith({ sessionID: handle.sessionId, id: openCodeInputId(input.id), text: input.text });
+    } finally { stop(); await handle.close(); }
+    await expect(handle.deliver({ id: 'later', text: 'Later' })).rejects.toThrow('closed');
+  });
+
+  it('refuses an unrelated session returned on resume', async () => {
+    await expect(prepareOpenCodeTerminal({ ...await fixture(), resume: 'ses_previous' })).rejects.toThrow('different saved session');
+  });
+});

@@ -7,6 +7,10 @@ with loopback only. A local model fixture reports markers received in the reques
 import base64
 import json
 import os
+import re
+import runpy
+import shlex
+import select
 import shutil
 import socket
 import subprocess
@@ -50,7 +54,18 @@ class Model(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
         self.end_headers()
-        for delta, reason in [({'role': 'assistant', 'content': reply}, None), ({}, 'stop')]:
+        chunks = [({'role': 'assistant', 'content': reply}, None), ({}, 'stop')]
+        if request['messages'][-1].get('content') == 'Use the scoped Cezar command now':
+            paths = re.findall(r"'([^']+?/[0-9a-f-]+-cez-manager)'", content)
+            tools = [t['function'] for t in request.get('tools', [])]
+            shell = next(t for t in tools if t['name'] in ('bash', 'shell'))
+            command = shlex.quote(paths[-1]) + ' records --project sales --brief >/dev/null && echo NATIVE_CEZAR_TOOL_OK'
+            arguments = {'command': command, 'description': 'Read the scoped sales brief'}
+            chunks = [({'role': 'assistant', 'tool_calls': [{'index': 0, 'id': 'call_verify', 'type': 'function',
+                        'function': {'name': shell['name'], 'arguments': json.dumps(arguments)}}]}, None), ({}, 'tool_calls')]
+        elif request['messages'][-1].get('role') == 'tool' and 'NATIVE_CEZAR_TOOL_OK' in str(request['messages'][-1]):
+            chunks[0] = ({'role': 'assistant', 'content': 'Scoped command ran successfully'}, None)
+        for delta, reason in chunks:
             chunk = {'id': 'chatcmpl-fixture', 'object': 'chat.completion.chunk',
                      'created': 1, 'model': 'fixture',
                      'choices': [{'index': 0, 'delta': delta, 'finish_reason': reason}]}
@@ -266,17 +281,39 @@ def probe(root, model):
         print('Observed native startup and /new: exact first drafts reached the provider. '
               'A delayed session.created role missed both first inputs and reached the follow-up.', flush=True)
 
-        managed = api('session.create', body={'location': {'directory': str(project)}, 'title': 'Managed fixture'})
-        mid = managed['id']
+        driver = Path(__file__).resolve().with_name('opencode-managed.ts')
+        tsx = driver.parents[4] / 'node_modules/tsx/dist/loader.mjs'
+        manager = subprocess.Popen(['node', '--import', str(tsx), str(driver)], cwd=project, env=env,
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+        def read_result():
+            assert select.select([manager.stdout], [], [], 20)[0], 'Timed out waiting for the managed adapter'
+            return json.loads(manager.stdout.readline())
+
+        def managed_action(action):
+            manager.stdin.write(json.dumps(action) + '\n')
+            manager.stdin.flush()
+            return read_result()
+
+        managed = read_result()
+        mid = managed['sessionId']
         wait_for('managed session.created', lambda: created(mid))
-        api('experimental.session.instructions.entry.put', mid, {'value': 'Role marker ORIOLE'}, key='fixture-role')
-        tmux('new-window', '-d', '-n', 'managed', 'opencode', '--session', mid)
+        assert not managed_action('messages')['value']
+        command = managed['program']
+        tmux('new-window', '-d', '-n', 'managed', 'env',
+             *[f'{key}={value}' for key, value in managed['env'].items()], command['file'], *command['args'])
         visible('managed', 'Managed fixture')
         type_text('managed', 'managed private draft')
         visible('managed', 'managed private draft')
-        api('session.prompt', mid, {'id': 'msg_cezar_managed', 'text': 'First managed input'})
+        prompt = {'id': 'cockpit-message-1', 'text': 'First managed input'}
+        admitted = managed_action(prompt)
+        assert 'value' in admitted, admitted
+        assert managed_action(prompt) == admitted
         visible('managed', 'Fixture reply with role')
         assert 'managed private draft' in screen('managed')
+        native_rows = managed_action('messages')['value']
+        assert sum(r['id'] == admitted['value'] and r['text'] == prompt['text'] for r in native_rows) == 1
+        assert any(r['kind'] == 'assistant' and r['text'] == 'Fixture reply with role' for r in native_rows)
         managed_requests = [r for r in model.requests if 'First managed input' in r]
         assert managed_requests and 'ORIOLE' in managed_requests[0]
         assert all('managed private draft' not in r for r in model.requests)
@@ -297,11 +334,23 @@ def probe(root, model):
         wait_for('role supplied after compaction', compacted_reply)
         print('Native compaction completed on the same session with the role intact.', flush=True)
 
+        type_text('managed', '/new')
+        visible('managed', '/new          New session')
+        enter('managed')
+        visible('managed', 'Ask anything')
+        refused = {'id': 'must-stay-queued', 'text': 'Never send this after reset'}
+        assert 'foreground' in managed_action(refused)['error']
         tmux('kill-window', '-t', 'probe:managed')
+        assert 'error' in managed_action(refused)
+        assert all(refused['text'] not in r for r in model.requests)
+        manager.stdin.close()
+        assert manager.wait(timeout=10) == 0
+        print('Managed adapter reconciled one input ID and reply, then refused delivery after /new and exit.', flush=True)
         offline = api('session.prompt', mid, {'id': 'msg_fixture_offline', 'text': 'Accepted while closed',
                                               'resume': False})
         assert offline['id'] == 'msg_fixture_offline'
         print('A closed TUI still returns an API admission receipt from the background service.', flush=True)
+        runpy.run_path(str(Path(__file__).with_name('opencode-cockpit.py')))['cockpit_probe'](root, project, env, model)
     finally:
         subprocess.run(['tmux', '-S', str(root / 'socket'), 'kill-server'], cwd=project, env=env,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)

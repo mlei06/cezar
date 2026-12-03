@@ -11,6 +11,7 @@ import { managerAccessOf } from '@open-mercato/cezar-contract';
 import { resolveCodexExecutable } from '../core/codex-app-server-transport.ts';
 import { shellQuote } from '../core/shell-env.ts';
 import { cezarHomeDir } from '../paths.ts';
+import { loadConfig } from '../config.ts';
 import { shouldRegisterProject } from '../workspace/projects.ts';
 import { localCockpitOrigin } from '../workspace/operator.ts';
 import { atomicWriteJsonSync, loadWorkspaceConfig } from '../workspace/config.ts';
@@ -50,15 +51,21 @@ export async function terminalProject(cwd: string, mode?: 'rollback') {
 
 /** The harness can isolate its PID namespace. Only the cockpit host can check the launcher's birth time. */
 export async function terminalToolEnvironment(root: string, env: NodeJS.ProcessEnv, generation?: string) {
-  if (!env.CODEX_THREAD_ID || env.CEZ_TASK_ID || env.CEZ_RUN_ID) return;
+  const openCode = generation && env.OPENCODE_SESSION_ID;
+  const threadId = openCode || env.CODEX_THREAD_ID;
+  if (!threadId || env.CEZ_TASK_ID || env.CEZ_RUN_ID) return;
   const project = await terminalProject(root);
   if (!project) return;
-  const owner = terminalOwner(project.dir);
-  if (!owner || owner.endedAt || owner.root !== project.root || owner.threadId !== env.CODEX_THREAD_ID
-    || (generation !== undefined && generation !== owner.generation)) return;
+  if (!openCode) {
+    const owner = terminalOwner(project.dir);
+    if (!owner || owner.endedAt || owner.root !== project.root || owner.threadId !== threadId
+      || (generation !== undefined && generation !== owner.generation)) return;
+    generation = owner.generation;
+  }
+  if (!generation) return;
   const origin = await localCockpitOrigin(env);
   if (!origin) throw new Error('Start the local cockpit to use manager commands.');
-  const query = new URLSearchParams({ generation: owner.generation, threadId: env.CODEX_THREAD_ID, projectId: project.project.id });
+  const query = new URLSearchParams({ generation, threadId, projectId: project.project.id });
   const url = new URL(`/api/v1/workspace/managers/${encodeURIComponent(project.manager.id)}/terminal-owner`, origin);
   url.search = query.toString();
   const response = await fetch(url, { signal: AbortSignal.timeout(5000), redirect: 'error' }).catch(() => {
@@ -69,9 +76,13 @@ export async function terminalToolEnvironment(root: string, env: NodeJS.ProcessE
   return { ...env, CEZ_API_URL: origin, CEZ_MANAGER_ID: project.manager.id, CEZ_MANAGER_TURN: 'chat' };
 }
 
+export function terminalOptOutFile(root: string) {
+  return join(cezarHomeDir(), 'terminal-opt-outs', createHash('sha256').update(root).digest('hex') + '.json');
+}
+
 export async function configureTerminalHook(root: string, action: 'auto' | 'install' | 'remove'): Promise<boolean> {
   const install = action !== 'remove';
-  const disabled = join(cezarHomeDir(), 'terminal-opt-outs', createHash('sha256').update(root).digest('hex') + '.json');
+  const disabled = terminalOptOutFile(root);
   if (action === 'auto' && existsSync(disabled)) return false;
   const path = join(root, '.codex', 'hooks.json');
   const folder = await lstat(dirname(path)).catch(() => undefined);
@@ -107,6 +118,26 @@ export async function configureTerminalHook(root: string, action: 'auto' | 'inst
   });
 }
 
+export function terminalRole(project: NonNullable<Awaited<ReturnType<typeof terminalProject>>>, toolPath: string) {
+  const skills = managerSkillSources();
+  if (!existsSync(join(project.root, '.ai/cezar/HARNESS'))) skills.delete('manage-harness');
+  const role = managerSystemPrompt(project.manager, [project.project], '', {
+    full: true, globalInstructions: project.config.systemPrompt, skillIndex: managerSkillIndex(skills, true),
+  }).replaceAll('cez-manager', shellQuote(toolPath));
+  const records = new ProjectManagerRecords(join(project.root, '.ai', 'cezar')).list(project.manager.id);
+  const pointers = managerRecordPointers(project.project.id, records);
+  const brief = `To read the project brief, run ${shellQuote(toolPath)} records --project ${shellQuote(project.project.id)} --brief.`;
+  return [role, brief, ...pointers].join('\n');
+}
+
+export async function writeTerminalTool(project: NonNullable<Awaited<ReturnType<typeof terminalProject>>>, generation: string) {
+  const origin = await localCockpitOrigin(process.env);
+  const toolPath = join(project.dir, 'terminal', generation + '-cez-manager');
+  const prefix = commandPrefix().map(shellQuote).join(' ');
+  await writeFile(toolPath, `#!/bin/sh\nexport CEZ_HOME=${shellQuote(cezarHomeDir())}\n${origin ? `export CEZ_API_URL=${shellQuote(origin)}\n` : ''}exec ${prefix} manager terminal tool ${shellQuote(project.root)} ${shellQuote(generation)} "$@"\n`, { flag: 'wx', mode: 0o700 });
+  return toolPath;
+}
+
 async function emitContext() {
   const chunks = [];
   for await (const chunk of process.stdin) chunks.push(chunk);
@@ -116,15 +147,7 @@ async function emitContext() {
   if (!project) return;
   const owner = liveTerminalOwner(project.dir);
   if (!owner || owner.root !== project.root || owner.threadId !== event.data.session_id) return;
-  const skills = managerSkillSources();
-  if (!existsSync(join(project.root, '.ai/cezar/HARNESS'))) skills.delete('manage-harness');
-  const role = managerSystemPrompt(project.manager, [project.project], '', {
-    full: true, globalInstructions: project.config.systemPrompt, skillIndex: managerSkillIndex(skills, true),
-  }).replaceAll('cez-manager', shellQuote(join(project.dir, 'terminal', owner.generation + '-cez-manager')));
-  const records = new ProjectManagerRecords(join(project.root, '.ai', 'cezar')).list(project.manager.id);
-  const pointers = managerRecordPointers(project.project.id, records);
-  const brief = `To read the project brief, run ${shellQuote(join(project.dir, 'terminal', owner.generation + '-cez-manager'))} records --project ${shellQuote(project.project.id)} --brief.`;
-  const additionalContext = [role, brief, ...pointers].join('\n');
+  const additionalContext = terminalRole(project, join(project.dir, 'terminal', owner.generation + '-cez-manager'));
   process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext } }));
 }
 
@@ -160,7 +183,7 @@ export async function runTerminalCommand(args: string[]): Promise<number> {
   }
   if (!command || command === '--help') { console.log(help); return 0; }
   if (command === 'auto' && (!process.stdin.isTTY || !process.stdout.isTTY || !terminalRecoveryArgs(rest))) return runCodex(rest);
-  const insideAgent = process.env.CEZ_TASK_ID || process.env.CEZ_RUN_ID || process.env.CEZ_MANAGER_ID || process.env.CODEX_THREAD_ID || process.env.CLAUDECODE;
+  const insideAgent = process.env.CEZ_TASK_ID || process.env.CEZ_RUN_ID || process.env.CEZ_MANAGER_ID || process.env.CODEX_THREAD_ID || process.env.CLAUDECODE || process.env.OPENCODE_SESSION_ID;
   const project = !insideAgent && process.platform === 'linux' ? await terminalProject(process.cwd(), command === 'rollback' ? 'rollback' : undefined) : undefined;
   if (command === 'rollback') {
     if (!project || rest.length) throw new Error('Run manager terminal rollback from its registered project root.');
@@ -180,6 +203,9 @@ export async function runTerminalCommand(args: string[]): Promise<number> {
   if (command !== 'open' && command !== 'auto' && !screen && !recover) throw new Error(help);
   if (recover && (!project || rest.length !== 1 || !z.string().uuid().safeParse(rest[0]).success)) return 1;
   if (!project) return runCodex(rest);
+  if ((project.manager.runner ?? (await loadConfig(project.root)).defaultRunner) === 'opencode') {
+    return screen || recover ? 1 : runCodex(rest);
+  }
   if (recover && !hasTerminalHook(project.root)) return 1;
   if ((command === 'auto' || screen) && !await configureTerminalHook(project.root, 'auto')) return screen ? 1 : runCodex(rest);
   if ((command === 'auto' || command === 'open') && process.stdin.isTTY && process.stdout.isTTY && terminalRecoveryArgs(rest)) {
@@ -210,10 +236,7 @@ export async function runTerminalCommand(args: string[]): Promise<number> {
   }
   try {
     if (command === 'open') await configureTerminalHook(project.root, 'install');
-    const origin = await localCockpitOrigin(process.env);
-    const toolPath = join(project.dir, 'terminal', claim.generation + '-cez-manager');
-    const prefix = commandPrefix().map(shellQuote).join(' ');
-    await writeFile(toolPath, `#!/bin/sh\nexport CEZ_HOME=${shellQuote(cezarHomeDir())}\n${origin ? `export CEZ_API_URL=${shellQuote(origin)}\n` : ''}exec ${prefix} manager terminal tool ${shellQuote(project.root)} ${shellQuote(claim.generation)} "$@"\n`, { flag: 'wx', mode: 0o700 });
+    await writeTerminalTool(project, claim.generation);
     let verifyResume = !!resume;
     connection = await openCodexTerminalConnection(socket, project.root, (id, policy) => {
       if (verifyResume && (id !== resume || !policy || policy !== prior?.recovery?.policy)) {
