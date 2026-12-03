@@ -214,6 +214,7 @@ export async function runTerminalCommand(args: string[]): Promise<number> {
     const origin = await localCockpitOrigin(process.env);
     if (origin) {
       const result = await attachProjectTerminal(origin, project.manager.id, rest, command === 'open');
+      if (result === 'ordinary') return runCodex(rest);
       if (result !== undefined) return result;
     }
   }

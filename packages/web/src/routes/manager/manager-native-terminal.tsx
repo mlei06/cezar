@@ -19,7 +19,8 @@ export function ManagerNativeTerminal({ id }: { id: string }) {
     enabled: !!caps?.terminal && !caps.singleProject,
     retry: false,
     refetchOnWindowFocus: false,
-    refetchOnReconnect: false,
+    refetchOnReconnect: query => query.state.data?.kind === 'waiting',
+    refetchInterval: query => query.state.data?.kind === 'waiting' ? 2000 : false,
     staleTime: Infinity,
     gcTime: 0,
   })
@@ -54,6 +55,7 @@ export function ManagerNativeTerminal({ id }: { id: string }) {
                 : 'Use the manager terminal for native skills, commands and project work.'}
             </DialogDescription>
           </DialogHeader>
+          {connection.data?.kind === 'waiting' && <p role="status">{connection.data.reason}</p>}
           {connection.data?.kind === 'ordinary' && <code className="select-all overflow-x-auto rounded bg-muted p-2 text-sm">cezar manager attach {id}</code>}
           {connection.data?.kind === 'terminal' && <p className="text-sm">To join from the project folder, run <code>cezar manager terminal open</code>.</p>}
           {open && session && (

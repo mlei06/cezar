@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { attachProjectTerminal } from './terminal-attach.ts';
 import { configureTerminalHook, terminalProject } from './terminal-cli.ts';
 import { hasTerminalHook } from './terminal-hook.ts';
 import { ManagerStore } from './store.ts';
@@ -48,4 +49,18 @@ it('leaves a linked worker worktree ordinary even if it is listed in the project
   expect((await terminalProject(root))?.manager.id).toBe('lead');
   register(worker);
   expect(await terminalProject(worker)).toBeUndefined();
+});
+
+it('keeps a second shell ordinary while the cockpit’s selected terminal is still starting', async () => {
+  const session = { id: 'pty', runId: 'manager-native:lead', cwd: root, shell: '/bin/sh', cols: 80, rows: 24,
+    startedAt: new Date().toISOString(), exitCode: null, label: 'Manager', busy: true, topic: 'terminal:pty' };
+  const fetch = vi.spyOn(globalThis, 'fetch');
+  try {
+    for (const state of [{ kind: 'terminal', created: false, session }, { kind: 'waiting', reason: 'Finishing work.' }]) {
+      fetch.mockResolvedValueOnce(Response.json(state));
+      expect(await attachProjectTerminal('http://127.0.0.1:4400', 'lead', [], false)).toBe('ordinary');
+    }
+    fetch.mockResolvedValueOnce(new Response(null, { status: 404 }));
+    expect(await attachProjectTerminal('http://127.0.0.1:4400', 'lead', [], false)).toBeUndefined();
+  } finally { fetch.mockRestore(); }
 });

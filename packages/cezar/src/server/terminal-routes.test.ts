@@ -217,6 +217,12 @@ describe('the workspace terminal routes', () => {
         headers: { 'content-type': 'application/json' }, body: '{}' });
       const previous = new ManagerStore();
       previous.updateState(manager.id, state => ({ ...state, sessionId: 'previous-chat', sessionKey: 'codex|' }));
+      const handoff = await engine.claimNativeChat(manager.id);
+      if ('error' in handoff) throw Error(handoff.error);
+      try {
+        expect(await (await connect()).json()).toMatchObject({ kind: 'waiting' });
+        expect(commands).toHaveLength(0);
+      } finally { handoff.release(); }
       const screens = await Promise.all([connect(), connect()]);
       const results = await Promise.all(screens.map(res => res.json() as Promise<{ created: boolean; session: { id: string } }>));
       expect(new Set(results.map(row => row.session.id)).size).toBe(1);

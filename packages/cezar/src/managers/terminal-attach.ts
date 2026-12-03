@@ -4,27 +4,40 @@ import { z } from 'zod';
 
 const connection = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('terminal'), created: z.boolean(), session: terminalSessionSchema }),
+  z.object({ kind: z.literal('waiting'), reason: z.string() }),
   z.object({ kind: z.literal('external') }), z.object({ kind: z.literal('ordinary') }),
 ]);
 
 /** Attach the host shell to the cockpit's PTY. Closing this viewer keeps the owner alive. */
-export async function attachProjectTerminal(origin: string, managerId: string, args: string[], joinExisting: boolean): Promise<number | undefined> {
+export async function attachProjectTerminal(origin: string, managerId: string, args: string[], joinExisting: boolean): Promise<number | 'ordinary' | undefined> {
   const base = new URL('/api/v1/workspace/managers/' + encodeURIComponent(managerId) + '/', origin);
-  const response = await fetch(new URL('connect-terminal', base), {
+  const request = () => fetch(new URL('connect-terminal', base), {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ codexArgs: args }),
     redirect: 'error', signal: AbortSignal.timeout(15000),
   }).catch((reason: unknown) => {
     if (reason instanceof Error && (reason.cause as NodeJS.ErrnoException | undefined)?.code === 'ECONNREFUSED') return;
     throw reason;
   });
+  const response = await request();
   if (!response || response.status === 404) return;
   if (!response.ok) throw new Error(`The cockpit could not open the manager terminal (HTTP ${response.status}).`);
-  const target = connection.parse(await response.json());
+  let target = connection.parse(await response.json());
+  if (target.kind === 'waiting') {
+    if (!joinExisting) return 'ordinary';
+    process.stderr.write(target.reason + '\n');
+    while (target.kind === 'waiting') {
+      await delay(2000);
+      const next = await request();
+      if (!next) continue;
+      if (!next.ok) throw new Error(`The cockpit could not open the manager terminal (HTTP ${next.status}).`);
+      target = connection.parse(await next.json());
+    }
+  }
   if (target.kind === 'external' && joinExisting) {
     process.stderr.write('This manager is open in another physical terminal. Use that terminal or its cockpit conversation.\n');
     return 0;
   }
-  if (target.kind !== 'terminal' || (!target.created && !joinExisting)) return;
+  if (target.kind !== 'terminal' || (!target.created && !joinExisting)) return 'ordinary';
   const path = 'native-terminal/' + encodeURIComponent(target.session.id) + '/';
   const viewer = new AbortController();
   const stdin = process.stdin;

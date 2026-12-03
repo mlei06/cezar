@@ -10619,8 +10619,12 @@ export function createAppParts(deps: ServerDeps) {
     const { terminalProject, configureTerminalHook, terminalOptOutFile } = await import('../managers/terminal-cli.ts');
     const project = await terminalProject(root);
     if (project?.manager.id !== id || existsSync(terminalOptOutFile(root))) return { kind: 'ordinary' as const };
-    if (!managerEngine.canOpenProjectTerminal(id)) throw new Error('The current manager turn is still running. Reopen its terminal when it finishes.');
-    if (deps.semaphore?.releaseHold?.current() || deps.semaphore?.restartGate.holding) throw new Error('A cockpit restart is pending.');
+    if (!managerEngine.canOpenProjectTerminal(id)) {
+      return { kind: 'waiting' as const, reason: 'Your manager is finishing its current work. The terminal will connect automatically.' };
+    }
+    if (deps.semaphore?.releaseHold?.current() || deps.semaphore?.restartGate.holding) {
+      return { kind: 'waiting' as const, reason: 'The cockpit is preparing to restart. The terminal will connect when it is ready.' };
+    }
     const profile = await handoffEnv(runner, manager.agentProfile);
     if ('error' in profile) throw new Error(profile.error);
     if (runner === 'opencode') {
