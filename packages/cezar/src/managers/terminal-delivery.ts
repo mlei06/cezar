@@ -20,6 +20,25 @@ export function eligibleTerminalOwner(manager: Manager | undefined, dir: string,
   if (owner && manager.projects[0] === owner.projectId && managerAccessOf(manager, owner.projectId) === 'write') return owner;
 }
 
+/** Native clients can reserve slash commands, so the ordinary sentence is also accepted. */
+export function requestsNoteAcknowledgement(text: string, noteId: string): boolean {
+  return text.trim() === `/ack-note ${noteId}` || text.trim() === `Mark note ${noteId} as read`;
+}
+
+export async function nativeNoteRequest(store: ManagerStore, id: string, noteId: string): Promise<string | undefined> {
+  const current = () => eligibleTerminalOwner(store.get(id), store.dir(id));
+  const owner = current();
+  if (!owner?.threadId) return;
+  const threadId = owner.threadId;
+  const page = await withCodexTerminal(terminal => terminal.messages(threadId, null, 'desc'), owner.socket);
+  const active = page.activeTurns[0];
+  const user = active && [...page.messages].reverse().find(item => item.kind === 'user' && item.turnId === active);
+  const live = current();
+  if (!user || !requestsNoteAcknowledgement(user.text, noteId) || live?.generation !== owner.generation || live.threadId !== threadId) return;
+  const echo = user.clientId && store.message(id, user.clientId);
+  return echo && echo.kind === 'user' && echo.terminalDelivery?.threadId === threadId ? echo.id : `terminal:${threadId}:${user.id}`;
+}
+
 /** Resolve Cezar message IDs against the harness's own transcript before making any retry decision. */
 export async function syncTerminalDelivery(
   store: ManagerStore, id: string, publish: (message: ManagerMessage) => void,

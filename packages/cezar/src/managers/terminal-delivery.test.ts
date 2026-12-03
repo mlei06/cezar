@@ -9,7 +9,7 @@ import { WebSocketServer } from 'ws';
 import type { ManagerMessage } from '@open-mercato/cezar-contract';
 import { ManagerStore } from './store.ts';
 import { claimTerminalOwner, liveTerminalOwner, terminalRecoveryArgs } from './terminal-owner.ts';
-import { syncTerminalDelivery } from './terminal-delivery.ts';
+import { nativeNoteRequest, syncTerminalDelivery } from './terminal-delivery.ts';
 
 let home: string;
 let store: ManagerStore;
@@ -188,4 +188,20 @@ it('saves only reproducible terminal settings for unattended recovery', () => {
     ['a private client prompt'], ['--remote', 'https://another-host'], ['-C', '/other'],
     ['-c', 'provider.secret="fixture-token"'], ['--sandbox'], ['constructor', 'value'],
   ]) expect(terminalRecoveryArgs(unsafe)).toBeUndefined();
+});
+
+linux('acknowledges only the client’s explicit note request in the current native turn', async () => {
+  const note = randomUUID();
+  const message = { type: 'userMessage', id: 'native-input', clientId: null, content: [{ type: 'text', text: 'Read the brief' }] };
+  const turn = { id: 'native-turn', status: 'inProgress', items: [message] };
+  turns.push(turn);
+  expect(await nativeNoteRequest(store, id, note)).toBeUndefined();
+  message.content[0]!.text = 'Mark note ' + note + ' as read';
+  expect(await nativeNoteRequest(store, id, randomUUID())).toBeUndefined();
+  expect(await nativeNoteRequest(store, id, note)).toBe('terminal:' + threadId + ':native-input');
+  turn.status = 'completed';
+  expect(await nativeNoteRequest(store, id, note)).toBeUndefined();
+  turn.status = 'inProgress';
+  owner.bind(randomUUID());
+  expect(await nativeNoteRequest(store, id, note)).toBeUndefined();
 });

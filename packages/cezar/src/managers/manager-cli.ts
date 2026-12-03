@@ -76,7 +76,7 @@ const USAGE = `cez manager — the tools of a cezar manager's agent (CEZ_MANAGER
                                                  cezar runs exactly that call
   cez manager guide [name]                     read a manager procedure (default: manage-project)
   cez manager skills --project <id>             list the project skills
-  cez manager records --project <id> [--id <plan-or-note-id>]
+  cez manager records --project <id> [--brief | --id <plan-or-note-id> | --ack-note <note-id>]
   cez manager records --project <id> --apply '<JSON command>'
   cez manager rename "<role>"                    a short role the user recognizes it by
 
@@ -157,6 +157,7 @@ Starts a task.
   improve: 'cez manager improve [--project <id>]',
   'task budget': 'cez manager task budget <run> [--project <id>] [--tokens N] [--minutes N] [--usd N] — raise a task budget.',
   records: `cez manager records --project <id> [--id <record> | --brief]
+cez manager records --project <id> --ack-note <id>  when the client explicitly asks to mark this note read
 cez manager records --project <id> --note <title> (--stdin | --file <path>) [--request-id <id>]
 cez manager records --project <id> --apply '<JSON>'
   create-plan: objective, acceptance, nextAction, steps [{id, title, dependsOn?, taskIds?}], prerequisites?, decisions?
@@ -164,7 +165,7 @@ cez manager records --project <id> --apply '<JSON>'
   update-step: id, revision, stepId, state?, taskIds?, evidence?
   complete-plan: id, revision, evidence
   create-note: title, body, requestId?, planId?, evidence?
-  acknowledge-note: id, revision, ownerRequestMessageId (owner's current /ack-note <id> message)
+  acknowledge-note: id, revision (the client must currently ask /ack-note <id> or Mark note <id> as read)
   resolve-note: id, revision
 
 Put the action name in the JSON's action field. Read the current revision before changing a record.`,
@@ -1027,12 +1028,12 @@ export async function runManagerCommand(
       case 'records': {
         const { values } = parse('records', rest, {
           project: { type: 'string' }, id: { type: 'string' }, apply: { type: 'string' },
-          brief: { type: 'boolean' }, note: { type: 'string' }, 'request-id': { type: 'string' },
+          brief: { type: 'boolean' }, note: { type: 'string' }, 'ack-note': { type: 'string' }, 'request-id': { type: 'string' },
           file: { type: 'string' }, stdin: { type: 'boolean' },
         });
         if (!values.project) fail('records requires --project <id>');
-        if ([values.id, values.apply, values.note, values.brief].filter(value => value !== undefined).length > 1) {
-          fail('choose one of --id, --apply, --note or --brief');
+        if ([values.id, values.apply, values.note, values.brief, values['ack-note']].filter(value => value !== undefined).length > 1) {
+          fail('choose one of --id, --apply, --note, --ack-note or --brief');
         }
         if (values.note === undefined && (values.stdin || values.file !== undefined || values['request-id'] !== undefined)) {
           fail('--stdin, --file and --request-id are for --note');
@@ -1048,6 +1049,15 @@ export async function runManagerCommand(
         } else {
           const result = await call(`/records?projectId=${encodeURIComponent(values.project)}`);
           const { projects } = managerWorkspaceRecordsSchema.parse(result);
+          if (values['ack-note'] !== undefined) {
+            if (env.CEZ_MANAGER_TURN === 'watch') fail('a watch check is read-only');
+            const note = projects.find(project => project.projectId === values.project)?.notes.find(row => row.id === values['ack-note']);
+            if (!note) fail(`unknown note ${values['ack-note']}`);
+            printJson(await call('/records', { method: 'POST', body: { projectId: values.project, command: {
+              action: 'acknowledge-note', id: note.id, revision: note.revision,
+            } } }));
+            return 0;
+          }
           if (values.id) {
             for (const project of projects) {
               const record = project.plans.find(plan => plan.id === values.id) ?? project.notes.find(note => note.id === values.id);

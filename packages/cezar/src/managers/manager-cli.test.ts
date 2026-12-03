@@ -83,6 +83,21 @@ describe('cez manager', () => {
     expect(fetchRecords).toHaveBeenCalledTimes(1);
   });
 
+  it('acknowledges the requested note at its current revision', async () => {
+    const fetchRecords = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => Response.json(init?.method === 'POST' ? {} : {
+      projects: [{ projectId: 'alpha', plans: [], notes: [{ id: 'n1', managerId: 'm1', revision: 3,
+        history: [], title: 'Timing', body: 'Sales appear tomorrow.' }] }],
+    }));
+    const { run } = harness({}, {}, [], { fetch: fetchRecords });
+    expect(await run('records', '--project', 'alpha', '--ack-note', 'n1')).toBe(0);
+    expect(JSON.parse(String(fetchRecords.mock.calls[1]?.[1]?.body))).toEqual({
+      projectId: 'alpha', command: { action: 'acknowledge-note', id: 'n1', revision: 3 },
+    });
+    const watch = harness({ CEZ_MANAGER_TURN: 'watch' }, {}, [], { fetch: fetchRecords });
+    expect(await watch.run('records', '--project', 'alpha', '--ack-note', 'n1')).toBe(1);
+    expect(fetchRecords.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
+  });
+
   it('opens a named manager procedure on demand and refuses unknown names', async () => {
     const { run, logs, calls } = harness();
     expect(await run('guide', 'recover-task')).toBe(0);

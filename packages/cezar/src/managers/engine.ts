@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, writeFileSync } from 'node:fs';
 import { delimiter, dirname, join, resolve, sep } from 'node:path';
 import { tmpdir } from 'node:os';
-import { eligibleTerminalOwner, syncTerminalDelivery } from './terminal-delivery.ts';
+import { eligibleTerminalOwner, nativeNoteRequest, requestsNoteAcknowledgement, syncTerminalDelivery } from './terminal-delivery.ts';
 import { MANAGER_LEASE_STALE_MS, takeManagerLease, type TerminalOwner } from './terminal-owner.ts';
 import {
   isImageMediaType,
@@ -3797,12 +3797,21 @@ export class ManagerEngine {
       return { error: 'this manager cannot modify project records', status: 403 } as const;
     }
     if (command.action === 'acknowledge-note') {
-      const currentTurn = this.runtimes.get(id)?.active;
-      const message = this.deps.store.messages(id).find((item) => item.id === command.ownerRequestMessageId);
-      if (!message || !currentTurn?.messageIds?.includes(message.id) || message.kind !== 'user' ||
-        !message.text.split('\n').some((line) => line.trim() === `/ack-note ${command.id}`)) {
-        return { error: 'acknowledgement needs an owner message in this turn containing /ack-note followed by the note ID', status: 403 } as const;
+      const active = this.runtimes.get(id)?.active;
+      const noteId = command.id;
+      const requested = command.ownerRequestMessageId;
+      const chat = active?.messageIds?.map(mid => this.deps.store.message(id, mid)).reverse().find(message =>
+        message?.kind === 'user' && (!requested || message.id === requested)
+        && message.text.split('\n').some(line => requestsNoteAcknowledgement(line, noteId)));
+      let intent = chat?.id;
+      if (!intent) {
+        try { intent = await nativeNoteRequest(this.deps.store, id, noteId); }
+        catch { return { error: 'Could not confirm the current terminal request. Try again when the terminal is connected.', status: 503 } as const; }
       }
+      if (!intent || (requested && intent !== requested)) {
+        return { error: 'Marking a note read requires the client’s current message: /ack-note <id> or Mark note <id> as read.', status: 403 } as const;
+      }
+      command = { ...command, ownerRequestMessageId: intent };
     }
     try {
       const linked = new Set(source.runs().map((run) => run.id));

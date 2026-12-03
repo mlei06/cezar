@@ -142,6 +142,7 @@ export class CodexTerminal {
     }
     return {
       messages, nextCursor: page.nextCursor,
+      activeTurns: page.data.filter(turn => turn.status === 'inProgress').map(turn => turn.id),
       completedTurns: page.data.filter(turn => turn.status === 'completed').map(turn => turn.id),
       turnIds: page.data.map(turn => turn.id),
     };
