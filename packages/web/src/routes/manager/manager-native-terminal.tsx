@@ -39,6 +39,14 @@ export function ManagerNativeTerminal({ id, preferChat }: { id: string; preferCh
     enabled: open,
     refetchInterval: open ? 2000 : false,
   })
+  const experiment = useMutation({
+    mutationFn: async () => {
+      const result = await connectManagerTerminal(id, true)
+      if (result.kind === 'waiting') throw new Error(result.reason)
+      if (result.kind !== 'terminal') throw new Error('The experimental Claude terminal is unavailable for this manager.')
+    },
+    onSuccess: async () => { await connection.refetch(); await state.refetch() },
+  })
   const launch = useMutation({
     mutationFn: () => openManagerNativeTerminal(id, fullAccess),
     onSuccess: () => { setFullAccess(false); void state.refetch() },
@@ -63,7 +71,7 @@ export function ManagerNativeTerminal({ id, preferChat }: { id: string; preferCh
           </DialogHeader>
           {connection.data?.kind === 'waiting' && <p role="status">{connection.data.reason}</p>}
           {connection.data?.kind === 'ordinary' && <code className="select-all overflow-x-auto rounded bg-muted p-2 text-sm">cezar manager attach {id}</code>}
-          {connection.data?.kind === 'terminal' && <p className="text-sm">To join from the project folder, run <code>cezar manager terminal open</code>.</p>}
+          {connection.data?.kind === 'terminal' && !session?.label.includes('Claude') && <p className="text-sm">To join from the project folder, run <code>cezar manager terminal open</code>.</p>}
           {open && session && (
             <div className="relative h-96">
               <Suspense fallback={<p>Loading terminal…</p>}>
@@ -75,6 +83,10 @@ export function ManagerNativeTerminal({ id, preferChat }: { id: string; preferCh
           {session && session.exitCode !== null && connection.data?.kind === 'terminal' && (
             <Button disabled={connection.isFetching} onClick={() => { void connection.refetch().then(() => state.refetch()) }}>Reopen manager terminal</Button>
           )}
+          {connection.data?.kind === 'ordinary' && 'experimentalClaude' in connection.data && session?.exitCode !== null && (
+            <Button disabled={experiment.isPending} onClick={() => experiment.mutate()}>Open experimental Claude project terminal</Button>
+          )}
+          {experiment.error && <p role="alert">{experiment.error.message}</p>}
           {!external && connection.data?.kind === 'ordinary' && session?.exitCode !== null && (
             <div className="flex flex-wrap items-center gap-3">
               <label className="flex items-center gap-2 text-sm">

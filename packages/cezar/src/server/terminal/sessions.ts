@@ -243,6 +243,11 @@ export class TerminalSessions {
     return { ok: true, session: entry.info };
   }
 
+  livePid(id: string): number | undefined {
+    const entry = this.entries.get(id);
+    return entry?.info.exitCode === null ? entry.pty.pid : undefined;
+  }
+
   get(id: string): TerminalSessionInfo | null {
     return this.entries.get(id)?.info ?? null;
   }

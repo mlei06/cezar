@@ -121,6 +121,10 @@ class Messages(BaseHTTPRequestHandler):
                 action = "ack" if "DRAINED " in last else "drain"
                 tool = {"id": "toolu_" + uuid4().hex, "type": "tool_use", "name": "Bash",
                         "input": {"command": f"python3 fixture.py {action} {tickets[-1]} {owners[-1]}"}}
+            if hasattr(self.server, "cockpit_response"):
+                reply, tool = self.server.cockpit_response(body)
+                if tool:
+                    tool = {"id": "toolu_" + uuid4().hex, "type": "tool_use", "name": "Bash", "input": {"command": tool}}
             if body.get("stream"):
                 events = [
                     ("message_start", {"message": message}),

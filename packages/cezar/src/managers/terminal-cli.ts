@@ -159,6 +159,7 @@ async function runCodex(args: string[], signal?: AbortSignal) {
 
 export async function runTerminalCommand(args: string[]): Promise<number> {
   const [command, ...rest] = args;
+  if (command === 'claude-bridge') return (await import('./claude-bridge.ts')).runClaudeBridge(rest);
   if (command === 'context') { await emitContext(); return 0; }
   if (command === 'tool') {
     const [root, generation, ...words] = rest;

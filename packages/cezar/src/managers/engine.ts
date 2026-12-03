@@ -207,6 +207,7 @@ export type ManagerRefusal = { error: string; status: 400 | 403 | 404 | 409 | 50
 type LoopbackRequest = (path: string, init?: RequestInit) => Response | Promise<Response>;
 
 export interface ManagerEngineDeps {
+  claudeScreen?: (manager: Manager) => import('./claude-screen.ts').ClaudeScreen | undefined;
   openCodeScreens?: import('./opencode-screens.ts').OpenCodeScreens;
   store: ManagerStore;
   emit: (event: 'manager-change' | 'manager-message' | 'manager-delta', data: unknown) => void;
@@ -1069,12 +1070,23 @@ export class ManagerEngine {
     }
   }
 
+  async claudeBridge(id: string, token: string | undefined, input: import('./claude-screen.ts').ClaudeBridgeRequest) {
+    const manager = this.deps.store.get(id);
+    const screen = manager && this.deps.claudeScreen?.(manager);
+    if (!screen?.ownsCapability(token) || !manager) return;
+    if (input.action === 'stop' && input.text) await this.agentSecretEnv(await this.sources(manager));
+    return screen.handle(input, token, this.deps.store, message => this.publishTerminal(id, message));
+  }
+
   canOpenProjectTerminal(id: string): boolean {
     const runtime = this.runtimes.get(id);
     return !runtime?.active && !runtime?.queue.length && !this.nativeChats.has(id) && !this.deps.store.state(id).resume;
   }
 
-  hasNativeChat(id: string): boolean { return this.nativeChats.has(id) || !!this.deps.openCodeScreens?.get(this.deps.store.get(id)); }
+  hasNativeChat(id: string): boolean {
+    const manager = this.deps.store.get(id);
+    return this.nativeChats.has(id) || !!(manager && this.deps.claudeScreen?.(manager)) || !!this.deps.openCodeScreens?.get(manager);
+  }
 
   /** Claim a saved native chat with the same lease used by cockpit turns. */
   async claimNativeChat(id: string): Promise<ManagerRefusal | {
@@ -1567,7 +1579,7 @@ export class ManagerEngine {
 
   private syncTerminal(manager: Manager): void {
     const id = manager.id;
-    if (this.disposed || this.syncingTerminals.has(id)) return;
+    if (this.disposed || this.syncingTerminals.has(id) || this.deps.claudeScreen?.(manager)) return;
     if (manager.inactive) {
       this.syncingTerminals.add(id);
       const retract = this.retractPausedInputs(id);
@@ -1679,12 +1691,13 @@ export class ManagerEngine {
     const terminal = !native && eligibleTerminalOwner(manager, this.deps.store.dir(id), 'registered');
     const launching = manager.autonomous && !manager.inactive && manager.projects !== 'all' && manager.projects.length === 1
       && managerAccessOf(manager, manager.projects[0]!) === 'write' ? openingTerminal : undefined;
+    const claude = this.deps.claudeScreen?.(manager);
     const screens = this.deps.openCodeScreens;
     const preferCodex = !screens?.get(manager) && (openingTerminal || eligibleTerminalOwner(manager, this.deps.store.dir(id)));
     const openCode = preferCodex ? undefined : screens?.registered(manager, this.deps.store.dir(id));
-    const generation = !native && (openCode?.generation ?? (terminal ? terminal.generation : launching));
+    const generation = !native && (claude?.deliveryGeneration ?? openCode?.generation ?? (terminal ? terminal.generation : launching));
     this.publish(id, {
-      ...(generation ? { terminalDelivery: { status: 'queued' as const, generation, ...(openCode ? { threadId: openCode.sessionId } : {}) } } : {}),
+      ...(generation ? { terminalDelivery: { status: 'queued' as const, generation, ...(!claude && openCode ? { threadId: openCode.sessionId } : {}) } } : {}),
       id: messageId,
       seq,
       at: this.iso(),
@@ -1694,7 +1707,7 @@ export class ManagerEngine {
       ...(files.length > 0 ? { attachments: files.map((file) => file.saved) } : {}),
     }, true);
     if (native) return true;
-    if (generation) { this.syncTerminal(manager); return true; }
+    if (generation) { if (!claude) this.syncTerminal(manager); return true; }
     const images: ContentBlock[] = attachments.flatMap((attachment) => (isImageMediaType(attachment.mediaType)
       ? [{ type: 'image' as const, source: { type: 'base64' as const, media_type: attachment.mediaType, data: attachment.data } }]
       : []));
