@@ -5,7 +5,7 @@ import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { openCodeInputId, prepareOpenCodeTerminal } from './opencode-terminal.ts';
+import { OpenCodeForegroundError, openCodeInputId, prepareOpenCodeTerminal } from './opencode-terminal.ts';
 import { OpenCodeScreens } from './opencode-screens.ts';
 import { ManagerStore } from './store.ts';
 import tui from './opencode-tui/tui.ts';
@@ -40,6 +40,8 @@ describe('managed OpenCode terminal', () => {
       expect(screens.pendingSession(manager, store)).toEqual(saved);
       expect(screens.pendingSession({ ...manager, agentProfile: 'other' }, store)).toBeUndefined();
       expect(screens.pendingSession({ ...manager, projects: ['other'] }, store)).toBeUndefined();
+      store.persistMessage('sales', { ...message, terminalDelivery: { status: 'uncertain', ...delivery } });
+      expect(screens.pendingSession(manager, store)).toBeUndefined();
       store.persistMessage('sales', { ...message, terminalDelivery: { status: 'delivered', ...delivery } });
       expect(screens.pendingSession(manager, store)).toBeUndefined();
     } finally {
@@ -89,7 +91,7 @@ if (op === 'session.create' || op === 'session.get') {
       expect(await handle.deliver(input)).toBe(openCodeInputId(input.id));
       route = { type: 'home', sessionID: '' };
       expect(await handle.foreground()).toBe(false);
-      await expect(handle.deliver(input)).rejects.toThrow('foreground');
+      await expect(handle.deliver(input)).rejects.toThrow(OpenCodeForegroundError);
       expect(prompt).toHaveBeenCalledTimes(1);
       expect(prompt).toHaveBeenCalledWith({ sessionID: handle.sessionId, id: openCodeInputId(input.id), text: input.text });
     } finally { stop(); await handle.close(); }

@@ -8,7 +8,7 @@ import { managerAccessOf, type Manager, type ManagerMessage } from '@open-mercat
 import { agentModelsLocked } from '../core/agent-model-policy.ts';
 import { assertReasoningEffortSupported } from '../core/agent-runner.ts';
 import { atomicWriteJsonSync } from '../workspace/config.ts';
-import { openCodeInputId, prepareOpenCodeTerminal, type OpenCodeTerminal } from './opencode-terminal.ts';
+import { OpenCodeForegroundError, openCodeInputId, prepareOpenCodeTerminal, type OpenCodeTerminal } from './opencode-terminal.ts';
 import { terminalOptOutFile, terminalRole, writeTerminalTool, type terminalProject } from './terminal-cli.ts';
 import { takeManagerLease } from './terminal-owner.ts';
 import type { ManagerStore } from './store.ts';
@@ -46,7 +46,7 @@ export class OpenCodeScreens {
     const saved = this.registered(manager, store.dir(manager.id));
     if (!saved || !('root' in saved)) return;
     return store.messages(manager.id).some(m => m.kind === 'user' && m.terminalDelivery?.threadId === saved.sessionId
-      && m.terminalDelivery.status !== 'delivered') ? saved : undefined;
+      && m.terminalDelivery.status !== 'delivered' && m.terminalDelivery.status !== 'uncertain') ? saved : undefined;
   }
 
   async dispose() {
@@ -127,16 +127,29 @@ export class OpenCodeScreens {
         { ...base, kind: 'assistant', turn: 'chat', streaming: false, commands: [] });
     }
     for (const m of store.messages(id)) {
-      if (m.kind !== 'user' || !m.terminalDelivery || m.terminalDelivery.threadId !== terminal.sessionId
-        || m.terminalDelivery.status === 'delivered' || m.terminalDelivery.status === 'accepted') continue;
+      if (m.kind !== 'user' || m.terminalDelivery?.threadId !== terminal.sessionId) continue;
+      if (m.terminalDelivery.status !== 'queued' && m.terminalDelivery.status !== 'submitting') continue;
       if (current() !== screen || !maySubmit()) return;
+      if (m.terminalDelivery.status === 'submitting') {
+        // An interrupted RPC can still land. A later native row resolves this same input ID.
+        publish({ ...m, terminalDelivery: { ...m.terminalDelivery, status: 'uncertain' } });
+        continue;
+      }
       if (!await terminal.foreground() || current() !== screen || !maySubmit()) return;
       const paths = m.attachments?.map(a => join(store.attachmentsDir(id), a.file)) ?? [];
       const text = [m.text, ...(paths.length ? ['Attached files:', ...paths] : [])].filter(Boolean).join('\n');
-      if (m.terminalDelivery.status !== 'submitting') publish({ ...m, terminalDelivery: {
-        ...m.terminalDelivery, generation, status: 'submitting',
-      } });
-      const receiptId = await terminal.deliver({ id: m.id, text });
+      const delivery = { ...m.terminalDelivery, generation };
+      publish({ ...m, terminalDelivery: { ...delivery, status: 'submitting' } });
+      let receiptId: string;
+      try {
+        receiptId = await terminal.deliver({ id: m.id, text });
+      } catch (error) {
+        // The native bridge returns 409 only before invoking session.prompt.
+        if (error instanceof OpenCodeForegroundError && current() === screen) {
+          publish({ ...m, terminalDelivery: { ...delivery, status: 'queued' } });
+        }
+        throw error;
+      }
       if (current() !== screen) return;
       publish({ ...m, terminalDelivery: { status: 'accepted', generation, threadId: terminal.sessionId, receiptId } });
     }

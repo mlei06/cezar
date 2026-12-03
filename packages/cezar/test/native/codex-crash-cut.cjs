@@ -11,7 +11,7 @@ fs.appendFileSync = function (file, data, ...rest) {
   const hit = message.kind === 'user' && message.text === 'T5 fixture order' && message.terminalDelivery?.status === boundary;
   if (hit && boundary === 'accepted') crash(message);
   const result = append.call(this, file, data, ...rest);
-  if (hit && boundary === 'queued') crash(message);
+  if (hit && boundary !== 'accepted') crash(message);
   return result;
 };
 function crash(message) {

@@ -26,6 +26,8 @@ export function openCodeInputId(id: string) {
   return 'msg_cezar_' + createHash('sha256').update(id).digest('hex');
 }
 
+export class OpenCodeForegroundError extends Error {}
+
 export interface OpenCodeTerminalMessage {
   id: string;
   kind: 'user' | 'assistant';
@@ -116,8 +118,8 @@ export async function prepareOpenCodeTerminal(options: {
       const response = await request('http://localhost/prompt', { dispatcher: bridge, method: 'POST',
         body: JSON.stringify({ id, text: input.text }), signal: AbortSignal.timeout(15_000) });
       const body = await response.body.text();
-      if (response.statusCode !== 200) throw new Error(response.statusCode === 409 ?
-        'The managed OpenCode session is not in the foreground.' : 'OpenCode did not confirm delivery.');
+      if (response.statusCode === 409) throw new OpenCodeForegroundError('The managed OpenCode session is not in the foreground.');
+      if (response.statusCode !== 200) throw new Error('OpenCode did not confirm delivery.');
       const receipt = promptReceipt.parse(JSON.parse(body));
       if (receipt.id !== id || receipt.sessionID !== sessionId) throw new Error('OpenCode returned a receipt for another input.');
       return id;

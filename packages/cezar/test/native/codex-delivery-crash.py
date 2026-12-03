@@ -1,5 +1,5 @@
-"""Linux T5. With Node, tsx, a local Codex CLI, ip and tmux on PATH, run this file with --run.
-Add --opencode to exercise the managed OpenCode PTY and its native receipt.
+"""Linux T5. Run this file with --run using Node, tsx, ip, tmux and the local Codex CLI.
+Add --opencode for the managed OpenCode PTY. Pass submitting to test loss of evidence before the native RPC.
 Real cockpit, PTYs and local provider daemon. The isolated loopback Responses fixture starts a worker
 through Codex's shell tool. Each invocation appends the actual attachment bytes once.
 """
@@ -226,6 +226,16 @@ requires_openai_auth=false
         start()
         # A client can lose the HTTP response at either boundary.
         assert call(route + '/messages', send) == {'ok': True, 'attachments': 1}
+        if boundary == 'submitting':
+            def unconfirmed():
+                if starts.exists(): raise AssertionError('Unconfirmed input was resubmitted to the worker')
+                message, = [m for m in call(route + '/messages')['messages'] if m.get('text') == ORDER]
+                return message.get('terminalDelivery', {}).get('status') == 'uncertain'
+            wait('visible unconfirmed input', unconfirmed, 95)
+            time.sleep(4.5)  # Allow two more reconciliation ticks to observe the unconfirmed row.
+            assert unconfirmed() and not effects.exists()
+            print(json.dumps({'runner': runner, 'cut': boundary, 'state': 'uncertain', 'workerStarts': 0, 'effects': 0}), flush=True)
+            return
         def completed():
             rows = call(route + '/messages')['messages']
             found = [m for m in rows if m.get('text') == ORDER]
@@ -267,6 +277,12 @@ requires_openai_auth=false
             assert effect['path'] in native['text']
         assert new['generation'] != old['generation']
         assert new['threadId'] == old['threadId']
+        try:
+            call(route + '/terminal-owner?projectId=sales&generation=' + old['generation'] + '&threadId=' + old['threadId'])
+        except urllib.error.HTTPError as e:
+            assert e.code == 409, e.code
+        else:
+            raise AssertionError('The restarted cockpit authorized the retired callback')
         shim = manager_dir / 'terminal' / (old['generation'] + '-cez-manager')
         late = subprocess.run([shim, 'status'], cwd=project, env={**env, ('CODEX_THREAD_ID' if runner == 'codex' else 'OPENCODE_SESSION_ID'): old['threadId']},
                               capture_output=True, text=True, timeout=15)
@@ -280,7 +296,7 @@ requires_openai_auth=false
             except Exception: pass
         raise
     finally:
-        subprocess.run(['tmux','-S',str(root/'mux'),'kill-server'],env=env,capture_output=True)
+        if runner == 'codex': subprocess.run(['tmux','-S',str(root/'mux'),'kill-server'],env=env,capture_output=True)
         if cockpit and cockpit.poll() is None:
             cockpit.terminate()
             try: cockpit.wait(timeout=8)
@@ -297,7 +313,7 @@ if __name__ == '__main__':
     subprocess.run(['ip','link','set','lo','up'], check=True)
     runner = 'opencode' if '--opencode' in sys.argv else 'codex'
     for cut in [arg for arg in sys.argv[2:] if arg != '--opencode'] or ['queued','accepted']:
-        assert cut in ('queued','accepted')
+        assert cut in ('queued','submitting','accepted')
         with tempfile.TemporaryDirectory(prefix='cez-t5-') as directory, ThreadingHTTPServer(('127.0.0.1',0), OpenCodeChat if runner == 'opencode' else Responses) as model:
             threading.Thread(target=model.serve_forever,daemon=True).start()
             trial(Path(directory), cut, model, runner)
