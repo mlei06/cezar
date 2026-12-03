@@ -42,11 +42,18 @@ export class OpenCodeScreens {
     }
   }
 
+  pendingSession(manager: Manager, store: ManagerStore) {
+    const saved = this.registered(manager, store.dir(manager.id));
+    if (!saved || !('root' in saved)) return;
+    return store.messages(manager.id).some(m => m.kind === 'user' && m.terminalDelivery?.threadId === saved.sessionId
+      && m.terminalDelivery.status !== 'delivered') ? saved : undefined;
+  }
+
   async dispose() {
     await Promise.all([...this.screens.values()].map(screen => screen.close()));
   }
 
-  async open(project: NonNullable<Awaited<ReturnType<typeof terminalProject>>>, env: Record<string, string>, onLost: () => void) {
+  async open(project: NonNullable<Awaited<ReturnType<typeof terminalProject>>>, env: Record<string, string>, onLost: () => void, expectedSession?: string) {
     const generation = randomUUID();
     const { root, manager } = project;
     const projectId = project.project.id;
@@ -79,6 +86,7 @@ export class OpenCodeScreens {
       } catch (error) {
         if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
       }
+      if (expectedSession && resume !== expectedSession) throw new Error('The saved OpenCode manager session changed before recovery.');
       tool = await writeTerminalTool(project, generation);
       terminal = await prepareOpenCodeTerminal({ cwd: root, role: terminalRole(project, tool), title: manager.name,
         env: { ...env, CEZ_MANAGER_ID: '', CEZ_PROJECT_ID: '', CEZ_TASK_ID: '', CEZ_RUN_ID: '', CODEX_THREAD_ID: '',

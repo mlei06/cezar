@@ -230,6 +230,7 @@ export interface ManagerEngineDeps {
   autoResume?: () => boolean;
   releaseHoldActive?: () => boolean;
   reopenTerminal?: (manager: Manager, owner: TerminalOwner) => Promise<void>;
+  reopenOpenCode?: (managerId: string, sessionId: string) => Promise<void>;
   factoryWeeklyReport?: (project: ManagerProjectSource, now: Date) => Promise<{ name: string; text: string }>;
   /** Raises the OS notification; absent where there is nobody at the machine. */
   notifySystem?: (title: string, body: string) => void;
@@ -1594,6 +1595,7 @@ export class ManagerEngine {
     const openCode = this.deps.openCodeScreens;
     const screen = openCode?.get(manager);
     if (openCode && screen) {
+      this.terminalRetryAt.delete(id);
       this.syncingTerminals.add(id);
       const sync = (async () => {
         const sources = await this.sources(manager);
@@ -1611,14 +1613,15 @@ export class ManagerEngine {
     const dir = this.deps.store.dir(id);
     const live = eligibleTerminalOwner(manager, dir);
     const reopen = this.deps.reopenTerminal;
-    const owner = live ?? (reopen && eligibleTerminalOwner(manager, dir, 'recoverable'));
-    if (!owner) return;
     if (!live && ((this.terminalRetryAt.get(id) ?? 0) > this.now() || !maySubmit())) return;
     this.syncingTerminals.add(id);
     const sync = (async () => {
-      if (!live && reopen) {
+      const pending = !live && this.deps.reopenOpenCode ? openCode?.pendingSession(manager, this.deps.store) : undefined;
+      const owner = live ?? pending ?? (reopen && eligibleTerminalOwner(manager, dir, 'recoverable'));
+      if (!owner) return;
+      if (!live) {
         const state = this.deps.store.state(id);
-        const hasWork = !!owner.activeTurnId || (state.terminalWake && terminalWakeEnabled(manager, state.terminalWake))
+        const hasWork = 'sessionId' in owner || !!owner.activeTurnId || (state.terminalWake && terminalWakeEnabled(manager, state.terminalWake))
           || (manager.followUp !== false && state.followups.length > 0)
           || this.deps.store.messages(id).some(m => m.kind === 'user' && m.terminalDelivery && m.terminalDelivery.status !== 'delivered');
         if (!hasWork) return;
@@ -1626,17 +1629,20 @@ export class ManagerEngine {
         this.terminalRetryAt.set(id, this.now() + MANAGER_LEASE_STALE_MS);
         const source = (await this.sources(manager)).find(project => project.id === owner.projectId && project.root === owner.root && project.available);
         if (!source) return;
-        const account = await this.deps.accountLimit?.('codex', manager.agentProfile, source.root);
+        const account = await this.deps.accountLimit?.('sessionId' in owner ? 'opencode' : 'codex', manager.agentProfile, source.root);
         if (account?.until && account.until > this.now()) {
           this.terminalRetryAt.set(id, account.until);
           return;
         }
         const current = this.deps.store.get(id);
-        if (this.disposed || !maySubmit() || !current || eligibleTerminalOwner(current, dir, 'recoverable')?.generation !== owner.generation) {
+        const latest = current && ('sessionId' in owner ? openCode?.pendingSession(current, this.deps.store)
+          : eligibleTerminalOwner(current, dir, 'recoverable'));
+        if (this.disposed || !maySubmit() || !current || latest?.generation !== owner.generation) {
           this.terminalRetryAt.delete(id);
           return;
         }
-        await reopen(current, owner);
+        if ('sessionId' in owner) await this.deps.reopenOpenCode?.(id, owner.sessionId);
+        else await reopen?.(current, owner);
         return;
       }
       if (live?.threadId) this.terminalRetryAt.delete(id);

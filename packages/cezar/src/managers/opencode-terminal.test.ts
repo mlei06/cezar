@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
@@ -5,6 +6,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { openCodeInputId, prepareOpenCodeTerminal } from './opencode-terminal.ts';
+import { OpenCodeScreens } from './opencode-screens.ts';
+import { ManagerStore } from './store.ts';
 import tui from './opencode-tui/tui.ts';
 
 const dirs: string[] = [];
@@ -13,6 +16,37 @@ afterEach(() => { for (const server of servers.splice(0)) server.close(); });
 afterEach(async () => { await Promise.all(dirs.splice(0).map(dir => rm(dir, { recursive: true, force: true }))); });
 
 describe('managed OpenCode terminal', () => {
+  it('reopens only a pending input belonging to the saved project, account and session', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'cez-open-recovery-'));
+    dirs.push(home);
+    vi.stubEnv('CEZ_HOME', home);
+    try {
+      const store = new ManagerStore();
+      const now = new Date().toISOString();
+      store.mutate(() => [{ id: 'sales', name: 'Sales', instructions: '', avatar: 0, projects: ['sales'], agentProfile: 'team',
+        autonomous: true, runner: 'opencode', cronMinutes: 0, jobs: [], createdAt: now, updatedAt: now }]);
+      const manager = store.get('sales')!;
+      const dir = join(store.dir('sales'), 'terminal');
+      await mkdir(dir, { recursive: true });
+      const saved = { generation: randomUUID(), sessionId: 'ses_sales', root: home, projectId: 'sales', profile: 'team' };
+      await writeFile(join(dir, 'opencode-managed.json'), JSON.stringify(saved));
+      const screens = new OpenCodeScreens();
+      const message = { id: 'order', seq: 0, at: now, kind: 'user' as const, text: 'Order' };
+      expect(screens.pendingSession(manager, store)).toBeUndefined();
+      store.persistMessage('sales', { ...message, terminalDelivery: { status: 'queued', generation: saved.generation, threadId: 'ses_elsewhere' } });
+      expect(screens.pendingSession(manager, store)).toBeUndefined();
+      const delivery = { generation: saved.generation, threadId: saved.sessionId };
+      store.persistMessage('sales', { ...message, terminalDelivery: { status: 'submitting', ...delivery } });
+      expect(screens.pendingSession(manager, store)).toEqual(saved);
+      expect(screens.pendingSession({ ...manager, agentProfile: 'other' }, store)).toBeUndefined();
+      expect(screens.pendingSession({ ...manager, projects: ['other'] }, store)).toBeUndefined();
+      store.persistMessage('sales', { ...message, terminalDelivery: { status: 'delivered', ...delivery } });
+      expect(screens.pendingSession(manager, store)).toBeUndefined();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   async function fixture() {
     const dir = await mkdtemp(join(tmpdir(), 'cez-opencode-test-'));
     dirs.push(dir);

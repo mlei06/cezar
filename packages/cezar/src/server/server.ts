@@ -10245,6 +10245,7 @@ export function createAppParts(deps: ServerDeps) {
       const screen = claudeScreens.get(manager.id);
       return screen?.matches(manager) ? screen : undefined;
     },
+    reopenOpenCode: async (id, sessionId) => { await joinManagerScreen(id, undefined, false, sessionId); },
     reopenTerminal: async (manager, owner) => {
       if (operatorTerminalRefusal(undefined) || (manager.runner ?? (await loadConfig(owner.root)).defaultRunner) === 'opencode') return;
       const runId = managerTerminalOwner(manager.id);
@@ -10611,10 +10612,14 @@ export function createAppParts(deps: ServerDeps) {
     const root = projectId && await projectRootFor(projectId);
     return { manager, root, configured: manager.runner ?? (root && (await loadConfig(root)).defaultRunner) };
   }
-  async function connectManagerScreen(id: string, shellArgs?: string[], experiment = false) {
+  async function connectManagerScreen(id: string, shellArgs?: string[], experiment = false, resumeOpenCode?: string) {
     const selection = await screenProject(id);
     if (!selection || (shellArgs && selection.configured && selection.configured !== 'codex')) return { kind: 'ordinary' as const };
     const { manager, root, configured } = selection;
+    if (resumeOpenCode) {
+      const pending = openCodeScreens.pendingSession(manager, managerStore);
+      if (configured !== 'opencode' || pending?.sessionId !== resumeOpenCode || pending.root !== root) return { kind: 'ordinary' as const };
+    }
     if (experiment && configured !== 'claude') return { kind: 'ordinary' as const };
     const runId = managerTerminalOwner(id);
     const active = terminalSessions.listFor(runId).find(session => session.exitCode === null);
@@ -10663,7 +10668,7 @@ export function createAppParts(deps: ServerDeps) {
     if (runner === 'opencode') {
       if (manager.agentProfile && manager.agentProfile !== DEFAULT_AGENT_ACCOUNT_ID && !Object.keys(profile.env).length) throw new Error('OpenCode named accounts are unavailable for a managed terminal.');
       let pty: string | undefined;
-      const screen = await openCodeScreens.open(project, profile.env, () => { if (pty) terminalSessions.kill(pty); });
+      const screen = await openCodeScreens.open(project, profile.env, () => { if (pty) terminalSessions.kill(pty); }, resumeOpenCode);
       try {
         const result = await terminalSessions.create({ runId, cwd: root, label: 'Project manager · OpenCode',
           program: screen.terminal.program, env: screen.terminal.env });
@@ -10692,17 +10697,17 @@ export function createAppParts(deps: ServerDeps) {
     registerTerminalTopic(result.session.id);
     return { kind: 'terminal' as const, session: withTopic(result.session), created: true };
   }
-  const connectingScreens = new Map<string, { shell: boolean; experiment: boolean; ready: ReturnType<typeof connectManagerScreen> }>();
-  async function joinManagerScreen(id: string, args?: string[], experiment = false): ReturnType<typeof connectManagerScreen> {
+  const connectingScreens = new Map<string, { shell: boolean; experiment: boolean; resumeOpenCode?: string; ready: ReturnType<typeof connectManagerScreen> }>();
+  async function joinManagerScreen(id: string, args?: string[], experiment = false, resumeOpenCode?: string): ReturnType<typeof connectManagerScreen> {
     const existing = connectingScreens.get(id);
     if (existing) {
       const state = await existing.ready;
       // A bare Codex launch has a different eligibility check from opening the configured screen.
-      if (existing.shell !== !!args || existing.experiment !== experiment) return joinManagerScreen(id, args, experiment);
+      if (existing.shell !== !!args || existing.experiment !== experiment || existing.resumeOpenCode !== resumeOpenCode) return joinManagerScreen(id, args, experiment, resumeOpenCode);
       return state.kind === 'terminal' ? { ...state, created: false } : state;
     }
-    const ready = connectManagerScreen(id, args, experiment).finally(() => connectingScreens.delete(id));
-    connectingScreens.set(id, { shell: !!args, experiment, ready });
+    const ready = connectManagerScreen(id, args, experiment, resumeOpenCode).finally(() => connectingScreens.delete(id));
+    connectingScreens.set(id, { shell: !!args, experiment, resumeOpenCode, ready });
     return ready;
   }
   const managersRoutes = new Hono()
@@ -10736,7 +10741,12 @@ export function createAppParts(deps: ServerDeps) {
       const { codexArgs, experimentalClaude } = c.req.valid('json');
       if (codexArgs && !terminalRecoveryArgs(codexArgs)) return c.json({ error: 'Unsupported terminal launch options.' }, 400);
       try { return c.json(await joinManagerScreen(id, codexArgs, experimentalClaude)); }
-      catch (error) { return c.json({ error: error instanceof Error ? error.message : 'Could not open the manager terminal.' }, 409); }
+      catch (error) {
+        if (error instanceof Error && 'code' in error && error.code === 'ELOCKED') {
+          return c.json({ kind: 'waiting' as const, reason: 'The previous manager terminal still holds its lease. The terminal will reconnect automatically.' });
+        }
+        return c.json({ error: error instanceof Error ? error.message : 'Could not open the manager terminal.' }, 409);
+      }
     })
     .get('/workspace/managers/:id/native-terminal', paramZodValidator(managerIdParamSchema), async (c) => {
       c.header('Cache-Control', 'no-store');
