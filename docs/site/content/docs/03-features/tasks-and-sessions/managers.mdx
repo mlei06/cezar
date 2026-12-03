@@ -73,7 +73,7 @@ Use `/quit` or Ctrl+C to detach. The manager keeps following its tasks and runni
 
 On a Linux cockpit host, opening an eligible Codex or OpenCode manager on desktop shows its running project terminal. On the first visit, Cezar starts the configured agent in the project folder. Opening two screens joins the same terminal. Closing either screen leaves the manager running. Close the terminal panel to use chat. A pending decision, chat draft or phone visit opens the conversation.
 
-For Claude Code, choose **Manager terminal → Open experimental Claude project terminal**. The experimental terminal can receive cockpit messages and return answers. Unattended worker follow-ups still need qualification.
+For Claude Code, choose **Manager terminal → Open experimental Claude project terminal**. After Claude finishes its first turn, the cockpit can reopen the same conversation for a client message, worker report or scheduled job, even with the browser closed. If the cockpit stops after Claude reads a report, Cezar keeps that report pending when it cannot confirm the outcome.
 
 ### Join the manager from your shell
 

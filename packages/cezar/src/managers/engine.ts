@@ -3,6 +3,7 @@ import { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readF
 import { delimiter, dirname, join, resolve, sep } from 'node:path';
 import { tmpdir } from 'node:os';
 import { eligibleTerminalOwner, nativeNoteRequest, requestsNoteAcknowledgement, scopedTerminalOwner, syncTerminalDelivery } from './terminal-delivery.ts';
+import { pendingClaude, registeredClaude } from './claude-registration.ts';
 import { terminalWakeEnabled } from './terminal-wake.ts';
 import { LifecycleConflictError, withLifecycleFileLock } from '../worktree-lifecycle/store.ts';
 import { MANAGER_LEASE_STALE_MS, takeManagerLease, terminalOwner, type TerminalOwner } from './terminal-owner.ts';
@@ -207,6 +208,8 @@ export type ManagerRefusal = { error: string; status: 400 | 403 | 404 | 409 | 50
 
 type LoopbackRequest = (path: string, init?: RequestInit) => Response | Promise<Response>;
 
+export type ManagedScreenResume = { runner: 'claude' | 'opencode'; sessionId: string };
+
 export interface ManagerEngineDeps {
   claudeScreen?: (manager: Manager) => import('./claude-screen.ts').ClaudeScreen | undefined;
   openCodeScreens?: import('./opencode-screens.ts').OpenCodeScreens;
@@ -231,7 +234,7 @@ export interface ManagerEngineDeps {
   autoResume?: () => boolean;
   releaseHoldActive?: () => boolean;
   reopenTerminal?: (manager: Manager, owner: TerminalOwner) => Promise<void>;
-  reopenOpenCode?: (managerId: string, sessionId: string) => Promise<void>;
+  reopenScreen?: (managerId: string, owner: ManagedScreenResume) => Promise<void>;
   factoryWeeklyReport?: (project: ManagerProjectSource, now: Date) => Promise<{ name: string; text: string }>;
   /** Raises the OS notification; absent where there is nobody at the machine. */
   notifySystem?: (title: string, body: string) => void;
@@ -946,17 +949,23 @@ export class ManagerEngine {
   private supervisionOwner(manager: Manager | undefined) {
     if (!manager) return;
     const dir = this.deps.store.dir(manager.id);
+    const claude = this.deps.claudeScreen?.(manager);
+    if (claude) return { generation: claude.deliveryGeneration };
     const screens = this.deps.openCodeScreens;
     if (manager.runner === 'opencode' || screens?.get(manager)) return screens?.registered(manager, dir);
+    const liveCodex = (!manager.runner || manager.runner === 'codex') && eligibleTerminalOwner(manager, dir);
+    if (liveCodex) return liveCodex;
+    const savedClaude = this.deps.reopenScreen && registeredClaude(manager, dir);
+    if (savedClaude) return savedClaude;
     if (manager.runner && manager.runner !== 'codex') return;
-    if (!screens || manager.runner === 'codex') return eligibleTerminalOwner(manager, dir, 'registered');
-    return eligibleTerminalOwner(manager, dir) ?? screens.registered(manager, dir) ?? eligibleTerminalOwner(manager, dir, 'registered');
+    return screens?.registered(manager, dir) ?? eligibleTerminalOwner(manager, dir, 'registered');
   }
 
   /** A registered terminal retains delivery through a pause; legacy managers summarize missed reports. */
   private keepsFollowups(manager: Manager): boolean {
     return manager.followUp !== false && (!manager.inactive || !!scopedTerminalOwner(manager, this.deps.store.dir(manager.id), 'registered')
-      || !!this.deps.openCodeScreens?.registered(manager, this.deps.store.dir(manager.id), true));
+      || !!this.deps.openCodeScreens?.registered(manager, this.deps.store.dir(manager.id), true)
+      || (!!this.deps.reopenScreen && !!registeredClaude(manager, this.deps.store.dir(manager.id), true)));
   }
 
   /** A `streaming` message at boot is a turn that died with its process — unless a second cockpit
@@ -1088,7 +1097,8 @@ export class ManagerEngine {
     const screen = manager && this.deps.claudeScreen?.(manager);
     if (!screen?.ownsCapability(token) || !manager) return;
     if (input.action === 'stop' && input.text) await this.agentSecretEnv(await this.sources(manager));
-    return screen.handle(input, token, this.deps.store, message => this.publishTerminal(id, message));
+    return screen.handle(input, token, this.deps.store, message => this.publishTerminal(id, message),
+      () => !this.disposed && !this.deps.releaseHoldActive?.() && !this.deps.restartGate?.holding);
   }
 
   canOpenProjectTerminal(id: string): boolean {
@@ -1590,9 +1600,22 @@ export class ManagerEngine {
     }, () => false, () => this.now(), { generation: owner.generation });
   }
 
+  private pendingScreen(manager: Manager) {
+    if (!this.deps.reopenScreen) return;
+    const claude = pendingClaude(manager, this.deps.store);
+    if (claude) return claude;
+    const openCode = this.deps.openCodeScreens?.pendingSession(manager, this.deps.store);
+    if (openCode) return { ...openCode, runner: 'opencode' as const };
+  }
+
   private syncTerminal(manager: Manager): void {
     const id = manager.id;
-    if (this.disposed || this.syncingTerminals.has(id) || this.deps.claudeScreen?.(manager)) return;
+    if (this.disposed || this.syncingTerminals.has(id)) return;
+    if (this.deps.claudeScreen?.(manager)) {
+      const state = this.deps.store.state(id);
+      if (state.followups.length && !state.terminalWake) this.scheduleFollowup(id);
+      return;
+    }
     if (manager.inactive) {
       this.syncingTerminals.add(id);
       const retract = this.retractPausedInputs(id);
@@ -1630,8 +1653,7 @@ export class ManagerEngine {
     if (!live && ((this.terminalRetryAt.get(id) ?? 0) > this.now() || !maySubmit())) return;
     this.syncingTerminals.add(id);
     const sync = (async () => {
-      const pending = !live && this.deps.reopenOpenCode ? openCode?.pendingSession(manager, this.deps.store) : undefined;
-      const owner = live ?? pending ?? (reopen && eligibleTerminalOwner(manager, dir, 'recoverable'));
+      const owner = live ?? this.pendingScreen(manager) ?? (reopen && eligibleTerminalOwner(manager, dir, 'recoverable'));
       if (!owner) return;
       if (!live) {
         const state = this.deps.store.state(id);
@@ -1643,19 +1665,19 @@ export class ManagerEngine {
         this.terminalRetryAt.set(id, this.now() + MANAGER_LEASE_STALE_MS);
         const source = (await this.sources(manager)).find(project => project.id === owner.projectId && project.root === owner.root && project.available);
         if (!source) return;
-        const account = await this.deps.accountLimit?.('sessionId' in owner ? 'opencode' : 'codex', manager.agentProfile, source.root);
+        const account = await this.deps.accountLimit?.('sessionId' in owner ? owner.runner : 'codex', manager.agentProfile, source.root);
         if (account?.until && account.until > this.now()) {
           this.terminalRetryAt.set(id, account.until);
           return;
         }
         const current = this.deps.store.get(id);
-        const latest = current && ('sessionId' in owner ? openCode?.pendingSession(current, this.deps.store)
+        const latest = current && ('sessionId' in owner ? this.pendingScreen(current)
           : eligibleTerminalOwner(current, dir, 'recoverable'));
         if (this.disposed || !maySubmit() || !current || latest?.generation !== owner.generation) {
           this.terminalRetryAt.delete(id);
           return;
         }
-        if ('sessionId' in owner) await this.deps.reopenOpenCode?.(id, owner.sessionId);
+        if ('sessionId' in owner) await this.deps.reopenScreen?.(id, owner);
         else await reopen?.(current, owner);
         return;
       }
@@ -1715,7 +1737,8 @@ export class ManagerEngine {
     const screens = this.deps.openCodeScreens;
     const preferCodex = !screens?.get(manager) && (openingTerminal || eligibleTerminalOwner(manager, this.deps.store.dir(id)));
     const openCode = preferCodex ? undefined : screens?.registered(manager, this.deps.store.dir(id));
-    const generation = !native && (claude?.deliveryGeneration ?? openCode?.generation ?? (terminal ? terminal.generation : launching));
+    const savedClaude = !claude && !preferCodex && !screens?.get(manager) && this.deps.reopenScreen ? registeredClaude(manager, this.deps.store.dir(id)) : undefined;
+    const generation = !native && (claude?.deliveryGeneration ?? savedClaude?.generation ?? openCode?.generation ?? (terminal ? terminal.generation : launching));
     this.publish(id, {
       ...(generation ? { terminalDelivery: { status: 'queued' as const, generation, ...(!claude && openCode ? { threadId: openCode.sessionId } : {}) } } : {}),
       id: messageId,

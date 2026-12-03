@@ -1,11 +1,10 @@
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { lstat, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
-import { commandPrefix, hookCommand, hasTerminalHook } from './terminal-hook.ts';
+import { commandPrefix, hookCommand, hasTerminalHook, terminalOptOutFile } from './terminal-hook.ts';
 import { z } from 'zod';
 import { managerAccessOf } from '@open-mercato/cezar-contract';
 import { resolveCodexExecutable } from '../core/codex-app-server-transport.ts';
@@ -72,10 +71,6 @@ export async function terminalToolEnvironment(root: string, env: NodeJS.ProcessE
   if (response.status === 409 || response.status === 404) return;
   if (response.status !== 204) throw new Error(`The local cockpit could not verify terminal ownership (HTTP ${response.status}).`);
   return { ...env, CEZ_API_URL: origin, CEZ_MANAGER_ID: project.manager.id, CEZ_MANAGER_TURN: 'chat' };
-}
-
-export function terminalOptOutFile(root: string) {
-  return join(cezarHomeDir(), 'terminal-opt-outs', createHash('sha256').update(root).digest('hex') + '.json');
 }
 
 export async function configureTerminalHook(root: string, action: 'auto' | 'install' | 'remove'): Promise<boolean> {
@@ -287,3 +282,5 @@ opencode() {
     try { await connection?.close(); } finally { claim.close(); }
   }
 }
+
+export { terminalOptOutFile } from './terminal-hook.ts';

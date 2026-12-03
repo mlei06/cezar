@@ -7,12 +7,15 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { z } from 'zod';
 import { managerAccessOf, type Manager, type ManagerMessage } from '@open-mercato/cezar-contract';
+import { loadConfig } from '../config.ts';
 import { resolveClaudeExecutable } from '../core/claude-cli-runner.ts';
 import { shellQuote } from '../core/shell-env.ts';
 import { atomicWriteJsonSync } from '../workspace/config.ts';
 import { commandPrefix } from './terminal-hook.ts';
 import { takeManagerLease } from './terminal-owner.ts';
 import { terminalOptOutFile, terminalRole, terminalProject } from './terminal-cli.ts';
+import { claudeCheckpoint } from './claude-registration.ts';
+import { ClaudeWakeInbox } from './claude-wake.ts';
 import type { ManagerStore } from './store.ts';
 
 const activeAgent = z.object({ kind: z.string(), pid: z.int(), sessionId: z.string(), cwd: z.string() });
@@ -30,7 +33,6 @@ type Project = NonNullable<Awaited<ReturnType<typeof terminalProject>>>;
 type User = Extract<ManagerMessage, { kind: 'user' }>;
 type Reply = { text?: string; ticket?: string; ready?: boolean; finished?: boolean };
 type Publish = (message: ManagerMessage) => void;
-const saved = z.object({ binding: z.string(), session: z.uuid(), resumable: z.boolean() });
 
 export class ClaudeScreen {
   readonly generation = randomUUID();
@@ -41,6 +43,7 @@ export class ClaudeScreen {
   private announced?: string;
   private awaitingReply?: string;
   private watcher?: { session: string; id: string };
+  private wake: ClaudeWakeInbox;
   private resumable = false;
   private stopped = false;
   private release?: () => void;
@@ -49,6 +52,7 @@ export class ClaudeScreen {
       project.project.id, project.root, project.manager.agentProfile ?? '',
       profileEnv.CLAUDE_CONFIG_DIR || process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'),
     ])).digest('hex') + ':';
+    this.wake = new ClaudeWakeInbox(project.manager.id, this.deliveryGeneration);
   }
   get deliveryGeneration() { return this.binding + this.generation; }
   private get checkpoint() { return join(this.project.dir, 'terminal/claude-session.json'); }
@@ -56,7 +60,7 @@ export class ClaudeScreen {
   private get tokenFile() { return join(this.project.dir, 'terminal', this.generation + '-claude-token'); }
   private get settings() { return join(this.project.dir, 'terminal', this.generation + '-claude-settings.json'); }
 
-  static async open(project: Project, profileEnv: Record<string, string>, origin: string, pid: () => number | undefined, lost: () => void) {
+  static async open(project: Project, profileEnv: Record<string, string>, origin: string, pid: () => number | undefined, lost: () => void, expectedSession?: string) {
     const screen = new ClaudeScreen(project, profileEnv, pid);
     screen.release = takeManagerLease(project.dir, () => { lost(); void screen.close(); });
     try {
@@ -73,16 +77,22 @@ export class ClaudeScreen {
       } });
       let resume: string | undefined;
       try {
-        const prior = saved.parse(JSON.parse(await readFile(screen.checkpoint, 'utf8')));
+        const prior = claudeCheckpoint.parse(JSON.parse(await readFile(screen.checkpoint, 'utf8')));
         if (prior.binding === screen.binding && prior.resumable) {
           resume = prior.session;
           screen.session = resume;
           screen.resumable = true;
         }
       } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+      if (expectedSession && expectedSession !== resume) throw new Error('The saved Claude manager session or account changed before recovery.');
       const program = { file: resolveClaudeExecutable(), args: ['--settings', screen.settings, ...(resume ? ['--resume', resume] : [])] };
       return { screen, program };
     } catch (error) { await screen.close(); throw error; }
+  }
+
+  private saveSession(session: string) {
+    atomicWriteJsonSync(this.checkpoint, { binding: this.binding, session, resumable: this.resumable, generation: this.deliveryGeneration,
+      root: this.project.root, projectId: this.project.project.id, profile: this.project.manager.agentProfile });
   }
 
   matches(manager?: Manager) {
@@ -108,16 +118,18 @@ export class ClaudeScreen {
     });
     const registered = await terminalProject(this.project.root);
     if (registered?.manager.id !== this.project.manager.id || registered.project.id !== this.project.project.id) return false;
+    if ((registered.manager.runner ?? (await loadConfig(this.project.root)).defaultRunner) !== 'claude') return false;
     const rows = z.array(activeAgent).parse(JSON.parse(stdout)).filter(row => row.pid === pid && row.kind === 'interactive');
     return !this.stopped && this.pid() === pid && rows.length === 1 && rows[0]?.sessionId === session && rows[0].cwd === this.project.root;
   }
 
-  async handle(input: ClaudeBridgeRequest, token: string | undefined, store: ManagerStore, publish: Publish): Promise<Reply | undefined> {
+  async handle(input: ClaudeBridgeRequest, token: string | undefined, store: ManagerStore, publish: Publish, mayStart = () => true): Promise<Reply | undefined> {
     const id = this.project.manager.id;
     const current = () => this.matches(store.get(id)) && input.generation === this.generation && !this.retired.has(input.session);
     if (!current() || !this.ownsCapability(token)) return;
     const ours = (m: ManagerMessage): m is User => m.kind === 'user' && !!m.terminalDelivery?.generation.startsWith(this.binding);
-    const pending = () => store.messages(id).find((m): m is User => ours(m) && m.terminalDelivery?.status !== 'delivered');
+    const pending = () => store.messages(id).find((m): m is User => ours(m)
+      && (m.terminalDelivery?.status === 'queued' || m.terminalDelivery?.status === 'accepted'));
     if (input.action === 'wait') {
       if (input.start) {
         if (this.session && this.session !== input.session && (!await this.foreground(input.session) || !current())) return { finished: true };
@@ -125,28 +137,38 @@ export class ClaudeScreen {
       }
       if (this.watcher?.id !== input.watcher || this.watcher.session !== input.session) return { finished: true };
       const head = pending()?.terminalDelivery;
-      if (!head || this.awaitingReply || this.session !== input.session || (head.generation === this.deliveryGeneration && head.threadId === input.session
+      if ((!head && !this.wake.canOffer(store)) || !mayStart() || this.wake.active(store) || this.awaitingReply || this.session !== input.session || (head?.generation === this.deliveryGeneration && head.threadId === input.session
         && head.receiptId && this.announced === head.receiptId)) return { ready: false };
     }
     if (!await this.foreground(input.session) || !current()) return;
     if (input.action === 'register') {
       if (this.session && this.session !== input.session) {
+        this.wake.reset(store);
         this.retired.add(this.session);
         this.awaitingReply = undefined;
         this.resumable = false;
       }
       this.session = input.session;
-      atomicWriteJsonSync(this.checkpoint, { binding: this.binding, session: this.session, resumable: this.resumable });
+      for (const message of store.messages(id)) {
+        if (!ours(message) || message.terminalDelivery?.status !== 'accepted') continue;
+        const delivery = message.terminalDelivery;
+        if (delivery.generation !== this.deliveryGeneration || delivery.threadId !== input.session) {
+          publish({ ...message, terminalDelivery: { ...delivery, status: 'uncertain' } });
+        }
+      }
+      this.wake.recover(store, this.binding);
+      this.saveSession(input.session);
       return { text: terminalRole(this.project, this.shim) + '\nWhen notified of a cockpit inbox ticket, read it with ' + shellQuote(this.shim)
-        + ' inbox read <ticket>. Handle the client’s message, acknowledge that ticket with ' + shellQuote(this.shim)
+        + ' inbox read <ticket>. Carry out the request or follow-up, acknowledge the ticket after handling it with ' + shellQuote(this.shim)
         + ' inbox ack <ticket>, then give the client your answer in the terminal.' };
     }
     if (this.session !== input.session) return;
     if (input.action === 'tool') return { ready: true };
     if (input.action === 'stop') {
+      this.wake.finish(store, input.session, input.text, publish);
       if (!this.resumable) {
         this.resumable = true;
-        atomicWriteJsonSync(this.checkpoint, { binding: this.binding, session: this.session, resumable: true });
+        this.saveSession(input.session);
       }
       const last = this.awaitingReply && store.message(id, this.awaitingReply);
       this.awaitingReply = undefined;
@@ -156,11 +178,23 @@ export class ClaudeScreen {
       }
       return { ready: true };
     }
+    if (input.action === 'read' || input.action === 'ack') {
+      const result = this.wake.consume(store, input.session, input.ticket, input.action, mayStart());
+      if (result) return result;
+    }
     if (input.action === 'ack' && store.messages(id).some(m => ours(m) && m.terminalDelivery?.status === 'delivered'
       && m.terminalDelivery.generation === this.deliveryGeneration && m.terminalDelivery.threadId === input.session
       && m.terminalDelivery.receiptId === input.ticket)) return { ready: true };
     const message = pending();
-    if (!message) return input.action === 'wait' ? { ready: false } : undefined;
+    if (input.action === 'wait') {
+      if (this.watcher?.id !== input.watcher || this.watcher.session !== input.session) return { finished: true };
+      if (!mayStart() || this.wake.active(store) || this.awaitingReply) return { ready: false };
+    }
+    if (!message) {
+      if (input.action !== 'wait') return;
+      const ticket = this.wake.offer(store, input.session);
+      return ticket ? { ticket } : { ready: false };
+    }
     const delivery = message.terminalDelivery!;
     const bound = delivery.generation === this.deliveryGeneration && delivery.threadId === this.session;
     if (input.action === 'wait') {

@@ -62,21 +62,37 @@ def exercise(root, model):
     marker, draft = 'SCOPED-INBOX-BODY-6381', 'typing-a-private-draft'
     model.markers, model.observed = {}, []
     seen = []
-    read_tickets, acked_tickets = set(), set()
+    read_tickets, acked_tickets, ticket_results = set(), set(), {}
+    read_before_crash = threading.Event()
+    release_provider = threading.Event()
+    crash_tickets = set()
     def respond(body):
         text = json.dumps(body)
         seen.append(text)
-        shim = re.search(r"(/[^ '\\\"]+/[a-f0-9-]+-cez-manager)", text)
+        shims = re.findall(r"(/[^ '\\\"]+/[a-f0-9-]+-cez-manager)", text)
+        shim = next((s for s in reversed(shims) if Path(s).exists()), None)
         tickets = re.findall(r'Cezar cockpit inbox ticket ([a-f0-9-]{36})', text)
         if tickets and shim:
-            prefix = shlex.quote(shim[1]) + ' inbox '
-            if tickets[-1] not in read_tickets:
-                read_tickets.add(tickets[-1])
-                return '', prefix + 'read ' + tickets[-1]
-            if (marker in text or 'AFTER-CLEAR-INBOX' in text) and tickets[-1] not in acked_tickets:
-                acked_tickets.add(tickets[-1])
-                return '', prefix + 'ack ' + tickets[-1]
-            if marker in text or 'AFTER-CLEAR-INBOX' in text: return 'Handled the authenticated inbox message.', None
+            ticket = tickets[-1]
+            prefix = shlex.quote(shim) + ' inbox '
+            if ticket not in read_tickets:
+                read_tickets.add(ticket)
+                return '', prefix + 'read ' + ticket
+            latest = json.dumps(next((m['content'] for m in reversed(body['messages']) if m['role'] == 'user'), []))
+            if 'BEFORE-ACK-753' in latest:
+                crash_tickets.add(ticket)
+                read_before_crash.set()
+                release_provider.wait(15)
+                return 'Interrupted after reading the worker report.', None
+            cues = {marker:'Handled the authenticated inbox message.', 'AFTER-CLEAR-INBOX':'Handled the cleared conversation.',
+                    'CEDAR-291':'Reviewed the worker result.', 'OAK-634':'Completed the order check.'}
+            if ticket not in acked_tickets:
+                for cue, answer in cues.items():
+                    if cue in latest:
+                        ticket_results[ticket] = (cue, answer)
+                        acked_tickets.add(ticket)
+                        return '', prefix + 'ack ' + ticket
+            if ticket in ticket_results: return ticket_results[ticket][1], None
         return 'Native Claude ready.', None
     model.cockpit_response = respond
     repo = here.parents[3]
@@ -126,10 +142,53 @@ def exercise(root, model):
                 m.get('text') == 'AFTER-CLEAR-INBOX' and m.get('terminalDelivery', {}).get('status') == 'delivered'
                 and m['terminalDelivery']['threadId'] == snapshot()['session'] for m in rows()))
             assert api(path+'/connect-terminal', {})['session']['id'] == screen['session']['id']
+            until('second native answer', lambda: any(m.get('text') == 'Handled the cleared conversation.' for m in rows()))
+            saved = snapshot()['session']
+            server.terminate()
+            server.wait(timeout=15)
+            state_file = md / 'state.json'
+            state = json.loads(state_file.read_text()) if state_file.exists() else {}
+            state['followups'] = [{'ledger':'sales/worker/completed', 'line':'Verify the worker result CEDAR-291.'}]
+            state_file.write_text(json.dumps(state))
+            settings_file = home / 'managers.json'
+            settings = json.loads(settings_file.read_text())
+            lead = next(m for m in settings['managers'] if m['id'] == manager['id'])
+            lead['jobs'] = [{'id':'order-check','name':'Order check','prompt':'Check order OAK-634.',
+                             'enabled':True,'everyMinutes':60,'lastRunAt':'2000-01-01T00:00:00Z'}]
+            settings_file.write_text(json.dumps(settings))
+            server = subprocess.Popen(command, env=env, cwd=project, stdout=log, stderr=log)
+            def work_done():
+                current = json.loads(state_file.read_text())
+                return not current.get('terminalWake') and not current['followups'] and any(m.get('jobName') == 'Order check' for m in rows())
+            until('unattended worker report and job after restarting the cockpit', work_done)
+            assert snapshot()['session'] == saved
+            history = rows()
+            for cue, result in [('CEDAR-291','Reviewed the worker result.'), ('OAK-634','Completed the order check.')]:
+                assert sum(label == cue for label, _ in ticket_results.values()) == 1
+                assert sum(m.get('text') == result for m in history if m['kind'] == 'assistant') == 1
+                assert not any(cue in m.get('text','') for m in history if m['kind'] == 'user')
+            # Cut power after the real manager reads the report and before it can acknowledge or finish.
+            state = json.loads(state_file.read_text())
+            state['followups'] = [{'ledger':'sales/worker/crash', 'line':'Check report BEFORE-ACK-753.'}]
+            temp_state = state_file.with_suffix('.tmp')
+            temp_state.write_text(json.dumps(state))
+            temp_state.replace(state_file)
+            assert read_before_crash.wait(30), 'The Claude turn never received the crash fixture'
+            accepted = json.loads(state_file.read_text())['terminalWake']
+            assert accepted['status'] == 'accepted'
+            server.kill()
+            server.wait(timeout=10)
+            release_provider.set()
+            server = subprocess.Popen(command, env=env, cwd=project, stdout=log, stderr=log)
+            until('restart reconciles an unconfirmed native turn', lambda: json.loads(state_file.read_text()).get('terminalWake', {}).get('status') == 'uncertain')
+            after = json.loads(state_file.read_text())
+            assert after['terminalWake']['id'] == accepted['id'] and after['followups'][0]['ledger'] == 'sales/worker/crash'
+            assert snapshot()['session'] == saved and len(crash_tickets) == 1
             print(json.dumps({'native':subprocess.check_output([claude,'--version'],env=env,text=True).strip(),
               'session':initial, 'reset':snapshot()['session'], 'cockpitMessage':confirmed['id'],'draftKeptPrivate':True,
-              'ownerFenced':True,'provider':'loopback'},indent=2))
+              'ownerFenced':True,'reopenedWithoutClientInput':True,'scheduledJob':True,'workerFollowup':True,'readWithoutAckRetained':True,'provider':'loopback'},indent=2))
         finally:
+            release_provider.set()
             server.terminate()
             try: server.wait(timeout=8)
             except subprocess.TimeoutExpired: server.kill();server.wait()

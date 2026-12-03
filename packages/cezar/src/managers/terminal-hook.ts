@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -6,6 +7,10 @@ import { shellQuote } from '../core/shell-env.ts';
 import { cezarHomeDir } from '../paths.ts';
 
 const entrypoint = fileURLToPath(new URL(import.meta.url.endsWith('.ts') ? '../index.ts' : '../index.js', import.meta.url));
+
+export function terminalOptOutFile(root: string) {
+  return join(cezarHomeDir(), 'terminal-opt-outs', createHash('sha256').update(root).digest('hex') + '.json');
+}
 
 export function commandPrefix() {
   // Only the tsx loader is needed to run the source checkout. Other execArgv belong to the parent.

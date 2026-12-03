@@ -73,4 +73,16 @@ it('requires the current Claude account, foreground session, launch capability a
   await call({ action: 'stop', ...next, text: 'Delivered.' });
   expect(store.messages(id).map(m => m.kind)).toEqual(['user', 'assistant']);
   expect(store.message(id, userId)).toMatchObject({ terminalDelivery: { status: 'delivered' } });
+  const interrupted = randomUUID();
+  store.persistMessage(id, { id: interrupted, seq: store.nextSeq(id), kind: 'user', text: 'Prepare the release', at: now,
+    terminalDelivery: { status: 'queued', generation: screen.deliveryGeneration } });
+  const beforeReset = (await ring(replacement))!.ticket!;
+  expect(await call({ action: 'read', ...next, ticket: beforeReset })).toHaveProperty('text');
+  const fresh = randomUUID();
+  await foreground(fresh);
+  await call({ action: 'register', session: fresh, generation });
+  expect(store.message(id, interrupted)).toMatchObject({ terminalDelivery: { status: 'uncertain' } });
+  expect(await ring(fresh)).toEqual({ ready: false });
+  expect(await call({ action: 'ack', session: fresh, generation, ticket: beforeReset })).toBeUndefined();
+
 });
