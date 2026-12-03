@@ -8,6 +8,19 @@ export default {
   setup(ctx) {
     const root = process.env.CEZ_OPENCODE_PROBE;
     if (!root || process.cwd() !== join(root, 'project')) return;
+    // This observer can attest only the route shown in its own terminal.
+    if (process.env.CEZ_OPENCODE_OBSERVE === '1') {
+      let last;
+      const observe = () => {
+        const route = ctx.ui.router.current();
+        const value = JSON.stringify({ type: route.type, sessionID: route.sessionID });
+        if (value !== last) appendFileSync(join(root, 'foreground.jsonl'), value + '\n');
+        last = value;
+      };
+      observe();
+      const timer = setInterval(observe, 25);
+      return () => clearInterval(timer);
+    }
     try {
       mkdirSync(join(root, 'claimed'));
     } catch (error) {

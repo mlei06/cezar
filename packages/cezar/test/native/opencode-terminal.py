@@ -36,6 +36,7 @@ class Model(BaseHTTPRequestHandler):
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         content = json.dumps(request['messages'])
+        self.server.requests.append(content)
         reply = 'Fixture reply'
         if 'ORIOLE' in content:
             reply += ' with role'
@@ -57,7 +58,7 @@ class Model(BaseHTTPRequestHandler):
         self.wfile.write(b'data: [DONE]\n\n')
 
 
-def probe(root, port):
+def probe(root, model):
     project = root / 'project'
     project.mkdir()
     env = {'PATH': os.environ['PATH'], 'TERM': 'xterm-256color', 'SHELL': '/bin/sh',
@@ -112,7 +113,7 @@ def probe(root, port):
     config = Path(env['XDG_CONFIG_HOME']) / 'opencode'
     config.mkdir(parents=True)
     provider = {'name': 'Local fixture', 'package': '@ai-sdk/openai-compatible',
-                'settings': {'baseURL': f'http://127.0.0.1:{port}/v1', 'apiKey': 'fixture'},
+                'settings': {'baseURL': f'http://127.0.0.1:{model.server_port}/v1', 'apiKey': 'fixture'},
                 'models': {'fixture': {'name': 'Fixture', 'limit': {'context': 32000, 'output': 1000}}}}
     (config / 'opencode.json').write_text(json.dumps({
         'model': 'fixture/fixture', 'update': 'disable', 'providers': {'fixture': provider}}))
@@ -215,8 +216,59 @@ def probe(root, port):
         draft_survived = 'draft during reset' in screen('bare')
         print('Draft typed before reset rebind:', 'preserved' if draft_survived else 'LOST (rollout blocker)', flush=True)
 
+        assert not draft_survived, 'Unsafe navigation control no longer reproduced'
+        tmux('new-window', '-d', '-n', 'observer', 'env', 'CEZ_OPENCODE_OBSERVE=1', 'opencode')
+        visible('observer', 'Ask anything')
+
+        def foreground():
+            path = root / 'foreground.jsonl'
+            if path.exists():
+                lines = path.read_bytes().split(b'\n')[:-1]
+                if lines:
+                    return json.loads(lines[-1])
+
+        def created(session):
+            return any(e['type'] == 'session.created' and e['data']['sessionID'] == session
+                       for e in received)
+
+        def observe_native_input(text, previous):
+            wait_for('home route', lambda: foreground() == {'type': 'home'})
+            before = {s['id'] for s in sessions()}
+            type_text('observer', text)
+            visible('observer', text)
+            assert {s['id'] for s in sessions()} == before
+            enter('observer')
+            def current():
+                route = foreground()
+                if route and route['type'] == 'session':
+                    return route.get('sessionID')
+            session = wait_for('own foreground session', current)
+            assert session not in before and session != previous
+            wait_for('native session.created', lambda: created(session))
+            # Hold role installation until the first provider request to force the ordering race.
+            request = wait_for('first provider input', lambda: next(
+                (r for r in model.requests if text in r), None))
+            assert 'ORIOLE' not in request
+            wait_for('verbatim first native input', lambda: any(m.get('text') == text for m in messages(session)))
+            api('experimental.session.instructions.entry.put', session, {'value': 'Role marker ORIOLE'},
+                key='fixture-role')
+            visible('observer', 'Fixture reply')
+            return session
+
+        observed = observe_native_input('first native composer text', None)
+        type_text('observer', '/new')
+        visible('observer', '/new          New session')
+        enter('observer')
+        visible('observer', 'Ask anything')
+        replacement = observe_native_input('draft during native reset', observed)
+        api('session.prompt', replacement, {'text': 'Follow up on the observed native route'})
+        visible('observer', 'Fixture reply with role')
+        print('Observed native startup and /new: exact first drafts reached the provider. '
+              'A delayed session.created role missed both first inputs and reached the follow-up.', flush=True)
+
         managed = api('session.create', body={'location': {'directory': str(project)}, 'title': 'Managed fixture'})
         mid = managed['id']
+        wait_for('managed session.created', lambda: created(mid))
         api('experimental.session.instructions.entry.put', mid, {'value': 'Role marker ORIOLE'}, key='fixture-role')
         tmux('new-window', '-d', '-n', 'managed', 'opencode', '--session', mid)
         visible('managed', 'Managed fixture')
@@ -225,6 +277,9 @@ def probe(root, port):
         api('session.prompt', mid, {'id': 'msg_cezar_managed', 'text': 'First managed input'})
         visible('managed', 'Fixture reply with role')
         assert 'managed private draft' in screen('managed')
+        managed_requests = [r for r in model.requests if 'First managed input' in r]
+        assert managed_requests and 'ORIOLE' in managed_requests[0]
+        assert all('managed private draft' not in r for r in model.requests)
         print('Managed --session first input reached its own TUI and preserved the draft.', flush=True)
         tmux('send-keys', '-t', 'probe:managed', 'C-u')
         type_text('managed', '/compact')
@@ -262,4 +317,5 @@ if __name__ == '__main__':
     subprocess.run(['ip', 'link', 'set', 'lo', 'up'], check=True)
     with tempfile.TemporaryDirectory(prefix='cezar-opencode-') as tmp, ThreadingHTTPServer(('127.0.0.1', 0), Model) as model:
         threading.Thread(target=model.serve_forever, daemon=True).start()
-        probe(Path(tmp), model.server_port)
+        model.requests = []
+        probe(Path(tmp), model)

@@ -6,8 +6,10 @@ Tests whether native hook wakes preserve a draft and how they are attributed.
 """
 import json
 import os
+import re
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -16,6 +18,27 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from uuid import uuid4
+
+
+def inbox(command, ticket, owner):
+    # Drain is replayable. Acknowledgement covers only the item named by this ticket.
+    with sqlite3.connect("guard.db") as db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("""SELECT items.id, items.body, tickets.presented FROM tickets
+            JOIN owners ON owners.session = tickets.session AND owners.generation = tickets.generation
+            JOIN items ON items.id = tickets.item WHERE tickets.token = ? AND owners.generation = ?
+            AND items.acknowledged = 0""", (ticket, owner)).fetchone()
+        if not row:
+            return 1
+        if command == "drain":
+            db.execute("UPDATE tickets SET presented = 1 WHERE token = ?", (ticket,))
+            print("DRAINED " + row[1])
+        elif command == "ack":
+            if not row[2]:
+                return 1
+            db.execute("UPDATE items SET acknowledged = 1 WHERE id = ?", (row[0],))
+            print("ACKNOWLEDGED")
+        return 0
 
 
 def hook(mode):
@@ -29,9 +52,34 @@ def hook(mode):
         out.write(json.dumps(dict(selected, mode=mode)) + "\n")
     if mode == "record" and event["hook_event_name"] == "SessionStart":
         context = f"Fixture charter {event['source']} {Path('marker').read_text()}"
+        with sqlite3.connect("guard.db") as db:
+            generation = uuid4().hex
+            db.execute("REPLACE INTO owners VALUES (1, ?, ?)", (session, generation))
+        context += " FixtureOwner=" + generation
         print(json.dumps({"hookSpecificOutput": {
             "hookEventName": "SessionStart", "additionalContext": context,
         }}))
+    if mode == "guarded-wake":
+        generation = None
+        for _ in range(1500):
+            with sqlite3.connect("guard.db") as db:
+                db.execute("BEGIN IMMEDIATE")
+                owner = db.execute("SELECT session, generation FROM owners").fetchone()
+                if generation is None and owner and owner[0] == session:
+                    generation = owner[1]
+                    Path(f"armed-{generation}-{os.getpid()}").touch()
+                if generation:
+                    ticket = db.execute("""SELECT token FROM tickets
+                        WHERE session = ? AND generation = ? AND ready = 1 AND announced = 0""",
+                        (session, generation)).fetchone()
+                    if ticket:
+                        if owner != (session, generation):
+                            Path("rejected-" + ticket[0]).touch()
+                            return 0
+                        db.execute("UPDATE tickets SET announced = 1 WHERE token = ?", ticket)
+                        print("FixtureTicket=" + ticket[0], file=sys.stderr)
+                        return 2
+            time.sleep(0.1)
     if mode == "wake":
         door = Path("inbox-" + session)
         for _ in range(1500):
@@ -65,6 +113,14 @@ class Messages(BaseHTTPRequestHandler):
                 "model": body["model"], "content": [], "stop_reason": None, "stop_sequence": None,
                 "usage": {"input_tokens": 64, "output_tokens": 8},
             }
+            last = json.dumps(body["messages"][-1]["content"])
+            owners = re.findall(r"FixtureOwner=([0-9a-f]{32})", text)
+            tickets = re.findall(r"FixtureTicket=([0-9a-f]{32})", text)
+            tool = None
+            if owners and tickets and ("FixtureTicket=" in last or "DRAINED " in last):
+                action = "ack" if "DRAINED " in last else "drain"
+                tool = {"id": "toolu_" + uuid4().hex, "type": "tool_use", "name": "Bash",
+                        "input": {"command": f"python3 fixture.py {action} {tickets[-1]} {owners[-1]}"}}
             if body.get("stream"):
                 events = [
                     ("message_start", {"message": message}),
@@ -74,6 +130,11 @@ class Messages(BaseHTTPRequestHandler):
                     ("message_delta", {"delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 8}}),
                     ("message_stop", {}),
                 ]
+                if tool:
+                    events[1] = ("content_block_start", {"index": 0, "content_block": dict(tool, input={})})
+                    events[2] = ("content_block_delta", {"index": 0, "delta": {"type": "input_json_delta",
+                                 "partial_json": json.dumps(tool["input"])}})
+                    events[4][1]["delta"]["stop_reason"] = "tool_use"
                 data = "".join(
                     f"event: {name}\ndata: {json.dumps(dict(payload, type=name))}\n\n"
                     for name, payload in events
@@ -109,6 +170,15 @@ def rows(path):
 def probe(root, api):
     project = root / "project"
     project.mkdir()
+    shutil.copyfile(__file__, project / "fixture.py")
+    db = sqlite3.connect(project / "guard.db", isolation_level=None)
+    db.executescript("""
+        CREATE TABLE owners (slot INTEGER PRIMARY KEY, session TEXT, generation TEXT);
+        CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT, acknowledged INTEGER DEFAULT 0);
+        CREATE TABLE tickets (token TEXT PRIMARY KEY, session TEXT, generation TEXT,
+                              item INTEGER, ready INTEGER DEFAULT 0, announced INTEGER DEFAULT 0,
+                              presented INTEGER DEFAULT 0);
+    """)
     subprocess.run(["git", "init", "-q", project], check=True)
     config = root / "config"
     config.mkdir()
@@ -122,7 +192,7 @@ def probe(root, api):
     (project / "marker").write_text(marker)
     api.markers = {s: f"Fixture charter {s} {marker}" for s in ["startup", "clear", "compact", "resume"]}
     api.markers.update(idle="wake-idle-" + marker, editing="wake-editing-" + marker,
-                       retired="retired-" + marker, skill="skill-" + marker, draft=draft)
+                       retired="retired-" + marker, guarded="guarded-" + marker, skill="skill-" + marker, draft=draft)
     api.observed = []
     skill = project / ".claude/skills/fixture-native"
     skill.mkdir(parents=True)
@@ -133,10 +203,12 @@ def probe(root, api):
     command = shlex.join([sys.executable, str(Path(__file__).resolve()), "hook"])
     record = {"type": "command", "command": command + " record"}
     wake = {"type": "command", "command": command + " wake", "asyncRewake": True, "timeout": 180}
-    (project / ".claude/settings.json").write_text(json.dumps({"hooks": {
-        "SessionStart": [{"hooks": [record, wake]}],
-        "Stop": [{"hooks": [wake]}], "UserPromptSubmit": [{"hooks": [record]}],
-    }}))
+    guard = dict(wake, command=command + " guarded-wake")
+    (project / ".claude/settings.json").write_text(json.dumps({
+        "permissions": {"allow": ["Bash(python3 fixture.py *)"]},
+        "hooks": {"SessionStart": [{"hooks": [record, wake, guard]}],
+                  "Stop": [{"hooks": [wake, guard]}], "UserPromptSubmit": [{"hooks": [record]}]},
+    }))
     key = "probe-local-only"
     (config / ".claude.json").write_text(json.dumps({
         "hasCompletedOnboarding": True, "theme": "dark", "lastOnboardingVersion": "2.1.333",
@@ -203,6 +275,15 @@ def probe(root, api):
         assert "Stop hook feedback" in screen() and api.markers[label] not in screen()
         return {"notification": notes[0]["uuid"], "reply": reply["uuid"]}
 
+    def issue(event):
+        session = event["session_id"]
+        generation, = db.execute("SELECT generation FROM owners WHERE session = ?", (session,)).fetchone()
+        until("parked owner hook", lambda: list(project.glob("armed-" + generation + "-*")))
+        token = uuid4().hex
+        db.execute("INSERT INTO tickets (token,session,generation,item) VALUES (?,?,?,1)",
+                   (token, session, generation))
+        return token, generation
+
     try:
         version = run("claude", "--version").strip()
         start()
@@ -217,6 +298,8 @@ def probe(root, api):
         assert not any(draft in str(row) for row in rows(Path(initial["transcript_path"])))
         mux("send-keys", "-t", "probe", "C-u")
         until("discard fixture draft", lambda: draft not in screen())
+        db.execute("INSERT INTO items (id,body) VALUES (1,?)", (api.markers["guarded"],))
+        old_token, old_owner = issue(initial)
         type_line("/clear")
         cleared = registration("clear")
         second = endpoint(cleared["session_id"])
@@ -227,6 +310,33 @@ def probe(root, api):
         # Characterize 2.1.333: an old parked hook can wake the replacement
         # conversation. Never put a real inbox body in hook stderr.
         stale = ring(cleared, "retired", addressed_session=initial["session_id"])
+        mux("send-keys", "-t", "probe", "-l", draft)
+        until("replacement private draft", lambda: draft in screen())
+        db.execute("UPDATE tickets SET ready = 1 WHERE token = ?", (old_token,))
+        until("stale parked generation stood down", lambda: (project / ("rejected-" + old_token)).exists())
+        current_token, current_owner = issue(cleared)
+        for action, ticket, owner in [
+            ("drain", old_token, old_owner), ("ack", old_token, old_owner),
+            ("drain", old_token, current_owner), ("ack", old_token, current_owner),
+            ("ack", current_token, current_owner),
+        ]:
+            denied = subprocess.run([sys.executable, "fixture.py", action, ticket, owner],
+                                    cwd=project, capture_output=True)
+            assert denied.returncode == 1 and not denied.stdout
+        assert db.execute("SELECT acknowledged FROM items").fetchone() == (0,)
+        assert all("guarded" not in labels for labels in api.observed)
+        db.execute("UPDATE tickets SET ready = 1 WHERE token = ?", (current_token,))
+        handled = check_reply(cleared, "guarded")
+        assert db.execute("SELECT acknowledged FROM items").fetchone() == (1,)
+        transcript = rows(Path(cleared["transcript_path"]))
+        assert not any(old_token in str(row) or draft in str(row) for row in transcript)
+        notices = [r for r in transcript if r.get("type") == "user" and
+                   "Stop hook feedback" in str(r["message"]["content"]) and
+                   "FixtureTicket=" + current_token in str(r["message"]["content"])]
+        assert len(notices) == 1 and api.markers["guarded"] not in str(notices[0])
+        assert draft in screen() and all("draft" not in labels for labels in api.observed)
+        mux("send-keys", "-t", "probe", "C-u")
+        until("discard replacement draft", lambda: draft not in screen())
         type_line("/compact")
         compact = registration("compact")
         assert compact["transcript_path"] == cleared["transcript_path"]
@@ -241,14 +351,18 @@ def probe(root, api):
         check_reply(resumed, "resume")
         print(json.dumps({"version": version, "session": initial["session_id"], "afterClear": cleared["session_id"],
                           "idleWake": idle, "draftWake": editing, "nativeSkill": True,
-                          "retiredWakeReachedReplacement": stale, "compact": True, "resume": True,
+                          "retiredWakeReachedReplacement": stale, "guardedWake": handled["uuid"],
+                          "retiredDrainAndAckRefused": True, "currentAckWithDraft": True, "compact": True, "resume": True,
                           "provider": "loopback fixture"}, indent=2))
     finally:
+        db.close()
         subprocess.run(["tmux", "-S", str(root / "mux"), "kill-server"],
                        env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] in (["drain"], ["ack"]):
+        sys.exit(inbox(*sys.argv[1:]))
     if sys.argv[1:2] == ["hook"]:
         sys.exit(hook(sys.argv[2]))
     if sys.argv[1:] != ["--run"]:
