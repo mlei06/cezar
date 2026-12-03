@@ -64,3 +64,11 @@ it('keeps a second shell ordinary while the cockpit’s selected terminal is sti
     expect(await attachProjectTerminal('http://127.0.0.1:4400', 'lead', [], false)).toBeUndefined();
   } finally { fetch.mockRestore(); }
 });
+
+it('requests the configured manager when explicitly joining from a shell', async () => {
+  const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ kind: 'ordinary' }));
+  try {
+    expect(await attachProjectTerminal('http://127.0.0.1:4400', 'lead', undefined, true)).toBe('ordinary');
+    expect(JSON.parse(String(fetch.mock.calls[0]?.[1]?.body))).toEqual({});
+  } finally { fetch.mockRestore(); }
+});

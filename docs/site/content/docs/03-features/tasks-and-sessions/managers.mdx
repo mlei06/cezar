@@ -75,9 +75,11 @@ On a Linux cockpit host, opening an eligible Codex or OpenCode manager on deskto
 
 For Claude Code, choose **Manager terminal → Open experimental Claude project terminal**. The experimental terminal can receive cockpit messages and return answers. Unattended worker follow-ups still need qualification.
 
-### Join a Codex project manager from your shell
+### Join the manager from your shell
 
-Run `cezar manager terminal open` in the registered project root with the local cockpit running. This joins the same terminal that you see on the manager screen. It works for a project with one active, autonomous manager that has write access. It uses your native Codex terminal and permission settings. Review the project hook when Codex prompts. The hook restores the manager's role after `/clear`. With the local cockpit running, a message you send from manager chat reaches this terminal, and both surfaces show the reply.
+Run `cezar manager terminal open` in the registered project root with the local cockpit running. This joins the same terminal that you see on the manager screen. It works for a project with one active, autonomous manager that has write access. For OpenCode, the command starts or joins the configured OpenCode session. For experimental Claude, open the terminal once in the cockpit and then join it from your shell.
+
+Codex uses your native terminal and permission settings. Review the project hook when Codex prompts. The hook restores the manager's role after `/clear`. With the local cockpit running, a message you send from manager chat reaches this terminal, and both surfaces show the reply.
 
 Add `eval "$(cezar manager terminal shell)"` to your Bash or Zsh startup file. Start `codex` in a registered project root. The first eligible launch installs the project hook and claims the manager. Complete any trust prompt shown by Codex. The shell integration also accepts the native model, profile, sandbox and approval options. Pass other interactive options to `cezar manager terminal open`. Run `cezar manager terminal remove` in the root to opt that project out. Use `cezar manager terminal install` there to opt back in.
 

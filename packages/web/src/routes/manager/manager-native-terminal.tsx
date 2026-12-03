@@ -71,7 +71,7 @@ export function ManagerNativeTerminal({ id, preferChat }: { id: string; preferCh
           </DialogHeader>
           {connection.data?.kind === 'waiting' && <p role="status">{connection.data.reason}</p>}
           {connection.data?.kind === 'ordinary' && <code className="select-all overflow-x-auto rounded bg-muted p-2 text-sm">cezar manager attach {id}</code>}
-          {connection.data?.kind === 'terminal' && session?.label === 'Project manager · Codex' && <p className="text-sm">To join from the project folder, run <code>cezar manager terminal open</code>.</p>}
+          {connection.data?.kind === 'terminal' && session?.label.startsWith('Project manager · ') && <p className="text-sm">To join from the project folder, run <code>cezar manager terminal open</code>.</p>}
           {open && session && (
             <div className="relative h-96">
               <Suspense fallback={<p>Loading terminal…</p>}>

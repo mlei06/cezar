@@ -204,8 +204,16 @@ export async function runTerminalCommand(args: string[]): Promise<number> {
   if (command !== 'open' && command !== 'auto' && !screen && !recover) throw new Error(help);
   if (recover && (!project || rest.length !== 1 || !z.string().uuid().safeParse(rest[0]).success)) return 1;
   if (!project) return runCodex(rest);
-  if ((project.manager.runner ?? (await loadConfig(project.root)).defaultRunner) === 'opencode') {
-    return screen || recover ? 1 : runCodex(rest);
+  const runner = project.manager.runner ?? (await loadConfig(project.root)).defaultRunner;
+  if (runner !== 'codex') {
+    if (command === 'auto') return runCodex(rest);
+    if (command !== 'open') return 1;
+    if (rest.length) throw new Error('Codex launch options apply only to a Codex project manager.');
+    if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error('Open the project manager from an interactive terminal.');
+    const origin = await localCockpitOrigin(process.env);
+    const result = origin && await attachProjectTerminal(origin, project.manager.id, undefined, true);
+    if (typeof result === 'number') return result;
+    throw new Error(`Open Manager terminal in the local cockpit to see the available options for this ${runner} manager.`);
   }
   if (recover && !hasTerminalHook(project.root)) return 1;
   if ((command === 'auto' || screen) && !await configureTerminalHook(project.root, 'auto')) return screen ? 1 : runCodex(rest);
