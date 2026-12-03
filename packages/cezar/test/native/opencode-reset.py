@@ -1,11 +1,14 @@
 """Run inside opencode-terminal.py's local provider and private network namespace."""
 import json
+import re
 import shlex
 import socket
 
 
 def reset_probe(root, project, model, tmux, visible, type_text, enter, sessions, wait_for, api, screen):
     model.primary_requests = []
+    (project / 'opencode.json').write_text(json.dumps({'commands': {'check-order': {
+        'description': 'Review the fixture order', 'template': 'COUNTED-ORDER $ARGUMENTS'}}}))
     plugins = project / '.opencode/plugins'
     plugins.mkdir(parents=True)
     socket_path = str(root / 'manager.sock')
@@ -46,7 +49,10 @@ export default {
         return route.type === 'session' ? route.sessionID : route.type;
       }, (current, previous) => {
         const pending = previous === 'home' ? ctx.data.session.pending.list(current) : [];
-        first = pending?.length === 1 ? {session: current, id: pending[0].id} : undefined;
+        first = previous !== 'home' ? undefined : {
+          session: current, id: pending?.length === 1 ? pending[0].id : undefined,
+          creating: ctx.data.session.creating?.(current) === true,
+        };
       }));
       return dispose;
     });
@@ -59,9 +65,9 @@ export default {
       }
       const route = ctx.ui.router.current();
       const local = ctx.data.session.pending.list(session) ?? [];
-      const isFirst = first?.session === session && first.id === id;
+      const isFirst = first?.session === session && (first.creating || (first.id === id && local.some(m => m.id === id)));
       const visible = route.type === 'session' && route.sessionID === session;
-      res.writeHead(isFirst && visible && local.some(m => m.id === id) ? 204 : 409).end();
+      res.writeHead(isFirst && visible ? 204 : 409).end();
     });
     server.listen(SOCKET);
     return () => { dispose(); server.close(); };
@@ -91,7 +97,7 @@ export default {
 
     def new_session():
         type_text('owner', '/new')
-        visible('owner', '/new          New session')
+        wait_for('new session command', lambda: re.search(r'/new\s+New session', screen('owner')))
         enter('owner')
         visible('owner', 'Ask anything')
 
@@ -111,7 +117,7 @@ export default {
 
     new_session()
     type_text('owner', '/skills')
-    visible('owner', '/skills       Skills')
+    wait_for('skill picker command', lambda: re.search(r'/skills\s+Skills', screen('owner')))
     enter('owner')
     visible('owner', 'fixture-lookup')
     type_text('owner', 'fixture-lookup')
@@ -123,16 +129,36 @@ export default {
         'TANAGER' in req and 'MAGNOLIA-602' in req for req in model.primary_requests))
     visible('owner', 'Fixture reply')
 
-    # Select an existing empty conversation through the TUI router, then type
-    # its very first message from the manager's keyboard.
-    ordinary = api('session.create', body={'location': {'directory': str(project)}, 'title': 'Ordinary conversation'})
     new_session()
-    with socket.socket(socket.AF_UNIX) as client:
-        client.connect(socket_path)
-        client.sendall(('GET /select/' + ordinary['id'] + ' HTTP/1.0\r\n\r\n').encode())
-        assert b'204' in client.recv(256)
-    visible('owner', 'Ordinary conversation')
+    type_text('owner', '/check-order')
+    visible('owner', 'Review the fixture order')
+    type_text('owner', ' PEONY-847')
+    enter('owner')
+    request = wait_for('expanded custom command at provider', lambda: next((r for r in model.primary_requests
+        if 'COUNTED-ORDER PEONY-847' in r), None))
+    assert 'MAGNOLIA-602' in request, (root / 'admissions.jsonl').read_text()
+    visible('owner', 'Fixture reply')
+
+    # Navigate to a pre-existing empty session from the same home screen.
+    # Its first submission must stay ordinary, whether it is text or a command.
+    def select_empty(title):
+        ordinary = api('session.create', body={'location': {'directory': str(project)}, 'title': title})
+        new_session()
+        with socket.socket(socket.AF_UNIX) as client:
+            client.connect(socket_path)
+            client.sendall(('GET /select/' + ordinary['id'] + ' HTTP/1.0\r\n\r\n').encode())
+            assert b'204' in client.recv(256)
+        visible('owner', title)
+    select_empty('Ordinary conversation')
     submit('owner', 'ordinary session from the same keyboard', False)
-    assert len(model.primary_requests) == len(sessions()) == 5
-    print('Native launch, /new and first skill received the role. A sibling and an existing empty '
-          'conversation did not. All five inputs reached their models once.', flush=True)
+    select_empty('Ordinary command conversation')
+    type_text('owner', '/check-order')
+    visible('owner', 'Review the fixture order')
+    type_text('owner', ' IRIS-128')
+    enter('owner')
+    req = wait_for('ordinary custom command', lambda: next((r for r in model.primary_requests
+        if 'COUNTED-ORDER IRIS-128' in r), None))
+    assert 'MAGNOLIA-602' not in req
+    assert len(model.primary_requests) == len(sessions()) == 7
+    print('Native launch, /new, a first skill and a first server command received the role. '
+          'A sibling and both visits to existing empty conversations stayed ordinary. Seven inputs reached their models once.', flush=True)

@@ -29,7 +29,7 @@ export async function openCodeResetHook(root: string, stateDir: string, socket: 
   const pointer = join(stateDir, 'opencode-reset-socket.json');
   const entry = join(root, relativeEntry);
   const server = createServer(async (req, res) => {
-    const match = /^\/(ses_[\w-]+)\/(msg_[\w-]+)$/.exec(req.url ?? '');
+    const match = /^\/(ses_[\w-]+)\/(created|msg_[\w-]+)$/.exec(req.url ?? '');
     if (req.method !== 'POST' || !match) { res.writeHead(404).end(); return; }
     try {
       await admit(match[1]!, match[2]!);

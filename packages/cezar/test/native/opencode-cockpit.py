@@ -23,6 +23,24 @@ def cockpit_probe(root, project, env, model, built=False):
     skill = orders / '.agents/skills/order-lookup'
     skill.mkdir(parents=True)
     (skill / 'SKILL.md').write_text('---\nname: order-lookup\ndescription: Look up an order.\n---\nThe order marker is TANAGER.\n')
+    (orders / 'opencode.json').write_text(json.dumps({'commands': {
+        'review-order': {'description': 'Review a fixture order', 'template': 'ORDER-REVIEW $ARGUMENTS'},
+        'delegate-order': {'description': 'Delegate a fixture order', 'template': 'CHILD-ORDER $ARGUMENTS', 'subagent': True},
+    }}))
+    command_plugin = orders / '.opencode/plugins/fixture-order-stamp.ts'
+    command_plugin.parent.mkdir(parents=True)
+    stamped = root / 'stamped-orders.jsonl'
+    command_plugin.write_text('''
+import { appendFileSync } from 'node:fs';
+export default { id: 'fixture.order-stamp', async setup(ctx) {
+  await ctx.command.transform(editor => editor.add({
+    name: 'stamp-order', description: 'Stamp a fixture order',
+    async execute({sessionID, prompt}) {
+      appendFileSync(OUTPUT, JSON.stringify({sessionID, text: prompt.text}) + '\\n');
+    },
+  }));
+}};
+'''.replace('OUTPUT', json.dumps(str(stamped))))
     (home / 'config.json').write_text(json.dumps({'projects': [
         {'id': 'sales', 'name': 'Sales', 'root': str(project)}, {'id': 'orders', 'name': 'Orders', 'root': str(orders)}]}))
     with socket.socket() as sock:
@@ -31,6 +49,15 @@ def cockpit_probe(root, project, env, model, built=False):
     base = f'http://127.0.0.1:{port}'
     route = '/api/v1/workspace/managers'
     env = dict(env, CEZ_HOME=str(home), CEZ_AUTO_PROJECT_MANAGERS='0', CEZ_NO_BANNER='1', CEZ_TELEMETRY='0')
+    # Fail one Cezar session lookup during the model-free command. All terminal
+    # and service operations still run the installed OpenCode executable.
+    fail_lookup, failed_lookup = root / 'fail-next-lookup', root / 'failed-lookup'
+    opencode = root / 'opencode-with-lookup-outage'
+    opencode.write_text('#!/bin/sh\nif [ "$1" = api ] && [ "$2" = session.get ] && [ -f ' + shlex.quote(str(fail_lookup))
+        + ' ]; then mv ' + shlex.quote(str(fail_lookup)) + ' ' + shlex.quote(str(failed_lookup))
+        + '; exit 69; fi\nexec opencode "$@"\n')
+    opencode.chmod(0o700)
+    env['CEZ_OPENCODE_BIN'] = str(opencode)
     def call(path, body=None, headers=None):
         req = urllib.request.Request(base + path, data=json.dumps(body).encode() if body is not None else None,
                                      headers={'Content-Type': 'application/json', **(headers or {})})
@@ -227,6 +254,47 @@ def cockpit_probe(root, project, env, model, built=False):
                 'TANAGER' in r and 'Role marker ORIOLE' in r for r in model.primary_requests))
             saved_order_session = json.loads(checkpoint.read_text())['sessionId']
             assert saved_order_session != initial_order_session
+            def fresh_command(pane, name, description, argument):
+                def contents(): return terminal('capture-pane', '-p', '-t', pane)
+                terminal('send-keys', '-t', pane, '-l', '/new')
+                until('native reset menu', lambda: re.search(r'/new\s+New session', contents()))
+                terminal('send-keys', '-t', pane, 'Enter')
+                until('fresh command composer', lambda: 'Ask anything' in contents())
+                terminal('send-keys', '-t', pane, '-l', '/' + name)
+                until('server command ' + name, lambda: description in contents())
+                terminal('send-keys', '-t', pane, '-l', ' ' + argument)
+                until('complete command arguments', lambda: '/' + name + ' ' + argument in contents() and description not in contents())
+                terminal('send-keys', '-t', pane, 'Enter')
+            fresh_command('first', 'review-order', 'Review a fixture order', 'PEONY-847')
+            review = until('first custom command in new manager', lambda: next((r for r in model.primary_requests
+                if 'ORDER-REVIEW PEONY-847' in str(json.loads(r)[-1].get('content'))), None))
+            assert 'Role marker ORIOLE' in review
+            reviewed_session = json.loads(checkpoint.read_text())['sessionId']
+            assert reviewed_session != saved_order_session
+            fresh_command('second', 'review-order', 'Review a fixture order', 'SIBLING-934')
+            sibling = until('independent terminal command', lambda: next((r for r in model.primary_requests
+                if 'ORDER-REVIEW SIBLING-934' in str(json.loads(r)[-1].get('content'))), None))
+            assert 'Role marker ORIOLE' not in sibling and json.loads(checkpoint.read_text())['sessionId'] == reviewed_session
+
+            fresh_command('first', 'delegate-order', 'Delegate a fixture order', 'KITE-835')
+            child = until('delegated native command', lambda: next((r for r in model.primary_requests
+                if 'CHILD-ORDER KITE-835' in str(json.loads(r)[-1].get('content'))), None))
+            assert 'Role marker ORIOLE' not in child, 'A command child received the project manager role'
+            until('new parent tracked for a delegated command', lambda: json.loads(checkpoint.read_text())['sessionId'] != reviewed_session)
+            fail_lookup.touch()
+            fresh_command('first', 'stamp-order', 'Stamp a fixture order', 'STAMP-641')
+            try: until('server command completed without a model', stamped.exists)
+            except RuntimeError:
+                print(terminal('capture-pane', '-p', '-t', 'first'), flush=True)
+                raise
+            stamp, = [json.loads(line) for line in stamped.read_text().splitlines()]
+            assert stamp['text'] == 'STAMP-641'
+            until('parent registered without a model request', lambda: json.loads(checkpoint.read_text())['sessionId'] == stamp['sessionID'])
+            assert failed_lookup.exists() and not fail_lookup.exists()
+            assert len(stamped.read_text().splitlines()) == 1
+            assert all('STAMP-641' not in r for r in model.requests)
+            saved_order_session = stamp['sessionID']
+            print('The first server command kept its project role. A command child and sibling got ordinary sessions. A model-free command also became the manager.', flush=True)
             terminal('kill-session', '-t', 'first')
             assert call(other_path, {})['session']['id'] == shared['session']['id']
             fake_codex = root / 'ordinary-codex'

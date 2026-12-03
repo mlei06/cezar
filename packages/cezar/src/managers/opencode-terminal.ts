@@ -104,7 +104,8 @@ export async function prepareOpenCodeTerminal(options: {
   const dir = await mkdtemp(join(tmpdir(), 'cez-oc-'));
   const socket = join(dir, 'tui.sock');
   const bridge = new Agent({ connect: { socketPath: socket } });
-  const plugin = { package: fileURLToPath(new URL('./opencode-tui/', import.meta.url)), options: { socket, sessionId, cwd, resets: !!options.reset } };
+  const resetSocket = options.reset && join(dir, 'reset.sock');
+  const plugin = { package: fileURLToPath(new URL('./opencode-tui/', import.meta.url)), options: { socket, sessionId, cwd, resetSocket } };
   let closed = false;
   async function confirms(path: string) {
     if (closed) return false;
@@ -116,13 +117,10 @@ export async function prepareOpenCodeTerminal(options: {
   }
   const reset = options.reset;
   let closeHook: (() => Promise<void>) | undefined;
-  if (reset) {
+  if (reset && resetSocket) {
     try {
-      closeHook = await openCodeResetHook(cwd, reset.stateDir, join(dir, 'reset.sock'), async (next, message) => {
-        const previous = sessionId;
-        if (next === previous) return;
-        const proof = ['candidate', previous, next, message].join('/');
-        if (!await confirms(proof)) return;
+      const transfer = async (previous: string, next: string, proof: string) => {
+        if (previous !== sessionId || closed) return;
         const role = await reset.role();
         if (!role) return;
         const row = created.parse(await api('session.get', '--param', 'sessionID=' + next)).data;
@@ -136,6 +134,17 @@ export async function prepareOpenCodeTerminal(options: {
           await serviceRequest(rolePath(next), 'DELETE');
           throw error;
         }
+      };
+      // Creation and the first prompt can arrive together. Commit one owner at a time.
+      let pending = Promise.resolve();
+      closeHook = await openCodeResetHook(cwd, reset.stateDir, resetSocket, async (next, message) => {
+        const previous = sessionId;
+        if (next === previous) return;
+        const proof = ['candidate', previous, next, message].join('/');
+        if (!await confirms(proof)) return;
+        const ready = pending.then(() => transfer(previous, next, proof));
+        pending = ready.catch(() => {});
+        return ready;
       });
     } catch (error) {
       await bridge.destroy();
