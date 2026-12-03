@@ -1606,7 +1606,7 @@ export class ManagerEngine {
     if (!this.deps.reopenScreen) return;
     const claude = pendingClaude(manager, this.deps.store);
     if (claude) return claude;
-    const openCode = this.deps.openCodeScreens?.pendingSession(manager, this.deps.store);
+    const openCode = this.deps.openCodeScreens?.pendingSession(manager);
     if (openCode) return { ...openCode, runner: 'opencode' as const };
   }
 
@@ -1648,7 +1648,7 @@ export class ManagerEngine {
         const sources = await this.sources(manager);
         if (!sources.some(s => s.available && s.id === screen.projectId && s.root === screen.root)) return;
         await this.agentSecretEnv(sources);
-        await openCode.sync(this.deps.store, id, message => this.publishTerminal(id, message), maySubmit, this.now());
+        await openCode.sync(id, message => this.publishTerminal(id, message), maySubmit, this.now());
         const state = this.deps.store.state(id);
         if (state.followups.length && !state.terminalWake) this.scheduleFollowup(id);
       })();

@@ -1,11 +1,13 @@
+import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { OpenCodeForegroundError, openCodeInputId, prepareOpenCodeTerminal } from './opencode-terminal.ts';
+import { openCodeResetHook, removeOpenCodeHook } from './opencode-reset.ts';
 import { OpenCodeScreens } from './opencode-screens.ts';
 import { ManagerStore } from './store.ts';
 import tui from './opencode-tui/tui.ts';
@@ -16,6 +18,26 @@ afterEach(() => { for (const server of servers.splice(0)) server.close(); });
 afterEach(async () => { await Promise.all(dirs.splice(0).map(dir => rm(dir, { recursive: true, force: true }))); });
 
 describe('managed OpenCode terminal', () => {
+  it('preserves a client plugin and refuses a project plugin folder shared through a symlink', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'cez-oc-hooks-'));
+    dirs.push(root);
+    execFileSync('git', ['init', '-q', root]);
+    const state = join(root, 'terminal');
+    const plugins = join(root, '.opencode/plugins');
+    const file = join(plugins, 'cezar-manager-session.ts');
+    await mkdir(state);
+    await mkdir(plugins, { recursive: true });
+    await writeFile(file, 'client-owned plugin');
+    const install = () => openCodeResetHook(root, state, join(state, 'socket'), async () => {});
+    await expect(install()).rejects.toMatchObject({ code: 'EEXIST' });
+    await removeOpenCodeHook(root, state);
+    expect(await readFile(file, 'utf8')).toBe('client-owned plugin');
+    await rm(plugins, { recursive: true });
+    await symlink(state, plugins);
+    await expect(install()).rejects.toThrow('inside the registered root');
+    await expect(readFile(join(state, 'cezar-manager-session.ts'))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
   it('reopens only a pending input belonging to the saved project, account and session', async () => {
     const home = await mkdtemp(join(tmpdir(), 'cez-open-recovery-'));
     dirs.push(home);
@@ -30,20 +52,20 @@ describe('managed OpenCode terminal', () => {
       await mkdir(dir, { recursive: true });
       const saved = { generation: randomUUID(), sessionId: 'ses_sales', root: home, projectId: 'sales', profile: 'team' };
       await writeFile(join(dir, 'opencode-managed.json'), JSON.stringify(saved));
-      const screens = new OpenCodeScreens();
+      const screens = new OpenCodeScreens(store);
       const message = { id: 'order', seq: 0, at: now, kind: 'user' as const, text: 'Order' };
-      expect(screens.pendingSession(manager, store)).toBeUndefined();
+      expect(screens.pendingSession(manager)).toBeUndefined();
       store.persistMessage('sales', { ...message, terminalDelivery: { status: 'queued', generation: saved.generation, threadId: 'ses_elsewhere' } });
-      expect(screens.pendingSession(manager, store)).toBeUndefined();
+      expect(screens.pendingSession(manager)).toBeUndefined();
       const delivery = { generation: saved.generation, threadId: saved.sessionId };
       store.persistMessage('sales', { ...message, terminalDelivery: { status: 'submitting', ...delivery } });
-      expect(screens.pendingSession(manager, store)).toEqual(saved);
-      expect(screens.pendingSession({ ...manager, agentProfile: 'other' }, store)).toBeUndefined();
-      expect(screens.pendingSession({ ...manager, projects: ['other'] }, store)).toBeUndefined();
+      expect(screens.pendingSession(manager)).toEqual(saved);
+      expect(screens.pendingSession({ ...manager, agentProfile: 'other' })).toBeUndefined();
+      expect(screens.pendingSession({ ...manager, projects: ['other'] })).toBeUndefined();
       store.persistMessage('sales', { ...message, terminalDelivery: { status: 'uncertain', ...delivery } });
-      expect(screens.pendingSession(manager, store)).toBeUndefined();
+      expect(screens.pendingSession(manager)).toBeUndefined();
       store.persistMessage('sales', { ...message, terminalDelivery: { status: 'delivered', ...delivery } });
-      expect(screens.pendingSession(manager, store)).toBeUndefined();
+      expect(screens.pendingSession(manager)).toBeUndefined();
     } finally {
       vi.unstubAllEnvs();
     }

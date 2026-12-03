@@ -1,4 +1,5 @@
 """Exercise the real local cockpit, PTY and manager routes inside opencode-terminal.py's loopback fixture."""
+import hashlib
 import json
 import re
 import shlex
@@ -11,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 
-def cockpit_probe(root, project, env, model):
+def cockpit_probe(root, project, env, model, built=False):
     checkout = Path(__file__).resolve().parents[4]
     home = root / 'cezar'
     home.mkdir()
@@ -19,6 +20,9 @@ def cockpit_probe(root, project, env, model):
     subprocess.run(['git', 'init', '-q', str(orders)], env=env, check=True)
     (orders / '.ai/cezar').mkdir(parents=True)
     (orders / '.ai/cezar/config.json').write_text(json.dumps({'defaultRunner': 'opencode'}))
+    skill = orders / '.agents/skills/order-lookup'
+    skill.mkdir(parents=True)
+    (skill / 'SKILL.md').write_text('---\nname: order-lookup\ndescription: Look up an order.\n---\nThe order marker is TANAGER.\n')
     (home / 'config.json').write_text(json.dumps({'projects': [
         {'id': 'sales', 'name': 'Sales', 'root': str(project)}, {'id': 'orders', 'name': 'Orders', 'root': str(orders)}]}))
     with socket.socket() as sock:
@@ -51,8 +55,9 @@ def cockpit_probe(root, project, env, model):
     mux = ['tmux', '-S', str(root / 'enrollment.sock')]
     def terminal(*args):
         return subprocess.check_output([*mux, *args], env=dict(env, CEZ_API_URL=base), cwd=orders, text=True)
-    command = ['node', '--import', str(checkout / 'node_modules/tsx/dist/loader.mjs'),
-               str(checkout / 'packages/cezar/src/index.ts'), '--repo', str(project), '--port', str(port), '--no-open']
+    cli = (['node', str(checkout / 'packages/cezar/dist/index.js')] if built else
+           ['node', '--import', str(checkout / 'node_modules/tsx/dist/loader.mjs'), str(checkout / 'packages/cezar/src/index.ts')])
+    command = [*cli, '--repo', str(project), '--port', str(port), '--no-open']
     with (root / 'cockpit.log').open('w+') as log:
         cockpit = subprocess.Popen(command, cwd=project, env=env, stdout=log, stderr=log)
         try:
@@ -64,6 +69,9 @@ def cockpit_probe(root, project, env, model):
             assert call(path + '/connect-terminal', {'codexArgs': []}) == {'kind': 'ordinary'}
             screen = connect()
             assert screen['kind'] == 'terminal' and screen['created'], screen
+            hook = '.opencode/plugins/cezar-manager-session.ts'
+            assert (project / hook).is_symlink()
+            subprocess.run(['git', 'check-ignore', '-q', '--', hook], cwd=project, env=env, check=True)
             assert call(path + '/connect-terminal', {'codexArgs': []}) == {'kind': 'ordinary'}
             assert connect()['session']['id'] == screen['session']['id']
             pty = path + '/native-terminal/' + screen['session']['id']
@@ -119,9 +127,33 @@ def cockpit_probe(root, project, env, model):
             call(path + '/messages', {'text': pending})
             until('pending input', lambda: any(m.get('text') == pending and
                   m.get('terminalDelivery', {}).get('status') == 'queued' for m in rows()))
+            draft = 'First native text after project reset'
+            model.primary_requests = []
+            type_text(draft)
+            until('private draft on the new home screen', lambda: draft in output())
+            assert all(draft not in r for r in model.requests)
+            type_text('\r')
+            request = until('first native turn after reset', lambda: next((r for r in model.primary_requests
+                if json.loads(r)[-1].get('content') == draft), None))
+            assert 'Role marker ORIOLE' in request, 'The first native prompt lost its project role'
+            until('queued cockpit input follows the reset', lambda: any(m.get('text') == pending and
+                  m.get('terminalDelivery', {}).get('status') == 'delivered' for m in rows()))
+            replacement = next(m['terminalDelivery']['threadId'] for m in rows() if m.get('text') == pending)
+            assert replacement != delivered['threadId']
+            call(path + '/terminal-owner' + query + replacement)
+            def instructions(session):
+                raw = subprocess.check_output(['opencode', 'api', 'experimental.session.instructions.entry.list',
+                    '--param', 'sessionID=' + session], env=env, cwd=project, text=True)
+                return json.loads(raw)['data']
+            until('retired native session loses its manager instructions',
+                  lambda: not any(i['key'] == 'cezar-manager' for i in instructions(delivered['threadId'])))
+            until('native keyboard turn mirrored under replacement session', lambda: any(
+                m.get('text') == draft and replacement in m['id'] for m in rows()))
+            assert sum(json.loads(r)[-1].get('content') == pending for r in model.primary_requests) == 1
             type_text('\x03\x03')
             until('terminal exit', lambda: any(s.get('id') == screen['session']['id'] and
                   s['exitCode'] is not None for s in call(path + '/native-terminal')['sessions']))
+            until('closed terminal releases its project hook', lambda: not (project / hook).is_symlink())
             offline = 'Message queued after the managed terminal closed'
             call(path + '/messages', {'text': offline})
             until('closed owner pending input', lambda: any(m.get('text') == offline and
@@ -131,18 +163,18 @@ def cockpit_probe(root, project, env, model):
             until('replayed pending input', lambda: any(m.get('text') == pending and
                   m.get('terminalDelivery', {}).get('status') == 'delivered' for m in rows()))
             recovered = next(m['terminalDelivery'] for m in rows() if m.get('text') == pending)
-            assert recovered['threadId'] == delivered['threadId']
+            assert recovered['threadId'] == replacement
             until('closed-owner input reconciled on reopen', lambda: any(m.get('text') == offline and
                   m.get('terminalDelivery', {}).get('status') == 'delivered' for m in rows()))
             assert sum(m.get('text') == pending for m in rows()) == 1
             other = call(route, {'instructions': 'Role marker ORIOLE', 'projects': ['orders'], 'autonomous': True, 'cronMinutes': 0})
             other_path = route + '/' + other['id'] + '/connect-terminal'
             for action in ['remove', 'install']:
-                subprocess.run([*command[:4], 'manager', 'terminal', action], env=env, cwd=orders, check=True)
+                subprocess.run([*cli, 'manager', 'terminal', action], env=env, cwd=orders, check=True)
                 if action == 'remove':
                     assert call(other_path, {'shellRunner': 'opencode'}) == {'kind': 'ordinary'}
                 assert not (orders / '.codex').exists()
-            shell_setup = subprocess.check_output([*command[:4], 'manager', 'terminal', 'shell'], env=env, cwd=orders, text=True)
+            shell_setup = subprocess.check_output([*cli, 'manager', 'terminal', 'shell'], env=env, cwd=orders, text=True)
             launch = root / 'enrolled.bash'
             launch.write_text(shell_setup + '\nopencode\n')
             def open_shell(name):
@@ -174,12 +206,33 @@ def cockpit_probe(root, project, env, model):
             terminal('send-keys', '-t', 'second', 'Enter')
             ordinary_request = until('ordinary request', lambda: next((r for r in model.requests if 'independent-editor' in r), None))
             assert 'Role marker ORIOLE' not in ordinary_request
+            manager_dir = home / 'managers' / other['id']
+            checkpoint = manager_dir / 'terminal/opencode-managed.json'
+            initial_order_session = json.loads(checkpoint.read_text())['sessionId']
+            def view(): return terminal('capture-pane', '-p', '-t', 'first')
+            def enter_command(command_name, title):
+                terminal('send-keys', '-t', 'first', '-l', command_name)
+                until('native command ' + command_name, lambda: title in view())
+                terminal('send-keys', '-t', 'first', 'Enter')
+            enter_command('/new', 'New session')
+            until('new order composer', lambda: 'Ask anything' in view())
+            enter_command('/skills', 'Skills')
+            until('order skill available', lambda: 'order-lookup' in view())
+            terminal('send-keys', '-t', 'first', '-l', 'order-lookup')
+            until('order skill selected', lambda: 'OpenCode itself' not in view())
+            terminal('send-keys', '-t', 'first', 'Enter')
+            until('selected skill in native composer', lambda: '@order-lookup' in view())
+            terminal('send-keys', '-t', 'first', 'Enter')
+            until('first native skill after reset includes project charter', lambda: any(
+                'TANAGER' in r and 'Role marker ORIOLE' in r for r in model.primary_requests))
+            saved_order_session = json.loads(checkpoint.read_text())['sessionId']
+            assert saved_order_session != initial_order_session
             terminal('kill-session', '-t', 'first')
             assert call(other_path, {})['session']['id'] == shared['session']['id']
             fake_codex = root / 'ordinary-codex'
             fake_codex.write_text('#!/bin/sh\ntouch ' + shlex.quote(str(root / 'ordinary-codex-ran')) + '\n')
             fake_codex.chmod(0o700)
-            shell = [*command[:4], 'manager', 'terminal', 'auto']
+            shell = [*cli, 'manager', 'terminal', 'auto']
             subprocess.run(['script', '-qefc', shlex.join(shell), '/dev/null'], env=dict(env, CEZ_CODEX_BIN=str(fake_codex)),
                            cwd=orders, stdin=subprocess.DEVNULL, timeout=15, check=True)
             assert (root / 'ordinary-codex-ran').exists() and not (orders / '.codex/hooks.json').exists()
@@ -197,7 +250,25 @@ def cockpit_probe(root, project, env, model):
             scheduled['jobs'] = [{'id':'check-orders', 'name':'Order check', 'prompt':'Check order OAK-634.',
                                   'enabled':True, 'everyMinutes':60, 'lastRunAt':'2000-01-01T00:00:00Z'}]
             config_file.write_text(json.dumps(config))
-            saved_session = json.loads((manager_dir / 'terminal/opencode-managed.json').read_text())['sessionId']
+            # Reconstruct the three possible receipt states across a crash at reset:
+            # definitely unsent, an interrupted submission, and a late native receipt.
+            log_file = manager_dir / 'chat.ndjson'
+            last_seq = max(json.loads(line)['seq'] for line in log_file.read_text().splitlines())
+            generation = json.loads(checkpoint.read_text())['generation']
+            def native_id(key): return 'msg_cezar_' + hashlib.sha256(key.encode()).hexdigest()
+            with log_file.open('a') as records:
+                for number, (key, status) in enumerate([('queued-at-reset', 'queued'), ('unconfirmed-at-reset', 'submitting'),
+                                                         ('landed-at-reset', 'accepted')], start=1):
+                    delivery = {'threadId': initial_order_session, 'generation': generation, 'status': status}
+                    if status == 'accepted': delivery['receiptId'] = native_id(key)
+                    row = {'kind': 'user', 'id': key, 'text': key, 'seq': last_seq + number,
+                           'at': '2026-12-03T00:00:00.000Z', 'terminalDelivery': delivery}
+                    records.write(json.dumps(row) + '\n')
+            subprocess.run(['opencode', 'api', 'session.prompt', '--param', 'sessionID=' + initial_order_session,
+                '--data', json.dumps({'id': native_id('landed-at-reset'), 'text':'landed-at-reset', 'resume':False})],
+                env=env, cwd=orders, check=True, capture_output=True)
+            saved_session = json.loads(checkpoint.read_text())['sessionId']
+            assert saved_session == saved_order_session
             cockpit = subprocess.Popen(command, cwd=project, env=env, stdout=log, stderr=log)
             until('cockpit restart', lambda: call(route))
             def settled():
@@ -212,10 +283,32 @@ def cockpit_probe(root, project, env, model):
             history = call(route + '/' + other['id'] + '/messages')['messages']
             assert not any('CEDAR-291' in m.get('text','') or 'OAK-634' in m.get('text','') for m in history if m['kind'] == 'user')
             assert sum(m.get('jobName') == 'Order check' for m in history) == 1
-            print('Off-screen recovery delivered one saved worker report and one due job on the original OpenCode session.', flush=True)
+            def receipt_states():
+                return {m['id']:(m['terminalDelivery']['status'], m['terminalDelivery']['threadId']) for m in
+                    call(route + '/' + other['id'] + '/messages')['messages'] if m['id'].endswith('-at-reset')}
+            expected_receipts = {
+                'queued-at-reset': ('delivered', saved_session), 'unconfirmed-at-reset': ('uncertain', initial_order_session),
+                'landed-at-reset': ('accepted', initial_order_session)}
+            try: until('old and new receipts after restart', lambda: receipt_states() == expected_receipts)
+            except RuntimeError:
+                raise AssertionError((receipt_states(), expected_receipts))
+            # The old service has admitted the parked prompt. Let it run that queue
+            # now, as it could after its own delayed wake or a later ordinary visit.
+            subprocess.run(['opencode', 'api', 'session.prompt', '--param', 'sessionID=' + initial_order_session,
+                '--data', json.dumps({'text':'ordinary visit to the retired session'})], env=env, cwd=orders, check=True, capture_output=True)
+            expected_receipts['landed-at-reset'] = ('delivered', initial_order_session)
+            until('late native row settles the old receipt', lambda: receipt_states() == expected_receipts)
+            latest = call(route + '/' + other['id'] + '/messages')['messages']
+            assert not any(m.get('text') == 'ordinary visit to the retired session' for m in latest)
+            assert sum(m['id'] == native_id('queued-at-reset') for m in native) == 1
+            assert not any(m['id'] in {native_id('unconfirmed-at-reset'), native_id('landed-at-reset')} for m in native)
+            subprocess.run([*cli, 'manager', 'terminal', 'remove'], env=env, cwd=orders, check=True)
+            assert not (orders / hook).is_symlink()
+            print('After restart, the replacement received only the unsent input. The retired conversation kept its late and uncertain receipts.', flush=True)
+            print('Off-screen recovery delivered one saved worker report and one due job on the replacement OpenCode session.', flush=True)
             print('The non-boot project selected its own default OpenCode runner during a concurrent bare Codex launch.', flush=True)
-            print('Cezar screen joined one PTY, mirrored a cockpit send/reply, rejected foreign and /new '
-                  'ownership, and delivered the queued input once on explicit same-session reopen.', flush=True)
+            print('Cezar screen joined one PTY, mirrored a cockpit send/reply, restored the role on /new, '
+                  'moved the queued input once, and reopened the replacement session.', flush=True)
         except Exception:
             log.flush()
             log.seek(0)

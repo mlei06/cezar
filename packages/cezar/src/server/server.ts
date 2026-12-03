@@ -10239,7 +10239,7 @@ export function createAppParts(deps: ServerDeps) {
   deps.onDispose?.(() => phonePairing.dispose());
   const claudeScreens = new Map<string, ClaudeScreen>();
   deps.onDispose?.(() => { for (const screen of claudeScreens.values()) void screen.close(); });
-  const openCodeScreens = new OpenCodeScreens();
+  const openCodeScreens = new OpenCodeScreens(managerStore);
   deps.onDispose?.(() => { void openCodeScreens.dispose(); });
   const managerEngine = new ManagerEngine({
     store: managerStore, openCodeScreens, claudeScreen: manager => {
@@ -10624,7 +10624,7 @@ export function createAppParts(deps: ServerDeps) {
     if (!selection || (shell && selection.configured !== shell.runner)) return { kind: 'ordinary' as const };
     const { manager, root, configured } = selection;
     if (resume) {
-      const pending = resume.runner === 'claude' ? pendingClaude(manager, managerStore) : openCodeScreens.pendingSession(manager, managerStore);
+      const pending = resume.runner === 'claude' ? pendingClaude(manager, managerStore) : openCodeScreens.pendingSession(manager);
       if (configured !== resume.runner || pending?.sessionId !== resume.sessionId || pending.root !== root) return { kind: 'ordinary' as const };
     }
     if (experimentalClaude && configured !== 'claude') return { kind: 'ordinary' as const };
@@ -10737,7 +10737,7 @@ export function createAppParts(deps: ServerDeps) {
         const manager = managerStore.get(id);
         const openCode = openCodeScreens.get(manager);
         if (openCode?.generation === generation && openCode.projectId === projectId && openCode.terminal.sessionId === threadId
-          && await openCode.terminal.foreground() && openCodeScreens.get(managerStore.get(id)) === openCode) return c.body(null, 204);
+          && await openCode.terminal.foreground(threadId) && openCodeScreens.get(managerStore.get(id)) === openCode && openCode.terminal.sessionId === threadId) return c.body(null, 204);
         const owner = eligibleTerminalOwner(manager, managerStore.dir(id));
         if (owner?.generation !== generation || owner.threadId !== threadId || owner.projectId !== projectId) {
           return c.json({ error: 'This terminal does not own the project.' }, 409);

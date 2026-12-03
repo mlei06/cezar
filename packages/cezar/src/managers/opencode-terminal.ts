@@ -10,6 +10,8 @@ import { z } from 'zod';
 import { resolveModelIdentity } from '../core/model-identity.ts';
 import { resolveOpencodeExecutable } from '../core/opencode-model-catalog.ts';
 
+import { openCodeResetHook } from './opencode-reset.ts';
+
 const run = promisify(execFile);
 const cliSettings = z.looseObject({ plugins: z.array(z.unknown()).optional() });
 const created = z.object({ data: z.object({ id: z.string().startsWith('ses_'), location: z.object({ directory: z.string() }) }) });
@@ -35,6 +37,7 @@ export interface OpenCodeTerminalMessage {
   at?: number;
   replyTo?: string;
   completed?: boolean;
+  ended?: boolean;
 }
 
 async function terminalSettings(env: NodeJS.ProcessEnv) {
@@ -52,6 +55,7 @@ async function terminalSettings(env: NodeJS.ProcessEnv) {
 
 /** Prepare under the manager lease, then pass program and env to the owning PTY. */
 export async function prepareOpenCodeTerminal(options: {
+  reset?: { stateDir: string; role(): Promise<string | undefined>; commit(previous: string, next: string): void };
   cwd: string; role: string; title: string; model?: string; resume?: string; env?: Record<string, string>; bin?: string;
 }) {
   const cwd = await realpath(options.cwd);
@@ -74,7 +78,7 @@ export async function prepareOpenCodeTerminal(options: {
     : await api('session.create', '--data', JSON.stringify({ location: { directory: cwd }, title: options.title, model }))).data;
   if (options.resume && options.resume !== session.id) throw new Error('OpenCode returned a different saved session.');
   if (await realpath(session.location.directory) !== cwd) throw new Error('OpenCode created a session outside this project.');
-  const sessionId = session.id;
+  let sessionId = session.id;
   const state = env.XDG_STATE_HOME ?? join(env.HOME ?? homedir(), '.local/state');
   const service = endpoint.parse(JSON.parse(await readFile(join(state, 'opencode/service.json'), 'utf8')));
   const origin = new URL(service.url);
@@ -82,7 +86,7 @@ export async function prepareOpenCodeTerminal(options: {
     origin.username || origin.password) throw new Error('The managed OpenCode service must be local.');
   const headers = { authorization: 'Basic ' + Buffer.from('opencode:' + service.password).toString('base64'), 'content-type': 'application/json' };
   const sessionPath = '/api/session/' + encodeURIComponent(sessionId);
-  const serviceRequest = async (path: string, method: 'GET' | 'PUT' | 'POST', body?: unknown): Promise<unknown> => {
+  const serviceRequest = async (path: string, method: 'GET' | 'PUT' | 'POST' | 'DELETE', body?: unknown): Promise<unknown> => {
     const response = await fetch(new URL(path, origin), { method, headers, body: JSON.stringify(body),
       redirect: 'error', signal: AbortSignal.timeout(15_000) });
     if (!response.ok) throw new Error(`The managed OpenCode service returned HTTP ${response.status}.`);
@@ -90,8 +94,8 @@ export async function prepareOpenCodeTerminal(options: {
     await response.body?.cancel();
   };
   if (options.resume && model) await serviceRequest(sessionPath + '/model', 'POST', { model });
-  await serviceRequest('/api/experimental/session/' + encodeURIComponent(sessionId) + '/instructions/entries/cezar-manager',
-    'PUT', { value: options.role });
+  const rolePath = (thread: string) => '/api/experimental/session/' + encodeURIComponent(thread) + '/instructions/entries/cezar-manager';
+  await serviceRequest(rolePath(sessionId), 'PUT', { value: options.role });
   if (!options.resume) {
     const firstPage = page.parse(await serviceRequest(sessionPath + '/message?limit=1', 'GET'));
     if (firstPage.data.length) throw new Error('OpenCode received an input before the manager terminal was ready.');
@@ -100,43 +104,79 @@ export async function prepareOpenCodeTerminal(options: {
   const dir = await mkdtemp(join(tmpdir(), 'cez-oc-'));
   const socket = join(dir, 'tui.sock');
   const bridge = new Agent({ connect: { socketPath: socket } });
-  const plugin = { package: fileURLToPath(new URL('./opencode-tui/', import.meta.url)), options: { socket, sessionId, cwd } };
+  const plugin = { package: fileURLToPath(new URL('./opencode-tui/', import.meta.url)), options: { socket, sessionId, cwd, resets: !!options.reset } };
   let closed = false;
+  async function confirms(path: string) {
+    if (closed) return false;
+    try {
+      const response = await request('http://localhost/' + path, { dispatcher: bridge, signal: AbortSignal.timeout(2000) });
+      await response.body.dump();
+      return response.statusCode === 204;
+    } catch { return false; }
+  }
+  const reset = options.reset;
+  let closeHook: (() => Promise<void>) | undefined;
+  if (reset) {
+    try {
+      closeHook = await openCodeResetHook(cwd, reset.stateDir, join(dir, 'reset.sock'), async (next, message) => {
+        const previous = sessionId;
+        if (next === previous) return;
+        const proof = ['candidate', previous, next, message].join('/');
+        if (!await confirms(proof)) return;
+        const role = await reset.role();
+        if (!role) return;
+        const row = created.parse(await api('session.get', '--param', 'sessionID=' + next)).data;
+        if (row.id !== next || await realpath(row.location.directory) !== cwd || !await confirms(proof)) return;
+        await serviceRequest(rolePath(next), 'PUT', { value: role });
+        try {
+          if (closed || sessionId !== previous || !await confirms(proof)) throw new Error('OpenCode left the replacement conversation.');
+          reset.commit(previous, next);
+          sessionId = next;
+        } catch (error) {
+          await serviceRequest(rolePath(next), 'DELETE');
+          throw error;
+        }
+      });
+    } catch (error) {
+      await bridge.destroy();
+      await rm(dir, { recursive: true, force: true });
+      throw error;
+    }
+  }
   return {
-    sessionId,
+    get sessionId() { return sessionId; },
     program: { file: bin, args: ['--session', sessionId] },
     env: { ...options.env, OPENCODE_CLI_CONFIG_CONTENT: JSON.stringify({ ...settings, plugins: [...settings.plugins ?? [], plugin] }) },
-    async foreground() {
-      if (closed) return false;
-      try {
-        const response = await request('http://localhost/foreground', { dispatcher: bridge, signal: AbortSignal.timeout(2000) });
-        await response.body.dump();
-        return response.statusCode === 204;
-      } catch { return false; }
+    async retireRole(thread: string) {
+      if (thread !== sessionId) await serviceRequest(rolePath(thread), 'DELETE');
     },
-    async deliver(input: { id: string; text: string }) {
+    foreground(expected = sessionId) { return confirms('foreground/' + expected); },
+    async deliver(input: { id: string; text: string }, expected = sessionId) {
       if (closed) throw new Error('The managed OpenCode terminal has closed.');
       const id = openCodeInputId(input.id);
-      const response = await request('http://localhost/prompt', { dispatcher: bridge, method: 'POST',
+      const response = await request('http://localhost/prompt/' + expected, { dispatcher: bridge, method: 'POST',
         body: JSON.stringify({ id, text: input.text }), signal: AbortSignal.timeout(15_000) });
       const body = await response.body.text();
       if (response.statusCode === 409) throw new OpenCodeForegroundError('The managed OpenCode session is not in the foreground.');
       if (response.statusCode !== 200) throw new Error('OpenCode did not confirm delivery.');
       const receipt = promptReceipt.parse(JSON.parse(body));
-      if (receipt.id !== id || receipt.sessionID !== sessionId) throw new Error('OpenCode returned a receipt for another input.');
+      if (receipt.id !== id || receipt.sessionID !== expected) throw new Error('OpenCode returned a receipt for another input.');
       return id;
     },
-    async messages(): Promise<OpenCodeTerminalMessage[]> {
+    async messages(expected = sessionId): Promise<OpenCodeTerminalMessage[]> {
       const result: OpenCodeTerminalMessage[] = [];
       let cursor: string | null | undefined;
       let input: OpenCodeTerminalMessage | undefined;
+      let turn: OpenCodeTerminalMessage[] = [];
       let overlapping = false;
       let finalReply = false;
       do {
         const query = new URLSearchParams(cursor ? { cursor } : { order: 'asc' });
-        const next = page.parse(await serviceRequest(sessionPath + '/message?' + query, 'GET'));
+        const next = page.parse(await serviceRequest('/api/session/' + encodeURIComponent(expected) + '/message?' + query, 'GET'));
         for (const row of next.data) {
           if (row.type === 'idle') {
+            for (const user of turn) user.ended = true;
+            turn = [];
             if (input && finalReply && !overlapping && row.outcome === 'succeeded') input.completed = true;
             input = undefined;
             overlapping = false;
@@ -148,6 +188,7 @@ export async function prepareOpenCodeTerminal(options: {
           if (row.type === 'user') {
             overlapping ||= !!input;
             input = { kind: 'user', id: row.id, text: text ?? '', at: row.time?.created };
+            turn.push(input);
             if (text) result.push(input);
           } else if (text) {
             result.push({ kind: 'assistant', id: row.id, text, at: row.time?.created,
@@ -160,8 +201,11 @@ export async function prepareOpenCodeTerminal(options: {
     },
     async close() {
       closed = true;
-      await bridge.destroy();
-      await rm(dir, { recursive: true, force: true });
+      try { await closeHook?.(); }
+      finally {
+        await bridge.destroy();
+        await rm(dir, { recursive: true, force: true });
+      }
     },
   };
 }

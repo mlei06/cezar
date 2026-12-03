@@ -76,7 +76,7 @@ class Model(BaseHTTPRequestHandler):
         self.wfile.write(b'data: [DONE]\n\n')
 
 
-def probe(root, model, reset_only=False):
+def probe(root, model, mode=None):
     project = root / 'project'
     project.mkdir()
     env = {'PATH': os.environ['PATH'], 'TERM': 'xterm-256color', 'SHELL': '/bin/sh',
@@ -130,6 +130,8 @@ def probe(root, model, reset_only=False):
 
     config = Path(env['XDG_CONFIG_HOME']) / 'opencode'
     config.mkdir(parents=True)
+    # A release-notes dialog can otherwise open after the editor is already visible.
+    (config / 'cli.json').write_text(json.dumps({'highlights': False}))
     provider = {'name': 'Local fixture', 'package': '@ai-sdk/openai-compatible',
                 'settings': {'baseURL': f'http://127.0.0.1:{model.server_port}/v1', 'apiKey': 'fixture'},
                 'models': {'fixture': {'name': 'Fixture', 'limit': {'context': 32000, 'output': 1000}}}}
@@ -143,7 +145,11 @@ def probe(root, model, reset_only=False):
 
     print(run('opencode', '--version'), flush=True)
     try:
-        if reset_only:
+        if mode in ('--cockpit', '--built-cockpit'):
+            sessions()  # Start the native service before Cezar installs its project hook.
+            runpy.run_path(str(Path(__file__).with_name('opencode-cockpit.py')))['cockpit_probe'](root, project, env, model, built=mode == '--built-cockpit')
+            return
+        if mode == '--reset':
             reset_probe = runpy.run_path(str(Path(__file__).with_name('opencode-reset.py')))['reset_probe']
             reset_probe(root, project, model, tmux, visible, type_text, enter, sessions, wait_for, api, screen)
             return
@@ -366,12 +372,12 @@ def probe(root, model, reset_only=False):
 
 
 if __name__ == '__main__':
-    if sys.argv[1:] in (['--run'], ['--run', '--reset']):
+    if sys.argv[1:] in (['--run'], ['--run', '--reset'], ['--run', '--cockpit'], ['--run', '--built-cockpit']):
         os.execvp('unshare', ['unshare', '-Urn', sys.executable, str(Path(__file__).resolve()), '--isolated', *sys.argv[2:]])
-    if sys.argv[1:] not in (['--isolated'], ['--isolated', '--reset']) or [name for _, name in socket.if_nameindex()] != ['lo']:
+    if sys.argv[1:] not in (['--isolated'], ['--isolated', '--reset'], ['--isolated', '--cockpit'], ['--isolated', '--built-cockpit']) or [name for _, name in socket.if_nameindex()] != ['lo']:
         sys.exit(__doc__)
     subprocess.run(['ip', 'link', 'set', 'lo', 'up'], check=True)
     with tempfile.TemporaryDirectory(prefix='cezar-opencode-') as tmp, ThreadingHTTPServer(('127.0.0.1', 0), Model) as model:
         threading.Thread(target=model.serve_forever, daemon=True).start()
         model.requests = []
-        probe(Path(tmp), model, '--reset' in sys.argv)
+        probe(Path(tmp), model, next(iter(sys.argv[2:]), None))

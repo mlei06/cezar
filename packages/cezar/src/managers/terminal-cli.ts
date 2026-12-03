@@ -211,7 +211,10 @@ ${bare('claude')}`);
   if (command === 'rollback') {
     if (!project || rest.length) throw new Error('Run manager terminal rollback from its registered project root.');
     const { rollbackTerminal } = await import('./terminal-rollback.ts');
-    await rollbackTerminal(project.manager.id, project.root, () => configureTerminalHook(project.root, 'remove'));
+    await rollbackTerminal(project.manager.id, project.root, async () => {
+      await configureTerminalHook(project.root, 'remove');
+      await (await import('./opencode-reset.ts')).removeOpenCodeHook(project.root, join(project.dir, 'terminal'));
+    });
     return 0;
   }
   if (command === 'install' || command === 'remove') {
@@ -227,6 +230,7 @@ ${bare('claude')}`);
     } else {
       await configureTerminalHook(root, command);
     }
+    if (command === 'remove') await (await import('./opencode-reset.ts')).removeOpenCodeHook(root);
     return 0;
   }
   const screen = command === 'screen';

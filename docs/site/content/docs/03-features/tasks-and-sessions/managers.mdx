@@ -71,6 +71,8 @@ On a Linux cockpit host, opening an eligible Codex, OpenCode or Claude Code 2.1.
 
 Other Claude Code versions offer **Manager terminal → Open experimental Claude project terminal** for a first launch. Questions you submit in the Claude terminal and its replies also appear in manager chat. Drafts stay in the terminal until you send them. After Claude finishes its first turn, the cockpit can reopen the same conversation for a client message, worker report or scheduled job, even with the browser closed. If the cockpit stops after Claude reads a report, Cezar keeps that report pending when it cannot confirm the outcome.
 
+In OpenCode 2.3.2, use `/new` to start a fresh conversation in the same manager terminal. Type a message or select a native skill and press Enter. The new conversation receives the project manager’s role before it answers. Chat messages that arrived while you were typing follow you there. You can close the screen and return later. If your first input is a custom server command, Cezar keeps chat with the previous conversation until it can confirm a manager session.
+
 ### Join the manager from your shell
 
 Run `cezar manager terminal open` in the registered project root with the local cockpit running. This joins the same terminal that you see on the manager screen. It works for a project with one active, autonomous manager that has write access. The command starts or joins the configured Codex, OpenCode or experimental Claude session.
