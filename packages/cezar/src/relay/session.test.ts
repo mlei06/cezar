@@ -438,6 +438,7 @@ describe('sessions and the tunnel', () => {
 
   it('a phone whose socket left ends its session, and a new socket gets a new KK', async () => {
     const phone = await session();
+    expect((await phone.fetch('GET', '/before')).body.toString()).toBe('hello');
     phone.closeSocket();
     await waitFor(() => !service.list().phones[0]!.connected);
     await phone.connect();

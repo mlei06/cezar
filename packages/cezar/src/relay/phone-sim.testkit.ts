@@ -217,6 +217,8 @@ export class PhoneSim {
     this.phone = channel;
     const hello = await until(channel.events, 'hello', isControl('hello')) as { frame: Record<string, unknown> };
     if (hello.frame.cezar !== 'online') await until(channel.events, 'cezar-online', isControl('cezar-online'));
+    this.nextStream = 1;
+    this.streams.clear();
     await this.handshakeSession(channel, firstFrames);
     void this.pump(channel);
   }

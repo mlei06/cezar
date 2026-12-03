@@ -62,6 +62,7 @@ test('Manager keeps message actions in the composer and configuration in the hea
       }
       await screen.getByRole('button', 'Manager agent…').tap();
       await expect(screen.getByRole('dialog', 'Manager agent')).toBeVisible();
+      await screen.getByRole('button', 'codex · Default', { exact: false }).tap();
       await expect(screen.getByRole('button', 'Agent account')).toBeVisible();
       await expect(screen.getByRole('combobox', 'Dictation language')).toHaveCount(0);
       await browser.evaluate(async () => {
