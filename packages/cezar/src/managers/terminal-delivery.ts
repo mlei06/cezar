@@ -35,6 +35,11 @@ export function terminalWakeEnabled(manager: Manager | undefined, wake: NonNulla
   return saved ? manager.jobs.some(job => job.id === saved.id && job.enabled) : manager.followUp !== false;
 }
 
+function obsoleteCredentialWake(state: ManagerState): boolean {
+  return state.terminalWake?.ledgers.some(ledger => ledger.startsWith('credential:')
+    && !state.followups.some(entry => entry.ledger === ledger)) ?? false;
+}
+
 /** Native clients can reserve slash commands, so the ordinary sentence is also accepted. */
 export function requestsNoteAcknowledgement(text: string, noteId: string): boolean {
   return text.trim() === `/ack-note ${noteId}` || text.trim() === `Mark note ${noteId} as read`;
@@ -205,7 +210,7 @@ export async function syncTerminalDelivery(
           if (!maySubmit()) return false;
           if (clientId !== wake?.id) return true;
           const state = store.state(id);
-          return state.terminalWake?.id === clientId && terminalWakeEnabled(store.get(id), state.terminalWake)
+          return state.terminalWake?.id === clientId && !obsoleteCredentialWake(state) && terminalWakeEnabled(store.get(id), state.terminalWake)
             && (!state.resume || Date.parse(state.resume.at) <= now());
         });
       }
@@ -213,19 +218,24 @@ export async function syncTerminalDelivery(
       if (!wake || live?.generation !== owner.generation || live.threadId !== threadId) return;
       const updateWake = (change: Partial<typeof wake>) => store.updateState(id, state => state.terminalWake?.id === wake.id
         ? { ...state, terminalWake: { ...state.terminalWake, ...change } } : state);
-      if (paused && wake.status !== 'queued' && !wake.turnId && wake.threadId) {
+      const pending = store.state(id);
+      if (pending.terminalWake?.id !== wake.id) return;
+      const obsolete = obsoleteCredentialWake(pending);
+      const clearWake = () => store.updateState(id, state => state.terminalWake?.id === wake.id ? { ...state, terminalWake: undefined } : state);
+      if ((paused || obsolete) && wake.status !== 'queued' && !wake.turnId && wake.threadId) {
         const receiptId = await terminal.queuedReceipt(wake.threadId, wake.id);
         verifyOwner();
         if (receiptId && (!wake.receiptId || wake.receiptId === receiptId)
           && await terminal.deleteQueued(wake.threadId, receiptId)) {
-          updateWake({ status: 'queued', receiptId: undefined, threadId: undefined });
+          if (obsolete) clearWake();
+          else updateWake({ status: 'queued', receiptId: undefined, threadId: undefined });
         }
         return;
       }
       if (wake.status === 'queued') {
         if (paused) return;
-        if (!terminalWakeEnabled(store.get(id), wake)) {
-          store.updateState(id, state => state.terminalWake?.id === wake.id ? { ...state, terminalWake: undefined } : state);
+        if (obsolete || !terminalWakeEnabled(store.get(id), wake)) {
+          clearWake();
           return;
         }
         const resume = store.state(id).resume;

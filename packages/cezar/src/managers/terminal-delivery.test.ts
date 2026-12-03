@@ -269,6 +269,23 @@ linux('acknowledges only worker events seen by a completed native turn', async (
   expect(queued).toHaveLength(1);
 });
 
+linux('retracts an admitted credential wake after withdrawal and preserves other pending work', async () => {
+  const expired = { ledger: 'credential:sales/plan:wait', line: 'Retry supplier' };
+  const worker = { ledger: 'worker-done', line: 'Verify independent work' };
+  const wake = { id: randomUUID(), status: 'queued' as const, generation: owner.generation,
+    text: 'Retry supplier, then verify work', ledgers: [expired.ledger, worker.ledger] };
+  store.updateState(id, state => ({ ...state, followups: [expired, worker], terminalWake: wake }));
+  await sync();
+  expect(queued.map(row => row.clientUserMessageId)).toEqual([wake.id]);
+  store.updateState(id, state => ({ ...state, followups: [worker] }));
+  turns.push({ id: 'interrupted', status: 'interrupted', items: [] });
+  await sync();
+  expect(startedReceipts).toEqual([]);
+  expect(queued).toEqual([]);
+  expect(store.state(id).terminalWake).toBeUndefined();
+  expect(store.state(id).followups).toEqual([worker]);
+});
+
 linux('recovers a scheduled job receipt separately from worker follow-ups and attributes its reply', async () => {
   const job = { id: 'daily', name: 'Sales totals', prompt: 'Check totals', everyMinutes: 5, enabled: true };
   const runAt = new Date().toISOString();
