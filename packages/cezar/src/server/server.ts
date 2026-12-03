@@ -10247,19 +10247,7 @@ export function createAppParts(deps: ServerDeps) {
       return screen?.matches(manager) ? screen : undefined;
     },
     reopenScreen: async (id, resume) => { await joinManagerScreen(id, { resume }); },
-    reopenTerminal: async (manager, owner) => {
-      if (operatorTerminalRefusal(undefined) || (manager.runner ?? (await loadConfig(owner.root)).defaultRunner) !== 'codex') return;
-      const runId = managerTerminalOwner(manager.id);
-      if (terminalSessions.listFor(runId).some(session => session.exitCode === null)) return;
-      const account = await handoffEnv('codex', manager.agentProfile);
-      if ('error' in account) throw new Error(account.error);
-      const result = await terminalSessions.create({
-        runId, cwd: owner.root, label: 'Project manager · Codex', program: terminalRecoveryProgram(owner.generation),
-        env: { ...account.env, CODEX_THREAD_ID: '', CLAUDECODE: '', CEZ_MANAGER_ID: '', CEZ_TASK_ID: '', CEZ_RUN_ID: '' },
-      });
-      if (!result.ok) throw new Error(result.reason);
-      registerTerminalTopic(result.session.id);
-    },
+    reopenTerminal: async (manager, owner) => { await joinManagerScreen(manager.id, { recoverCodex: owner.generation }); },
     // Every manager acts like the user's own agent, and every project gets one (opt out with 0).
     autonomousDefault: process.env.CEZ_MANAGER_AUTONOMOUS_DEFAULT !== '0',
     autoProjectManagers: process.env.CEZ_AUTO_PROJECT_MANAGERS !== '0',
@@ -10617,12 +10605,14 @@ export function createAppParts(deps: ServerDeps) {
     shell?: { runner: 'codex'; args: string[] } | { runner: 'opencode' | 'claude' };
     experimentalClaude?: true;
     resume?: ManagedScreenResume;
+    recoverCodex?: string;
   };
-  async function connectManagerScreen(id: string, { shell, experimentalClaude, resume }: ScreenRequest) {
+  async function connectManagerScreen(id: string, { shell, experimentalClaude, resume, recoverCodex }: ScreenRequest) {
     if (operatorTerminalRefusal(undefined)) return { kind: 'ordinary' as const };
     const selection = await screenProject(id);
     if (!selection || (shell && selection.configured !== shell.runner)) return { kind: 'ordinary' as const };
     const { manager, root, configured } = selection;
+    if (recoverCodex && configured !== 'codex') return { kind: 'ordinary' as const };
     if (resume) {
       const pending = resume.runner === 'claude' ? pendingClaude(manager, managerStore) : openCodeScreens.pendingSession(manager);
       if (configured !== resume.runner || pending?.sessionId !== resume.sessionId || pending.root !== root) return { kind: 'ordinary' as const };
@@ -10698,6 +10688,7 @@ export function createAppParts(deps: ServerDeps) {
       } catch (error) { await screen.close(); throw error; }
     }
     const prior = eligibleTerminalOwner(manager, managerStore.dir(id), 'recoverable');
+    if (recoverCodex && (prior?.generation !== recoverCodex || prior.root !== root)) return { kind: 'ordinary' as const };
     if (!await configureTerminalHook(root, 'auto')) return { kind: 'ordinary' as const };
     const result = await terminalSessions.create({
       runId, cwd: root, label: 'Project manager · Codex', program: prior ? terminalRecoveryProgram(prior.generation) : terminalScreenProgram(id, shell?.runner === 'codex' ? shell.args : undefined),
@@ -10714,7 +10705,7 @@ export function createAppParts(deps: ServerDeps) {
     if (existing) {
       const state = await existing.ready;
       if (existing.request.shell?.runner !== request.shell?.runner || existing.request.experimentalClaude !== request.experimentalClaude
-        || existing.request.resume?.runner !== request.resume?.runner || existing.request.resume?.sessionId !== request.resume?.sessionId) return joinManagerScreen(id, request);
+        || existing.request.recoverCodex !== request.recoverCodex || existing.request.resume?.runner !== request.resume?.runner || existing.request.resume?.sessionId !== request.resume?.sessionId) return joinManagerScreen(id, request);
       return state.kind === 'terminal' ? { ...state, created: false } : state;
     }
     const ready = connectManagerScreen(id, request).finally(() => connectingScreens.delete(id));
@@ -10896,8 +10887,8 @@ export function createAppParts(deps: ServerDeps) {
         }
         if (reactivate === true && managerStore.get(id)?.inactive) await managerEngine.update(id, { active: true });
         if (deps.semaphore?.releaseHold?.current()) return c.json({ error: 'Wait for the harness release before sending a manager message.' }, 409);
-        const starting = await connectingScreens.get(id)?.ready;
-        const pty = starting?.kind === 'terminal' ? starting.session.id : screenTerminals.get(id);
+        await connectingScreens.get(id)?.ready;
+        const pty = screenTerminals.get(id);
         const opening = pty && terminalSessions.get(pty)?.exitCode === null ? pty : undefined;
         if (!managerEngine.send(id, text, attachments, askId, opening, messageId)) return c.json(MANAGER_NOT_FOUND, 404);
         return c.json((answered = { ok: true as const, attachments: attachments.length }));

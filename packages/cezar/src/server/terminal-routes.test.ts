@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { ManagerEngine } from '../managers/engine.ts';
+import { hookCommand } from '../managers/terminal-hook.ts';
 import { claimTerminalOwner } from '../managers/terminal-owner.ts';
 import { ManagerStore } from '../managers/store.ts';
 import { RunStore } from '../runs/store.ts';
@@ -244,6 +245,50 @@ describe('the workspace terminal routes', () => {
         expect(commands).toHaveLength(1);
       } finally { lease.close(); }
     } finally { await engine.shutdown(); vi.unstubAllEnvs(); }
+  });
+
+  it.runIf(process.platform === 'linux')('attaches a desktop arriving during an unattended Codex restart to the same terminal', async () => {
+    const home = join(repoRoot, 'home');
+    vi.stubEnv('CEZ_HOME', home);
+    mkdirSync(home);
+    writeFileSync(join(home, 'config.json'), JSON.stringify({ projects: [{ id: 'sales', name: 'Sales', root: repoRoot }] }));
+    mkdirSync(join(repoRoot, '.codex'));
+    writeFileSync(join(repoRoot, '.codex/hooks.json'), JSON.stringify({ hooks: { SessionStart: [
+      { hooks: [{ type: 'command', command: hookCommand() }] },
+    ] } }));
+    let engine!: ManagerEngine;
+    const app = makeApp({ onManagerEngine: created => { engine = created; } });
+    const create = sessions.create.bind(sessions);
+    let signalStart!: () => void;
+    let release!: () => void;
+    const started = new Promise<void>(resolve => { signalStart = resolve; });
+    const opening = new Promise<void>(resolve => { release = resolve; });
+    vi.spyOn(sessions, 'create').mockImplementationOnce(async options => {
+      signalStart();
+      await opening;
+      return create(options);
+    });
+    try {
+      const manager = await engine.create({ instructions: 'Lead', projects: ['sales'], autonomous: true, runner: 'codex', cronMinutes: 0 });
+      if ('error' in manager) throw Error(manager.error);
+      const records = new ManagerStore();
+      const owner = claimTerminalOwner(records.dir(manager.id), 'sales', repoRoot, '/unused', vi.fn(), { args: [] });
+      owner.bind(randomUUID(), 'fixture-policy');
+      owner.close();
+      engine.send(manager.id, 'Finish the approved work');
+      await started;
+      const visit = apiRequest(app, '/api/v1/workspace/managers/' + manager.id + '/connect-terminal', {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+      });
+      // Give the desktop a chance to launch a second PTY while the first is still opening.
+      await Promise.race([visit, new Promise(resolve => setTimeout(resolve, 100))]);
+      release();
+      const response = await visit;
+      expect(await response.json()).toMatchObject({ kind: 'terminal', created: false });
+      expect(commands).toHaveLength(1);
+      expect(commands[0]?.args.slice(-2)).toEqual(['recover', owner.generation]);
+      expect(records.messages(manager.id).at(-1)).toMatchObject({ text: 'Finish the approved work', terminalDelivery: { status: 'queued' } });
+    } finally { release(); await engine.shutdown(); vi.unstubAllEnvs(); }
   });
 
   it('opens the saved manager chat in its own terminal and releases it on native exit', async () => {

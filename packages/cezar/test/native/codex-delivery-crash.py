@@ -262,8 +262,24 @@ requires_openai_auth=false
             wait('native exit command', lambda: '/exit' in tmux('capture-pane', '-p', '-t', 'owner'))
             tmux('send-keys', '-t', 'owner', 'Enter')
             wait('old owner released', lambda: not owner())
+            if boundary == 'queued':
+                followup = 'Please confirm the completed order'
+                call(route + '/messages', {'text': followup, 'idempotencyKey': str(uuid.uuid4())})
+                wait('unattended replacement', lambda: (o if (o := owner()) and o['generation'] != old['generation'] else None))
             screen = call(route + '/connect-terminal', {})
             assert screen['kind'] == 'terminal', screen
+            if boundary == 'queued':
+                assert not screen['created'], screen
+                again = call(route + '/connect-terminal', {})
+                assert not again['created'] and again['session']['id'] == screen['session']['id']
+                def followup_delivered():
+                    row, = [m for m in call(route + '/messages')['messages'] if m.get('text') == followup]
+                    return row.get('terminalDelivery', {}).get('status') == 'delivered'
+                wait('follow-up on the shared replacement', followup_delivered)
+                active = [s['id'] for s in call(route + '/native-terminal')['sessions'] if s['exitCode'] is None]
+                assert active == [screen['session']['id']], active
+                assert len(starts.read_text().splitlines()) == len(effects.read_text().splitlines()) == 1
+                print('Two desktop visits joined the unattended replacement. The follow-up was delivered and the worker ran once.', flush=True)
             new = wait('replacement bound', lambda: (o if (o := owner()) and o['generation'] != old['generation'] else None))
         else:
             # The service must already have recovered without a screen request.
