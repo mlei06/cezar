@@ -2598,16 +2598,20 @@ export class ManagerEngine {
       ? taskBudgetExcerpt(dataDir, run)
       : event.state === 'done' || event.state === 'review' || event.state === 'needs-you' ? finalAssistantText(dataDir, run.id) : undefined;
     const clipped = final && final.length > TASK_REPORT_TEXT_LIMIT ? `${final.slice(0, TASK_REPORT_TEXT_LIMIT)}…` : final;
-    const important = event.state === 'failed' || event.state === 'needs-you';
+    const shouldWake = manager.followUp !== false && event.state !== 'cancelled' && !resumes && !this.inactive(id);
+    const ownsBlocker = shouldWake && manager.autonomous && managerAccessOf(manager, projectId) === 'write';
+    const important = !ownsBlocker && (event.state === 'failed' || event.state === 'needs-you');
     const switched = run.agentSwitch?.summary;
     const askId = event.state === 'needs-you' ? openTaskAskId(run) : undefined;
     // The id a relayed card names, so the inbox shows one question, not two (Questions inbox spec).
     const relay = askId ? ` Its open question's id is "${askId}": a card that asks it for the task declares "about":[{"task":"${projectId}/${run.id}","ask":"${askId}"}].` : '';
-    const line = `${card} "${title}": ${state}${clipped && !isBudget ? ' Its final message is on the card; `cez-manager task` reads the rest.' : ''}${relay}`;
+    const question = ownsBlocker && askId
+      ? ` Answer the worker's question ${askId} with cez-manager task answer. If you need more evidence, inspect the task and decide.`
+      : relay;
+    const line = `${card} "${title}": ${state}${clipped && !isBudget ? ' Its final message is on the card; `cez-manager task` reads the rest.' : ''}${question}`;
     // The follow-up acts on what the task said, so it gets the words, not just the state.
     const excerpt = final ? (final.length > FOLLOWUP_EXCERPT_LIMIT ? `${final.slice(0, FOLLOWUP_EXCERPT_LIMIT)}…` : final) : undefined;
     const followup = excerpt ? `${line}${isBudget ? BUDGET_REPORT_MARK : FINAL_MESSAGE_MARK}${excerpt}` : line;
-    const shouldWake = manager.followUp !== false && event.state !== 'cancelled' && !resumes && !this.inactive(id);
     if (shouldWake) {
       store.updateState(id, (current) => ({
         ...current,

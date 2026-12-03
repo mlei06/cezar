@@ -5333,6 +5333,17 @@ describe('ManagerEngine', () => {
     });
     afterEach(() => rmSync(root, { recursive: true, force: true }));
 
+    it('wakes the autonomous manager on a failed worker without raising a client alert', async () => {
+      const engine = followedEngine();
+      const id = await started(engine);
+      await engine.update(id, { autonomous: true, projects: ['alpha'] });
+      engine.taskChanged('alpha', dataDir(), run({ id: 'new-run', status: 'failed', error: 'Missing checkout', finishedAt: later(1) }), () => undefined);
+      expect(cards(id)[0]?.taskReport?.state).toBe('failed');
+      expect(cards(id)[0]?.important).toBeUndefined();
+      expect(store.state(id).followups).toHaveLength(1);
+      expect(raised).toEqual([]);
+    });
+
     it('posts the result card at once, then the manager follows it up in its own turn', async () => {
       const engine = followedEngine();
       const id = await started(engine);
