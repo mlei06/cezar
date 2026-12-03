@@ -52,8 +52,11 @@ export function ManagerNativeTerminal({ id, preferChat }: { id: string; preferCh
     onSuccess: () => { setFullAccess(false); void state.refetch() },
   })
   if (!caps?.terminal || caps.singleProject) return null
-  const session = state.data?.sessions.find((entry) => entry.exitCode === null) ?? state.data?.sessions.at(-1)
-    ?? (connection.data?.kind === 'terminal' ? connection.data.session : undefined)
+  const connected = connection.data?.kind === 'terminal' ? connection.data.session : undefined
+  const sessions = state.data?.sessions
+  let session = connected
+  if (connected) session = sessions?.find(entry => entry.id === connected.id) ?? connected
+  else if (connection.data?.kind === 'ordinary') session = sessions?.find(entry => entry.exitCode === null) ?? sessions?.at(-1)
   const external = connection.data?.kind === 'external'
   return (
     <>
