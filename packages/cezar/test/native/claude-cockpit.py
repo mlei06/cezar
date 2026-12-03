@@ -1,4 +1,5 @@
 """Run the installed Claude TUI and an actual Cezar cockpit against a loopback Messages fixture."""
+from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import json
 import os
@@ -75,6 +76,11 @@ def exercise(root, model, shell=False):
         CEZ_SKILLS_AUTO_UPDATE='0', CEZ_AUTOMATIONS='0', CEZ_DRY_RUN='1', TERM='xterm-256color', LC_ALL='C.UTF-8',
         ANTHROPIC_API_KEY=key, ANTHROPIC_BASE_URL=f'http://127.0.0.1:{model.server_port}', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1',
         DISABLE_AUTOUPDATER='1', HTTP_PROXY='http://127.0.0.1:1', HTTPS_PROXY='http://127.0.0.1:1', NO_PROXY='127.0.0.1,localhost')
+    probe_bin = root / 'claude-version-probe'
+    probe_bin.write_text('#!/bin/sh\nif [ "$1" = "--version" ]; then echo "2.0.0 (Claude Code)"; exit 0; fi\nexec '
+                         + shlex.quote(claude) + ' "$@"\n')
+    probe_bin.chmod(0o700)
+    env['CEZ_CLAUDE_BIN'] = str(probe_bin)
     def api(path, body=None, token=None):
         req = urllib.request.Request(base + '/api/v1/workspace/managers' + path, data=json.dumps(body).encode() if body is not None else None,
                                      headers={'Content-Type': 'application/json', **({'x-cezar-claude-screen':token} if token else {})})
@@ -137,11 +143,18 @@ def exercise(root, model, shell=False):
             manager = api('', {'name':'Native Claude', 'instructions':'Qualification role CLAUDE-ROLE-MARKER.',
                                'projects':['sales'], 'runner':'claude', 'autonomous':True, 'cronMinutes':0})
             path = '/' + manager['id']
-            assert api(path+'/connect-terminal', {})['kind'] == 'ordinary'
+            assert api(path+'/connect-terminal', {}) == {'kind': 'ordinary', 'experimentalClaude': True}
+            probe_bin.unlink()
+            probe_bin.symlink_to(claude)
             if shell:
                 screen = enroll_shell(root, project, env, command[:4], path, api, until, seen)
             else:
-                screen = api(path+'/connect-terminal', {'experimentalClaude':True})
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    screens = list(pool.map(lambda _: api(path + '/connect-terminal', {}), range(2)))
+                screen, joined = sorted(screens, key=lambda s: s['created'], reverse=True)
+                assert screen['created'] and not joined['created'] and screen['session']['id'] == joined['session']['id']
+                assert api(path + '/connect-terminal', {'experimentalClaude': True})['session']['id'] == screen['session']['id']
+                print('Two desktop connections automatically opened and joined a single Claude terminal.', flush=True)
             assert screen['kind'] == 'terminal' and screen['session']['cwd'] == str(project), screen
             pty = path + '/native-terminal/' + screen['session']['id']
             def write(text): return api(pty + '/input', {'data':text})

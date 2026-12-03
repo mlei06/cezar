@@ -9,7 +9,7 @@ import { terminalWakeEnabled } from './terminal-wake.ts';
 export const claudeCheckpoint = z.object({ binding: z.string(), session: z.uuid(), resumable: z.boolean() });
 const registered = claudeCheckpoint.extend({ generation: z.string(), projectId: z.string(), root: z.string(), profile: z.string().optional() });
 
-/** Only a previous explicit launch can opt this manager into unattended Claude recovery. */
+/** Unattended recovery requires a session recorded by a previous project terminal. */
 export function registeredClaude(manager: Manager, dir: string, includeInactive = false) {
   if ((manager.inactive && !includeInactive) || !manager.autonomous || manager.projects === 'all' || manager.projects.length !== 1
     || (manager.runner && manager.runner !== 'claude')) return;

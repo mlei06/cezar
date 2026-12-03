@@ -10640,7 +10640,6 @@ export function createAppParts(deps: ServerDeps) {
     if (project?.manager.id !== id || existsSync(terminalOptOutFile(root))) return { kind: 'ordinary' as const };
     const savedClaude = runner === 'claude' ? registeredClaude(manager, project.dir) : undefined;
     const previousClaude = savedClaude?.root === root && savedClaude.resumable ? savedClaude.sessionId : undefined;
-    if (runner === 'claude' && shell?.runner !== 'claude' && !experimentalClaude && !previousClaude) return { kind: 'ordinary' as const, experimentalClaude: true as const };
     if (!managerEngine.canOpenProjectTerminal(id)) {
       return { kind: 'waiting' as const, reason: 'Your manager is finishing its current work. The terminal will connect automatically.' };
     }
@@ -10650,6 +10649,9 @@ export function createAppParts(deps: ServerDeps) {
     const profile = await handoffEnv(runner, manager.agentProfile);
     if ('error' in profile) throw new Error(profile.error);
     if (runner === 'claude') {
+      if (shell?.runner !== 'claude' && !experimentalClaude && !previousClaude && !await ClaudeScreen.supportsAutomaticLaunch(root, profile.env)) {
+        return { kind: 'ordinary' as const, experimentalClaude: true as const };
+      }
       const origin = await localCockpitOrigin(process.env);
       if (!origin) throw new Error('Cannot locate this local cockpit for the Claude inbox.');
       let pty: string | undefined;

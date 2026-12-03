@@ -36,6 +36,16 @@ type Reply = { text?: string; ticket?: string; ready?: boolean; finished?: boole
 type Publish = (message: ManagerMessage) => void;
 
 export class ClaudeScreen {
+  static async supportsAutomaticLaunch(cwd: string, profileEnv: NodeJS.ProcessEnv) {
+    try {
+      const { stdout } = await promisify(execFile)(resolveClaudeExecutable(), ['--version'], {
+        cwd, env: { ...process.env, ...profileEnv }, timeout: 5000,
+      });
+      // The native cockpit fixture covers this release's foreground identity, hooks and transcript.
+      return stdout.trim() === '2.1.333 (Claude Code)';
+    } catch { return false; }
+  }
+
   readonly generation = randomUUID();
   readonly binding: string;
   private readonly token = randomBytes(32).toString('hex');
