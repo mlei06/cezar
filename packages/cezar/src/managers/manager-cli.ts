@@ -53,33 +53,36 @@ const USAGE = `cez manager — the tools of a cezar manager's agent (CEZ_MANAGER
   cez manager task retry --project <id> <run> [--runner r] [--account id] [--model m] [--effort e]
                                                  retry in place with agent flags, or start over without them
   cez manager task follow|unfollow [--project <id>] <run>
-                                                 hear when a task you did not start settles or needs the user
+                                                 hear when a task you did not start settles or needs attention
       content flags for create and say:
-        --attach-last-user-message   copy the user's newest message into the task verbatim, attachments too
+        --attach-last-user-message   copy the client's newest message into the task verbatim, attachments too
         --from-message <id>          the same for a given chat message
         --file <path> | --stdin      append the text of a file, or of stdin
         --allow-placeholder          send text holding a marker such as [transcript here] or PASTE anyway
   cez manager workflows|secrets|skills|models|agents [--project <id>] [--json]
   cez manager merge --project <id> <number> [--head <sha>] [--method merge|squash|rebase] [--title t] [--reason "…"]
-                                                 proposes a merge; the user approves it in the chat
+                                                 merge a reviewed pull request
   cez manager automation --project <id> <cez automation args>
-                                                 always paused, editing one pauses it; enable proposes;
+                                                 create or edit a paused automation, then enable it separately;
                                                  what it creates posts each run's result to this chat
                                                  (--report-mode failure-only|none, --no-report; change
                                                  it later with: report <id> --mode m | --unlink)
   cez manager job add --name <name> --every <minutes> "<prompt>"
-                                                 proposes a job; the user approves it in the chat
+                                                 schedule a recurring manager job
   cez manager job list | job remove <id>
   cez manager propose-action --connector <key> --tool <tool> --args '<json>' [--reason "…"]
-                                                 proposes one connector call (--tool may also be the full
-                                                 mcp__<key>__<tool>); the user approves it in the chat and
-                                                 cezar runs exactly that call
+                                                 request exactly one connector call (--tool may also be the full
+                                                 mcp__<key>__<tool>)
   cez manager guide [name]                     read a manager procedure (default: manage-project)
   cez manager skills --project <id>             list the project skills
   cez manager records --project <id> [--brief | --id <plan-or-note-id> | --ack-note <note-id>]
   cez manager records --project <id> --apply '<JSON command>'
-  cez manager rename "<role>"                    a short role the user recognizes it by
+  cez manager rename "<role>"                    a short role the client recognizes it by
 
+  cez manager history [--grep <text>] [--since <time>]    search this manager's past conversations
+  cez manager artifacts --project <id>                    find published files and their paths
+
+  Autonomous managers carry out permitted actions directly. When approval is required, Cezar posts a card for the client.
   Every command and subcommand takes --help.`;
 
 /** All a watch check may run; an allowlist, so a new subcommand is refused until someone decides. */
@@ -103,7 +106,7 @@ const RUN_ID_LIKE = /^[0-9a-f]{8}(?:-[0-9a-f-]+)?$/i;
 const EFFORTS = managerTaskEffortSchema.options;
 
 const CONTENT_HELP = `
-  --attach-last-user-message   copy the user's newest message into the task verbatim, attachments too
+  --attach-last-user-message   copy the client's newest message into the task verbatim, attachments too
   --from-message <id>          the same for a given chat message
   --file <path> | --stdin      append the text of a file, or of stdin
   --allow-placeholder          send text holding a marker such as [transcript here] or PASTE anyway`;
@@ -111,7 +114,7 @@ const CONTENT_HELP = `
 const SNAPSHOT_HELP = (command: string, what: string) => `cez manager ${command} [--project <id>] [--all] [--json]
 
 ${what}
-Compact by default: finished tasks the user has not opened, and all but the 20 newest finished tasks per project, are counted, not listed, and the output stops at 8000 characters.
+Compact by default: finished tasks the client has not opened, and all but the 20 newest finished tasks per project, are counted, not listed, and the output stops at 8000 characters.
   --project <id>   only this project
   --all            list everything
   --json           the data, as JSON (always everything)`;
@@ -120,7 +123,7 @@ Compact by default: finished tasks the user has not opened, and all but the 20 n
 const HELP: Record<string, string> = {
   status: SNAPSHOT_HELP('status', 'What needs attention, every task and every pull request, and the agent accounts new tasks may use with their usage-limit state.'),
   attention: SNAPSHOT_HELP('attention', 'What needs attention: waiting, failed, finished and stalled tasks, PRs and automations.'),
-  tasks: SNAPSHOT_HELP('tasks', "Every connected project's tasks, the user's own included, with their model, effort and PR."),
+  tasks: SNAPSHOT_HELP('tasks', "Every connected project's tasks, the client's own included, with their model, effort and PR."),
   prs: SNAPSHOT_HELP('prs', 'Open pull requests and their status.'),
   task: `cez manager task <run> [--project <id>]
 cez manager task create|say|switch|cancel|retry|budget|follow|unfollow …   (each takes --help)
@@ -160,7 +163,7 @@ Starts a task.
 cez manager records --project <id> --ack-note <id>  when the client explicitly asks to mark this note read
 cez manager records --project <id> --note <title> (--stdin | --file <path>) [--request-id <id>]
 cez manager records --project <id> --apply '<JSON>'
-  create-plan: objective, acceptance, nextAction, steps [{id, title, dependsOn?, taskIds?}], prerequisites?, decisions?
+  create-plan: objective, acceptance and nextAction are strings. Pass steps as [{id, title, dependsOn?, taskIds?}]. Optional prerequisites and decisions are lists of strings.
   update-plan: id, revision, objective?, acceptance?, nextAction?, status?, blocker?, decision?, addSteps?
   update-step: id, revision, stepId, state?, taskIds?, evidence?
   withdraw-plan: id, revision, instruction (quote the client's withdrawal), finishInFlight (true to let running workers finish, false to stop them)
@@ -186,12 +189,12 @@ Messages a running task, or continues a finished one with the text.
 Choose at least one agent flag. Switches a queued task before it starts, interrupts a live agent turn,
 or continues a settled task with its conversation. Keeps the run id, worktree, branch, and history.
 The choice applies to unfinished agent steps that use the replaced runner.
-Only a task this manager started, unless the user allowed "Cancel or switch any task" in its settings.`,
+Only a task this manager started, unless the client allowed "Cancel or switch any task" in its settings.`,
   'task finish': 'cez manager task finish --project <id> <run> — accept a task in review or close a supervised idle session after verifying its work.',
   'task cancel': `cez manager task cancel --project <id> <run> [--reason "…"]
 
 Stops the task and every task it dispatched, and marks them cancelled. Their worktree and branch stay.
-Only a task this manager started, unless the user allowed "Cancel or switch any task" in its settings.
+Only a task this manager started, unless the client allowed "Cancel or switch any task" in its settings.
   --project <id>     the task's project
   --reason "…"       why; kept on the task and shown in the cockpit`,
   'task retry': `cez manager task retry --project <id> <run> [--runner r] [--account id] [--model m] [--effort e]
@@ -201,7 +204,7 @@ With no agent flags, start a new task with the same objective, workflow, runner,
   --project <id>     the task's project`,
   'task follow': `cez manager task follow [--project <id>] <run>
 
-Hear when a task you did not start finishes, fails or needs the user: cezar posts its card here, then wakes you.
+Hear when a task you did not start finishes, fails or needs attention: cezar posts its card here, then wakes you.
   --project <id>     the task's project; found from the snapshot when omitted`,
   'task unfollow': `cez manager task unfollow [--project <id>] <run>
 
@@ -219,7 +222,7 @@ For review-only work pick a read-only one (review-pr when it exists).
   agents: 'cez manager agents [--project <id>] [--json] — task accounts and usage limits.',
   merge: `cez manager merge --project <id> <number> [flags]
 
-Proposes merging a pull request; the user approves it in the chat.
+Merge the reviewed head. An autonomous manager runs the merge directly. If client approval is required, Cezar posts a card.
   --project <id>     the project
   --head <sha>       the full head SHA you reviewed; refused if the PR moved
   --method <m>       merge | squash | rebase
@@ -235,22 +238,22 @@ change it later with: report <id> --mode m | --unlink). See cez automation schem
 Saved prompts this manager runs on a cadence.`,
   'job add': `cez manager job add --name <name> --every <minutes> "<prompt>"
 
-Proposes a saved job; the user approves it in the chat.
+Schedule a recurring manager job. If client approval is required, Cezar posts a card.
   --name <name>        its name
   --every <minutes>    how often it runs (5 to 10080)`,
   'job list': 'cez manager job list\n\nThis manager\'s jobs, as JSON.',
   'job remove': 'cez manager job remove <id>\n\nRemoves a job.',
   'propose-action': `cez manager propose-action --connector <key> --tool <tool> --args '<json>' [--reason "…"]
 
-Proposes one connector call; the user approves it in the chat and cezar runs exactly that call.
+Request one connector call with these exact arguments. If client approval is required, Cezar posts a card.
   --connector <key>  the connector
   --tool <tool>      the tool, or the full mcp__<key>__<tool>
   --args '<json>'    the tool's input, a JSON object
   --reason "…"       why, shown on the card`,
-  rename: 'cez manager rename "<role>"\n\nA short role the user recognizes this manager by, e.g. "Coding Manager".',
+  rename: 'cez manager rename "<role>"\n\nA short role the client recognizes this manager by, e.g. "Coding Manager".',
   memory: `cez manager memory list | set | remove   (each takes --help)
 
-What you carry into every new session: the user's preferences, feedback on how you work, standing decisions and pointers to ongoing work. Never task output or transcripts. ${MANAGER_MEMORY_LIMITS.entries} entries and ${MANAGER_MEMORY_LIMITS.bytes} bytes at most.`,
+What you carry into every new session: the client's preferences, feedback on how you work, standing decisions and pointers to ongoing work. Never task output or transcripts. ${MANAGER_MEMORY_LIMITS.entries} entries and ${MANAGER_MEMORY_LIMITS.bytes} bytes at most.`,
   'memory list': 'cez manager memory list [--json]\n\nEvery entry: key, kind, text, why.',
   'memory set': `cez manager memory set <key> --kind preference|feedback|decision|pointer [--why "…"] "<text>"
 
@@ -447,8 +450,8 @@ async function contentOf(words: string[], values: ContentValues, io: ManagerCliI
 }
 
 const forwardedLine = (forwarded: ManagerForwarded): string =>
-  `forwarded the user's message ${forwarded.messageId} verbatim: ${forwarded.chars} characters, ${forwarded.attachments} attachment${forwarded.attachments === 1 ? '' : 's'}`
-  + (forwarded.skipped?.length ? `. Too large to forward, tell the user: ${forwarded.skipped.join(', ')}` : '');
+  `forwarded the client's message ${forwarded.messageId} verbatim: ${forwarded.chars} characters, ${forwarded.attachments} attachment${forwarded.attachments === 1 ? '' : 's'}`
+  + (forwarded.skipped?.length ? `. Too large to forward, tell the client: ${forwarded.skipped.join(', ')}` : '');
 
 export async function runManagerCommand(
   args: string[],
@@ -528,10 +531,10 @@ export async function runManagerCommand(
     }
     if (proposed.result) io.log(proposed.result);
     io.log(waiting
-      ? `already pending ${proposed.actionId} (proposed ${waiting.at}): ${what} still waits for the user's approval on that card, earlier in the chat. No new card was added; point the user to it instead of asking again.`
-      : `proposed ${proposed.actionId}: ${what} waits for the user's approval in the chat`);
+      ? `already pending ${proposed.actionId} (proposed ${waiting.at}): ${what} still waits for the client's approval on that card, earlier in the chat. No new card was added; point the client to it instead of asking again.`
+      : `proposed ${proposed.actionId}: ${what} waits for the client's approval in the chat`);
     if (proposed.replaced?.length) io.log(`replaced ${proposed.replaced.join(', ')}: the older card for the same target was closed, only the new one waits.`);
-    if (proposed.alsoWaitingIn?.length) io.log(`also waiting in ${proposed.alsoWaitingIn.join(', ')}: another manager's chat has a card for the same target. Either approval does it; say so to the user.`);
+    if (proposed.alsoWaitingIn?.length) io.log(`also waiting in ${proposed.alsoWaitingIn.join(', ')}: another manager's chat has a card for the same target. Either approval does it; tell the client which chats have it.`);
   };
   const printJson = (value: unknown) => io.log(JSON.stringify(value, null, 2));
 
@@ -618,14 +621,14 @@ export async function runManagerCommand(
           const hidden = data.attention.length - attention.length;
           if (attention.length === 0) lines.push(hidden > 0 ? 'Nothing needs attention besides finished tasks.' : 'Nothing needs attention.');
           for (const item of attention) lines.push(`${item.kind}  ${item.projectId}  ${item.runId ?? (item.number !== undefined ? `#${item.number}` : '')}  ${item.title}${item.detail ? ` — ${item.detail}` : ''}`);
-          if (hidden > 0) lines.push(`(${hidden} finished task${hidden === 1 ? '' : 's'} the user has not opened yet: --all lists them)`);
+          if (hidden > 0) lines.push(`(${hidden} finished task${hidden === 1 ? '' : 's'} the client has not opened yet: --all lists them)`);
         }
         if (command === 'status' || command === 'tasks') {
           for (const project of projects) {
             const { shown, hidden } = values.all ? { shown: project.tasks, hidden: 0 } : recentTasks(project.tasks);
             for (const task of shown) {
               const facts = [
-                task.startedBy === 'manager' ? `by ${task.startedByManager ?? 'a manager'}` : 'by the user',
+                task.startedBy === 'manager' ? `by ${task.startedByManager ?? 'a manager'}` : 'by the client',
                 (task.model || task.actualModel) && `${taskModelLabel(task.model, task.actualModel)}${task.effort ? `/${task.effort}` : ''}`,
                 task.prNumber !== undefined && `PR #${task.prNumber}`,
                 task.childCount > 0 && `${task.childCount} dispatched`,
@@ -759,7 +762,7 @@ export async function runManagerCommand(
           const { values, positionals } = parse('task cancel', taskArgs, { project: { type: 'string' }, reason: { type: 'string' } }, true);
           const [runId, ...extra] = positionals;
           if (!runId || extra.length > 0) fail('usage: cez manager task cancel --project <id> <run> [--reason "…"]');
-          if (env.CEZ_MANAGER_TURN === 'watch') fail('a watch check is read-only: ask the user instead');
+          if (env.CEZ_MANAGER_TURN === 'watch') fail('a watch check is read-only: report this action for the project manager to handle');
           const projectId = await projectForRun(values.project, runId);
           const result = await call<ManagerCancelTaskResponse>('/task-cancel', { method: 'POST', body: { projectId, runId, ...(values.reason ? { reason: values.reason } : {}) } });
           const children = result.children.length > 0 ? `, and ${result.children.length} dispatched task${result.children.length === 1 ? '' : 's'}: ${result.children.join(', ')}` : '';
@@ -774,7 +777,7 @@ export async function runManagerCommand(
           }, true);
           const [runId, ...extra] = positionals;
           if (!runId || extra.length > 0) fail('usage: cez manager task budget <run> [--tokens N] [--minutes N] [--usd N]');
-          if (env.CEZ_MANAGER_TURN === 'watch') fail('a watch check is read-only: ask the user instead');
+          if (env.CEZ_MANAGER_TURN === 'watch') fail('a watch check is read-only: report this action for the project manager to handle');
           const budget = runBudgetSchema.safeParse({
             ...(values.tokens !== undefined ? { tokens: Number(values.tokens) } : {}),
             ...(values.minutes !== undefined ? { minutes: Number(values.minutes) } : {}),
@@ -794,7 +797,7 @@ export async function runManagerCommand(
           const effort = effortOf(values.effort);
           const { runner, account, model } = values;
           if (sub === 'switch' && !(runner || account || model || effort)) fail('choose at least one of --runner, --account, --model or --effort');
-          if (env.CEZ_MANAGER_TURN === 'watch') fail('a watch check is read-only: ask the user instead');
+          if (env.CEZ_MANAGER_TURN === 'watch') fail('a watch check is read-only: report this action for the project manager to handle');
           const projectId = await projectForRun(values.project, runId);
           const created = await call<ManagerCreateTaskResponse>(`/task-${sub}`, {
             method: 'POST', body: { projectId, runId, runner, agentProfile: account, model, effort },
@@ -810,7 +813,7 @@ export async function runManagerCommand(
           const projectId = await projectForRun(values.project, runId);
           await call<ManagerFollowTaskResponse>('/follows', { method: 'POST', body: { projectId, runId, follow: sub === 'follow' } });
           io.log(sub === 'follow'
-            ? `following ${runId}: cezar posts its card here when it finishes, fails or needs the user, then wakes you`
+            ? `following ${runId}: cezar posts its card here when it finishes, fails or needs attention, then wakes you`
             : `no longer following ${runId}`);
           return 0;
         }
@@ -829,7 +832,7 @@ export async function runManagerCommand(
       case 'rename': {
         const name = rest.join(' ').trim();
         if (!name) fail('usage: cez manager rename "<role>"');
-        if (env.CEZ_MANAGER_TURN === 'watch') fail('a watch check is read-only: ask the user instead');
+        if (env.CEZ_MANAGER_TURN === 'watch') fail('a watch check is read-only: report this action for the project manager to handle');
         await call('', { method: 'PATCH', body: { name } });
         io.log(`renamed to ${name}`);
         return 0;
@@ -982,8 +985,8 @@ export async function runManagerCommand(
           return 0;
         }
         if (forwarded.includes('--enable')) fail('a manager creates automations paused: drop --enable, then propose it with `cez manager automation enable <id>`');
-        if (forwarded.includes('--execute') || (sub && REFUSED_AUTOMATION.has(sub))) fail('a manager cannot launch or delete automations: ask the user to do it in the cockpit');
-        if (env.CEZ_MANAGER_TURN === 'watch' && !(sub && READ_ONLY_AUTOMATION.has(sub))) fail('a watch check is read-only: ask the user instead');
+        if (forwarded.includes('--execute') || (sub && REFUSED_AUTOMATION.has(sub))) fail('a manager cannot launch or delete automations: the client can do this in the cockpit');
+        if (env.CEZ_MANAGER_TURN === 'watch' && !(sub && READ_ONLY_AUTOMATION.has(sub))) fail('a watch check is read-only: report this action for the project manager to handle');
         if (!(sub && READ_ONLY_AUTOMATION.has(sub)) && managerAccessOf(await call<Manager>(''), project.projectId) === 'read') {
           fail(`${project.projectId} is read-only for this manager: it cannot set up automations there`);
         }
@@ -1100,7 +1103,7 @@ export async function runManagerCommand(
           return 0;
         }
         if (sub === 'set' || sub === 'remove') {
-          if (env.CEZ_MANAGER_TURN === 'watch') fail('a watch check is read-only: ask the user instead');
+          if (env.CEZ_MANAGER_TURN === 'watch') fail('a watch check is read-only: report this action for the project manager to handle');
         }
         if (sub === 'set') {
           const { values, positionals } = parse('memory set', memoryArgs, { kind: { type: 'string' }, why: { type: 'string' } }, true);

@@ -13,7 +13,7 @@ const GOAL = 'Analyze my work for my self-assessment.';
 describe('watchPrompt and the manager goal', () => {
   it('carries the goal, its precedence over the default role, and the quiet reply when nothing serves it', () => {
     const prompt = watchPrompt(snapshot, [pr], '', [], `  ${GOAL}\n`);
-    expect(prompt).toContain(`The user created you for this goal, and it takes precedence over the default role of watching pull requests and proposing merges:\n${GOAL}\n`);
+    expect(prompt).toContain(`The client gave you this goal. Use it to decide what to watch.\n${GOAL}\n`);
     expect(prompt).toContain('Raise only what serves that goal.');
     expect(prompt).toContain('Anything in the snapshot that does not serve it, open pull requests and failing tasks included, is not your concern on this check');
     expect(prompt).toContain('never ask whether to merge or review it unless the goal asks for that');
@@ -26,7 +26,7 @@ describe('watchPrompt and the manager goal', () => {
       const prompt = watchPrompt(snapshot, [pr], '', [], goal);
       expect(prompt).not.toContain('takes precedence');
       expect(prompt).not.toContain('Raise only what serves');
-      expect(prompt).toMatch(/SNAPSHOT-[0-9a-f]{12}\n\nTell the user, briefly, what deserves their attention and why/);
+      expect(prompt).toMatch(/SNAPSHOT-[0-9a-f]{12}\n\nTell the client what needs their attention and why/);
       expect(prompt).toContain(`If nothing deserves them, reply with exactly ${MANAGER_QUIET}`);
     }
   });
@@ -46,8 +46,8 @@ describe('managerSystemPrompt and the manager goal', () => {
   });
 
   it('includes the owner goal when set and leaves it out when blank', () => {
-    expect(managerSystemPrompt(manager(GOAL), [])).toContain(`What the user wants from you (your goal, which takes precedence over the default role above):\n${GOAL}`);
-    expect(managerSystemPrompt(manager(' '), [])).not.toContain('What the user wants from you');
+    expect(managerSystemPrompt(manager(GOAL), [])).toContain(`The client’s goal takes precedence over the default role above.\n${GOAL}`);
+    expect(managerSystemPrompt(manager(' '), [])).not.toContain('The client’s goal takes precedence');
   });
 
   it('carries the global instructions after the goal, and nothing when they are blank', () => {

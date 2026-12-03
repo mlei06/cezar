@@ -1451,7 +1451,7 @@ describe('ManagerEngine', () => {
       await settled(engine);
       const prompt = backend.specs[0]?.userPrompt ?? '';
       expect(prompt).toContain('New attention items: 150');
-      expect(prompt).toContain('it takes precedence over the default role of watching pull requests and proposing merges:\nWatch\n');
+      expect(prompt).toContain('The client gave you this goal. Use it to decide what to watch.\nWatch\n');
       expect(prompt).toMatch(/"newItemsNotShown":[1-9][0-9]*/);
       expect(prompt).toContain('Nightly 149');
       expect(prompt).not.toContain('Nightly 10"');
@@ -2726,7 +2726,7 @@ describe('ManagerEngine', () => {
       const cold = await turn(engine, id, 'status?', reply('All green.'));
       expect(cold.resume).toBeUndefined();
       expect(cold.userPrompt).toContain('This is a new session');
-      expect(cold.userPrompt).toContain('User: and the next one?');
+      expect(cold.userPrompt).toContain('Client: and the next one?');
       expect(cold.userPrompt).toContain('You: On it.');
       expect(cold.userPrompt).toContain('cez-manager history');
       expect(store.state(id).sessions.chat).toMatchObject({ turns: 1 });

@@ -402,7 +402,7 @@ describe('cez manager', () => {
       const { run, calls, logs } = harness();
       expect(await run('task', 'create', '--title', 'Notes', '--attach-last-user-message', 'File', 'this')).toBe(0);
       expect(calls.at(-1)?.body).toEqual({ projectId: 'alpha', task: 'File this', title: 'Notes', fromMessage: 'last' });
-      expect(logs.join('\n')).toContain('forwarded the user\'s message u1 verbatim: 20000 characters, 1 attachment');
+      expect(logs.join('\n')).toContain('forwarded the client\'s message u1 verbatim: 20000 characters, 1 attachment');
       expect(logs.join('\n')).toContain('huge.mov');
     });
 
@@ -715,7 +715,7 @@ describe('compact listings (spec 2026-11-21-manager-short-sessions-and-memory §
   it('hides finished tasks from attention unless --all', async () => {
     const { run, logs } = harness({}, {}, [], { fetch: fetchBusy });
     expect(await run('attention')).toBe(0);
-    expect(logs).toEqual(['task-needs-you  alpha  r0  Gate', '(3 finished tasks the user has not opened yet: --all lists them)']);
+    expect(logs).toEqual(['task-needs-you  alpha  r0  Gate', '(3 finished tasks the client has not opened yet: --all lists them)']);
     logs.length = 0;
     expect(await run('attention', '--all')).toBe(0);
     expect(logs).toHaveLength(4);
