@@ -16,7 +16,7 @@ const created = z.object({ data: z.object({ id: z.string().startsWith('ses_'), l
 const endpoint = z.object({ url: z.url(), password: z.string().min(1) });
 const promptReceipt = z.object({ sessionID: z.string(), id: z.string() });
 const nativeMessage = z.object({
-  type: z.string(), id: z.string(), text: z.string().optional(),
+  type: z.string(), id: z.string(), text: z.string().optional(), outcome: z.string().optional(), finish: z.string().optional(),
   time: z.object({ created: z.number() }).optional(),
   content: z.array(z.object({ type: z.string(), text: z.string().optional() })).optional(),
 });
@@ -33,6 +33,8 @@ export interface OpenCodeTerminalMessage {
   kind: 'user' | 'assistant';
   text: string;
   at?: number;
+  replyTo?: string;
+  completed?: boolean;
 }
 
 async function terminalSettings(env: NodeJS.ProcessEnv) {
@@ -127,13 +129,30 @@ export async function prepareOpenCodeTerminal(options: {
     async messages(): Promise<OpenCodeTerminalMessage[]> {
       const result: OpenCodeTerminalMessage[] = [];
       let cursor: string | null | undefined;
+      let input: OpenCodeTerminalMessage | undefined;
+      let overlapping = false;
+      let finalReply = false;
       do {
         const query = new URLSearchParams(cursor ? { cursor } : { order: 'asc' });
         const next = page.parse(await serviceRequest(sessionPath + '/message?' + query, 'GET'));
         for (const row of next.data) {
+          if (row.type === 'idle') {
+            if (input && finalReply && !overlapping && row.outcome === 'succeeded') input.completed = true;
+            input = undefined;
+            overlapping = false;
+            finalReply = false;
+          }
           if (row.type !== 'user' && row.type !== 'assistant') continue;
+          if (row.type === 'assistant' && row.finish === 'stop') finalReply = true;
           const text = row.type === 'user' ? row.text : row.content?.filter(p => p.type === 'text').map(p => p.text).join('\n');
-          if (text) result.push({ kind: row.type, id: row.id, text, at: row.time?.created });
+          if (row.type === 'user') {
+            overlapping ||= !!input;
+            input = { kind: 'user', id: row.id, text: text ?? '', at: row.time?.created };
+            if (text) result.push(input);
+          } else if (text) {
+            result.push({ kind: 'assistant', id: row.id, text, at: row.time?.created,
+              ...(input && !overlapping ? { replyTo: input.id } : {}) });
+          }
         }
         cursor = next.cursor.next;
       } while (cursor);

@@ -11,6 +11,7 @@ import { atomicWriteJsonSync } from '../workspace/config.ts';
 import { OpenCodeForegroundError, openCodeInputId, prepareOpenCodeTerminal, type OpenCodeTerminal } from './opencode-terminal.ts';
 import { terminalOptOutFile, terminalRole, writeTerminalTool, type terminalProject } from './terminal-cli.ts';
 import { takeManagerLease } from './terminal-owner.ts';
+import { finishTerminalWake, obsoleteCredentialWake, recordTerminalJobStart, terminalWakeEnabled } from './terminal-wake.ts';
 import type { ManagerStore } from './store.ts';
 
 const savedScreen = z.object({ generation: z.string().uuid(), projectId: z.string(), root: z.string(), profile: z.string().optional(), sessionId: z.string() });
@@ -22,16 +23,17 @@ export class OpenCodeScreens {
   private readonly screens = new Map<string, Screen>();
 
   get(manager: Manager | undefined) {
-    if (!manager || manager.inactive || !manager.autonomous || manager.projects === 'all' || manager.projects.length !== 1) return;
+    if (!manager || manager.inactive || !manager.autonomous || (manager.runner && manager.runner !== 'opencode')
+      || manager.projects === 'all' || manager.projects.length !== 1) return;
     const screen = this.screens.get(manager.id);
     if (screen && manager.projects[0] === screen.projectId && managerAccessOf(manager, screen.projectId) === 'write'
       && manager.agentProfile === screen.profile) return screen;
   }
 
-  registered(manager: Manager, dir: string) {
+  registered(manager: Manager, dir: string, includeInactive = false) {
     const live = this.get(manager);
     if (live) return { generation: live.generation, sessionId: live.terminal.sessionId };
-    if (manager.inactive || !manager.autonomous || manager.projects === 'all' || manager.projects.length !== 1
+    if ((manager.inactive && !includeInactive) || !manager.autonomous || manager.projects === 'all' || manager.projects.length !== 1
       || (manager.runner && manager.runner !== 'opencode')) return;
     try {
       const saved = savedScreen.parse(JSON.parse(readFileSync(join(dir, 'terminal/opencode-managed.json'), 'utf8')));
@@ -45,6 +47,8 @@ export class OpenCodeScreens {
   pendingSession(manager: Manager, store: ManagerStore) {
     const saved = this.registered(manager, store.dir(manager.id));
     if (!saved || !('root' in saved)) return;
+    const wake = store.state(manager.id).terminalWake;
+    if (wake?.threadId === saved.sessionId && wake.status !== 'uncertain' && terminalWakeEnabled(manager, wake)) return saved;
     return store.messages(manager.id).some(m => m.kind === 'user' && m.terminalDelivery?.threadId === saved.sessionId
       && m.terminalDelivery.status !== 'delivered' && m.terminalDelivery.status !== 'uncertain') ? saved : undefined;
   }
@@ -102,7 +106,7 @@ export class OpenCodeScreens {
     }
   }
 
-  async sync(store: ManagerStore, id: string, publish: (m: ManagerMessage) => void, maySubmit: () => boolean) {
+  async sync(store: ManagerStore, id: string, publish: (m: ManagerMessage) => void, maySubmit: () => boolean, now = Date.now()) {
     const current = () => this.get(store.get(id));
     const screen = current();
     if (!screen) return;
@@ -111,7 +115,16 @@ export class OpenCodeScreens {
     if (current() !== screen) return;
     const users = store.messages(id).filter(m => m.kind === 'user' && m.terminalDelivery?.threadId === terminal.sessionId);
     const sent = new Map(users.map(m => [openCodeInputId(m.id), m]));
+    const wakes = new Map<string, { jobName?: string }>();
+    const wakeFile = (nativeId: string) => join(store.dir(id), 'terminal', 'wakes', nativeId + '.json');
     for (const row of messages) {
+      if (row.kind === 'user' && /^msg_cezar_[a-f0-9]{64}$/.test(row.id) && existsSync(wakeFile(row.id))) {
+        const saved = z.object({ threadId: z.string(), jobName: z.string().optional() }).parse(JSON.parse(readFileSync(wakeFile(row.id), 'utf8')));
+        if (saved.threadId === terminal.sessionId) {
+          wakes.set(row.id, saved);
+          continue;
+        }
+      }
       const original = row.kind === 'user' && sent.get(row.id);
       if (original && original.kind === 'user' && original.terminalDelivery) {
         if (original.terminalDelivery.status !== 'delivered') publish({ ...original, terminalDelivery: {
@@ -123,8 +136,9 @@ export class OpenCodeScreens {
       const prev = store.message(id, key);
       if (nativeMessageUnchanged(prev, store.redactText(row.text))) continue;
       const base = { id: key, at: new Date(row.at ?? Date.now()).toISOString(), seq: prev?.seq ?? store.nextSeq(id), text: row.text };
+      const jobName = row.replyTo && wakes.get(row.replyTo)?.jobName;
       publish(row.kind === 'user' ? { ...base, kind: 'user' } :
-        { ...base, kind: 'assistant', turn: 'chat', streaming: false, commands: [] });
+        { ...base, kind: 'assistant', turn: jobName ? 'job' : 'chat', ...(jobName ? { jobName } : {}), streaming: false, commands: [] });
     }
     for (const m of store.messages(id)) {
       if (m.kind !== 'user' || m.terminalDelivery?.threadId !== terminal.sessionId) continue;
@@ -152,6 +166,39 @@ export class OpenCodeScreens {
       }
       if (current() !== screen) return;
       publish({ ...m, terminalDelivery: { status: 'accepted', generation, threadId: terminal.sessionId, receiptId } });
+    }
+    const state = store.state(id);
+    const wake = state.terminalWake;
+    if (!wake || wake.threadId !== terminal.sessionId || current() !== screen) return;
+    const nativeId = openCodeInputId(wake.id);
+    const seen = messages.find(row => row.kind === 'user' && row.id === nativeId);
+    const update = (status: typeof wake.status) => store.updateState(id, next => next.terminalWake?.id === wake.id
+      ? { ...next, terminalWake: { ...next.terminalWake, status, generation, ...(status === 'accepted' ? { receiptId: nativeId } : {}) } } : next);
+    if (seen?.completed) {
+      finishTerminalWake(store, id, wake);
+    } else if (seen) {
+      if (wake.status !== 'accepted') update('accepted');
+    } else if (wake.status === 'submitting') {
+      update('uncertain');
+    } else if (wake.status === 'queued') {
+      if (obsoleteCredentialWake(state) || !terminalWakeEnabled(store.get(id), wake)) {
+        store.updateState(id, next => next.terminalWake?.id === wake.id ? { ...next, terminalWake: undefined } : next);
+        return;
+      }
+      if (!maySubmit() || (state.resume && Date.parse(state.resume.at) > now) || !await terminal.foreground()) return;
+      const latest = store.state(id);
+      if (current() !== screen || !maySubmit() || latest.terminalWake?.id !== wake.id || obsoleteCredentialWake(latest)
+        || !terminalWakeEnabled(store.get(id), wake) || (latest.resume && Date.parse(latest.resume.at) > now)) return;
+      recordTerminalJobStart(store, id, wake, now);
+      atomicWriteJsonSync(wakeFile(nativeId), { threadId: terminal.sessionId, jobName: wake.job?.name });
+      update('submitting');
+      try {
+        await terminal.deliver({ id: wake.id, text: wake.text });
+      } catch (error) {
+        if (error instanceof OpenCodeForegroundError && current() === screen) update('queued');
+        throw error;
+      }
+      if (current() === screen) update('accepted');
     }
   }
 }

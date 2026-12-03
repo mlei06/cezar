@@ -2,7 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, writeFileSync } from 'node:fs';
 import { delimiter, dirname, join, resolve, sep } from 'node:path';
 import { tmpdir } from 'node:os';
-import { eligibleTerminalOwner, nativeNoteRequest, requestsNoteAcknowledgement, scopedTerminalOwner, syncTerminalDelivery, terminalWakeEnabled } from './terminal-delivery.ts';
+import { eligibleTerminalOwner, nativeNoteRequest, requestsNoteAcknowledgement, scopedTerminalOwner, syncTerminalDelivery } from './terminal-delivery.ts';
+import { terminalWakeEnabled } from './terminal-wake.ts';
 import { LifecycleConflictError, withLifecycleFileLock } from '../worktree-lifecycle/store.ts';
 import { MANAGER_LEASE_STALE_MS, takeManagerLease, terminalOwner, type TerminalOwner } from './terminal-owner.ts';
 import {
@@ -942,9 +943,20 @@ export class ManagerEngine {
     return this.deps.store.get(id)?.inactive !== undefined;
   }
 
+  private supervisionOwner(manager: Manager | undefined) {
+    if (!manager) return;
+    const dir = this.deps.store.dir(manager.id);
+    const screens = this.deps.openCodeScreens;
+    if (manager.runner === 'opencode' || screens?.get(manager)) return screens?.registered(manager, dir);
+    if (manager.runner && manager.runner !== 'codex') return;
+    if (!screens || manager.runner === 'codex') return eligibleTerminalOwner(manager, dir, 'registered');
+    return eligibleTerminalOwner(manager, dir) ?? screens.registered(manager, dir) ?? eligibleTerminalOwner(manager, dir, 'registered');
+  }
+
   /** A registered terminal retains delivery through a pause; legacy managers summarize missed reports. */
   private keepsFollowups(manager: Manager): boolean {
-    return manager.followUp !== false && (!manager.inactive || !!scopedTerminalOwner(manager, this.deps.store.dir(manager.id), 'registered'));
+    return manager.followUp !== false && (!manager.inactive || !!scopedTerminalOwner(manager, this.deps.store.dir(manager.id), 'registered')
+      || !!this.deps.openCodeScreens?.registered(manager, this.deps.store.dir(manager.id), true));
   }
 
   /** A `streaming` message at boot is a turn that died with its process — unless a second cockpit
@@ -1482,7 +1494,7 @@ export class ManagerEngine {
       this.followupTimers.delete(id);
       this.interrupt(runtime);
       // Legacy managers summarize missed work. A registered terminal keeps the batch and its retry window.
-      if (!eligibleTerminalOwner(current, store.dir(id), 'registered')) {
+      if (!this.supervisionOwner(current)) {
         this.clearResume(id, false);
         store.updateState(id, (state) => (state.followups.length === 0 ? state : {
           ...state,
@@ -1601,7 +1613,9 @@ export class ManagerEngine {
         const sources = await this.sources(manager);
         if (!sources.some(s => s.available && s.id === screen.projectId && s.root === screen.root)) return;
         await this.agentSecretEnv(sources);
-        await openCode.sync(this.deps.store, id, message => this.publishTerminal(id, message), maySubmit);
+        await openCode.sync(this.deps.store, id, message => this.publishTerminal(id, message), maySubmit, this.now());
+        const state = this.deps.store.state(id);
+        if (state.followups.length && !state.terminalWake) this.scheduleFollowup(id);
       })();
       this.settling.add(sync);
       void sync.catch(() => { /* The same input ID can be reconciled when the TUI returns. */ }).finally(() => {
@@ -1904,7 +1918,7 @@ export class ManagerEngine {
       return;
     }
     const observingTerminal = runtime.queue.every(item => item.kind === 'watch')
-      && !!eligibleTerminalOwner(this.deps.store.get(id), this.deps.store.dir(id), 'registered');
+      && !!this.supervisionOwner(this.deps.store.get(id));
     let release;
     if (observingTerminal) {
       // Only a fenced observation uses this independent lock. The interactive owner keeps the manager lease.
@@ -2795,7 +2809,7 @@ export class ManagerEngine {
       const runtime = this.runtime(id);
       if (runtime.deleted || !this.deps.store.get(id) || runtime.queue.some((item) => item.kind === 'followup')) return;
       const manager = this.deps.store.get(id)!;
-      const owner = eligibleTerminalOwner(manager, this.deps.store.dir(id), 'registered');
+      const owner = this.supervisionOwner(manager);
       if (owner) {
         this.trackTerminalTimer(this.stageTerminalWake(id, 'followup'));
         return;
@@ -2818,12 +2832,12 @@ export class ManagerEngine {
     const { store } = this.deps;
     await withLifecycleFileLock(join(store.dir(id), 'terminal', 'delivery.lock'), async () => {
       const manager = store.get(id);
-      const owner = eligibleTerminalOwner(manager, store.dir(id), 'registered');
+      const owner = this.supervisionOwner(manager);
       if (this.disposed || !manager || !owner) return;
       const state = store.state(id);
       if (state.resume && msOf(state.resume.at) > this.now()) return;
       if (state.terminalWake && (state.terminalWake.status !== 'queued' || terminalWakeEnabled(manager, state.terminalWake))) return;
-      const base = { id: randomUUID(), generation: owner.generation, status: 'queued' as const };
+      const base = { id: randomUUID(), generation: owner.generation, status: 'queued' as const, ...('sessionId' in owner ? { threadId: owner.sessionId } : {}) };
       if (kind === 'job') {
         const job = manager.jobs.filter(candidate => candidate.id !== FACTORY_REPORT_JOB && candidate.enabled
           && jobDueAt(manager, candidate) <= this.now()).sort((a, b) => jobDueAt(manager, a) - jobDueAt(manager, b))[0];
@@ -3466,7 +3480,7 @@ export class ManagerEngine {
       }
       const due = manager.jobs.filter(job => job.enabled && jobDueAt(manager, job) <= now);
       if (!due.length) continue;
-      if (eligibleTerminalOwner(manager, this.deps.store.dir(manager.id), 'registered')) {
+      if (this.supervisionOwner(manager)) {
         if (due.some(job => job.id === FACTORY_REPORT_JOB)) this.trackTerminalTimer(this.runFactoryReport(manager.id));
         if (due.some(job => job.id !== FACTORY_REPORT_JOB)) this.trackTerminalTimer(this.stageTerminalWake(manager.id, 'job'));
       } else {

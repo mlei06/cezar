@@ -49,7 +49,7 @@ describe('managed OpenCode terminal', () => {
     }
   });
 
-  async function fixture() {
+  async function fixture(rows: object[] = []) {
     const dir = await mkdtemp(join(tmpdir(), 'cez-opencode-test-'));
     dirs.push(dir);
     const bin = join(dir, 'api');
@@ -64,7 +64,10 @@ if (op === 'session.create' || op === 'session.get') {
   console.log(JSON.stringify({ data: [], cursor: {} }));
 } else if (op !== 'experimental.session.instructions.entry.put') process.exit(2);
 `, { mode: 0o700 });
-    const server = createServer((_req, res) => res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ data: [], cursor: {} })));
+    const server = createServer((req, res) => {
+      const data = req.url?.includes('/message?order=asc') ? rows : [];
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ data, cursor: {} }));
+    });
     servers.push(server);
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
@@ -96,6 +99,22 @@ if (op === 'session.create' || op === 'session.get') {
       expect(prompt).toHaveBeenCalledWith({ sessionID: handle.sessionId, id: openCodeInputId(input.id), text: input.text });
     } finally { stop(); await handle.close(); }
     await expect(handle.deliver({ id: 'later', text: 'Later' })).rejects.toThrow('closed');
+  });
+
+  it('attributes completion only to an individual input with a final reply and a successful idle event', async () => {
+    const user = (id: string) => ({ type: 'user', id, text: id });
+    const reply = (id: string) => ({ type: 'assistant', id, content: [{ type: 'text', text: 'Done' }], finish: 'stop' });
+    const idle = (outcome: string) => ({ type: 'idle', id: 'idle', outcome });
+    const terminal = await prepareOpenCodeTerminal(await fixture([
+      user('one'), reply('a'), idle('succeeded'), user('two'), idle('succeeded'),
+      user('three'), reply('b'), idle('failed'), user('four'), user('five'), reply('c'), idle('succeeded'),
+    ]));
+    try {
+      const rows = await terminal.messages();
+      expect(rows.filter(row => row.completed).map(row => row.id)).toEqual(['one']);
+      expect(rows.find(row => row.id === 'a')?.replyTo).toBe('one');
+      expect(rows.find(row => row.id === 'c')?.replyTo).toBeUndefined();
+    } finally { await terminal.close(); }
   });
 
   it('refuses an unrelated session returned on resume', async () => {

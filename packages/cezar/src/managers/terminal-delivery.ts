@@ -8,7 +8,8 @@ import { atomicWriteJsonSync } from '../workspace/config.ts';
 import { withCodexTerminal, type CodexTerminal, type CodexTerminalMessage } from './codex-terminal.ts';
 import { hasTerminalHook } from './terminal-hook.ts';
 import { liveTerminalOwner, terminalOwner, type TerminalOwner } from './terminal-owner.ts';
-import type { ManagerState, ManagerStore } from './store.ts';
+import { finishTerminalWake, obsoleteCredentialWake, recordTerminalJobStart, terminalWakeEnabled } from './terminal-wake.ts';
+import type { ManagerStore } from './store.ts';
 
 type User = Extract<ManagerMessage, { kind: 'user' }>;
 type Delivery = NonNullable<User['terminalDelivery']>;
@@ -28,17 +29,6 @@ export function scopedTerminalOwner(
   const owner = live ?? (includeClosed && terminalOwner(dir));
   if (!live && (!owner || !hasTerminalHook(owner.root) || (includeClosed === 'recoverable' && !owner.recovery?.policy))) return;
   if (owner && manager.projects[0] === owner.projectId && managerAccessOf(manager, owner.projectId) === 'write') return owner;
-}
-
-export function terminalWakeEnabled(manager: Manager | undefined, wake: NonNullable<ManagerState['terminalWake']>): boolean {
-  if (!manager || manager.inactive) return false;
-  const saved = wake.job;
-  return saved ? manager.jobs.some(job => job.id === saved.id && job.enabled) : manager.followUp !== false;
-}
-
-function obsoleteCredentialWake(state: ManagerState): boolean {
-  return state.terminalWake?.ledgers.some(ledger => ledger.startsWith('credential:')
-    && !state.followups.some(entry => entry.ledger === ledger)) ?? false;
 }
 
 /** Native clients can reserve slash commands, so the ordinary sentence is also accepted. */
@@ -145,10 +135,7 @@ export async function syncTerminalDelivery(
       }
       const observed = store.state(id).terminalWake;
       if (observed?.threadId === sourceThread && observed.turnId && pages.some(page => page.completedTurns.includes(observed.turnId!))) {
-        const heard = new Set(observed.ledgers);
-        store.updateState(id, state => state.terminalWake?.id === observed.id ? {
-          ...state, terminalWake: undefined, followups: state.followups.filter(entry => !heard.has(entry.ledger)),
-        } : state);
+        finishTerminalWake(store, id, observed);
       }
       if (latest && latest !== cursors[sourceThread]) {
         cursors[sourceThread] = latest;
@@ -254,9 +241,7 @@ export async function syncTerminalDelivery(
         if (!maySubmit() || (resume && Date.parse(resume.at) > now())) return;
         const job = wake.job;
         // The durable wake precedes the run clock. A restart between these writes finds the same input ID.
-        if (job) store.update(id, manager => ({ ...manager, jobs: manager.jobs.map(saved =>
-          saved.id === job.id && (!saved.lastRunAt || saved.lastRunAt < job.runAt)
-            ? { ...saved, lastRunAt: new Date(Math.max(Date.parse(job.runAt), now())).toISOString() } : saved) }));
+        recordTerminalJobStart(store, id, wake, now());
         atomicWriteJsonSync(wakeFile(wake.id), { ledgers: wake.ledgers, jobName: job?.name, generation: owner.generation, threadId });
         updateWake({ status: 'submitting', generation: owner.generation, threadId });
         const receiptId = await terminal.enqueue(threadId, wake.id, wake.text);
