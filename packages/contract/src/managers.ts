@@ -307,12 +307,13 @@ export const managerSchema = z.object({
 });
 export type Manager = z.infer<typeof managerSchema>;
 
-export const managerStatusSchema = z.enum(['idle', 'working', 'error']);
+export const managerStatusSchema = z.enum(['idle', 'working', 'error', 'unknown']);
 export type ManagerStatus = z.infer<typeof managerStatusSchema>;
 
 /** A manager plus what the sidebar row and the chat header show. */
 export const managerSummarySchema = managerSchema.extend({
   status: managerStatusSchema,
+  turnControl: z.literal('terminal').optional(),
   /** The registered projects `projects` resolves to right now — `all` included. */
   connectedProjectIds: z.array(z.string()),
   lastActivityAt: z.string().optional(),

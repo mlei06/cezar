@@ -10242,6 +10242,7 @@ export function createAppParts(deps: ServerDeps) {
   const openCodeScreens = new OpenCodeScreens(managerStore);
   deps.onDispose?.(() => { void openCodeScreens.dispose(); });
   const managerEngine = new ManagerEngine({
+    terminalActivity: id => claudeScreens.get(id)?.activity() ?? openCodeScreens.activity(id),
     store: managerStore, openCodeScreens, claudeScreen: manager => {
       const screen = claudeScreens.get(manager.id);
       return screen?.matches(manager) ? screen : undefined;

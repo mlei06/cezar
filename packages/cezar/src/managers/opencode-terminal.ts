@@ -10,6 +10,7 @@ import { z } from 'zod';
 import { resolveModelIdentity } from '../core/model-identity.ts';
 import { resolveOpencodeExecutable } from '../core/opencode-model-catalog.ts';
 
+import { observeOpenCodeActivity } from './opencode-activity.ts';
 import { openCodeResetHook } from './opencode-reset.ts';
 
 const run = promisify(execFile);
@@ -116,6 +117,7 @@ export async function prepareOpenCodeTerminal(options: {
     } catch { return false; }
   }
   const reset = options.reset;
+  let activity: ReturnType<typeof observeOpenCodeActivity> | undefined;
   let closeHook: (() => Promise<void>) | undefined;
   if (reset && resetSocket) {
     try {
@@ -130,6 +132,7 @@ export async function prepareOpenCodeTerminal(options: {
           if (closed || sessionId !== previous || !await confirms(proof)) throw new Error('OpenCode left the replacement conversation.');
           reset.commit(previous, next);
           sessionId = next;
+          activity?.refresh();
         } catch (error) {
           await serviceRequest(rolePath(next), 'DELETE');
           throw error;
@@ -152,7 +155,9 @@ export async function prepareOpenCodeTerminal(options: {
       throw error;
     }
   }
+  activity = observeOpenCodeActivity(origin, headers, () => sessionId, () => serviceRequest('/api/session/active', 'GET'));
   return {
+    activity: activity.activity,
     get sessionId() { return sessionId; },
     program: { file: bin, args: ['--session', sessionId] },
     env: { ...options.env, OPENCODE_CLI_CONFIG_CONTENT: JSON.stringify({ ...settings, plugins: [...settings.plugins ?? [], plugin] }) },
@@ -210,6 +215,7 @@ export async function prepareOpenCodeTerminal(options: {
     },
     async close() {
       closed = true;
+      activity.close();
       try { await closeHook?.(); }
       finally {
         await bridge.destroy();

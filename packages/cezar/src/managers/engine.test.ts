@@ -591,6 +591,27 @@ describe('ManagerEngine', () => {
       expect(backend.specs.map((spec) => [spec.model, spec.reasoningEffort])).toEqual([['opus', 'high'], ['opus', 'high']]);
     });
 
+    it('checks a native turn before restart and shows when its activity cannot be verified', async () => {
+      const gate = new RestartGate();
+      let activity: 'busy' | 'idle' | 'unknown' = 'idle';
+      const engine = makeEngine({ restartGate: gate, terminalActivity: () => activity });
+      const id = await create(engine);
+      engine.start();
+      activity = 'busy';
+      const published = () => events.filter(e => e.event === 'manager-change').at(-1)?.data as { manager?: { status?: string } } | undefined;
+      await vi.waitFor(() => expect(published()?.manager?.status).toBe('working'), { timeout: 5000 });
+      expect(await engine.summary(id)).toMatchObject({ status: 'working', turnControl: 'terminal' });
+      expect(gate.idle()).toBe(false);
+      activity = 'unknown';
+      await vi.waitFor(() => expect(published()?.manager?.status).toBe('unknown'), { timeout: 5000 });
+      expect((await engine.summary(id))?.status).toBe('unknown');
+      expect(gate.idle()).toBe(false);
+      activity = 'idle';
+      await vi.waitFor(() => expect(published()?.manager?.status).toBe('idle'), { timeout: 5000 });
+      expect((await engine.summary(id))?.status).toBe('idle');
+      expect(gate.idle()).toBe(true);
+    }, 15_000);
+
     it('a turn in flight blocks "restart when idle"; while one is pending only chat starts a turn', async () => {
       const gate = new RestartGate();
       const engine = makeEngine({ restartGate: gate });

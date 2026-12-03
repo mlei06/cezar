@@ -44,6 +44,8 @@ class Model(BaseHTTPRequestHandler):
         # OpenCode also asks the provider to title new sessions. Only the agent turn offers tools.
         if hasattr(self.server, 'primary_requests') and request.get('tools'):
             self.server.primary_requests.append(content)
+            if request['messages'][-1].get('content') == getattr(self.server, 'hold_prompt', None) and hasattr(self.server, 'finish_turn'):
+                self.server.finish_turn.wait(40)
         reply = 'Fixture reply'
         if 'ORIOLE' in content:
             reply += ' with role'

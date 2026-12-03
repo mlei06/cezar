@@ -5,6 +5,7 @@ import re
 import shlex
 import socket
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -159,9 +160,16 @@ export default { id: 'fixture.order-stamp', async setup(ctx) {
             type_text(draft)
             until('private draft on the new home screen', lambda: draft in output())
             assert all(draft not in r for r in model.requests)
+            model.hold_prompt, model.finish_turn = draft, threading.Event()
             type_text('\r')
             request = until('first native turn after reset', lambda: next((r for r in model.primary_requests
                 if json.loads(r)[-1].get('content') == draft), None))
+            def restart_blocked(): return any(manager['name'] in row for row in call('/api/v1/workspace/self-update')['restartBlockers'])
+            try:
+                until('running native keyboard turn in the manager screen', lambda: call(path)['status'] == 'working')
+                assert restart_blocked(), 'A pending restart could interrupt the OpenCode turn'
+            finally:
+                model.finish_turn.set()
             assert 'Role marker ORIOLE' in request, 'The first native prompt lost its project role'
             until('queued cockpit input follows the reset', lambda: any(m.get('text') == pending and
                   m.get('terminalDelivery', {}).get('status') == 'delivered' for m in rows()))
@@ -177,6 +185,7 @@ export default { id: 'fixture.order-stamp', async setup(ctx) {
             until('native keyboard turn mirrored under replacement session', lambda: any(
                 m.get('text') == draft and replacement in m['id'] for m in rows()))
             assert sum(json.loads(r)[-1].get('content') == pending for r in model.primary_requests) == 1
+            until('idle manager releases restart while OpenCode stays open', lambda: call(path)['status'] == 'idle' and not restart_blocked())
             type_text('\x03\x03')
             until('terminal exit', lambda: any(s.get('id') == screen['session']['id'] and
                   s['exitCode'] is not None for s in call(path + '/native-terminal')['sessions']))
@@ -230,8 +239,15 @@ export default { id: 'fixture.order-stamp', async setup(ctx) {
             until('second private draft', lambda: 'independent-editor' in terminal('capture-pane', '-p', '-t', 'second'))
             assert 'independent-editor' not in terminal('capture-pane', '-p', '-t', 'first')
             assert call(other_path, {})['session']['id'] == shared['session']['id']
+            model.hold_prompt, model.finish_turn = 'independent-editor', threading.Event()
             terminal('send-keys', '-t', 'second', 'Enter')
-            ordinary_request = until('ordinary request', lambda: next((r for r in model.requests if 'independent-editor' in r), None))
+            try:
+                ordinary_request = until('ordinary request', lambda: next((r for r in model.primary_requests
+                    if json.loads(r)[-1].get('content') == 'independent-editor'), None))
+                assert call(route + '/' + other['id'])['status'] == 'idle'
+                assert not any(other['name'] in row for row in call('/api/v1/workspace/self-update')['restartBlockers'])
+            finally:
+                model.finish_turn.set()
             assert 'Role marker ORIOLE' not in ordinary_request
             manager_dir = home / 'managers' / other['id']
             checkpoint = manager_dir / 'terminal/opencode-managed.json'

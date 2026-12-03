@@ -41,6 +41,8 @@ export class OpenCodeScreens {
 
   constructor(private readonly store: ManagerStore) {}
 
+  activity(managerId: string) { return this.screens.get(managerId)?.terminal.activity(); }
+
   get(manager: Manager | undefined) {
     if (!manager || manager.inactive || !manager.autonomous || (manager.runner && manager.runner !== 'opencode')
       || manager.projects === 'all' || manager.projects.length !== 1) return;

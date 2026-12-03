@@ -7,6 +7,10 @@ import { noteManagerChatSource } from '@/lib/manager-telemetry'
 import { ManagerAvatar } from './manager-avatar'
 import { FROM_MANAGER_LIST } from './manager-focus'
 
+const statusLabels: Record<ManagerSummary['status'], string> = {
+  working: 'Working', error: 'Check failed', idle: 'Up to date', unknown: 'Terminal status unavailable',
+}
+
 /** A directory entry has an explicit device boundary. The web page only builds entries for
  * its own server; a future native directory must supply its own composite key and navigation. */
 export type ManagerDirectoryEntry = {
@@ -22,7 +26,7 @@ export function ManagerDirectoryCard({ entry, now }: { entry: ManagerDirectoryEn
   const waiting = needsYouCount(manager)
   const inactive = isInactive(manager)
   const since = manager.inactive ? managerMessageTime(manager.inactive.since) : ''
-  const status = inactive ? `Inactive${since ? ` since ${since}` : ''}` : manager.status === 'working' ? 'Working' : manager.status === 'error' ? 'Check failed' : 'Up to date'
+  const status = inactive ? `Inactive${since ? ` since ${since}` : ''}` : statusLabels[manager.status]
   // An inactive manager's questions wait without counting; its approvals still need the user (spec 2026-11-19-manager-deactivate).
   const shownAttention = inactive ? null : attention
   const needs = inactive ? manager.pendingActions : waiting

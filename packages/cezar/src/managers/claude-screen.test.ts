@@ -47,6 +47,19 @@ it('requires the current Claude account, foreground session, launch capability a
   const original = { session, generation };
   expect(await call({ action: 'register', ...original }, 'unrelated')).toBeUndefined();
   expect(await call({ action: 'register', ...original })).toHaveProperty('text', expect.stringContaining('Check sales'));
+  const sessionDir = join(temp, 'sessions');
+  await mkdir(sessionDir, { recursive: true });
+  const activityPath = join(sessionDir, '19.json');
+  const record = { kind: 'interactive', pid: 19, sessionId: session, cwd: root, status: 'idle' };
+  expect(screen.activity()).toBe('unknown');
+  for (const different of [{ sessionId: randomUUID() }, { kind: 'worker' }, { pid: 20 }, { cwd: home }, { status: 'unrecognized' }]) {
+    await writeFile(activityPath, JSON.stringify({ ...record, ...different }));
+    expect(screen.activity()).toBe('unknown');
+  }
+  await writeFile(activityPath, JSON.stringify({ ...record, status: 'busy' }));
+  expect(screen.activity()).toBe('busy');
+  await writeFile(activityPath, JSON.stringify(record));
+  expect(screen.activity()).toBe('idle');
   const userId = randomUUID();
   store.persistMessage(id, { id: userId, seq: store.nextSeq(id), kind: 'user', text: 'Approved private brief', at: now,
     terminalDelivery: { status: 'queued', generation: screen.deliveryGeneration } });

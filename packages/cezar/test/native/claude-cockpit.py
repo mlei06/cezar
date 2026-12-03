@@ -98,6 +98,8 @@ def exercise(root, model, shell=False):
     model.markers, model.observed = {}, []
     seen = []
     read_tickets, acked_tickets, ticket_results = set(), set(), {}
+    working = threading.Event()
+    finish_reply = threading.Event()
     read_before_crash = threading.Event()
     release_provider = threading.Event()
     crash_tickets = set()
@@ -108,7 +110,10 @@ def exercise(root, model, shell=False):
         shim = next((s for s in reversed(shims) if Path(s).exists()), None)
         tickets = re.findall(r'Cezar cockpit inbox ticket ([a-f0-9-]{36})', text)
         latest_user = next((m['content'] for m in reversed(body['messages']) if m['role'] == 'user'), [])
-        if draft in json.dumps(latest_user): return 'Received your terminal message.', None
+        if draft in json.dumps(latest_user):
+            working.set()
+            finish_reply.wait(40)
+            return 'Received your terminal message.', None
         if 'persisted-keyboard-turn' in json.dumps(latest_user): return 'This turn survives a restart.', None
         if tickets and shim:
             ticket = tickets[-1]
@@ -185,9 +190,20 @@ def exercise(root, model, shell=False):
                 except urllib.error.HTTPError as err: assert err.code == 409
                 else: raise AssertionError('Retired actor was admitted')
             write('\r')
+            assert working.wait(15), 'Terminal input did not reach the model'
+            def restart_blocked():
+                with urllib.request.urlopen(base + '/api/v1/workspace/self-update', timeout=12) as response:
+                    return any(manager['name'] in text for text in json.load(response)['restartBlockers'])
+            try:
+                assert api(path)['status'] == 'working', 'Claude is working but the manager screen shows it idle'
+                assert restart_blocked(), 'A cockpit restart could interrupt the native manager turn'
+            finally:
+                finish_reply.set()
             until('native editor retained exactly the operator draft', lambda: any(draft in request for request in seen))
             until('submitted terminal prompt and reply in the cockpit', lambda: any(m.get('text') == draft for m in rows())
                 and any(m.get('text') == 'Received your terminal message.' for m in rows()))
+            until('completed native turn releases restart while the terminal stays open',
+                  lambda: api(path)['status'] != 'working' and not restart_blocked())
             write('/clear'); time.sleep(.3); write('\r')
             until('reset owner', lambda: snapshot().get('session') not in (None, initial))
             unauthorized('tool', initial); unauthorized('read', initial); unauthorized('ack', snapshot()['session'])

@@ -211,6 +211,7 @@ type LoopbackRequest = (path: string, init?: RequestInit) => Response | Promise<
 export type ManagedScreenResume = { runner: 'claude' | 'opencode'; sessionId: string };
 
 export interface ManagerEngineDeps {
+  terminalActivity?: (managerId: string) => 'busy' | 'idle' | 'unknown' | undefined;
   claudeScreen?: (manager: Manager) => import('./claude-screen.ts').ClaudeScreen | undefined;
   openCodeScreens?: import('./opencode-screens.ts').OpenCodeScreens;
   store: ManagerStore;
@@ -725,6 +726,7 @@ export class ManagerEngine {
   private checkingCredentials = false;
   private discoverCredentialProjects = true;
   private readonly syncingTerminals = new Set<string>();
+  private readonly terminalStates = new Map<string, 'busy' | 'unknown'>();
   private readonly terminalRetryAt = new Map<string, number>();
   /** Managers `recover` could not lease: swept by whichever lease this process takes first. */
   private readonly unrecovered = new Set<string>();
@@ -755,10 +757,15 @@ export class ManagerEngine {
     }
   }
 
+  private terminalActivity(manager: Manager) {
+    return this.deps.terminalActivity?.(manager.id)
+      ?? (eligibleTerminalOwner(manager, this.deps.store.dir(manager.id))?.activeTurnId ? 'busy' : 'idle');
+  }
+
   /** Names of the managers mid-turn, for the restart gate. */
   private turnsInFlight(): string[] {
     return this.deps.store.list().filter(manager => this.runtimes.get(manager.id)?.active
-      || eligibleTerminalOwner(manager, this.deps.store.dir(manager.id))?.activeTurnId).map(manager => manager.name);
+      || this.terminalActivity(manager) !== 'idle').map(manager => manager.name);
   }
 
   private now(): number {
@@ -786,7 +793,15 @@ export class ManagerEngine {
     this.started = true;
     this.terminalTimer = setInterval(() => {
       if (this.discoverCredentialProjects || this.credentialProjects.size) void this.checkCredentialProjects();
-      for (const manager of this.deps.store.list()) this.syncTerminal(manager);
+      for (const manager of this.deps.store.list()) {
+        const activity = this.terminalActivity(manager);
+        if (activity !== (this.terminalStates.get(manager.id) ?? 'idle')) {
+          if (activity === 'idle') this.terminalStates.delete(manager.id);
+          else this.terminalStates.set(manager.id, activity);
+          this.emitChange(manager.id);
+        }
+        this.syncTerminal(manager);
+      }
     }, 2_000);
     this.terminalTimer.unref();
     // A SIGKILL leaves the lease until it goes stale, so a quick restart has to look again.
@@ -1174,8 +1189,8 @@ export class ManagerEngine {
     const newestFirst = [...messages].reverse();
     const lastTalk = newestFirst.find((message) => message.kind !== 'action' && (message.kind !== 'assistant' || message.text));
     const lastAssistant = newestFirst.find((message) => message.kind === 'assistant');
-    const working = runtime?.active?.started === true || (runtime?.queue.length ?? 0) > 0
-      || !!eligibleTerminalOwner(manager, this.deps.store.dir(manager.id))?.activeTurnId;
+    const terminal = this.terminalActivity(manager);
+    const working = runtime?.active?.started === true || (runtime?.queue.length ?? 0) > 0 || terminal === 'busy';
     const preview = lastTalk && 'text' in lastTalk
       ? onePlainLine(lastTalk.text) || (lastTalk.kind === 'user' ? 'Sent attachments' : '')
       : '';
@@ -1186,7 +1201,8 @@ export class ManagerEngine {
     const superseded = supersededAskIds(messages);
     return {
       ...manager,
-      status: working ? 'working' : lastAssistant?.kind === 'assistant' && lastAssistant.error ? 'error' : 'idle',
+      status: working ? 'working' : terminal === 'unknown' ? 'unknown' : lastAssistant?.kind === 'assistant' && lastAssistant.error ? 'error' : 'idle',
+      ...(terminal === 'busy' && !runtime?.active ? { turnControl: 'terminal' as const } : {}),
       connectedProjectIds: (await this.sources(manager, projects)).map((source) => source.id),
       ...(last ? { lastActivityAt: last.at } : {}),
       ...(preview ? { preview } : {}),
@@ -1566,6 +1582,7 @@ export class ManagerEngine {
     this.runtimes.delete(id);
     // A summary still in flight must not bring the row back.
     this.changes.delete(id);
+    this.terminalStates.delete(id);
     this.pushedAttention.delete(id);
     this.deps.emit('manager-change', { id, deleted: true });
     this.deps.telemetry?.track('manager_deleted', managerAgeLabel(existing.createdAt, this.now()), ctx);

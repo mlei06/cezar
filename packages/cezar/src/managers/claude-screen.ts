@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -20,6 +20,7 @@ import { ClaudeWakeInbox } from './claude-wake.ts';
 import type { ManagerStore } from './store.ts';
 
 const activeAgent = z.object({ kind: z.string(), pid: z.int(), sessionId: z.string(), cwd: z.string() });
+const activityRecord = activeAgent.extend({ status: z.enum(['busy', 'idle']) });
 const actor = { generation: z.uuid(), session: z.uuid() };
 export const claudeBridgeRequest = z.discriminatedUnion('action', [
   z.object({ action: z.literal('register'), ...actor, transcript: z.string().optional() }),
@@ -123,6 +124,22 @@ export class ClaudeScreen {
   }
 
   ownsCapability(token: string | undefined) { return token === this.token; }
+
+  /** Claude writes the same per-process session entry that its agents command displays. */
+  activity(): 'busy' | 'idle' | 'unknown' | undefined {
+    const pid = this.pid();
+    if (this.stopped || !pid || !this.session) return;
+    let fd: number | undefined;
+    try {
+      fd = openSync(join(this.account, 'sessions', pid + '.json'), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      const stat = fstatSync(fd);
+      if (!stat.isFile() || stat.size > 256 * 1024) return 'unknown';
+      const record = activityRecord.parse(JSON.parse(readFileSync(fd, 'utf8')));
+      return record.pid === pid && record.kind === 'interactive' && record.cwd === this.project.root && record.sessionId === this.session
+        ? record.status : 'unknown';
+    } catch { return 'unknown'; }
+    finally { if (fd !== undefined) closeSync(fd); }
+  }
 
   private async foreground(session: string) {
     const pid = this.pid();

@@ -706,7 +706,8 @@ function ManagerChat({ manager }: { manager: ManagerSummary }) {
           <div className="flex min-w-0 items-center gap-1.5">
             <h1 className="truncate text-body font-semibold md:text-base">{manager.name}</h1>
             <ActiveAgentInfo manager={manager} onOpenSettings={() => settings.current?.openAgent()} />
-            {working ? <WorkingSpinner label={turnKindLabel(streamingReply(chat.messages))} /> : null}
+            {working ? <WorkingSpinner label={manager.turnControl === 'terminal' ? 'the terminal request' : turnKindLabel(streamingReply(chat.messages))} /> : null}
+            {manager.status === 'unknown' && <span role="status" className="text-meta text-muted-foreground">Terminal status unavailable</span>}
           </div>
           <p data-slot="manager-watching-line" className="truncate text-xs text-muted-foreground max-md:hidden">{inactive ? inactiveLine(manager) : subline}</p>
           {inactive ? <p className="text-xs text-muted-foreground md:hidden">Inactive</p> : null}
@@ -928,7 +929,7 @@ function ManagerChat({ manager }: { manager: ManagerSummary }) {
           ariaLabel={`Message ${manager.name}`}
           textareaClassName="max-md:max-h-[calc((100dvh-var(--kb,0px))*0.35)]"
           sendShortcut="↵"
-          {...(working ? { stop: { label: 'Stop', onStop: stop } } : {})}
+          {...(working && manager.turnControl !== 'terminal' ? { stop: { label: 'Stop', onStop: stop } } : {})}
         />
       </div>
     </div>
