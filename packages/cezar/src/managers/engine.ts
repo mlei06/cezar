@@ -1538,18 +1538,6 @@ export class ManagerEngine {
 
   // ---- chat --------------------------------------------------------------------------------
 
-  private async retractPausedInputs(id: string): Promise<void> {
-    const { store } = this.deps;
-    const manager = store.get(id);
-    if (!manager?.inactive) return;
-    const owner = scopedTerminalOwner(manager, store.dir(id), 'registered');
-    if (!owner?.threadId) return;
-    const pending = store.messages(id).some(m => m.kind === 'user' && m.terminalDelivery
-      && m.terminalDelivery.status !== 'delivered' && m.terminalDelivery.status !== 'queued');
-    const wake = store.state(id).terminalWake;
-    if (!pending && (!wake || wake.status === 'queued' || wake.turnId)) return;
-    await syncTerminalDelivery(store, id, message => this.publishTerminal(id, message), async () => {
-      await this.agentSecretEnv(await this.sources(manager));
   private publishTerminal(id: string, message: ManagerMessage): void {
     if (message.kind === 'assistant') {
       const reply = nativeReply(this.deps.store, id, message);
@@ -1562,6 +1550,18 @@ export class ManagerEngine {
     this.emitChange(id);
   }
 
+  private async retractPausedInputs(id: string): Promise<void> {
+    const { store } = this.deps;
+    const manager = store.get(id);
+    if (!manager?.inactive) return;
+    const owner = scopedTerminalOwner(manager, store.dir(id), 'registered');
+    if (!owner?.threadId) return;
+    const pending = store.messages(id).some(m => m.kind === 'user' && m.terminalDelivery
+      && m.terminalDelivery.status !== 'delivered' && m.terminalDelivery.status !== 'queued');
+    const wake = store.state(id).terminalWake;
+    if (!pending && (!wake || wake.status === 'queued' || wake.turnId)) return;
+    await syncTerminalDelivery(store, id, message => this.publishTerminal(id, message), async () => {
+      await this.agentSecretEnv(await this.sources(manager));
     }, () => false, () => this.now(), { generation: owner.generation });
   }
 
