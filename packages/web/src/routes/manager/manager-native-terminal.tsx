@@ -31,7 +31,7 @@ export function ManagerNativeTerminal({ id, preferChat }: { id: string; preferCh
     if (preferChat) mayAutoOpen.current = false
     if (!connection.data || connection.data.kind === 'waiting' || !mayAutoOpen.current) return
     mayAutoOpen.current = false
-    if (connection.data.kind === 'terminal' && connection.data.created && !document.activeElement?.closest('[data-slot="composer"]')) setOpen(true)
+    if (connection.data.kind === 'terminal' && !document.activeElement?.closest('[data-slot="composer"]')) setOpen(true)
   }, [connection.data, preferChat])
   const state = useQuery({
     queryKey: ['manager', id, 'native-terminal'],
@@ -71,7 +71,7 @@ export function ManagerNativeTerminal({ id, preferChat }: { id: string; preferCh
           </DialogHeader>
           {connection.data?.kind === 'waiting' && <p role="status">{connection.data.reason}</p>}
           {connection.data?.kind === 'ordinary' && <code className="select-all overflow-x-auto rounded bg-muted p-2 text-sm">cezar manager attach {id}</code>}
-          {connection.data?.kind === 'terminal' && !session?.label.includes('Claude') && <p className="text-sm">To join from the project folder, run <code>cezar manager terminal open</code>.</p>}
+          {connection.data?.kind === 'terminal' && session?.label === 'Project manager · Codex' && <p className="text-sm">To join from the project folder, run <code>cezar manager terminal open</code>.</p>}
           {open && session && (
             <div className="relative h-96">
               <Suspense fallback={<p>Loading terminal…</p>}>

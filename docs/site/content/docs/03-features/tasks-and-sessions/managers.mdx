@@ -67,11 +67,17 @@ A manager is a global, long-lived agent you chat with instead of visiting each r
 
 Run `cezar manager attach <name-or-id>` on the cockpit host. The terminal and cockpit share the same manager conversation. Type a message and press Enter. Use `/answer <id> <text>` for a question, or `/approve <id>` and `/reject <id>` for an action card. For a question with several fields, use `Header: answer` for each field and separate them with a literal `\n`.
 
-Use `/quit` or Ctrl+C to detach. The manager keeps following its tasks and running its watches and jobs. Use `/stop` to interrupt the current manager turn. Open the manager's native terminal in the cockpit when you need direct access to the harness. Exit the native harness to return control to Cezar.
+Use `/quit` or Ctrl+C to detach. The manager keeps following its tasks and running its watches and jobs. Use `/stop` to interrupt the current manager turn. The **Manager terminal** button opens the coding agent itself.
 
-### Open an experimental Codex project manager
+### Open the project manager’s terminal
 
-On Linux, open the manager screen or run `cezar manager terminal open` in the registered project root. With the local cockpit running, the first one opens a native terminal and the other joins it. You can close the screen or detach the shell while the manager continues. This path supports a project with one active, autonomous manager that has write access. It uses your native Codex terminal and permission settings. Review the project hook when Codex prompts. The hook restores the manager's role after `/clear`. With the local cockpit running, a message you send from manager chat reaches this terminal, and both surfaces show the reply.
+On a Linux cockpit host, opening an eligible Codex or OpenCode manager on desktop shows its running project terminal. On the first visit, Cezar starts the configured agent in the project folder. Opening two screens joins the same terminal. Closing either screen leaves the manager running. Close the terminal panel to use chat. A pending decision, chat draft or phone visit opens the conversation.
+
+For Claude Code, choose **Manager terminal → Open experimental Claude project terminal**. The experimental terminal can receive cockpit messages and return answers. Unattended worker follow-ups still need qualification.
+
+### Join a Codex project manager from your shell
+
+Run `cezar manager terminal open` in the registered project root with the local cockpit running. This joins the same terminal that you see on the manager screen. It works for a project with one active, autonomous manager that has write access. It uses your native Codex terminal and permission settings. Review the project hook when Codex prompts. The hook restores the manager's role after `/clear`. With the local cockpit running, a message you send from manager chat reaches this terminal, and both surfaces show the reply.
 
 Add `eval "$(cezar manager terminal shell)"` to your Bash or Zsh startup file. Start `codex` in a registered project root. The first eligible launch installs the project hook and claims the manager. Complete any trust prompt shown by Codex. The shell integration also accepts the native model, profile, sandbox and approval options. Pass other interactive options to `cezar manager terminal open`. Run `cezar manager terminal remove` in the root to opt that project out. Use `cezar manager terminal install` there to opt back in.
 

@@ -21,8 +21,8 @@ afterEach(() => {
   phone.mockReturnValue(false)
 })
 
-function visit(preferChat: boolean) {
-  api.connectManagerTerminal.mockResolvedValue({ kind: 'terminal', created: true, session: { id: 'native-session', label: 'Sales terminal', exitCode: null } })
+function visit(preferChat: boolean, created = true) {
+  api.connectManagerTerminal.mockResolvedValue({ kind: 'terminal', created, session: { id: 'native-session', label: 'Sales terminal', exitCode: null } })
   return render(<QueryClientProvider client={new QueryClient()}><ManagerNativeTerminal id="sales" preferChat={preferChat} /></QueryClientProvider>)
 }
 
@@ -43,7 +43,8 @@ it('connects a desktop in the background when its visit has a decision or a draf
   expect(api.getManagerNativeTerminal).not.toHaveBeenCalled()
 })
 
-it('opens the newly created terminal on an ordinary desktop visit', async () => {
-  visit(false)
-  expect(await screen.findByRole('dialog')).toBeTruthy()
+it.each([true, false])('opens the project terminal on a regular desktop visit (created=%s)', async created => {
+  visit(false, created)
+  expect(await screen.findByText('Session')).toBeTruthy()
+  expect(api.openManagerNativeTerminal).not.toHaveBeenCalled()
 })
