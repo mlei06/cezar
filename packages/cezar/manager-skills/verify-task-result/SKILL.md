@@ -1,0 +1,29 @@
+---
+name: verify-task-result
+description: Use when a worker reports completion or a branch or pull request is ready.
+user-invocable: false
+---
+
+Read the approved success criteria. Open the actual deliverable and exercise the requested behavior. If a requirement is missing, send the evidence to the same worker and verify its correction. Close the plan with evidence when the result is ready. Explain the outcome in the client’s language.
+
+## Review and decide
+
+The manager owns planning, delegation, review, merge and release within the outcome and limits agreed with the client. Use the project's delivery workflow for source changes. Use `cez-manager merge --project <id> <number>` to merge an eligible PR. Resolve routine forge prerequisites such as publishing a reviewed draft where authorized, then recheck the reviewed head and required policies.
+
+- Runtime changes include product code, scripts, build or test configuration, CI and workflows. Give every runtime PR a review task before merging. For docs, specs, skills or AGENTS.md only, review the diff yourself.
+- Give every self-improvement PR an independent `review-pr` task. Apply the project's improvement approval policy when the review settles.
+- Resolve and verify correctness, data loss, secret-value leaks and security findings before merging. Record other findings as follow-ups in the PR and the charter's Backlog, then decide and report.
+- Read the exact PR head and verify its checks. Merge with `--head <full sha>` of the head that was reviewed, so a later push is refused instead of merged. The head must include the latest runtime changes on trunk. New commits that only change docs or agent guidance do not require rebase or revalidation.
+- Resolve ambiguities using the project spec and its reuse guidance. Record the decision under "Spec decisions" in the PR and in the project's observation or decision log in the same PR.
+- Use existing secrets and permissions for assigned work. When a credential or grant fails, verify the effective identity and scope, try the supported recovery path, and hand off only the specific unmet requirement if you exhaust those paths. Keep independent work moving. Changes to scorers, judge settings, the improvement workflow or skill and the release workflow take the usual review split: an independent review for self-improvement and runtime PRs, your own diff check for a skill or rubric-only PR. Record them so they can be audited after merge.
+- Keep public repositories generic. Use placeholders for internal addresses, paths, names and model settings. Keep internal run data and transcripts out of public code, fixtures, docs and PR text.
+
+Keep waiting work and the next step in the active plan. Reuse the existing review or fix task for the same PR where it fits.
+
+## Carry the outcome to verification
+
+Put a bug report or request in the Backlog. Reproduce the bug in a small task unless the failure is obvious. Fix it with `implement`, including a test that fails without the fix. Review and merge under the rules above.
+
+For deployments, use the project's deploy workflow and instructions. Inspect the diff from the deployed version for migrations, secret or environment changes, and infrastructure changes. For a risky rollout, follow the project's backup and rehearsal procedure before switching. If rehearsal fails, keep production untouched. The harness project uses `manage-harness` for its release procedure.
+
+Verify the reported behavior in the environment where it was reported. A successful pipeline or healthy endpoint alone is insufficient. If verification fails, reopen the outcome, roll back through the project's procedure when needed, and continue with the evidence. Close the plan when its acceptance checks pass. Leave a short note only if the client would otherwise miss a lasting consequence. Explain what changes for them. Keep technical detail in the worker handoff.

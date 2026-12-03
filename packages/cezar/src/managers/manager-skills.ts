@@ -1,6 +1,7 @@
-import { existsSync, lstatSync, mkdirSync, readdirSync, readlinkSync, rmSync, symlinkSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseFrontmatter } from '../skills.ts';
 import { managersDir } from '../paths.ts';
 
 /**
@@ -31,6 +32,23 @@ export function managerSkillSources(dirs: readonly string[] = [BUNDLED_MANAGER_S
     }
   }
   return found;
+}
+
+/** Only the installed trigger reaches the standing instructions. The body is opened on demand. */
+export function managerSkillIndex(sources: ReadonlyMap<string, string>): string {
+  const entries: string[] = [];
+  for (const [name, dir] of sources) {
+    try {
+      const { frontmatter } = parseFrontmatter(readFileSync(join(dir, 'SKILL.md'), 'utf8'));
+      const description = frontmatter.description;
+      if (typeof description === 'string' && description.trim()) {
+        entries.push(`- ${name}: ${description.trim().replace(/\s+/g, ' ')}`);
+      }
+    } catch {
+      // A missing override can be repaired without preventing the other skills from loading.
+    }
+  }
+  return entries.join('\n');
 }
 
 /** Link every manager skill into `workdir`, replacing links cezar made that no longer match. */

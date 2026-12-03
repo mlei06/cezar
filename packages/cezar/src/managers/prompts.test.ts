@@ -36,16 +36,13 @@ describe('managerSystemPrompt and the manager goal', () => {
   it('keeps standing guidance compact and points to procedures', () => {
     const prompt = managerSystemPrompt(manager(''), [{ id: 'alpha', name: 'Alpha' }], '', { full: true });
     expect(Buffer.byteLength(prompt)).toBeLessThan(8 * 1024);
-    expect(prompt).toMatch(/^You are "[^"]+", the manager responsible for your projects\. You have the owner’s operational authority and full use/);
-    expect(prompt.indexOf('delegate it to tasks')).toBeLessThan(prompt.indexOf('Connected projects:'));
-    expect(prompt).toContain('Turn rough briefs into outcomes and acceptance checks');
-    expect(prompt).toContain('Use existing access to provision and configure prerequisites yourself');
-    expect(prompt).toContain('a required capability you verified is missing');
-    expect(prompt).toContain('Name the exact project secret or grant needed');
+    expect(prompt).toContain('The user is your client. You run the project.');
+    expect(prompt).toContain('resolve worker blockers yourself');
+    expect(prompt).toContain('Use your native tools for direct work');
     expect(prompt).toContain('default Quick Task workflow');
     expect(prompt).toContain('cez-manager guide');
     expect(prompt).not.toMatch(/autonomous mode|granted scope|read-only/i);
-    expect(managerSystemPrompt(manager(''), [{ id: 'alpha', name: 'Alpha' }])).not.toContain('owner’s operational authority');
+    expect(managerSystemPrompt(manager(''), [{ id: 'alpha', name: 'Alpha' }])).not.toContain('You run the project.');
   });
 
   it('includes the owner goal when set and leaves it out when blank', () => {
