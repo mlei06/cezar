@@ -16,7 +16,8 @@ it.runIf(process.platform === 'linux')('follows permission changes in the physic
   upstream.listen(socket);
   await once(upstream, 'listening');
   const bind = vi.fn();
-  const proxy = await openCodexTerminalConnection(socket, root, bind);
+  const activity = vi.fn();
+  const proxy = await openCodexTerminalConnection(socket, root, bind, activity);
   const connection = once(daemon, 'connection');
   const client = new WebSocket(`ws+unix://${proxy.path}:/`);
   const opened = once(client, 'open');
@@ -35,6 +36,12 @@ it.runIf(process.platform === 'linux')('follows permission changes in the physic
     const permission = { approvalPolicy: 'never', approvalsReviewer: 'user', sandbox: { type: 'readOnly' } };
     await send({ id: 1, result: { ...permission, thread: { id: threadId, cwd: root, originator: 'codex-tui',
       threadSource: 'user', forkedFromId: null, parentThreadId: null } } });
+    const turnId = randomUUID();
+    const nativeTurn = (thread: string, method: string) => ({ method, params: { threadId: thread, turn: { id: turnId } } });
+    await send(nativeTurn(randomUUID(), 'turn/started'));
+    await send(nativeTurn(threadId, 'turn/started'));
+    await send(nativeTurn(threadId, 'turn/completed'));
+    expect(activity.mock.calls).toEqual([[threadId, turnId, true], [threadId, turnId, false]]);
     const first = bind.mock.calls[0]?.[1];
     expect(first).toMatch(/^[a-f0-9]{64}$/);
     const change = (id: string, type: string) => ({ method: 'thread/settings/updated', params: { threadId: id,

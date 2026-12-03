@@ -85,8 +85,12 @@ afterEach(async () => {
 
 linux('elects one manager and keeps its generation across native resets', () => {
   expect(() => claimTerminalOwner(store.dir(id), id, home, '/other', vi.fn())).toThrow();
+  owner.observeTurn(threadId, 'client-turn', true);
+  owner.observeTurn(threadId, 'late-completion', false);
+  expect(liveTerminalOwner(store.dir(id))?.activeTurnId).toBe('client-turn');
   const nextThread = randomUUID();
   owner.bind(nextThread);
+  expect(liveTerminalOwner(store.dir(id))?.activeTurnId).toBeUndefined();
   expect(liveTerminalOwner(store.dir(id))).toMatchObject({ generation: owner.generation, threadId: nextThread, threads: [threadId, nextThread] });
   owner.close();
   expect(liveTerminalOwner(store.dir(id))).toBeUndefined();
@@ -113,6 +117,15 @@ linux('reconciles a lost receipt after restart and projects a single reply, excl
   expect(store.message(id, first)).toMatchObject({ terminalDelivery: { status: 'delivered' } });
   expect(store.messages(id).filter(row => row.kind === 'assistant')).toHaveLength(1);
   expect(JSON.stringify(store.messages(id))).not.toContain('private tool detail');
+});
+
+linux('a release hold retains the accepted client input and submits it when released', async () => {
+  const input = chat('Check the report');
+  await syncTerminalDelivery(store, id, m => { store.persistMessage(id, m); }, undefined, () => false);
+  expect(queued).toHaveLength(0);
+  expect(store.message(id, input)).toMatchObject({ terminalDelivery: { status: 'queued' } });
+  await sync();
+  expect(queued.map(item => item.clientUserMessageId)).toEqual([input]);
 });
 
 linux('retains an ambiguous submission without repeating it', async () => {

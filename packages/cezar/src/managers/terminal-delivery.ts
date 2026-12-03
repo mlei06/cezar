@@ -42,7 +42,7 @@ export async function nativeNoteRequest(store: ManagerStore, id: string, noteId:
 /** Resolve Cezar message IDs against the harness's own transcript before making any retry decision. */
 export async function syncTerminalDelivery(
   store: ManagerStore, id: string, publish: (message: ManagerMessage) => void,
-  prepareTranscript?: () => Promise<void>,
+  prepareTranscript?: () => Promise<void>, maySubmit: () => boolean = () => true,
 ) {
   const dir = store.dir(id);
   const current = () => eligibleTerminalOwner(store.get(id), dir);
@@ -57,12 +57,18 @@ export async function syncTerminalDelivery(
     try {
       cursors = z.record(z.string(), z.string()).parse(JSON.parse(readFileSync(cursorPath, 'utf8')));
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+    const verifyOwner = () => {
+      const live = current();
+      if (live?.generation !== owner.generation || live.threadId !== threadId) throw new Error('The terminal owner changed during delivery.');
+    };
     const sent = (message: User, changes: Partial<Delivery>) => {
+      verifyOwner();
       publish({ ...message, terminalDelivery: { ...message.terminalDelivery!, ...changes } });
     };
     const wakeFile = (clientId: string) => join(dir, 'terminal', 'wakes', clientId + '.json');
     let prepared: Promise<void> | undefined;
     const project = async (sourceThread: string, native: CodexTerminalMessage) => {
+      verifyOwner();
       if (native.clientId && z.string().uuid().safeParse(native.clientId).success && existsSync(wakeFile(native.clientId))) {
         const state = store.state(id);
         if (state.terminalWake?.id === native.clientId && state.terminalWake.turnId !== native.turnId) {
@@ -81,6 +87,7 @@ export async function syncTerminalDelivery(
       if (existing && 'text' in existing && existing.text === store.redactText(native.text)) return;
       prepared ??= prepareTranscript?.();
       await prepared;
+      verifyOwner();
       const base = { id: key, at: existing?.at ?? new Date().toISOString(), seq: existing?.seq ?? store.nextSeq(id), text: native.text };
       publish(native.kind === 'user' ? { ...base, kind: 'user' }
         : { ...base, kind: 'assistant', turn: 'chat', streaming: false, commands: [] });
@@ -134,7 +141,7 @@ export async function syncTerminalDelivery(
           continue;
         }
         const live = current();
-        if (live?.generation !== owner.generation || live.threadId !== threadId) return;
+        if (!maySubmit() || live?.generation !== owner.generation || live.threadId !== threadId) continue;
         const target = { generation: owner.generation, threadId };
         const paths = message.attachments?.map(file => join(store.attachmentsDir(id), file.file)) ?? [];
         const content = [message.text, ...(paths.length ? ['Attached files:', ...paths] : [])].filter(Boolean).join('\n');
@@ -148,9 +155,11 @@ export async function syncTerminalDelivery(
       const updateWake = (change: Partial<typeof wake>) => store.updateState(id, state => state.terminalWake?.id === wake.id
         ? { ...state, terminalWake: { ...state.terminalWake, ...change } } : state);
       if (wake.status === 'queued') {
+        if (!maySubmit()) return;
         atomicWriteJsonSync(wakeFile(wake.id), { ledgers: wake.ledgers, generation: owner.generation, threadId });
         updateWake({ status: 'submitting', generation: owner.generation, threadId });
         const receiptId = await terminal.enqueue(threadId, wake.id, wake.text);
+        verifyOwner();
         updateWake({ status: 'accepted', receiptId });
       } else if (!wake.turnId && wake.threadId && (wake.status === 'submitting' || wake.status === 'uncertain')) {
         const receiptId = await terminal.queuedReceipt(wake.threadId, wake.id);

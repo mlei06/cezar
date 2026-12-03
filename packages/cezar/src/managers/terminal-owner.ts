@@ -21,6 +21,7 @@ const ownerSchema = z.object({
   generation: z.string().uuid(), projectId: z.string(), root: z.string(), socket: z.string(),
   pid: z.number().int().positive(), processBirth: z.string(), startedAt: z.string(),
   recovery: z.object({ args: z.array(z.string()), policy: z.string().optional(), resume: z.string().uuid().optional() }).optional(),
+  activeTurnId: z.string().optional(),
   threads: z.array(z.string().uuid()), threadId: z.string().uuid().optional(), endedAt: z.string().optional(),
 });
 export type TerminalOwner = z.infer<typeof ownerSchema>;
@@ -108,7 +109,15 @@ export function claimTerminalOwner(dir: string, projectId: string, root: string,
         if (!owner.threads.includes(threadId)) owner.threads.push(threadId);
       }
       if (owner.recovery && threadId) owner.recovery.policy = policy;
+      if (owner.threadId !== threadId) delete owner.activeTurnId;
       owner.threadId = threadId;
+      persist();
+    },
+    observeTurn(threadId: string, turnId: string, started: boolean) {
+      if (!valid || owner.threadId !== threadId) return;
+      if (started) owner.activeTurnId = turnId;
+      else if (owner.activeTurnId === turnId) delete owner.activeTurnId;
+      else return;
       persist();
     },
     close() {

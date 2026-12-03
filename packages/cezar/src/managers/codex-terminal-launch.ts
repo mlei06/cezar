@@ -17,12 +17,18 @@ const frame = z.object({
 const thread = z.object({
   id: z.string().uuid(), cwd: z.string(), originator: z.literal('codex-tui'), threadSource: z.literal('user'),
   forkedFromId: z.null(), parentThreadId: z.null(),
+  turns: z.array(z.object({ id: z.string(), status: z.string() })).optional(),
 });
 
 function permissionFingerprint(sandbox: unknown, approvalPolicy: unknown, reviewer: unknown) {
   if (!sandbox || !approvalPolicy || !reviewer) return;
   return createHash('sha256').update(canonicalJson([sandbox, approvalPolicy, reviewer])).digest('hex');
 }
+
+const turnEvent = z.object({
+  method: z.enum(['turn/started', 'turn/completed']),
+  params: z.object({ threadId: z.string().uuid(), turn: z.object({ id: z.string().min(1) }) }),
+});
 
 const changedSettings = z.object({
   method: z.literal('thread/settings/updated'),
@@ -33,7 +39,8 @@ const changedSettings = z.object({
 
 /** Observe thread selection on one terminal connection. The shared daemon can keep a cleared
  * conversation loaded for a while. Only this connection proves which conversation replaced it. */
-export async function openCodexTerminalConnection(daemonPath: string, projectRoot: string, bind: (id?: string, policy?: string) => void) {
+export async function openCodexTerminalConnection(daemonPath: string, projectRoot: string, bind: (id?: string, policy?: string) => void,
+  observeTurn: (threadId: string, turnId: string, started: boolean) => void) {
   const dir = await mkdtemp(join(tmpdir(), 'cez-manager-'));
   const path = join(dir, 'terminal.sock');
   const server = createServer();
@@ -68,6 +75,12 @@ export async function openCodexTerminalConnection(daemonPath: string, projectRoo
     daemon.on('message', (data, binary) => {
       try {
         const wire = data.toString();
+        if (foreground && (wire.includes('"turn/started"') || wire.includes('"turn/completed"'))) {
+          const event = turnEvent.safeParse(JSON.parse(wire));
+          if (event.success && event.data.params.threadId === foreground) {
+            observeTurn(foreground, event.data.params.turn.id, event.data.method === 'turn/started');
+          }
+        }
         if (foreground && wire.includes('"thread/settings/updated"')) {
           const event = changedSettings.safeParse(JSON.parse(wire));
           if (event.success && event.data.params.threadId === foreground) {
@@ -86,6 +99,8 @@ export async function openCodexTerminalConnection(daemonPath: string, projectRoo
               const settings = response.data.result;
               foreground = selected.success && selected.data.cwd === projectRoot ? selected.data.id : undefined;
               bind(foreground, permissionFingerprint(settings?.sandbox, settings?.approvalPolicy, settings?.approvalsReviewer));
+              const resumed = selected.success && selected.data.turns?.find(turn => turn.status === 'inProgress');
+              if (foreground && resumed) observeTurn(foreground, resumed.id, true);
             }
           }
         }

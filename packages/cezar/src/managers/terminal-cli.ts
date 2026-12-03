@@ -204,7 +204,7 @@ export async function runTerminalCommand(args: string[]): Promise<number> {
       }
       verifyResume = false;
       claim.bind(id, policy);
-    });
+    }, claim.observeTurn);
     return await runCodex(['--remote', 'unix://' + connection.path, '-C', project.root, ...(resume ? ['resume', resume] : options)], controller.signal);
   } finally {
     try { await connection?.close(); } finally { claim.close(); }

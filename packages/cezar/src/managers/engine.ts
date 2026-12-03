@@ -767,11 +767,8 @@ export class ManagerEngine {
 
   /** Names of the managers mid-turn, for the restart gate. */
   private turnsInFlight(): string[] {
-    const names: string[] = [];
-    for (const [id, runtime] of this.runtimes) {
-      if (runtime.active) names.push(this.deps.store.get(id)?.name ?? id);
-    }
-    return names;
+    return this.deps.store.list().filter(manager => this.runtimes.get(manager.id)?.active
+      || eligibleTerminalOwner(manager, this.deps.store.dir(manager.id))?.activeTurnId).map(manager => manager.name);
   }
 
   private now(): number {
@@ -1120,7 +1117,8 @@ export class ManagerEngine {
     const newestFirst = [...messages].reverse();
     const lastTalk = newestFirst.find((message) => message.kind !== 'action' && (message.kind !== 'assistant' || message.text));
     const lastAssistant = newestFirst.find((message) => message.kind === 'assistant');
-    const working = runtime?.active?.started === true || (runtime?.queue.length ?? 0) > 0;
+    const working = runtime?.active?.started === true || (runtime?.queue.length ?? 0) > 0
+      || !!eligibleTerminalOwner(manager, this.deps.store.dir(manager.id))?.activeTurnId;
     const preview = lastTalk && 'text' in lastTalk
       ? onePlainLine(lastTalk.text) || (lastTalk.kind === 'user' ? 'Sent attachments' : '')
       : '';
@@ -1517,18 +1515,19 @@ export class ManagerEngine {
 
   private syncTerminal(manager: Manager): void {
     const id = manager.id;
-    if (this.disposed || this.syncingTerminals.has(id) || this.deps.releaseHoldActive?.()) return;
+    if (this.disposed || this.syncingTerminals.has(id)) return;
+    const maySubmit = () => !this.deps.releaseHoldActive?.() && !this.deps.restartGate?.holding;
     const dir = this.deps.store.dir(id);
     const live = eligibleTerminalOwner(manager, dir);
     const reopen = this.deps.reopenTerminal;
     const owner = live ?? (reopen && eligibleTerminalOwner(manager, dir, true));
     if (!owner) return;
-    if (!live && ((this.terminalRetryAt.get(id) ?? 0) > this.now() || this.deps.restartGate?.holding)) return;
+    if (!live && ((this.terminalRetryAt.get(id) ?? 0) > this.now() || !maySubmit())) return;
     this.syncingTerminals.add(id);
     const sync = (async () => {
       if (!live && reopen) {
         const state = this.deps.store.state(id);
-        const hasWork = (manager.followUp !== false && state.followups.length > 0)
+        const hasWork = !!owner.activeTurnId || (manager.followUp !== false && state.followups.length > 0)
           || this.deps.store.messages(id).some(m => m.kind === 'user' && m.terminalDelivery && m.terminalDelivery.status !== 'delivered');
         if (!hasWork) return;
         // Give the new TUI time to attach. A crash can also leave the old lease until its timeout.
@@ -1547,7 +1546,7 @@ export class ManagerEngine {
       await syncTerminalDelivery(this.deps.store, id, (message) => {
         this.publish(id, message, true);
         this.emitChange(id);
-      }, async () => { await this.agentSecretEnv(await this.sources(manager)); });
+      }, async () => { await this.agentSecretEnv(await this.sources(manager)); }, maySubmit);
       const state = this.deps.store.state(id);
       if (state.followups.length && !state.terminalWake) this.scheduleFollowup(id);
     })();
