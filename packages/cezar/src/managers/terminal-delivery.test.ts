@@ -112,6 +112,16 @@ afterEach(async () => {
   rmSync(home, { recursive: true, force: true });
 });
 
+linux('shows one quiet conversation boundary after clear, including after a cockpit reconnect', async () => {
+  await sync();
+  expect(store.messages(id)).toHaveLength(0);
+  const cleared = randomUUID();
+  owner.bind(cleared);
+  await sync();
+  await syncTerminalDelivery(new ManagerStore(), id, message => store.persistMessage(id, message));
+  expect(store.messages(id)).toMatchObject([{ kind: 'notice', id: `terminal-context:${cleared}` }]);
+});
+
 linux('elects one manager and keeps its generation across native resets', () => {
   expect(() => claimTerminalOwner(store.dir(id), id, home, '/other', vi.fn())).toThrow();
   owner.observeTurn(threadId, 'client-turn', true);

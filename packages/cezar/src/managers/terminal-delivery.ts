@@ -163,7 +163,18 @@ export async function syncTerminalDelivery(
           threads.add(message.terminalDelivery.threadId);
         }
       }
-      for (const sourceThread of threads) await projectThread(terminal, sourceThread);
+      const newConversations = new Set(owner.threads.slice(1));
+      for (const sourceThread of threads) {
+        if (newConversations.has(sourceThread)) {
+          const noticeId = `terminal-context:${sourceThread}`;
+          if (!store.message(id, noticeId)) {
+            verifyOwner();
+            publish({ kind: 'notice', id: noticeId, seq: store.nextSeq(id), at: new Date(now()).toISOString(),
+              text: 'The terminal started a new conversation. Your project plan and tasks carry over.' });
+          }
+        }
+        await projectThread(terminal, sourceThread);
+      }
       for (const message of store.messages(id)) {
         if (message.kind !== 'user' || !message.terminalDelivery) continue;
         const delivery = message.terminalDelivery;
