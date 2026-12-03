@@ -1,4 +1,5 @@
 import { replayRunInputSchema, type QuestionClosed, type ReplayRunInput, type HarnessVersion, type StepToolPolicy, type SwitchRunAgentInput } from '@open-mercato/cezar-contract';
+import { ProjectManagerRecords } from '../managers/records.ts';
 import { readOnlyEnv } from '../core/read-only-env.ts';
 import { GIT_SHOW_AT_REF } from '../core/read-grants.ts';
 import { AgentUsageHolds } from '../workspace/agent-usage-holds.ts';
@@ -3300,6 +3301,22 @@ export class RunManager {
       for (const steer of run.deferredManagerSteers ?? []) {
         if (steer.submitting) this.settleManagerSteer(run.id, steer, 'failed', 'runner acceptance was interrupted; inspect the task before retrying');
       }
+    }
+    const runs = this.store.listRuns();
+    const withdrawn = runs.some(run => run.startedByManager) ? new ProjectManagerRecords(this.dataDir).withdrawnWorkers(runs) : new Set<string>();
+    for (const run of runs) {
+      if (!withdrawn.has(run.id)) continue;
+      if (run.deferredManagerSteers?.length) this.resumeDeferredManagerSteers(run.id, 'Client withdrew the project plan.');
+      const pendingRetry = run.status === 'failed' && (run.autoResumeAt || run.awaitingAnswerSince || (run.fallbackEpisode && !run.fallbackEpisode.done));
+      if (!['running', 'queued', 'waiting'].includes(run.status) && !pendingRetry) continue;
+      const finishedAt = new Date().toISOString();
+      for (const step of run.steps) {
+        if (step.status === 'running' || step.status === 'waiting') this.store.updateStep(run.id, step.id, { status: 'cancelled', finishedAt });
+      }
+      const reason = 'Client withdrew the project plan before restart.';
+      this.store.updateRun(run.id, { status: 'cancelled', finishedAt, currentStepId: undefined, autoResumeAt: undefined, cancelReason: reason });
+      this.store.appendEvent(run.id, { type: 'lifecycle', message: reason });
+      this.reportSettledChildToParent(run.id);
     }
     const live = this.store
       .listRuns()

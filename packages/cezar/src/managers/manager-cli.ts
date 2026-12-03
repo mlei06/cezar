@@ -161,8 +161,9 @@ cez manager records --project <id> --ack-note <id>  when the client explicitly a
 cez manager records --project <id> --note <title> (--stdin | --file <path>) [--request-id <id>]
 cez manager records --project <id> --apply '<JSON>'
   create-plan: objective, acceptance, nextAction, steps [{id, title, dependsOn?, taskIds?}], prerequisites?, decisions?
-  update-plan: id, revision, nextAction?, status?, blocker?, decision?, addSteps?
+  update-plan: id, revision, objective?, acceptance?, nextAction?, status?, blocker?, decision?, addSteps?
   update-step: id, revision, stepId, state?, taskIds?, evidence?
+  withdraw-plan: id, revision, instruction (quote the client's withdrawal), finishInFlight (true to let running workers finish, false to stop them)
   complete-plan: id, revision, evidence
   create-note: title, body, requestId?, planId?, evidence?
   acknowledge-note: id, revision (the client must currently ask /ack-note <id> or Mark note <id> as read)
@@ -1067,7 +1068,7 @@ export async function runManagerCommand(
           } else if (values.brief) {
             for (const project of projects) {
               io.log(`Project brief for ${project.projectId}`);
-              const plans = project.plans.filter(plan => plan.status !== 'done');
+              const plans = project.plans.filter(plan => plan.status === 'active' || plan.status === 'blocked');
               if (!plans.length) io.log('No active plan.');
               for (const plan of plans) {
                 io.log(`\n${plan.objective}\nSuccess: ${plan.acceptance}\nNext: ${plan.nextAction}`);

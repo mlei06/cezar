@@ -4,7 +4,7 @@ description: Use when a worker reports completion or a branch or pull request is
 user-invocable: false
 ---
 
-Read the approved success criteria. Open the actual deliverable and exercise the requested behavior. If a requirement is missing, send the evidence to the same worker and verify its correction. Close the plan with evidence when the result is ready. Explain the outcome in the client’s language.
+Read the current plan and the client's latest instruction. A withdrawn objective is closed. For a revised objective, compare each part of the result with the new success criteria and deliver only what still fits. Open the actual deliverable and exercise the requested behavior. If a requirement is missing, send the evidence to the same worker and verify its correction. Close the plan with evidence when the result is ready. Explain the outcome in the client’s language.
 
 ## Review and decide
 

@@ -7,17 +7,25 @@ import { atomicWriteJsonSync } from '../workspace/config.ts';
 import { withCodexTerminal, type CodexTerminal, type CodexTerminalMessage } from './codex-terminal.ts';
 import { hasTerminalHook } from './terminal-hook.ts';
 import { liveTerminalOwner, terminalOwner, type TerminalOwner } from './terminal-owner.ts';
-import type { ManagerStore } from './store.ts';
+import type { ManagerState, ManagerStore } from './store.ts';
 
 type User = Extract<ManagerMessage, { kind: 'user' }>;
 type Delivery = NonNullable<User['terminalDelivery']>;
 
-export function eligibleTerminalOwner(manager: Manager | undefined, dir: string, recover = false): TerminalOwner | undefined {
+export function eligibleTerminalOwner(
+  manager: Manager | undefined, dir: string, includeClosed?: 'recoverable' | 'registered',
+): TerminalOwner | undefined {
   if (!manager?.autonomous || manager.inactive || manager.projects === 'all' || manager.projects.length !== 1) return;
   const live = liveTerminalOwner(dir);
-  const owner = live ?? (recover ? terminalOwner(dir) : undefined);
-  if (!live && (!owner?.recovery?.policy || !hasTerminalHook(owner.root))) return;
+  const owner = live ?? (includeClosed && terminalOwner(dir));
+  if (!live && (!owner || !hasTerminalHook(owner.root) || (includeClosed === 'recoverable' && !owner.recovery?.policy))) return;
   if (owner && manager.projects[0] === owner.projectId && managerAccessOf(manager, owner.projectId) === 'write') return owner;
+}
+
+export function terminalWakeEnabled(manager: Manager | undefined, wake: NonNullable<ManagerState['terminalWake']>): boolean {
+  if (!manager || manager.inactive) return false;
+  const saved = wake.job;
+  return saved ? manager.jobs.some(job => job.id === saved.id && job.enabled) : manager.followUp !== false;
 }
 
 /** Native clients can reserve slash commands, so the ordinary sentence is also accepted. */
@@ -42,7 +50,7 @@ export async function nativeNoteRequest(store: ManagerStore, id: string, noteId:
 /** Resolve Cezar message IDs against the harness's own transcript before making any retry decision. */
 export async function syncTerminalDelivery(
   store: ManagerStore, id: string, publish: (message: ManagerMessage) => void,
-  prepareTranscript?: () => Promise<void>, maySubmit: () => boolean = () => true,
+  prepareTranscript?: () => Promise<void>, maySubmit: () => boolean = () => true, now = Date.now,
 ) {
   const dir = store.dir(id);
   const current = () => eligibleTerminalOwner(store.get(id), dir);
@@ -66,10 +74,13 @@ export async function syncTerminalDelivery(
       publish({ ...message, terminalDelivery: { ...message.terminalDelivery!, ...changes } });
     };
     const wakeFile = (clientId: string) => join(dir, 'terminal', 'wakes', clientId + '.json');
+    const jobTurns = new Map<string, string>();
     let prepared: Promise<void> | undefined;
     const project = async (sourceThread: string, native: CodexTerminalMessage) => {
       verifyOwner();
       if (native.clientId && z.string().uuid().safeParse(native.clientId).success && existsSync(wakeFile(native.clientId))) {
+        const receipt = z.object({ jobName: z.string().optional() }).parse(JSON.parse(readFileSync(wakeFile(native.clientId), 'utf8')));
+        if (receipt.jobName) jobTurns.set(sourceThread + ':' + native.turnId, receipt.jobName);
         const state = store.state(id);
         if (state.terminalWake?.id === native.clientId && state.terminalWake.turnId !== native.turnId) {
           store.updateState(id, active => active.terminalWake?.id === native.clientId
@@ -89,9 +100,11 @@ export async function syncTerminalDelivery(
       await prepared;
       verifyOwner();
       const base = { id: key, at: existing?.at ?? new Date().toISOString(), seq: existing?.seq ?? store.nextSeq(id), text: native.text };
+      const jobName = jobTurns.get(sourceThread + ':' + native.turnId);
       publish(native.kind === 'user' ? { ...base, kind: 'user' }
-        : { ...base, kind: 'assistant', turn: 'chat', streaming: false, commands: [] });
+        : { ...base, kind: 'assistant', turn: jobName ? 'job' : 'chat', ...(jobName ? { jobName } : {}), streaming: false, commands: [] });
     };
+    let foregroundInterrupted = false;
     const projectThread = async (terminal: CodexTerminal, sourceThread: string) => {
       const pages = [];
       let cursor: string | null = null;
@@ -101,6 +114,7 @@ export async function syncTerminalDelivery(
         if (cursors[sourceThread] && page.turnIds.includes(cursors[sourceThread]!)) break;
         cursor = page.nextCursor;
       } while (cursor);
+      if (sourceThread === threadId) foregroundInterrupted = pages[0]?.latestStatus === 'interrupted';
       const latest = pages[0]?.completedTurns[0];
       for (const page of pages.reverse()) {
         for (const turn of [...page.turnIds].reverse()) {
@@ -150,13 +164,40 @@ export async function syncTerminalDelivery(
         sent(message, { ...target, status: 'accepted', receiptId });
       }
       const wake = store.state(id).terminalWake;
+      if (foregroundInterrupted && maySubmit()) {
+        const receipts = new Map<string, string>();
+        for (const message of store.messages(id)) {
+          if (message.kind !== 'user') continue;
+          const delivery = message.terminalDelivery;
+          if (delivery?.status === 'accepted' && delivery.threadId === threadId && delivery.receiptId) receipts.set(message.id, delivery.receiptId);
+        }
+        if (wake?.status === 'accepted' && terminalWakeEnabled(store.get(id), wake) && wake.threadId === threadId && wake.receiptId) receipts.set(wake.id, wake.receiptId);
+        if (receipts.size) await terminal.startQueuedHead(threadId, receipts, clientId => {
+          verifyOwner();
+          if (!maySubmit()) return false;
+          if (clientId !== wake?.id) return true;
+          const state = store.state(id);
+          return state.terminalWake?.id === clientId && terminalWakeEnabled(store.get(id), state.terminalWake)
+            && (!state.resume || Date.parse(state.resume.at) <= now());
+        });
+      }
       const live = current();
-      if (!wake || live?.generation !== owner.generation || live.threadId !== threadId || store.get(id)?.followUp === false) return;
+      if (!wake || live?.generation !== owner.generation || live.threadId !== threadId) return;
       const updateWake = (change: Partial<typeof wake>) => store.updateState(id, state => state.terminalWake?.id === wake.id
         ? { ...state, terminalWake: { ...state.terminalWake, ...change } } : state);
       if (wake.status === 'queued') {
-        if (!maySubmit()) return;
-        atomicWriteJsonSync(wakeFile(wake.id), { ledgers: wake.ledgers, generation: owner.generation, threadId });
+        if (!terminalWakeEnabled(store.get(id), wake)) {
+          store.updateState(id, state => state.terminalWake?.id === wake.id ? { ...state, terminalWake: undefined } : state);
+          return;
+        }
+        const resume = store.state(id).resume;
+        if (!maySubmit() || (resume && Date.parse(resume.at) > now())) return;
+        const job = wake.job;
+        // The durable wake precedes the run clock. A restart between these writes finds the same input ID.
+        if (job) store.update(id, manager => ({ ...manager, jobs: manager.jobs.map(saved =>
+          saved.id === job.id && (!saved.lastRunAt || saved.lastRunAt < job.runAt)
+            ? { ...saved, lastRunAt: new Date(Math.max(Date.parse(job.runAt), now())).toISOString() } : saved) }));
+        atomicWriteJsonSync(wakeFile(wake.id), { ledgers: wake.ledgers, jobName: job?.name, generation: owner.generation, threadId });
         updateWake({ status: 'submitting', generation: owner.generation, threadId });
         const receiptId = await terminal.enqueue(threadId, wake.id, wake.text);
         verifyOwner();

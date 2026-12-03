@@ -6,6 +6,8 @@ import { promisify } from 'node:util';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { RunStore } from '../runs/store.ts';
 import { WorkspaceSemaphore } from '../workspace/semaphore.ts';
+import { managerRecordCommandSchema } from '@open-mercato/cezar-contract';
+import { ProjectManagerRecords } from '../managers/records.ts';
 import { RunManager } from './run.ts';
 
 const run = promisify(execFile);
@@ -71,6 +73,29 @@ describe('recover() and the follow-up ceiling (#471)', () => {
     store.updateRun(id, { workflowDef: WORKFLOW_DEF });
     return id;
   };
+
+  it('leaves an exclusively withdrawn task closed and recovers a task shared with another manager', async () => {
+    const owned = queuedRun(false);
+    const shared = queuedRun(false);
+    const external = queuedRun(false);
+    for (const id of [owned, shared]) store.updateRun(id, { startedByManager: { id: 'lead', name: 'Lead' } });
+    store.updateRun(owned, { status: 'running', currentStepId: 'work' });
+    store.updateStep(owned, 'work', { status: 'running' });
+    const records = new ProjectManagerRecords(join(repoRoot, '.ai/cezar'));
+    const apply = (managerId: string, command: unknown) => records.apply(managerId, managerRecordCommandSchema.parse(command),
+      { type: 'manager', managerId }, id => Boolean(store.getRun(id)));
+    const fields = { action: 'create-plan', objective: 'Sales', acceptance: 'Totals', nextAction: 'Verify' };
+    const plan = await apply('lead', { ...fields, steps: [{ id: 'total', title: 'Total', taskIds: [owned, shared, external] }] });
+    await apply('other', { ...fields, steps: [{ id: 'total', title: 'Total', taskIds: [shared] }] });
+    await apply('lead', { action: 'withdraw-plan', id: plan.id, revision: 1, instruction: 'Drop this report', finishInFlight: true });
+    const manager = new RunManager(store, repoRoot, { semaphore: frozen() });
+    try {
+      await manager.recover();
+      expect(store.getRun(owned)).toMatchObject({ status: 'cancelled', cancelReason: 'Client withdrew the project plan before restart.' });
+      expect(store.getRun(owned)?.steps[0]?.status).toBe('cancelled');
+      expect([shared, external].map(id => store.getRun(id)?.status)).toEqual(['queued', 'queued']);
+    } finally { manager.dispose(); }
+  });
 
   it('normalizes a recovered record to false when the inbox is off', async () => {
     delete process.env.CEZ_FOLLOWUPS;

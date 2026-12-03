@@ -5,6 +5,8 @@ import {
   managerRecordsSchema, type ManagerNote, type ManagerPlan, type ManagerRecordActor,
   type ManagerRecordCommand, type ManagerRecords,
 } from '@open-mercato/cezar-contract';
+import { childrenOf } from '../dispatch/engine.ts';
+import type { RunRecord } from '../runs/store.ts';
 import { LifecycleConflictError, withLifecycleFileLock } from '../worktree-lifecycle/store.ts';
 import { atomicWriteJsonSync } from '../workspace/config.ts';
 
@@ -12,6 +14,14 @@ export class ManagerRecordError extends Error {
   constructor(message: string, readonly status: 400 | 403 | 404 | 409) {
     super(message);
   }
+}
+
+function includeDispatchedWorkers(tasks: Set<string>, runs: RunRecord[]): void {
+  for (const run of runs) {
+    if (run.dispatch && tasks.has(run.dispatch.rootRunId)) tasks.add(run.id);
+  }
+  // Set iteration includes children added during the walk.
+  for (const id of tasks) for (const child of childrenOf(runs, id)) tasks.add(child.id);
 }
 
 export class ProjectManagerRecords {
@@ -38,12 +48,50 @@ export class ProjectManagerRecords {
     };
   }
 
-  async apply(managerId: string, command: ManagerRecordCommand, actor: ManagerRecordActor, taskExists: (id: string) => boolean): Promise<ManagerPlan | ManagerNote> {
+  withdrawnTasks(managerId: string, runs: RunRecord[] = []): Set<string> {
+    const withdrawn = new Set<string>();
+    const ongoing = new Set<string>();
+    for (const plan of this.list(managerId).plans) {
+      if (plan.status === 'done') continue;
+      const tasks = plan.status === 'withdrawn' ? withdrawn : ongoing;
+      for (const step of plan.steps) for (const id of step.taskIds) tasks.add(id);
+    }
+    if (!withdrawn.size) return withdrawn;
+    includeDispatchedWorkers(ongoing, runs);
+    includeDispatchedWorkers(withdrawn, runs);
+    for (const id of ongoing) withdrawn.delete(id);
+    return withdrawn;
+  }
+
+  /** Cancel and recovery both operate on the dispatch tree. A live plan sharing any part keeps it running. */
+  withdrawnWorkers(runs: RunRecord[], planId?: string): Set<string> {
+    const plans = this.read().plans;
+    const withdrawn = plans.filter(plan => plan.status === 'withdrawn' && (!planId || plan.id === planId));
+    if (!withdrawn.length) return new Set();
+    const byId = new Map(runs.map(run => [run.id, run]));
+    const tree = (id: string) => byId.get(id)?.dispatch?.rootRunId ?? id;
+    const shared = new Set(plans.filter(plan => plan.status === 'active' || plan.status === 'blocked')
+      .flatMap(plan => plan.steps.flatMap(step => step.taskIds.map(tree))));
+    const owned = new Set<string>();
+    for (const plan of withdrawn) {
+      for (const id of plan.steps.flatMap(step => step.taskIds)) {
+        if (byId.get(id)?.startedByManager?.id === plan.managerId && !shared.has(tree(id))) owned.add(id);
+      }
+    }
+    includeDispatchedWorkers(owned, runs);
+    return owned;
+  }
+
+  async apply(
+    managerId: string, command: ManagerRecordCommand, actor: ManagerRecordActor, taskExists: (id: string) => boolean,
+    afterWrite?: (record: ManagerPlan | ManagerNote) => Promise<void>,
+  ): Promise<ManagerPlan | ManagerNote> {
     try {
       return await withLifecycleFileLock(`${this.path}.lock`, async () => {
         const data = this.read();
         const result = applyRecord(data, managerId, command, actor, taskExists);
         atomicWriteJsonSync(this.path, data);
+        await afterWrite?.(result);
         return result;
       });
     } catch (error) {
@@ -133,8 +181,12 @@ function applyRecord(
   }
   const plan = data.plans.find((item) => item.id === command.id && item.managerId === managerId);
   if (!plan) throw new ManagerRecordError('Plan not found', 404);
-  if (plan.revision !== command.revision || plan.status === 'done') throw new ManagerRecordError('Plan changed or is complete', 409);
+  if (plan.status === 'withdrawn' && command.action === 'withdraw-plan' && plan.history.at(-1)?.detail === command.instruction
+    && Boolean(plan.finishInFlight) === command.finishInFlight) return plan;
+  if (plan.revision !== command.revision || plan.status === 'done' || plan.status === 'withdrawn') throw new ManagerRecordError('Plan changed or is closed', 409);
   if (command.action === 'update-plan') {
+    if (command.objective !== undefined) plan.objective = command.objective;
+    if (command.acceptance !== undefined) plan.acceptance = command.acceptance;
     if (command.nextAction !== undefined) plan.nextAction = command.nextAction;
     if (command.status !== undefined) plan.status = command.status;
     if (command.blocker !== undefined) plan.blocker = command.blocker;
@@ -151,6 +203,10 @@ function applyRecord(
     if (command.state !== undefined) step.state = command.state;
     if (command.taskIds !== undefined) step.taskIds = command.taskIds;
     if (command.evidence !== undefined) step.evidence = command.evidence;
+  } else if (command.action === 'withdraw-plan') {
+    plan.status = 'withdrawn';
+    if (command.finishInFlight) plan.finishInFlight = true;
+    delete plan.blocker;
   } else {
     if (plan.steps.some((step) => step.state !== 'done')) throw new ManagerRecordError('Complete all plan steps first', 409);
     plan.status = 'done';
@@ -162,6 +218,7 @@ function applyRecord(
     ...entry,
     ...(command.action === 'update-plan' && command.decision ? { detail: command.decision } : {}),
     ...(command.action === 'update-step' ? { detail: command.stepId } : {}),
+    ...(command.action === 'withdraw-plan' ? { detail: command.instruction } : {}),
     ...(command.action === 'complete-plan' ? { detail: command.evidence } : {}),
   });
   plan.revision++;
@@ -169,7 +226,7 @@ function applyRecord(
 }
 
 export function managerRecordPointers(projectId: string, data: ManagerRecords): string[] {
-  const plans = data.plans.filter((plan) => plan.status !== 'done').map((plan) => ({
+  const plans = data.plans.filter((plan) => plan.status === 'active' || plan.status === 'blocked').map((plan) => ({
     projectId, plan: plan.id, revision: plan.revision, objective: plan.objective.slice(0, 160), status: plan.status,
     nextAction: plan.nextAction?.slice(0, 200), blocker: plan.blocker?.slice(0, 160),
     progress: `${plan.steps.filter((step) => step.state === 'done').length}/${plan.steps.length}`,

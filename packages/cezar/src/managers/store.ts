@@ -93,6 +93,7 @@ const stateSchema = z
     /** A submitted batch remains owed until its native turn finishes. Other arrivals retain their own ledger. */
     terminalWake: z.object({
       id: z.string().uuid(), ledgers: z.array(z.string()), text: z.string(), generation: z.string(),
+      job: z.object({ id: z.string(), name: z.string(), runAt: z.string() }).optional(),
       status: z.enum(['queued', 'submitting', 'accepted', 'uncertain']), threadId: z.string().optional(),
       receiptId: z.string().optional(), turnId: z.string().optional(),
     }).optional(),

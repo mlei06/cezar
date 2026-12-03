@@ -19,8 +19,10 @@ let daemon: WebSocketServer;
 let threadId: string;
 const id = 'sales';
 const queued: Array<{ id: string; clientUserMessageId: string }> = [];
+const startedReceipts: string[] = [];
 const turns: Array<{ id: string; status: string; items: unknown[] }> = [];
 let dropReceipt = false;
+let beforeQueueList: (() => void) | undefined;
 const previous = process.env.CEZ_HOME;
 const linux = it.runIf(process.platform === 'linux');
 const sync = () => syncTerminalDelivery(store, id, msg => { store.persistMessage(id, msg); });
@@ -41,8 +43,9 @@ beforeEach(async () => {
   const now = new Date().toISOString();
   store.mutate(() => [{ id, name: 'Sales', instructions: '', avatar: 0, projects: [id],
     autonomous: true, cronMinutes: 15, jobs: [], createdAt: now, updatedAt: now }]);
-  turns.length = queued.length = 0;
+  startedReceipts.length = turns.length = queued.length = 0;
   dropReceipt = false;
+  beforeQueueList = undefined;
   const path = join(home, 'daemon.sock');
   endpoint = createServer();
   daemon = new WebSocketServer({ server: endpoint });
@@ -53,7 +56,17 @@ beforeEach(async () => {
     switch (method) {
       case 'initialize': result = {}; break;
       case 'thread/turns/list': result = { data: params.threadId === threadId ? turns : [], nextCursor: null }; break;
-      case 'thread/queue/list': result = { data: queued, nextCursor: null }; break;
+      case 'thread/queue/list':
+        beforeQueueList?.();
+        result = { data: queued, nextCursor: null };
+        break;
+      case 'thread/queue/start': {
+        const first = queued.shift();
+        if (!first || first.id !== params.queuedSubmissionId) throw new Error('Only the head can start');
+        startedReceipts.push(first.id);
+        result = { turn: { id: randomUUID() } };
+        break;
+      }
       case 'thread/queue/add': {
         const receipt = { id: randomUUID(), clientUserMessageId: params.clientUserMessageId };
         queued.push(receipt);
@@ -128,6 +141,22 @@ linux('a release hold retains the accepted client input and submits it when rele
   expect(queued.map(item => item.clientUserMessageId)).toEqual([input]);
 });
 
+linux('resumes a confirmed client input left in the native queue after an interrupt without reordering the editor queue', async () => {
+  const input = chat('My new instruction');
+  await sync();
+  const receipt = queued[0]!;
+  const draft = { id: randomUUID(), clientUserMessageId: randomUUID() };
+  queued.unshift(draft);
+  turns.push({ id: 'previous', status: 'interrupted', items: [] });
+  await sync();
+  expect(queued).toEqual([draft, receipt]);
+  queued.shift(); // Its author handles their own queued input.
+  await sync();
+  await sync();
+  expect(startedReceipts).toEqual([receipt.id]);
+  expect(store.message(id, input)).toMatchObject({ terminalDelivery: { status: 'accepted', receiptId: receipt.id } });
+});
+
 linux('retains an ambiguous submission without repeating it', async () => {
   const input = chat('Start the task');
   dropReceipt = true;
@@ -159,6 +188,63 @@ linux('acknowledges only worker events seen by a completed native turn', async (
   expect(store.state(id).followups).toEqual([second]);
   expect(store.messages(id).filter(m => m.kind === 'user')).toEqual([]);
   expect(queued).toHaveLength(1);
+});
+
+linux('recovers a scheduled job receipt separately from worker follow-ups and attributes its reply', async () => {
+  const job = { id: 'daily', name: 'Sales totals', prompt: 'Check totals', everyMinutes: 5, enabled: true };
+  const runAt = new Date().toISOString();
+  const wakeId = randomUUID();
+  store.update(id, manager => ({ ...manager, followUp: false, jobs: [job] }));
+  const worker = { ledger: 'task:later', line: 'Later report' };
+  store.updateState(id, state => ({ ...state, followups: [worker], terminalWake: {
+    id: wakeId, ledgers: [], job: { id: job.id, name: job.name, runAt },
+    generation: owner.generation, text: job.prompt, status: 'queued',
+  } }));
+  const publish = (msg: ManagerMessage) => { store.persistMessage(id, msg); };
+  await syncTerminalDelivery(store, id, publish, undefined, () => false);
+  expect(queued).toEqual([]);
+  expect(store.get(id)?.jobs[0]?.lastRunAt).toBeUndefined();
+  dropReceipt = true;
+  await expect(sync()).rejects.toThrow();
+  dropReceipt = false;
+  store = new ManagerStore();
+  await sync();
+  expect(store.state(id).terminalWake).toMatchObject({ id: wakeId, status: 'accepted', threadId });
+  turns.push({ id: 'job-turn', status: 'completed', items: [
+    { type: 'userMessage', id: 'input', clientId: wakeId, content: [{ type: 'text', text: job.prompt }] },
+    { type: 'agentMessage', id: 'result', phase: 'final_answer', text: 'Totals verified.' },
+  ] });
+  await sync();
+  await sync();
+  expect(store.messages(id)).toEqual([expect.objectContaining({ kind: 'assistant', turn: 'job', jobName: job.name })]);
+  expect(store.state(id).terminalWake).toBeUndefined();
+  expect(store.state(id).followups).toEqual([worker]);
+  expect(store.get(id)?.jobs[0]?.lastRunAt).toBeDefined();
+  expect(queued.map(row => row.clientUserMessageId)).toEqual([wakeId]);
+});
+
+linux('rechecks a worker wake disabled while looking up the interrupted queue head', async () => {
+  store.updateState(id, state => ({ ...state, terminalWake: {
+    id: randomUUID(), ledgers: ['worker:1'], generation: owner.generation, text: 'Worker outcome', status: 'queued',
+  } }));
+  await sync();
+  expect(queued).toHaveLength(1);
+  turns.push({ id: 'prior', status: 'interrupted', items: [] });
+  beforeQueueList = () => store.update(id, manager => ({ ...manager, followUp: false }));
+  await sync();
+  expect(queued).toHaveLength(1);
+  expect(startedReceipts).toEqual([]);
+});
+
+linux('drops a disabled scheduled job before making a native submission', async () => {
+  const job = { id: 'disabled', name: 'Sales totals', runAt: new Date().toISOString() };
+  store.update(id, manager => ({ ...manager, jobs: [{ ...job, prompt: 'Totals', everyMinutes: 5, enabled: false }] }));
+  store.updateState(id, state => ({ ...state, terminalWake: {
+    id: randomUUID(), ledgers: [], job, generation: owner.generation, text: 'Totals', status: 'queued',
+  } }));
+  await sync();
+  expect(queued).toEqual([]);
+  expect(store.state(id).terminalWake).toBeUndefined();
 });
 
 linux('finds the receipt in the original thread after a different terminal takes ownership', async () => {

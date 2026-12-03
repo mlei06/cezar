@@ -30,9 +30,10 @@ const planFields = z.object({
 });
 const record = z.object({ id, managerId: id, revision, history });
 export const managerPlanSchema = record.extend(planFields.shape).extend({
-  status: z.enum(['active', 'blocked', 'done']),
+  status: z.enum(['active', 'blocked', 'done', 'withdrawn']),
   blocker: title.optional(),
   completionEvidence: description.optional(),
+  finishInFlight: z.literal(true).optional(),
 });
 const noteFields = z.object({ requestId: id.optional(), title, body: description, planId: id.optional(), evidence: z.array(description).max(30).default([]) });
 export const managerNoteSchema = record.extend(noteFields.shape).extend({
@@ -46,13 +47,17 @@ export const managerWorkspaceRecordsSchema = z.object({
 export const managerRecordCommandSchema = z.discriminatedUnion('action', [
   planFields.extend({ action: z.literal('create-plan') }),
   z.object({
-    action: z.literal('update-plan'), id, revision, nextAction: title.optional(),
+    action: z.literal('update-plan'), id, revision, objective: title.optional(), acceptance: description.optional(), nextAction: title.optional(),
     status: z.enum(['active', 'blocked']).optional(), blocker: title.optional(),
     decision: description.optional(), addSteps: z.array(step).max(100).optional(),
   }),
   z.object({
     action: z.literal('update-step'), id, revision, stepId: id, state: stepState.optional(),
     taskIds: z.array(id).max(100).optional(), evidence: description.optional(),
+  }),
+  z.object({
+    action: z.literal('withdraw-plan'), id, revision, instruction: description,
+    finishInFlight: z.boolean({ error: 'Set finishInFlight to true when the client lets running workers finish, or false to stop them.' }),
   }),
   z.object({ action: z.literal('complete-plan'), id, revision, evidence: description }),
   noteFields.extend({ action: z.literal('create-note') }),

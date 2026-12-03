@@ -1177,6 +1177,24 @@ describe('ManagerEngine', () => {
       expect(chat?.enforceReadOnly).toBeUndefined();
     });
 
+    it.runIf(process.platform === 'linux')('observes a native project under the watch fence and queues the finding for the terminal', async () => {
+      const engine = makeEngine({ github: readyPrGithub, defaultRunner: async (): Promise<RunnerId> => 'opencode' });
+      const id = await create(engine);
+      await engine.update(id, { autonomous: true, projects: ['alpha'] });
+      const owner = claimTerminalOwner(store.dir(id), 'alpha', connected.root, '/unused', vi.fn());
+      try {
+        owner.bind(randomUUID());
+        backend.scripts.push(say('Review the newly ready pull request.'));
+        engine.check(id);
+        await settled(engine);
+        expect(backend.specs).toHaveLength(1);
+        expect(backend.specs[0]).toMatchObject({ enforceReadOnly: true, env: { CEZ_MANAGER_TURN: 'watch' } });
+        expect(store.state(id).followups).toContainEqual({ ledger: expect.stringMatching(/^watch:/),
+          line: 'A read-only project check reported: Review the newly ready pull request.' });
+        expect(store.messages(id).filter(m => m.kind === 'user')).toHaveLength(0);
+      } finally { owner.close(); }
+    });
+
     it('runs Codex watches and chats behind the brokered cez-manager fence (#2330)', async () => {
       const engine = makeEngine({ github: readyPrGithub, defaultRunner: async (): Promise<RunnerId> => 'codex' });
       const id = await create(engine);
@@ -3246,6 +3264,75 @@ describe('ManagerEngine', () => {
       expect(report).toHaveBeenCalledTimes(1);
       expect(backend.specs).toHaveLength(0);
       expect(assistants(manager.id).at(-1)?.text).toContain('/api/v1/p/alpha/factory/reports/factory-week-2026-11-08.html');
+    });
+
+    it.runIf(process.platform === 'linux')('two cockpits stage one due native job and write one host factory report', async () => {
+      let now = Date.parse('2026-11-01T12:00:00.000Z');
+      let held = true;
+      const report = vi.fn(async () => ({ name: 'weekly.html', text: 'Host report' }));
+      const options = { now: () => now, factoryWeeklyReport: report, releaseHoldActive: () => held };
+      const engine = makeEngine(options);
+      const rival = makeEngine({ ...options, store: new ManagerStore() });
+      const manager = await engine.create({ name: 'Lead', instructions: 'Lead', projects: ['alpha'], autonomous: true, cronMinutes: 0 });
+      if ('error' in manager) throw new Error(manager.error);
+      const { id } = manager;
+      await engine.update(id, { followUp: false, jobs: [{ name: 'Daily totals', prompt: 'Check totals', everyMinutes: 5, enabled: true }] });
+      await engine.ensureProjectManagers();
+      const owner = claimTerminalOwner(store.dir(id), 'alpha', connected.root, '/unused', vi.fn());
+      try {
+        store.updateState(id, state => ({ ...state, terminalWake: {
+          id: randomUUID(), generation: owner.generation, ledgers: ['worker:old'], text: 'Old worker update', status: 'queued',
+        } }));
+        now += 7 * 24 * 60 * 60_000;
+        engine.tick();
+        rival.tick();
+        await Promise.all([settled(engine), settled(rival)]);
+        const wake = store.state(id).terminalWake;
+        expect(wake).toMatchObject({ job: { name: 'Daily totals' }, generation: owner.generation, status: 'queued' });
+        expect(wake?.text).toContain('Check totals');
+        expect(report).not.toHaveBeenCalled();
+        held = false;
+        const restarted = makeEngine({ ...options, store: new ManagerStore() });
+        rival.tick();
+        restarted.tick();
+        await Promise.all([settled(rival), settled(restarted)]);
+        expect(store.state(id).terminalWake?.id).toBe(wake?.id);
+        expect(report).toHaveBeenCalledOnce();
+        expect(assistants(id).map(m => m.text)).toEqual([expect.stringContaining('weekly.html')]);
+        await engine.update(id, { active: false });
+        expect(store.state(id).terminalWake?.id).toBe(wake?.id);
+        now += 10 * 60_000;
+        restarted.tick();
+        await settled(restarted);
+        expect(store.state(id).terminalWake?.id).toBe(wake?.id);
+        await engine.update(id, { active: true });
+        restarted.tick();
+        await settled(restarted);
+        expect(store.state(id).terminalWake?.id).toBe(wake?.id);
+        expect(backend.specs).toHaveLength(0);
+      } finally { owner.close(); }
+    });
+
+    it.runIf(process.platform === 'linux')('keeps a due job for the registered terminal when it cannot automatically reopen', async () => {
+      let now = Date.parse('2026-11-01T12:00:00.000Z');
+      const root = join(home, 'registered');
+      mkdirSync(join(root, '.codex'), { recursive: true });
+      writeFileSync(join(root, '.codex', 'hooks.json'), JSON.stringify({ hooks: { SessionStart: [
+        { hooks: [{ type: 'command', command: hookCommand() }] },
+      ] } }));
+      const reopenTerminal = vi.fn(async () => {});
+      const engine = makeEngine({ now: () => now, reopenTerminal, projects: async () => [{ ...connected, root }] });
+      const manager = await engine.create({ instructions: 'Lead', projects: ['alpha'], autonomous: true, cronMinutes: 0 });
+      if ('error' in manager) throw new Error(manager.error);
+      await engine.update(manager.id, { jobs: [{ name: 'Totals', prompt: 'Inspect totals', everyMinutes: 5, enabled: true }] });
+      const owner = claimTerminalOwner(store.dir(manager.id), 'alpha', root, '/unused', vi.fn());
+      owner.close();
+      now += 5 * 60_000;
+      engine.tick();
+      await settled(engine);
+      expect(store.state(manager.id).terminalWake).toMatchObject({ job: { name: 'Totals' }, status: 'queued' });
+      expect(backend.specs).toHaveLength(0);
+      expect(reopenTerminal).not.toHaveBeenCalled();
     });
 
     it('skips a disabled job', async () => {
@@ -5377,6 +5464,74 @@ describe('ManagerEngine', () => {
       expect(cards(id)[0]?.important).toBeUndefined();
       expect(store.state(id).followups).toHaveLength(1);
       expect(raised).toEqual([]);
+    });
+
+    it('cancels only exclusively owned workers unless the client allows the in-flight process to finish', async () => {
+      const engine = followedEngine();
+      const id = await started(engine);
+      const owned = { id, name: 'Lead' };
+      const child = run({ id: 'shared-child', startedByManager: owned, dispatch: { rootRunId: 'shared', parentRunId: 'shared' } });
+      runs = [run({ id: 'exclusive', startedByManager: owned }), run({ id: 'shared', startedByManager: owned }), child,
+        run({ id: 'allowed', startedByManager: owned }), run({ id: 'external' })];
+      const apply = (command: unknown) => engine.changeRecord(id, 'alpha', managerRecordCommandSchema.parse(command));
+      const planFor = async (tasks: string[]) => {
+        const result = await apply({ action: 'create-plan', objective: 'Sales', acceptance: 'Totals', nextAction: 'Verify',
+          steps: [{ id: 'total', title: 'Total', taskIds: tasks }] });
+        if ('error' in result) throw new Error(result.error);
+        return result.record.id;
+      };
+      const first = await planFor(['exclusive', 'shared', 'external']);
+      await planFor(['shared-child']);
+      await engine.followTask(id, { projectId: 'alpha', runId: child.id });
+      const other = await planFor(['allowed']);
+      await apply({ action: 'withdraw-plan', id: first, revision: 1, instruction: 'Drop the report', finishInFlight: false });
+      await apply({ action: 'withdraw-plan', id: other, revision: 1, instruction: 'Allow the supplier to finish but end this objective', finishInFlight: true });
+      expect(requests.filter(call => call.path.endsWith('/cancel')).map(call => call.path)).toEqual(['/api/v1/p/alpha/runs/exclusive/cancel']);
+      engine.taskChanged('alpha', dataDir(), { ...child, status: 'done', finishedAt: later(1) }, key => runs.find(row => row.id === key));
+      expect(store.state(id).followups).toHaveLength(1);
+    });
+
+    it('keeps a withdrawn worker report as history after restart and follows a fresh objective', async () => {
+      const first = followedEngine();
+      const id = await started(first);
+      runs = [run({ id: 'new-run' }), run({ id: 'weekly' })];
+      const fields = { objective: 'Daily sales report', acceptance: 'Every store', nextAction: 'Check totals',
+        steps: [{ id: 'report', title: 'Compile totals', taskIds: ['new-run'] }] };
+      const apply = (engine: ManagerEngine, command: unknown) => engine.changeRecord(id, 'alpha', managerRecordCommandSchema.parse(command));
+      const created = await apply(first, { action: 'create-plan', ...fields });
+      if ('error' in created) throw new Error(created.error);
+      const plan = created.record;
+      await apply(first, { action: 'update-plan', id: plan.id, revision: 1,
+        acceptance: 'Pine totals only', decision: 'Just the Pine store, please.' });
+      const waiting = run({ id: 'new-run', status: 'waiting', waitingSince: later(1) });
+      first.taskChanged('alpha', dataDir(), waiting, () => undefined);
+      expect(store.state(id).followups).toHaveLength(1);
+      const instruction = 'Drop the daily report entirely.';
+      expect(await apply(first, { action: 'withdraw-plan', id: plan.id, revision: 2, instruction, finishInFlight: false }))
+        .toMatchObject({ record: { status: 'withdrawn' } });
+      expect(store.state(id).followups).toEqual([]);
+      await first.shutdown();
+
+      finalMessage('new-run', 'Obsolete totals for every store');
+      runs[0] = run({ id: 'new-run', status: 'review', finishedAt: later(2) });
+      const next = followedEngine();
+      next.start();
+      next.reconcileProject('alpha', dataDir(), runs);
+      expect(cards(id).at(-1)?.text).toContain('Obsolete totals for every store');
+      expect(store.state(id)).toMatchObject({ followups: [], notes: [] });
+      expect(backend.specs).toEqual([]);
+      expect(await next.records(id, 'alpha')).toMatchObject({ projects: [{ plans: [{ status: 'withdrawn',
+        history: expect.arrayContaining([expect.objectContaining({ detail: instruction })]) }] }] });
+
+      await apply(next, { ...fields, action: 'create-plan', objective: 'Weekly sales',
+        steps: [{ id: 'weekly', title: 'Weekly totals', taskIds: ['weekly'] }] });
+      await next.followTask(id, { projectId: 'alpha', runId: 'weekly' });
+      backend.scripts.push(say('Verified weekly totals.'));
+      next.taskChanged('alpha', dataDir(), run({ id: 'weekly', status: 'done', finishedAt: later(3) }), () => undefined);
+      await vi.waitFor(() => expect(backend.specs).toHaveLength(1), { timeout: 5_000 });
+      await settled(next);
+      expect(prompts()[0]).toContain('[[task:alpha/weekly]]');
+      expect(prompts()[0]).not.toContain('Obsolete totals');
     });
 
     it('posts the result card at once, then the manager follows it up in its own turn', async () => {

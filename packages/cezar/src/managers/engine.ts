@@ -2,7 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, writeFileSync } from 'node:fs';
 import { delimiter, dirname, join, resolve, sep } from 'node:path';
 import { tmpdir } from 'node:os';
-import { eligibleTerminalOwner, nativeNoteRequest, requestsNoteAcknowledgement, syncTerminalDelivery } from './terminal-delivery.ts';
+import { eligibleTerminalOwner, nativeNoteRequest, requestsNoteAcknowledgement, syncTerminalDelivery, terminalWakeEnabled } from './terminal-delivery.ts';
+import { LifecycleConflictError, withLifecycleFileLock } from '../worktree-lifecycle/store.ts';
 import { MANAGER_LEASE_STALE_MS, takeManagerLease, terminalOwner, type TerminalOwner } from './terminal-owner.ts';
 import {
   isImageMediaType,
@@ -373,6 +374,18 @@ const withoutHeard = (pending: PendingFollowup[], heard: PendingFollowup[]): Pen
   return pending.filter((entry) => !ledgers.has(entry.ledger));
 };
 
+function workerAncestry(run: RunRecord, getRun: (id: string) => RunRecord | undefined): RunRecord[] {
+  const family = new Map([[run.id, run]]);
+  let parent = run.dispatch?.parentRunId;
+  while (parent && !family.has(parent)) {
+    const row = getRun(parent);
+    if (!row) break;
+    family.set(parent, row);
+    parent = row.dispatch?.parentRunId;
+  }
+  return [...family.values()];
+}
+
 const followKey = (projectId: string, runId: string): string => `${projectId}/${runId}`;
 
 function withCreated(created: ManagerState['created'], key: string, at: string): ManagerState['created'] {
@@ -423,6 +436,7 @@ interface ActiveTurn {
   messageIds?: string[];
   /** False while a watch check is still deciding whether a model call is needed at all. */
   started: boolean;
+  observingTerminal?: boolean;
   stopped: boolean;
   session?: AgentSession;
   nativeQuestion?: { requestId: string; card: AskMessage };
@@ -1544,14 +1558,15 @@ export class ManagerEngine {
     const dir = this.deps.store.dir(id);
     const live = eligibleTerminalOwner(manager, dir);
     const reopen = this.deps.reopenTerminal;
-    const owner = live ?? (reopen && eligibleTerminalOwner(manager, dir, true));
+    const owner = live ?? (reopen && eligibleTerminalOwner(manager, dir, 'recoverable'));
     if (!owner) return;
     if (!live && ((this.terminalRetryAt.get(id) ?? 0) > this.now() || !maySubmit())) return;
     this.syncingTerminals.add(id);
     const sync = (async () => {
       if (!live && reopen) {
         const state = this.deps.store.state(id);
-        const hasWork = !!owner.activeTurnId || (manager.followUp !== false && state.followups.length > 0)
+        const hasWork = !!owner.activeTurnId || (state.terminalWake && terminalWakeEnabled(manager, state.terminalWake))
+          || (manager.followUp !== false && state.followups.length > 0)
           || this.deps.store.messages(id).some(m => m.kind === 'user' && m.terminalDelivery && m.terminalDelivery.status !== 'delivered');
         if (!hasWork) return;
         // Give the new TUI time to attach. A crash can also leave the old lease until its timeout.
@@ -1570,7 +1585,7 @@ export class ManagerEngine {
       await syncTerminalDelivery(this.deps.store, id, (message) => {
         this.publish(id, message, true);
         this.emitChange(id);
-      }, async () => { await this.agentSecretEnv(await this.sources(manager)); }, maySubmit);
+      }, async () => { await this.agentSecretEnv(await this.sources(manager)); }, maySubmit, () => this.now());
       const state = this.deps.store.state(id);
       if (state.followups.length && !state.terminalWake) this.scheduleFollowup(id);
     })();
@@ -1619,7 +1634,7 @@ export class ManagerEngine {
     const files = attachments.map((attachment) => this.deps.store.saveAttachment(id, attachment, seq));
     const messageId = randomUUID();
     const manager = this.deps.store.get(id)!;
-    const terminal = !native && eligibleTerminalOwner(manager, this.deps.store.dir(id), !!this.deps.reopenTerminal);
+    const terminal = !native && eligibleTerminalOwner(manager, this.deps.store.dir(id), this.deps.reopenTerminal ? 'recoverable' : undefined);
     this.publish(id, {
       ...(terminal ? { terminalDelivery: { status: 'queued' as const, generation: terminal.generation } } : {}),
       id: messageId,
@@ -1821,7 +1836,14 @@ export class ManagerEngine {
       runtime.queue = [];
       return;
     }
-    const release = this.tryLease(id);
+    const observingTerminal = runtime.queue.every(item => item.kind === 'watch')
+      && !!eligibleTerminalOwner(this.deps.store.get(id), this.deps.store.dir(id), this.deps.reopenTerminal ? 'recoverable' : undefined);
+    let release;
+    if (observingTerminal) {
+      // Only a fenced observation uses this independent lock. The interactive owner keeps the manager lease.
+      try { release = takeManagerLease(join(this.deps.store.dir(id), 'terminal', 'watch'), () => this.interrupt(runtime)); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ELOCKED') throw error; }
+    } else release = this.tryLease(id);
     if (!release) {
       // A timed watch is the other cockpit's to fire; a message or a Check now the user asked for here waits.
       // So does a follow-up: its events wait in state, and only a process holding the lease takes them.
@@ -1853,8 +1875,9 @@ export class ManagerEngine {
       return;
     }
     // A turn that died with its process holds no lease: a fresh one here finds its reply still streaming.
-    if (this.unrecovered.has(id)) this.sweep(id, item.kind === 'chat' || item.kind === 'resume');
+    if (!observingTerminal && this.unrecovered.has(id)) this.sweep(id, item.kind === 'chat' || item.kind === 'resume');
     const turn: ActiveTurn = {
+      observingTerminal,
       // A follow-up acts like a chat turn, in the chat's session: it may start and steer tasks.
       kind: item.kind === 'resume' || item.kind === 'followup' ? 'chat' : item.kind,
       started: false,
@@ -1902,6 +1925,7 @@ export class ManagerEngine {
       turn.messageIds = item.messageIds;
     }
     if (item.kind === 'watch') {
+      if (turn.observingTerminal && !item.forced && this.checkDueAt(manager, store.state(id)) > this.now()) return;
       // Stamped first: a snapshot that throws must wait for the next tick, not retry in a loop.
       store.updateState(id, (state) => ({ ...state, lastCheckAt: this.iso() }));
       const snapshot = await this.snapshot(id);
@@ -1911,7 +1935,7 @@ export class ManagerEngine {
       await this.dismissStaleMerges(id, snapshot);
       await this.dismissStaleEnables(id, snapshot);
       const { fresh, kept } = gateAttention(snapshot, store.state(id).reported);
-      this.pushWaitingTasks(id, fresh);
+      if (!turn.observingTerminal) this.pushWaitingTasks(id, fresh);
       // Keys a failed turn could not report stay fresh, so none left means the failure is over.
       store.updateState(id, (state) => ({ ...state, reported: kept, ...(fresh.length === 0 ? { watchFailures: 0 } : {}) }));
       // The brake that makes a 15-minute default affordable: a quiet repository costs nothing.
@@ -1952,29 +1976,16 @@ export class ManagerEngine {
       }
       return;
     }
-    const job = manager.jobs.find((candidate) => candidate.id === item.jobId);
-    if (!job || !job.enabled || (job.id === FACTORY_REPORT_JOB && jobDueAt(manager, job) > this.now())) return;
-    // Stamped here, under the lease: a cockpit that lost the race must not eat the interval.
-    const lastRunAt = this.iso();
-    store.update(id, (current) => ({
-      ...current,
-      jobs: current.jobs.map((candidate) => (candidate.id === job.id ? { ...candidate, lastRunAt } : candidate)),
-    }));
-    if (job.id === FACTORY_REPORT_JOB) {
-      const projectId = manager.projects !== 'all' && manager.projects.length === 1 ? manager.projects[0] : undefined;
-      if (!projectId || !this.deps.factoryWeeklyReport) return;
-      const source = (await this.deps.projects().catch(() => [])).find((project) => project.id === projectId && project.available);
-      if (!source) return;
-      const report = await this.deps.factoryWeeklyReport(source, new Date(lastRunAt)).catch(() => undefined);
-      this.postDirect(id, {
-        messageId: `${FACTORY_REPORT_JOB}:${lastRunAt}`,
-        turn: 'job', attentionKeys: [], fields: { jobName: job.name },
-        text: report
-          ? `${report.text}\n\n[Weekly factory report](/api/v1/p/${encodeURIComponent(projectId)}/factory/reports/${report.name})`
-          : 'The weekly factory report could not be written.',
-      });
+    if (item.jobId === FACTORY_REPORT_JOB) {
+      await this.runFactoryReport(id);
       return;
     }
+    const job = manager.jobs.find(candidate => candidate.id === item.jobId);
+    if (!job?.enabled || jobDueAt(manager, job) > this.now() || store.state(id).terminalWake?.job?.id === job.id) return;
+    const lastRunAt = this.iso();
+    store.update(id, current => ({
+      ...current, jobs: current.jobs.map(candidate => candidate.id === job.id ? { ...candidate, lastRunAt } : candidate),
+    }));
     turn.sourceTasks = taskSources(job.prompt);
     const outcome = await this.visibleTurn(id, manager, jobPrompt(job.name, job.prompt, this.openCards(id)), 'job', turn, job.name);
     // Due again, so it runs as soon as the limit lifts.
@@ -1984,6 +1995,35 @@ export class ManagerEngine {
         jobs: current.jobs.map((candidate) => (candidate.id === job.id ? { ...candidate, lastRunAt: job.lastRunAt } : candidate)),
       }));
     }
+  }
+
+  /** The factory publishes this artifact itself, including while a native terminal holds the manager lease. */
+  private async runFactoryReport(id: string): Promise<void> {
+    const { store } = this.deps;
+    const claim = await withLifecycleFileLock(join(store.dir(id), 'terminal', 'delivery.lock'), async () => {
+      const manager = store.get(id);
+      const job = manager?.jobs.find(candidate => candidate.id === FACTORY_REPORT_JOB);
+      if (!manager || manager.inactive || !job?.enabled || jobDueAt(manager, job) > this.now()
+        || this.disposed || this.deps.releaseHoldActive?.() || this.deps.restartGate?.holding) return;
+      const runAt = this.iso();
+      store.update(id, current => ({ ...current, jobs: current.jobs.map(candidate =>
+        candidate.id === job.id ? { ...candidate, lastRunAt: runAt } : candidate) }));
+      const projectId = manager.projects !== 'all' && manager.projects.length === 1 ? manager.projects[0] : undefined;
+      return projectId ? { projectId, jobName: job.name, runAt } : undefined;
+    }).catch(error => {
+      if (!(error instanceof LifecycleConflictError)) throw error;
+      return undefined;
+    });
+    if (!claim || !this.deps.factoryWeeklyReport) return;
+    const { projectId, runAt, jobName } = claim;
+    const source = (await this.deps.projects().catch(() => [])).find(project => project.id === projectId && project.available);
+    if (!source) return;
+    const report = await this.deps.factoryWeeklyReport(source, new Date(runAt)).catch(() => undefined);
+    this.postDirect(id, {
+      messageId: `${FACTORY_REPORT_JOB}:${runAt}`, turn: 'job', attentionKeys: [], fields: { jobName },
+      text: report ? `${report.text}\n\n[Weekly factory report](/api/v1/p/${encodeURIComponent(projectId)}/factory/reports/${report.name})`
+        : 'The weekly factory report could not be written.',
+    });
   }
 
   /** Drops exactly what a turn heard: anything that arrived during it stays for the next. */
@@ -2516,10 +2556,10 @@ export class ManagerEngine {
     const source = manager ? (await this.sources(manager)).find((candidate) => candidate.id === projectId) : undefined;
     if (!manager || !source?.available) return;
     const runs = source.runs().filter((run) => run.id === runId || run.dispatch?.rootRunId === runId);
-    this.deliverFollowed(projectId, join(source.root, '.ai', 'cezar'), runs, (other) => source.runs().find((run) => run.id === other), manager.id);
+    this.deliverFollowed(projectId, source.dataDir ?? join(source.root, '.ai', 'cezar'), runs, (other) => source.runs().find((run) => run.id === other), manager.id);
   }
 
-  private reportSteeringFailures(projectId: string, run: RunRecord): void {
+  private reportSteeringFailures(projectId: string, dataDir: string, run: RunRecord, getRun: (id: string) => RunRecord | undefined): void {
     const { store } = this.deps;
     for (const receipt of run.managerSteerReceipts ?? []) {
       if (receipt.status !== 'failed') continue;
@@ -2528,7 +2568,8 @@ export class ManagerEngine {
       const messageId = `steering-failed:${projectId}/${run.id}:${receipt.id}`;
       if (store.message(manager.id, messageId)) continue;
       const text = `[[task:${projectId}/${run.id}]] Manager steering ${receipt.id} could not be delivered. ${receipt.reason ?? ''}`.trim();
-      if (manager.followUp !== false && !this.inactive(manager.id)) {
+      const withdrawn = new ProjectManagerRecords(dataDir).withdrawnTasks(manager.id, workerAncestry(run, getRun));
+      if (manager.followUp !== false && !this.inactive(manager.id) && !withdrawn.has(run.id)) {
         store.updateState(manager.id, (state) => state.followups.some((entry) => entry.ledger === messageId) ? state : ({
           ...state,
           followups: [...state.followups, { ledger: messageId, line: text }],
@@ -2542,14 +2583,17 @@ export class ManagerEngine {
   /** A run in a project's store changed (the live listener): within seconds, no model call. */
   taskChanged(projectId: string, dataDir: string, run: RunRecord, getRun: (runId: string) => RunRecord | undefined): void {
     if (this.disposed) return;
-    this.reportSteeringFailures(projectId, run);
+    this.reportSteeringFailures(projectId, dataDir, run, getRun);
     this.deliverFollowed(projectId, dataDir, [run], getRun);
   }
 
   /** A project's whole run list, at attach and at boot: what happened while nobody listened. */
   reconcileProject(projectId: string, dataDir: string, runs: RunRecord[]): void {
     const byId = new Map(runs.map((run) => [run.id, run]));
-    for (const run of runs) this.reportSteeringFailures(projectId, run);
+    for (const manager of this.deps.store.list()) {
+      if (connectedTo(manager, projectId)) this.pruneWithdrawnFollowups(manager.id, projectId, new ProjectManagerRecords(dataDir), runs);
+    }
+    for (const run of runs) this.reportSteeringFailures(projectId, dataDir, run, runId => byId.get(runId));
     this.deliverFollowed(projectId, dataDir, runs, (runId) => byId.get(runId));
     this.reconcileAsks(projectId, runs);
   }
@@ -2563,7 +2607,7 @@ export class ManagerEngine {
     if (prefixes.size === 0) return;
     for (const source of await this.deps.projects()) {
       if (this.disposed) return;
-      if (source.available && prefixes.has(source.id)) this.reconcileProject(source.id, join(source.root, '.ai', 'cezar'), source.runs());
+      if (source.available && prefixes.has(source.id)) this.reconcileProject(source.id, source.dataDir ?? join(source.root, '.ai', 'cezar'), source.runs());
     }
   }
 
@@ -2591,7 +2635,7 @@ export class ManagerEngine {
           const follow = key ? follows[key] : undefined;
           if (!key || !follow || msOf(event.at) < msOf(follow.at)) continue;
           try {
-            this.postTaskEvent(manager, projectId, dataDir, run, event, rootId !== run.id ? getRun(rootId) ?? { id: rootId } : undefined);
+            this.postTaskEvent(manager, projectId, dataDir, run, event, getRun, rootId !== run.id ? getRun(rootId) ?? { id: rootId } : undefined);
           } catch (error) {
             console.warn(`[cezar] manager ${manager.id} task card: ${error instanceof Error ? error.message : String(error)}`);
           }
@@ -2601,7 +2645,7 @@ export class ManagerEngine {
   }
 
   /** The card at once; then one follow-up turn per burst of events, unless the manager turned them off. */
-  private postTaskEvent(manager: Manager, projectId: string, dataDir: string, run: RunRecord, event: TaskEvent, root?: Pick<RunRecord, 'id'> & Partial<RunRecord>): boolean {
+  private postTaskEvent(manager: Manager, projectId: string, dataDir: string, run: RunRecord, event: TaskEvent, getRun: (id: string) => RunRecord | undefined, root?: Pick<RunRecord, 'id'> & Partial<RunRecord>): boolean {
     const { store } = this.deps;
     const id = manager.id;
     const messageId = `task-report:${event.ledger}`;
@@ -2619,9 +2663,10 @@ export class ManagerEngine {
       ? taskBudgetExcerpt(dataDir, run)
       : event.state === 'done' || event.state === 'review' || event.state === 'needs-you' ? finalAssistantText(dataDir, run.id) : undefined;
     const clipped = final && final.length > TASK_REPORT_TEXT_LIMIT ? `${final.slice(0, TASK_REPORT_TEXT_LIMIT)}…` : final;
-    const shouldWake = manager.followUp !== false && event.state !== 'cancelled' && !resumes && !this.inactive(id);
+    const historyOnly = new ProjectManagerRecords(dataDir).withdrawnTasks(id, workerAncestry(run, getRun)).has(run.id);
+    const shouldWake = !historyOnly && manager.followUp !== false && event.state !== 'cancelled' && !resumes && !this.inactive(id);
     const ownsBlocker = shouldWake && manager.autonomous && managerAccessOf(manager, projectId) === 'write';
-    const important = !ownsBlocker && (event.state === 'failed' || event.state === 'needs-you');
+    const important = !historyOnly && !ownsBlocker && (event.state === 'failed' || event.state === 'needs-you');
     const switched = run.agentSwitch?.summary;
     const askId = event.state === 'needs-you' ? openTaskAskId(run) : undefined;
     // The id a relayed card names, so the inbox shows one question, not two (Questions inbox spec).
@@ -2650,8 +2695,25 @@ export class ManagerEngine {
       attentionKeys: event.attentionKeys,
     });
     if (shouldWake) this.scheduleFollowup(id);
-    else this.addNote(id, `Task update, posted to the chat by cezar: ${line}`);
+    else if (!historyOnly) this.addNote(id, `Task update, posted to the chat by cezar: ${line}`);
     return true;
+  }
+
+  /** A withdrawal can arrive after a worker's card but before delivery of its follow-up batch. */
+  private pruneWithdrawnFollowups(id: string, projectId: string, records: ProjectManagerRecords, runs: RunRecord[]): void {
+    const { store } = this.deps;
+    if (!store.state(id).followups.length) return;
+    const withdrawn = records.withdrawnTasks(id, runs);
+    if (!withdrawn.size) return;
+    const keys = [...withdrawn].map(taskId => followKey(projectId, taskId) + ':');
+    store.updateState(id, state => {
+      const removed = state.followups.filter(entry => keys.some(key =>
+        entry.ledger.startsWith(key) || entry.ledger.startsWith('steering-failed:' + key)));
+      if (!removed.length) return state;
+      const wake = state.terminalWake;
+      const rebuild = wake?.status === 'queued' && removed.some(entry => wake.ledgers.includes(entry.ledger));
+      return { ...state, followups: withoutHeard(state.followups, removed), terminalWake: rebuild ? undefined : wake };
+    });
   }
 
   /** Coalesced: a burst of events, or a tree settling, is one turn. The queue keeps it behind a chat. */
@@ -2662,24 +2724,53 @@ export class ManagerEngine {
       const runtime = this.runtime(id);
       if (runtime.deleted || !this.deps.store.get(id) || runtime.queue.some((item) => item.kind === 'followup')) return;
       const manager = this.deps.store.get(id)!;
-      const owner = eligibleTerminalOwner(manager, this.deps.store.dir(id), !!this.deps.reopenTerminal);
+      const owner = eligibleTerminalOwner(manager, this.deps.store.dir(id), this.deps.reopenTerminal ? 'recoverable' : undefined);
       if (owner) {
-        const state = this.deps.store.state(id);
-        if (manager.followUp === false || !state.followups.length || (state.resume && msOf(state.resume.at) > this.now())) return;
-        if (!state.terminalWake) {
-          const batch = state.followups.slice(0, FOLLOWUP_BATCH_SIZE);
-          this.deps.store.updateState(id, current => current.terminalWake ? current : { ...current,
-            terminalWake: { id: randomUUID(), ledgers: batch.map(entry => entry.ledger), generation: owner.generation, status: 'queued',
-              text: followupPrompt(batch.map(entry => entry.line), [], this.openCards(id)) },
-          });
-        }
-        this.syncTerminal(manager);
+        this.trackTerminalTimer(this.stageTerminalWake(id, 'followup'));
         return;
       }
       this.enqueue(id, { kind: 'followup' });
     }, delay);
     timer.unref?.();
     this.followupTimers.set(id, timer);
+  }
+
+  private trackTerminalTimer(work: Promise<void>): void {
+    this.settling.add(work);
+    void work.catch(error => {
+      if (!(error instanceof LifecycleConflictError)) console.warn('[cezar] terminal manager timer:', error);
+    }).finally(() => this.settling.delete(work));
+  }
+
+  /** Recheck the schedule under the delivery lock so two cockpits assign one native input ID. */
+  private async stageTerminalWake(id: string, kind: 'job' | 'followup'): Promise<void> {
+    const { store } = this.deps;
+    await withLifecycleFileLock(join(store.dir(id), 'terminal', 'delivery.lock'), async () => {
+      const manager = store.get(id);
+      const owner = eligibleTerminalOwner(manager, store.dir(id), kind === 'job' ? 'registered' : this.deps.reopenTerminal ? 'recoverable' : undefined);
+      if (this.disposed || !manager || !owner) return;
+      const state = store.state(id);
+      if (state.resume && msOf(state.resume.at) > this.now()) return;
+      if (state.terminalWake && (state.terminalWake.status !== 'queued' || terminalWakeEnabled(manager, state.terminalWake))) return;
+      const base = { id: randomUUID(), generation: owner.generation, status: 'queued' as const };
+      if (kind === 'job') {
+        const job = manager.jobs.filter(candidate => candidate.id !== FACTORY_REPORT_JOB && candidate.enabled
+          && jobDueAt(manager, candidate) <= this.now()).sort((a, b) => jobDueAt(manager, a) - jobDueAt(manager, b))[0];
+        if (!job) return;
+        store.updateState(id, current => ({ ...current, terminalWake: {
+          ...base, ledgers: [], job: { id: job.id, name: job.name, runAt: this.iso() },
+          text: jobPrompt(job.name, job.prompt, this.openCards(id)),
+        } }));
+      } else {
+        if (manager.followUp === false || !state.followups.length) return;
+        const batch = state.followups.slice(0, FOLLOWUP_BATCH_SIZE);
+        store.updateState(id, current => ({ ...current, terminalWake: {
+          ...base, ledgers: batch.map(entry => entry.ledger), text: followupPrompt(batch.map(entry => entry.line), [], this.openCards(id)),
+        } }));
+      }
+    });
+    const manager = store.get(id);
+    if (manager) this.syncTerminal(manager);
   }
 
   /** Delayed, then skipped if the chat was read meanwhile: an open tab needs no interruption. */
@@ -2801,6 +2892,12 @@ export class ManagerEngine {
       ...(this.deps.costVisible() && result.costUsd > 0 ? { costUsd: result.costUsd } : {}),
     }, true);
     this.settleAsks(id, written, closes);
+    if (turn.observingTerminal && fresh.length && !this.inactive(id) && store.get(id)?.followUp !== false) {
+      const observation = { ledger: 'watch:' + written.id, line: 'A read-only project check reported: ' + judgement.text };
+      store.updateState(id, state => ({ ...state, followups: [...state.followups, observation] }));
+      this.scheduleFollowup(id);
+      return;
+    }
     const body = alertBody(judgement);
     if (body) this.alert(id, written, body, judgement.important ? 'message' : 'question');
   }
@@ -3296,9 +3393,13 @@ export class ManagerEngine {
       if (manager.cronMinutes > 0 && this.checkDueAt(manager, state) <= now) {
         this.enqueue(manager.id, { kind: 'watch', forced: false });
       }
-      for (const job of manager.jobs) {
-        if (!job.enabled || jobDueAt(manager, job) > now) continue;
-        this.enqueue(manager.id, { kind: 'job', jobId: job.id });
+      const due = manager.jobs.filter(job => job.enabled && jobDueAt(manager, job) <= now);
+      if (!due.length) continue;
+      if (eligibleTerminalOwner(manager, this.deps.store.dir(manager.id), 'registered')) {
+        if (due.some(job => job.id === FACTORY_REPORT_JOB)) this.trackTerminalTimer(this.runFactoryReport(manager.id));
+        if (due.some(job => job.id !== FACTORY_REPORT_JOB)) this.trackTerminalTimer(this.stageTerminalWake(manager.id, 'job'));
+      } else {
+        for (const job of due) this.enqueue(manager.id, { kind: 'job', jobId: job.id });
       }
     }
   }
@@ -3835,8 +3936,25 @@ export class ManagerEngine {
       command = { ...command, ownerRequestMessageId: intent };
     }
     try {
-      const linked = new Set(source.runs().map((run) => run.id));
-      return { record: await this.projectRecords(source).apply(id, command, { type: 'manager', managerId: id }, (runId) => linked.has(runId)) };
+      const runs = source.runs();
+      const linked = new Set(runs.map((run) => run.id));
+      const records = this.projectRecords(source);
+      let cancelError: ManagerRefusal | undefined;
+      const record = await records.apply(id, command, { type: 'manager', managerId: id }, (runId) => linked.has(runId), async record => {
+        if (command.action !== 'withdraw-plan' || !('status' in record)) return;
+        const current = source.runs();
+        this.pruneWithdrawnFollowups(id, projectId, records, current);
+        // Hold the record lock through cancellation so a second plan cannot acquire the worker midway.
+        const owned = records.withdrawnWorkers(current, record.id);
+        for (const run of current) {
+          if (!owned.has(run.id) || run.startedByManager?.id !== id) continue;
+          if (record.finishInFlight && (run.status === 'running' || descendantsOf(current, run.id).some(child => child.status === 'running'))) continue;
+          if (!LIVE_STATUSES.has(run.status) && !run.autoResumeAt) continue;
+          const result = await this.cancelTask(id, { projectId, runId: run.id, reason: 'Client withdrew the project plan.' });
+          if ('error' in result) cancelError ??= result;
+        }
+      });
+      return cancelError ? { ...cancelError, record } : { record };
     } catch (error) {
       if (error instanceof ManagerRecordError) return { error: error.message, status: error.status };
       throw error;

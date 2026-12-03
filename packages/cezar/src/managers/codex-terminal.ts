@@ -103,6 +103,15 @@ export class CodexTerminal {
     return result.queuedSubmission.id;
   }
 
+  /** An interrupted Codex turn can leave its native queue paused. Resume only its first item by native ID. */
+  async startQueuedHead(threadId: string, ownedReceipts: ReadonlyMap<string, string>, mayStart: (clientId: string) => boolean) {
+    const page = queuedPage.parse(await this.rpc.request('thread/queue/list', { threadId, limit: 1 }));
+    const head = page.data[0];
+    if (head && ownedReceipts.get(head.clientUserMessageId) === head.id && mayStart(head.clientUserMessageId)) {
+      await this.rpc.request('thread/queue/start', { threadId, queuedSubmissionId: head.id });
+    }
+  }
+
   async queuedReceipt(threadId: string, clientId: string): Promise<string | undefined> {
     let cursor: string | null = null;
     do {
@@ -141,7 +150,7 @@ export class CodexTerminal {
       }
     }
     return {
-      messages, nextCursor: page.nextCursor,
+      messages, nextCursor: page.nextCursor, latestStatus: page.data[0]?.status,
       activeTurns: page.data.filter(turn => turn.status === 'inProgress').map(turn => turn.id),
       completedTurns: page.data.filter(turn => turn.status === 'completed').map(turn => turn.id),
       turnIds: page.data.map(turn => turn.id),

@@ -37,6 +37,30 @@ describe('project manager records', () => {
     expect(store.list().plans[0]?.history).toHaveLength(4);
   });
 
+  it('revises the active criteria and retains the client instruction when the objective is withdrawn', async () => {
+    const fields = { objective: 'Daily sales', acceptance: 'Totals for every store', nextAction: 'Verify report',
+      steps: [{ id: 'report', title: 'Compile totals', taskIds: ['task-1'] }] };
+    const plan = await apply({ action: 'create-plan', ...fields });
+    const decision = 'Only report the Pine store.';
+    const revised = await apply({ action: 'update-plan', id: plan.id, revision: 1, decision, acceptance: 'Pine total only' });
+    expect(revised).toMatchObject({ revision: 2, status: 'active', acceptance: 'Pine total only', decisions: [decision] });
+    expect(store.withdrawnTasks(manager.managerId).size).toBe(0);
+
+    const instruction = 'We no longer need the sales report.';
+    const withdraw = { action: 'withdraw-plan', id: plan.id, revision: 2, instruction, finishInFlight: false };
+    await apply(withdraw);
+    store = new ProjectManagerRecords(directory);
+    const closed = await apply(withdraw);
+    expect(closed).toMatchObject({ revision: 3, status: 'withdrawn' });
+    expect(closed.history.at(-1)).toMatchObject({ actor: manager, detail: instruction });
+    expect(managerRecordPointers('project', store.list())).toEqual([]);
+    expect([...store.withdrawnTasks(manager.managerId)]).toEqual(['task-1']);
+    expect(store.withdrawnTasks('another-manager').size).toBe(0);
+    await expect(apply({ action: 'update-plan', id: plan.id, revision: 3, status: 'active' })).rejects.toMatchObject({ status: 409 });
+    await apply({ action: 'create-plan', ...fields, objective: 'Weekly sales' });
+    expect(store.withdrawnTasks(manager.managerId).size).toBe(0);
+  });
+
   it('rejects cycles and serializes concurrent writes against the expected revision', async () => {
     const input = { action: 'create-plan', objective: 'Rehearse', acceptance: 'Verify', nextAction: 'Verify' };
     await expect(apply({ ...input, steps: [{ id: 'verify', title: 'Verify', dependsOn: ['verify'] }] })).rejects.toMatchObject({ status: 400 });

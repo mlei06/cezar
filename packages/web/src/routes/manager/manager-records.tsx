@@ -60,12 +60,13 @@ function PlanRows({ projectId, plans }: { projectId: string; plans: ManagerPlan[
           <summary className="cursor-pointer break-words text-sm focus-visible:outline-ring">
             <span className="font-medium">{plan.objective}</span>
             <span className="ml-2 text-muted-foreground">
-              {plan.status === 'done' ? 'Complete' : plan.status === 'blocked' ? 'Blocked' : 'Active'} · {plan.steps.filter((step) => step.state === 'done').length}/{plan.steps.length} steps
+              {plan.status === 'done' ? 'Complete' : plan.status === 'withdrawn' ? 'Withdrawn' : plan.status === 'blocked' ? 'Blocked' : 'Active'} · {plan.steps.filter((step) => step.state === 'done').length}/{plan.steps.length} steps
             </span>
           </summary>
-          {plan.status !== 'done' ? <p className="mt-1 break-words text-sm text-muted-foreground">{plan.blocker ?? plan.nextAction}</p> : null}
+          {plan.status === 'active' || plan.status === 'blocked' ? <p className="mt-1 break-words text-sm text-muted-foreground">{plan.blocker ?? plan.nextAction}</p> : null}
           <div className="mt-3 space-y-3 break-words text-sm">
             <Markdown>{plan.acceptance}</Markdown>
+            {plan.status === 'withdrawn' ? <Markdown>{plan.history.at(-1)?.detail ?? ''}</Markdown> : null}
             {plan.completionEvidence ? <Markdown>{plan.completionEvidence}</Markdown> : null}
             {plan.decisions.length ? (
               <section>
@@ -110,8 +111,9 @@ export function ProjectManagerRecordsRoute() {
   const notes = records.data?.notes ?? []
   const unread = notes.filter((note) => !note.acknowledged && !note.resolved)
   const history = notes.filter((note) => note.acknowledged || note.resolved)
-  const active = plans.filter((plan) => plan.status !== 'done')
+  const active = plans.filter((plan) => plan.status === 'active' || plan.status === 'blocked')
   const completed = plans.filter((plan) => plan.status === 'done')
+  const withdrawn = plans.filter((plan) => plan.status === 'withdrawn')
   return (
     <main className="mx-auto grid min-w-0 max-w-3xl gap-5 p-4 md:p-6">
       <h1 className="sr-only text-lg font-semibold md:not-sr-only">Project brief</h1>
@@ -130,6 +132,12 @@ export function ProjectManagerRecordsRoute() {
             </details>
           ) : null}
         </section>
+      ) : null}
+      {withdrawn.length ? (
+        <details>
+          <summary className="cursor-pointer text-sm font-medium focus-visible:outline-ring">Withdrawn plans ({withdrawn.length})</summary>
+          <PlanRows projectId={id} plans={withdrawn} />
+        </details>
       ) : null}
       {completed.length ? (
         <details>
