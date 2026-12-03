@@ -58,10 +58,10 @@ it('keeps a second shell ordinary while the cockpit’s selected terminal is sti
   try {
     for (const state of [{ kind: 'terminal', created: false, session }, { kind: 'waiting', reason: 'Finishing work.' }]) {
       fetch.mockResolvedValueOnce(Response.json(state));
-      expect(await attachProjectTerminal('http://127.0.0.1:4400', 'lead', [], false)).toBe('ordinary');
+      expect(await attachProjectTerminal('http://127.0.0.1:4400', 'lead', { codexArgs: [] }, false)).toBe('ordinary');
     }
     fetch.mockResolvedValueOnce(new Response(null, { status: 404 }));
-    expect(await attachProjectTerminal('http://127.0.0.1:4400', 'lead', [], false)).toBeUndefined();
+    expect(await attachProjectTerminal('http://127.0.0.1:4400', 'lead', { codexArgs: [] }, false)).toBeUndefined();
   } finally { fetch.mockRestore(); }
 });
 

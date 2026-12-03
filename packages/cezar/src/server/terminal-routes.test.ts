@@ -213,8 +213,10 @@ describe('the workspace terminal routes', () => {
       const manager = await engine.create({ instructions: 'Lead', projects: ['sales'], autonomous: true, runner: 'codex', cronMinutes: 0 });
       if ('error' in manager) throw Error(manager.error);
       const route = '/api/v1/workspace/managers/' + manager.id;
-      const connect = () => apiRequest(app, route + '/connect-terminal', { method: 'POST',
-        headers: { 'content-type': 'application/json' }, body: '{}' });
+      const connect = (body: Record<string, unknown> = {}) => apiRequest(app, route + '/connect-terminal', { method: 'POST',
+        headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+      expect(await (await connect({ shellRunner: 'opencode' })).json()).toEqual({ kind: 'ordinary' });
+      expect(commands).toHaveLength(0);
       const previous = new ManagerStore();
       previous.updateState(manager.id, state => ({ ...state, sessionId: 'previous-chat', sessionKey: 'codex|' }));
       const handoff = await engine.claimNativeChat(manager.id);

@@ -149,8 +149,8 @@ async function emitContext() {
   process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext } }));
 }
 
-async function runCodex(args: string[], signal?: AbortSignal) {
-  const child = spawn(resolveCodexExecutable(), args, { stdio: 'inherit', signal });
+async function runHarness(runner: 'codex' | 'opencode', args: string[], signal?: AbortSignal) {
+  const child = spawn(runner === 'codex' ? resolveCodexExecutable() : 'opencode', args, { stdio: 'inherit', signal });
   const [code, exitSignal] = await once(child, 'exit') as [number | null, NodeJS.Signals | null];
   return code ?? (exitSignal === 'SIGINT' ? 130 : 1);
 }
@@ -178,13 +178,29 @@ export async function runTerminalCommand(args: string[]): Promise<number> {
     esac
   fi
   command codex "$@"
+}
+opencode() {
+  if [ "$#" -eq 0 ] && [ -t 0 ] && [ -t 1 ]; then
+    ${launcher} manager terminal auto-opencode
+    return "$?"
+  fi
+  command opencode "$@"
 }`);
     return 0;
   }
   if (!command || command === '--help') { console.log(help); return 0; }
-  if (command === 'auto' && (!process.stdin.isTTY || !process.stdout.isTTY || !terminalRecoveryArgs(rest))) return runCodex(rest);
+  if (command === 'auto' && (!process.stdin.isTTY || !process.stdout.isTTY || !terminalRecoveryArgs(rest))) return runHarness('codex', rest);
   const insideAgent = process.env.CEZ_TASK_ID || process.env.CEZ_RUN_ID || process.env.CEZ_MANAGER_ID || process.env.CODEX_THREAD_ID || process.env.CLAUDECODE || process.env.OPENCODE_SESSION_ID;
   const project = !insideAgent && process.platform === 'linux' ? await terminalProject(process.cwd(), command === 'rollback' ? 'rollback' : undefined) : undefined;
+  if (command === 'auto-opencode') {
+    if (project && !rest.length && process.stdin.isTTY && process.stdout.isTTY
+      && (project.manager.runner ?? (await loadConfig(project.root)).defaultRunner) === 'opencode') {
+      const origin = await localCockpitOrigin(process.env);
+      const result = origin && await attachProjectTerminal(origin, project.manager.id, { shellRunner: 'opencode' }, false);
+      if (typeof result === 'number') return result;
+    }
+    return runHarness('opencode', rest);
+  }
   if (command === 'rollback') {
     if (!project || rest.length) throw new Error('Run manager terminal rollback from its registered project root.');
     const { rollbackTerminal } = await import('./terminal-rollback.ts');
@@ -195,7 +211,15 @@ export async function runTerminalCommand(args: string[]): Promise<number> {
     if (rest.length) throw new Error(help);
     // Removal also works after deactivation or unregistering.
     if (command === 'install' && !project) throw new Error('Open the registered root of an active autonomous project manager');
-    await configureTerminalHook(await realpath(process.cwd()), command);
+    const root = await realpath(process.cwd());
+    const runner = project && (project.manager.runner ?? (await loadConfig(root)).defaultRunner);
+    if (runner && runner !== 'codex' && (command === 'install' || !hasTerminalHook(root))) {
+      const marker = terminalOptOutFile(root);
+      if (command === 'install') await rm(marker, { force: true });
+      else atomicWriteJsonSync(marker, { root });
+    } else {
+      await configureTerminalHook(root, command);
+    }
     return 0;
   }
   const screen = command === 'screen';
@@ -203,10 +227,10 @@ export async function runTerminalCommand(args: string[]): Promise<number> {
   const recover = command === 'recover';
   if (command !== 'open' && command !== 'auto' && !screen && !recover) throw new Error(help);
   if (recover && (!project || rest.length !== 1 || !z.string().uuid().safeParse(rest[0]).success)) return 1;
-  if (!project) return runCodex(rest);
+  if (!project) return runHarness('codex', rest);
   const runner = project.manager.runner ?? (await loadConfig(project.root)).defaultRunner;
   if (runner !== 'codex') {
-    if (command === 'auto') return runCodex(rest);
+    if (command === 'auto') return runHarness('codex', rest);
     if (command !== 'open') return 1;
     if (rest.length) throw new Error('Codex launch options apply only to a Codex project manager.');
     if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error('Open the project manager from an interactive terminal.');
@@ -216,14 +240,14 @@ export async function runTerminalCommand(args: string[]): Promise<number> {
     throw new Error(`Open Manager terminal in the local cockpit to see the available options for this ${runner} manager.`);
   }
   if (recover && !hasTerminalHook(project.root)) return 1;
-  if ((command === 'auto' || screen) && !await configureTerminalHook(project.root, 'auto')) return screen ? 1 : runCodex(rest);
+  if ((command === 'auto' || screen) && !await configureTerminalHook(project.root, 'auto')) return screen ? 1 : runHarness('codex', rest);
   if ((command === 'auto' || command === 'open') && process.stdin.isTTY && process.stdout.isTTY && terminalRecoveryArgs(rest)) {
-    if (command === 'auto' && liveTerminalOwner(project.dir)) return runCodex(rest);
+    if (command === 'auto' && liveTerminalOwner(project.dir)) return runHarness('codex', rest);
     if (command === 'open') await configureTerminalHook(project.root, 'install');
     const origin = await localCockpitOrigin(process.env);
     if (origin) {
-      const result = await attachProjectTerminal(origin, project.manager.id, rest, command === 'open');
-      if (result === 'ordinary') return runCodex(rest);
+      const result = await attachProjectTerminal(origin, project.manager.id, { codexArgs: rest }, command === 'open');
+      if (result === 'ordinary') return runHarness('codex', rest);
       if (result !== undefined) return result;
     }
   }
@@ -241,7 +265,7 @@ export async function runTerminalCommand(args: string[]): Promise<number> {
     claim = claimTerminalOwner(project.dir, project.project.id, project.root, socket, () => controller.abort(new Error('The project manager lost its terminal lease.')),
       savedArgs && { args: savedArgs, resume, policy: prior?.recovery?.policy }, prior?.generation);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ELOCKED') return recover || screen ? 0 : runCodex(rest);
+    if ((error as NodeJS.ErrnoException).code === 'ELOCKED') return recover || screen ? 0 : runHarness('codex', rest);
     throw error;
   }
   try {
@@ -256,7 +280,7 @@ export async function runTerminalCommand(args: string[]): Promise<number> {
       verifyResume = false;
       claim.bind(id, policy);
     }, claim.observeTurn);
-    return await runCodex(['--remote', 'unix://' + connection.path, '-C', project.root, ...(resume ? ['resume', resume] : options)], controller.signal);
+    return await runHarness('codex', ['--remote', 'unix://' + connection.path, '-C', project.root, ...(resume ? ['resume', resume] : options)], controller.signal);
   } finally {
     try { await connection?.close(); } finally { claim.close(); }
   }

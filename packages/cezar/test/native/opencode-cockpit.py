@@ -47,6 +47,9 @@ def cockpit_probe(root, project, env, model):
             time.sleep(.2)
         raise RuntimeError('Timed out waiting for ' + label)
 
+    mux = ['tmux', '-S', str(root / 'enrollment.sock')]
+    def terminal(*args):
+        return subprocess.check_output([*mux, *args], env=dict(env, CEZ_API_URL=base), cwd=orders, text=True)
     command = ['node', '--import', str(checkout / 'node_modules/tsx/dist/loader.mjs'),
                str(checkout / 'packages/cezar/src/index.ts'), '--repo', str(project), '--port', str(port), '--no-open']
     with (root / 'cockpit.log').open('w+') as log:
@@ -133,11 +136,39 @@ def cockpit_probe(root, project, env, model):
             assert sum(m.get('text') == pending for m in rows()) == 1
             other = call(route, {'instructions': 'Role marker ORIOLE', 'projects': ['orders'], 'autonomous': True, 'cronMinutes': 0})
             other_path = route + '/' + other['id'] + '/connect-terminal'
+            for action in ['remove', 'install']:
+                subprocess.run([*command[:4], 'manager', 'terminal', action], env=env, cwd=orders, check=True)
+                if action == 'remove':
+                    assert call(other_path, {'shellRunner': 'opencode'}) == {'kind': 'ordinary'}
+                assert not (orders / '.codex').exists()
+            shell_setup = subprocess.check_output([*command[:4], 'manager', 'terminal', 'shell'], env=env, cwd=orders, text=True)
+            launch = root / 'enrolled.bash'
+            launch.write_text(shell_setup + '\nopencode\n')
+            def open_shell(name):
+                terminal('new-session', '-d', '-s', name, '-x', '130', '-y', '40', shlex.join(['bash', str(launch)]))
+                until('OpenCode editor in ' + name, lambda: 'ctrl+p commands' in terminal('capture-pane', '-p', '-t', name).lower())
             with ThreadPoolExecutor(2) as workers:
-                native = workers.submit(call, other_path, {})
-                bare_codex = workers.submit(call, other_path, {'codexArgs': []})
-                assert native.result()['session']['label'] == 'Project manager · OpenCode'
-                assert bare_codex.result() == {'kind': 'ordinary'}
+                first = workers.submit(open_shell, 'first')
+                assert call(other_path, {'codexArgs': []}) == {'kind': 'ordinary'}
+                first.result()
+            shared = call(other_path, {})
+            assert shared['kind'] == 'terminal' and shared['created'] is False
+            assert shared['session']['label'] == 'Project manager · OpenCode'
+            terminal('send-keys', '-t', 'first', '-l', 'First shell-owned order')
+            until('first shell input', lambda: 'First shell-owned order' in terminal('capture-pane', '-p', '-t', 'first'))
+            terminal('send-keys', '-t', 'first', 'Enter')
+            first_request = until('first managed request', lambda: next((r for r in model.requests if 'First shell-owned order' in r), None))
+            assert 'Role marker ORIOLE' in first_request
+            open_shell('second')
+            terminal('send-keys', '-t', 'second', '-l', 'independent-editor')
+            until('second private draft', lambda: 'independent-editor' in terminal('capture-pane', '-p', '-t', 'second'))
+            assert 'independent-editor' not in terminal('capture-pane', '-p', '-t', 'first')
+            assert call(other_path, {})['session']['id'] == shared['session']['id']
+            terminal('send-keys', '-t', 'second', 'Enter')
+            ordinary_request = until('ordinary request', lambda: next((r for r in model.requests if 'independent-editor' in r), None))
+            assert 'Role marker ORIOLE' not in ordinary_request
+            terminal('kill-session', '-t', 'first')
+            assert call(other_path, {})['session']['id'] == shared['session']['id']
             fake_codex = root / 'ordinary-codex'
             fake_codex.write_text('#!/bin/sh\ntouch ' + shlex.quote(str(root / 'ordinary-codex-ran')) + '\n')
             fake_codex.chmod(0o700)
@@ -154,6 +185,7 @@ def cockpit_probe(root, project, env, model):
             print(log.read()[-1400:], flush=True)
             raise
         finally:
+            subprocess.run([*mux, 'kill-server'], env=env, capture_output=True)
             cockpit.terminate()
             try:
                 cockpit.wait(timeout=10)

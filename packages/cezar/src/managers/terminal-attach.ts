@@ -9,10 +9,10 @@ const connection = z.discriminatedUnion('kind', [
 ]);
 
 /** Attach the host shell to the cockpit's PTY. Closing this viewer keeps the owner alive. */
-export async function attachProjectTerminal(origin: string, managerId: string, args: string[] | undefined, joinExisting: boolean): Promise<number | 'ordinary' | undefined> {
+export async function attachProjectTerminal(origin: string, managerId: string, launch: { codexArgs: string[] } | { shellRunner: 'opencode' } | undefined, joinExisting: boolean): Promise<number | 'ordinary' | undefined> {
   const base = new URL('/api/v1/workspace/managers/' + encodeURIComponent(managerId) + '/', origin);
   const request = () => fetch(new URL('connect-terminal', base), {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ codexArgs: args }),
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(launch ?? {}),
     redirect: 'error', signal: AbortSignal.timeout(15000),
   }).catch((reason: unknown) => {
     if (reason instanceof Error && (reason.cause as NodeJS.ErrnoException | undefined)?.code === 'ECONNREFUSED') return;
