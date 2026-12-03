@@ -124,7 +124,7 @@ import { trackerAutomationOptionsSchema, trackerAutomationOptionsQuerySchema, sc
 import type { IncomingMessage } from 'node:http';
 import { access, constants as fsConstants, lstat, mkdir, readdir, readFile, realpath, stat, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, delimiter, dirname, extname, join, posix, resolve, sep } from 'node:path';
+import { basename, delimiter, dirname, extname, join, posix, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Hono, type Context } from 'hono';
 import { createMiddleware } from 'hono/factory';
@@ -315,6 +315,7 @@ import { listProjectAssets } from '../runs/project-assets.ts';
 import {
   getPublishedArtifact, listPublishedArtifacts, openPublishedArtifact, publishArtifact,
   removePublishedArtifact,
+  workingArtifactDirectory,
 } from '../runs/published-artifacts.ts';
 import type { RunArtifact } from '@open-mercato/cezar-contract';
 import { ASSESS_IMPACT_WORKFLOW } from '../workflows/templates.ts';
@@ -6987,7 +6988,20 @@ export function createAppParts(deps: ServerDeps) {
       const { dataDir, store } = c.get('project');
       const { runId } = c.req.valid('query');
       const artifacts = await listPublishedArtifacts(dataDir, { sourceRunId: runId });
-      return c.json(artifacts.map((entry) => ({ ...entry, sourceAvailable: Boolean(store.getRun(entry.sourceRunId)) })));
+      return c.json(await Promise.all(artifacts.map(async (entry) => {
+        const sourceAvailable = Boolean(store.getRun(entry.sourceRunId));
+        const sourceDir = sourceAvailable && await workingArtifactDirectory(dataDir, entry.sourceRunId);
+        const source = sourceDir && await findArtifact(sourceDir, entry.name);
+        return {
+          ...entry, sourceAvailable,
+          ...(entry.removed ? {} : { publishedFile: {
+            baseDir: dataDir, relativePath: relative(dataDir, entry.localPath), writable: false,
+          } }),
+          ...(sourceDir && source ? { workingFile: {
+            baseDir: dataDir, relativePath: relative(dataDir, join(sourceDir, source.name)), writable: true,
+          } } : {}),
+        };
+      })));
     })
     .post('/published-artifacts', jsonZodValidator(z.object({
       runId: z.string(),

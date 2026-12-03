@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,6 +17,12 @@ export const userManagerSkillsDir = (): string => join(managersDir(), '..', 'man
 
 const TARGETS = ['.claude/skills', '.agents/skills'] as const;
 
+// These unmodified copies of release 947ac819 were installed into the user's override directory.
+const previousBundles = new Map([
+  ['manage-project', '17f6535eabad1c8041d7e58e268f8d586fff9e2b46d4d66e377184a045900c4b'],
+  ['manage-harness', 'c18c5f5167618558740175182ec6a1a940831df747b154a57727a2e40b63234d'],
+]);
+
 /** Name → directory, user skills over bundled ones. @internal */
 export function managerSkillSources(dirs: readonly string[] = [BUNDLED_MANAGER_SKILLS_DIR, userManagerSkillsDir()]): Map<string, string> {
   const found = new Map<string, string>();
@@ -28,21 +35,26 @@ export function managerSkillSources(dirs: readonly string[] = [BUNDLED_MANAGER_S
     }
     for (const name of names) {
       const skill = join(dir, name);
-      if (existsSync(join(skill, 'SKILL.md'))) found.set(name, resolve(skill));
+      const file = join(skill, 'SKILL.md');
+      if (!existsSync(file)) continue;
+      const previous = previousBundles.get(name);
+      if (found.has(name) && previous && createHash('sha256').update(readFileSync(file)).digest('hex') === previous) continue;
+      found.set(name, resolve(skill));
     }
   }
   return found;
 }
 
 /** Only the installed trigger reaches the standing instructions. The body is opened on demand. */
-export function managerSkillIndex(sources: ReadonlyMap<string, string>): string {
+export function managerSkillIndex(sources: ReadonlyMap<string, string>, includePaths = false): string {
   const entries: string[] = [];
   for (const [name, dir] of sources) {
     try {
       const { frontmatter } = parseFrontmatter(readFileSync(join(dir, 'SKILL.md'), 'utf8'));
       const description = frontmatter.description;
       if (typeof description === 'string' && description.trim()) {
-        entries.push(`- ${name}: ${description.trim().replace(/\s+/g, ' ')}`);
+        const path = includePaths ? ` (file: ${join(dir, 'SKILL.md')})` : '';
+        entries.push(`- ${name}: ${description.trim().replace(/\s+/g, ' ')}${path}`);
       }
     } catch {
       // A missing override can be repaired without preventing the other skills from loading.

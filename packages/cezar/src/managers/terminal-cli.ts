@@ -101,7 +101,7 @@ async function emitContext() {
   const skills = managerSkillSources();
   if (!existsSync(join(project.root, '.ai/cezar/HARNESS'))) skills.delete('manage-harness');
   const role = managerSystemPrompt(project.manager, [project.project], '', {
-    full: true, globalInstructions: project.config.systemPrompt, skillIndex: managerSkillIndex(skills),
+    full: true, globalInstructions: project.config.systemPrompt, skillIndex: managerSkillIndex(skills, true),
   }).replaceAll('cez-manager', shellQuote(join(project.dir, 'terminal', owner.generation + '-cez-manager')));
   const records = new ProjectManagerRecords(join(project.root, '.ai', 'cezar')).list(project.manager.id);
   const pointers = managerRecordPointers(project.project.id, records);
@@ -126,11 +126,22 @@ export async function runTerminalCommand(args: string[]): Promise<number> {
     return runManagerCommand(words, env);
   }
   if (command === 'shell') {
-    // Subcommands and explicit native launcher arguments keep their original parsing.
-    console.log(`codex() { if [ "$#" -eq 0 ] && [ -f .codex/hooks.json ]; then ${commandPrefix().map(shellQuote).join(' ')} manager terminal auto; else command codex "$@"; fi; }`);
+    const launcher = commandPrefix().map(shellQuote).join(' ');
+    console.log(`codex() {
+  if [ -f .codex/hooks.json ]; then
+    case "\${1-}" in
+      ''|-s|--sandbox|-a|--ask-for-approval|-m|--model|-p|--profile|-c)
+        ${launcher} manager terminal auto "$@"
+        return "$?"
+        ;;
+    esac
+  fi
+  command codex "$@"
+}`);
     return 0;
   }
   if (!command || command === '--help') { console.log(help); return 0; }
+  if (command === 'auto' && !terminalRecoveryArgs(rest)) return runCodex(rest);
   const insideAgent = process.env.CEZ_TASK_ID || process.env.CEZ_RUN_ID || process.env.CEZ_MANAGER_ID || process.env.CODEX_THREAD_ID || process.env.CLAUDECODE;
   const project = !insideAgent && process.platform === 'linux' ? await terminalProject(process.cwd()) : undefined;
   if (command === 'install' || command === 'remove') {

@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Hono } from 'hono';
@@ -127,6 +127,14 @@ describe('GET /runs/:id/artifacts[/:name]', () => {
     expect(entry.localPath).toContain('/published-artifacts/');
     writeFileSync(join(dir, 'plan.md'), '# New draft');
     expect(await (await request(`/${entry.id}/file`)).text()).toBe('# Original plan');
+    const [asset] = await (await request('')).json() as Array<{
+      publishedFile: { baseDir: string; relativePath: string; writable: boolean };
+      workingFile: { baseDir: string; relativePath: string; writable: boolean };
+    }>;
+    expect(asset!.publishedFile.writable).toBe(false);
+    expect(asset!.workingFile.writable).toBe(true);
+    expect(readFileSync(join(asset!.publishedFile.baseDir, asset!.publishedFile.relativePath), 'utf8')).toBe('# Original plan');
+    expect(readFileSync(join(asset!.workingFile.baseDir, asset!.workingFile.relativePath), 'utf8')).toBe('# New draft');
     rmSync(dir, { recursive: true });
     expect(await (await request('')).json()).toEqual([expect.objectContaining({ id: entry.id, sourceRunId: runId })]);
     expect((await request(`/${entry.id}`, { method: 'DELETE' })).status).toBe(200);

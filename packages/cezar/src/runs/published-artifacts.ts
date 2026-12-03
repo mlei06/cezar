@@ -34,6 +34,14 @@ function pathFor(dir: string, entry: Entry): string {
   return join(dir, 'files', entry.name);
 }
 
+export async function workingArtifactDirectory(dataDir: string, sourceRunId: string): Promise<string | null> {
+  if (!/^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$/.test(sourceRunId)) return null;
+  const root = join(dataDir, 'artifacts');
+  const runDir = artifactsDir(dataDir, sourceRunId);
+  if (!(await isDirectory(root)) || !(await isDirectory(runDir))) return null;
+  return runDir;
+}
+
 /** The caller resolves the source run against the project before calling. */
 export async function publishArtifact(
   dataDir: string,
@@ -41,10 +49,8 @@ export async function publishArtifact(
   name: string,
   options: { version?: number; label?: string; id?: string; supportingFiles?: string[] } = {},
 ): Promise<PublishedArtifact | null> {
-  if (!/^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$/.test(sourceRunId)) return null;
-  const root = join(dataDir, 'artifacts');
-  const runDir = artifactsDir(dataDir, sourceRunId);
-  if (!(await isDirectory(root)) || !(await isDirectory(runDir))) return null;
+  const runDir = await workingArtifactDirectory(dataDir, sourceRunId);
+  if (!runDir) return null;
   const sourceDir = options.version === undefined ? runDir : await existingVersionDir(runDir, options.version);
   const file = sourceDir && await findArtifact(sourceDir, name);
   const supportingFiles = [...new Set(options.supportingFiles)].filter((path) => path !== name);

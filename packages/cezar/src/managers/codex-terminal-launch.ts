@@ -19,6 +19,18 @@ const thread = z.object({
   forkedFromId: z.null(), parentThreadId: z.null(),
 });
 
+function permissionFingerprint(sandbox: unknown, approvalPolicy: unknown, reviewer: unknown) {
+  if (!sandbox || !approvalPolicy || !reviewer) return;
+  return createHash('sha256').update(canonicalJson([sandbox, approvalPolicy, reviewer])).digest('hex');
+}
+
+const changedSettings = z.object({
+  method: z.literal('thread/settings/updated'),
+  params: z.object({ threadId: z.string().uuid(), threadSettings: z.object({
+    sandboxPolicy: z.unknown(), approvalPolicy: z.unknown(), approvalsReviewer: z.unknown(),
+  }) }),
+});
+
 /** Observe thread selection on one terminal connection. The shared daemon can keep a cleared
  * conversation loaded for a while. Only this connection proves which conversation replaced it. */
 export async function openCodexTerminalConnection(daemonPath: string, projectRoot: string, bind: (id?: string, policy?: string) => void) {
@@ -31,6 +43,7 @@ export async function openCodexTerminalConnection(daemonPath: string, projectRoo
     if (connected) { client.close(1008, 'Terminal already connected'); return; }
     connected = client;
     const daemon = new WebSocket(`ws+unix://${daemonPath}:/`, { handshakeTimeout: 5000 });
+    let foreground: string | undefined;
     const selecting = new Map<number | string, string>();
     client.pause();
     daemon.on('open', () => client.resume());
@@ -54,8 +67,16 @@ export async function openCodexTerminalConnection(daemonPath: string, projectRoo
     });
     daemon.on('message', (data, binary) => {
       try {
+        const wire = data.toString();
+        if (foreground && wire.includes('"thread/settings/updated"')) {
+          const event = changedSettings.safeParse(JSON.parse(wire));
+          if (event.success && event.data.params.threadId === foreground) {
+            const settings = event.data.params.threadSettings;
+            bind(foreground, permissionFingerprint(settings.sandboxPolicy, settings.approvalPolicy, settings.approvalsReviewer));
+          }
+        }
         if (selecting.size) {
-          const response = frame.safeParse(JSON.parse(data.toString()));
+          const response = frame.safeParse(JSON.parse(wire));
           if (response.success && response.data.id !== undefined && selecting.has(response.data.id)) {
             selecting.delete(response.data.id);
             const value = response.data.result?.thread;
@@ -63,10 +84,8 @@ export async function openCodexTerminalConnection(daemonPath: string, projectRoo
             if (z.object({ threadSource: z.literal('user') }).safeParse(value).success) {
               const selected = thread.safeParse(value);
               const settings = response.data.result;
-              const policy = settings?.sandbox && settings.approvalPolicy && settings.approvalsReviewer
-                ? createHash('sha256').update(canonicalJson([settings.sandbox, settings.approvalPolicy, settings.approvalsReviewer])).digest('hex')
-                : undefined;
-              bind(selected.success && selected.data.cwd === projectRoot ? selected.data.id : undefined, policy);
+              foreground = selected.success && selected.data.cwd === projectRoot ? selected.data.id : undefined;
+              bind(foreground, permissionFingerprint(settings?.sandbox, settings?.approvalPolicy, settings?.approvalsReviewer));
             }
           }
         }

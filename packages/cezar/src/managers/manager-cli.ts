@@ -151,7 +151,7 @@ Starts a task.
   --dispatch         start it as the root of a dispatch tree, only for work worth splitting;
                      ignored in a trunk-based project, whose tasks work in its checkout${CONTENT_HELP}`,
   projects: 'cez manager projects [--all] [--json] — list connected or registered projects and their managers. Use projects attach <id> [--access read|write] or projects detach <id> to propose a scope change. Use projects add <repo URL or folder> to onboard a project.',
-  artifacts: 'cez manager artifacts --project <id>',
+  artifacts: 'cez manager artifacts --project <id> lists published files by ID. Read baseDir/relativePath from publishedFile. Edit workingFile when present and publish a new version. Pass --artifact <id> to task create to stage the published copy.',
   'remove-artifact': 'cez manager remove-artifact --project <id> <artifact-id> [--reason "…"]',
   scores: 'cez manager scores [--project <id>] [--since <date|7d>] [--group-by scorer|category|target]',
   improve: 'cez manager improve [--project <id>]',
