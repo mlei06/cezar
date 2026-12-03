@@ -61,19 +61,15 @@ sources:
     line: 308
     commit: f2f0ea8aeae718382c7bb6720401639711150192
 ---
-A manager is a global, long-lived agent you chat with instead of visiting each repository. It watches the projects connected to it, tells you what needs you, starts and steers tasks, sets up automations, and proposes merges. Tasks stay where they are, and the manager is your point of contact above them. No project owns a manager, and you can create several.
+You are the client. Your project manager owns delivery. Agree on the outcome, how you will check it, and anything the manager needs from you before work starts. After your go-ahead, the manager directs its workers, resolves blockers and checks the result. You can also create a workspace manager to coordinate several projects.
 
-## Talk to a manager from the terminal
-
-Run `cezar manager attach <name-or-id>` on the cockpit host. The terminal and cockpit share the same manager conversation. Type a message and press Enter. Use `/answer <id> <text>` for a question, or `/approve <id>` and `/reject <id>` for an action card. For a question with several fields, use `Header: answer` for each field and separate them with a literal `\n`.
-
-Use `/quit` or Ctrl+C to detach. The manager keeps following its tasks and running its watches and jobs. Use `/stop` to interrupt the current manager turn. The **Manager terminal** button opens the coding agent itself.
+## Work with a project manager
 
 ### Open the project manager’s terminal
 
 On a Linux cockpit host, opening an eligible Codex or OpenCode manager on desktop shows its running project terminal. On the first visit, Cezar starts the configured agent in the project folder. Opening two screens joins the same terminal. Closing either screen leaves the manager running. Close the terminal panel to use chat. A pending decision, chat draft or phone visit opens the conversation.
 
-For Claude Code, choose **Manager terminal → Open experimental Claude project terminal**, or start Claude from an enrolled project shell. After Claude finishes its first turn, the cockpit can reopen the same conversation for a client message, worker report or scheduled job, even with the browser closed. If the cockpit stops after Claude reads a report, Cezar keeps that report pending when it cannot confirm the outcome.
+For Claude Code, choose **Manager terminal → Open experimental Claude project terminal**, or start Claude from an enrolled project shell. Questions you submit in the Claude terminal and its replies also appear in manager chat. Drafts stay in the terminal until you send them. After Claude finishes its first turn, the cockpit can reopen the same conversation for a client message, worker report or scheduled job, even with the browser closed. If the cockpit stops after Claude reads a report, Cezar keeps that report pending when it cannot confirm the outcome.
 
 ### Join the manager from your shell
 
@@ -84,6 +80,12 @@ Codex uses your native terminal and permission settings. Review the project hook
 Add `eval "$(cezar manager terminal shell)"` to your Bash or Zsh startup file. In the registered project root, start the configured agent by typing `codex`, `opencode` or `claude`. The first eligible launch becomes the project manager. A second ordinary launch opens an independent session. Use `cezar manager terminal open` when you want to join the first session.
 
 Codex prompts you to review its project hook and supports native model, profile, sandbox and approval options. OpenCode and Claude enroll when launched with no arguments and the local cockpit is running. Run `cezar manager terminal remove` in the root to opt that project out. Use `cezar manager terminal install` there to opt back in.
+
+### Use manager chat from a shell
+
+Run `cezar manager attach <name-or-id>` on the cockpit host. The terminal and cockpit share the same manager conversation. Type a message and press Enter. Use `/answer <id> <text>` for a question, or `/approve <id>` and `/reject <id>` for an action card. For a question with several fields, use `Header: answer` for each field and separate them with a literal `\n`.
+
+Use `/quit` or Ctrl+C to detach. The manager keeps following its tasks and running its watches and jobs. Use `/stop` to interrupt the current manager turn. From the cockpit, **Manager terminal** opens the coding agent itself.
 
 ### Read the project brief
 

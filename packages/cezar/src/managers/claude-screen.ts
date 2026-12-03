@@ -15,13 +15,14 @@ import { commandPrefix } from './terminal-hook.ts';
 import { takeManagerLease } from './terminal-owner.ts';
 import { terminalOptOutFile, terminalRole, terminalProject } from './terminal-cli.ts';
 import { claudeCheckpoint } from './claude-registration.ts';
+import { ClaudeTranscript } from './claude-transcript.ts';
 import { ClaudeWakeInbox } from './claude-wake.ts';
 import type { ManagerStore } from './store.ts';
 
 const activeAgent = z.object({ kind: z.string(), pid: z.int(), sessionId: z.string(), cwd: z.string() });
 const actor = { generation: z.uuid(), session: z.uuid() };
 export const claudeBridgeRequest = z.discriminatedUnion('action', [
-  z.object({ action: z.literal('register'), ...actor }),
+  z.object({ action: z.literal('register'), ...actor, transcript: z.string().optional() }),
   z.object({ action: z.literal('wait'), ...actor, watcher: z.uuid(), start: z.boolean() }),
   z.object({ action: z.literal('tool'), ...actor }),
   z.object({ action: z.literal('read'), ...actor, ticket: z.uuid() }),
@@ -39,6 +40,8 @@ export class ClaudeScreen {
   readonly binding: string;
   private readonly token = randomBytes(32).toString('hex');
   private session?: string;
+  private transcript?: ClaudeTranscript;
+  private account: string;
   private retired = new Set<string>();
   private announced?: string;
   private awaitingReply?: string;
@@ -48,9 +51,10 @@ export class ClaudeScreen {
   private stopped = false;
   private release?: () => void;
   private constructor(private project: Project, private profileEnv: Record<string, string>, private pid: () => number | undefined) {
+    this.account = profileEnv.CLAUDE_CONFIG_DIR || process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude');
     this.binding = 'claude:' + createHash('sha256').update(JSON.stringify([
       project.project.id, project.root, project.manager.agentProfile ?? '',
-      profileEnv.CLAUDE_CONFIG_DIR || process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'),
+      this.account,
     ])).digest('hex') + ':';
     this.wake = new ClaudeWakeInbox(project.manager.id, this.deliveryGeneration);
   }
@@ -96,7 +100,7 @@ export class ClaudeScreen {
   }
 
   matches(manager?: Manager) {
-    return !this.stopped && !existsSync(terminalOptOutFile(this.project.root)) && !!manager && !manager.inactive && manager.autonomous && manager.projects !== 'all'
+    return !this.stopped && !existsSync(terminalOptOutFile(this.project.root)) && !!manager && !manager.inactive && !!manager.autonomous && manager.projects !== 'all'
       && manager.projects.length === 1 && manager.projects[0] === this.project.project.id
       && manager.runner === this.project.manager.runner && manager.agentProfile === this.project.manager.agentProfile && managerAccessOf(manager, this.project.project.id) === 'write';
   }
@@ -123,7 +127,19 @@ export class ClaudeScreen {
     return !this.stopped && this.pid() === pid && rows.length === 1 && rows[0]?.sessionId === session && rows[0].cwd === this.project.root;
   }
 
-  async handle(input: ClaudeBridgeRequest, token: string | undefined, store: ManagerStore, publish: Publish, mayStart = () => true): Promise<Reply | undefined> {
+  async syncHistory(store: ManagerStore, publish: Publish, prepare: () => Promise<void>) {
+    const history = this.transcript;
+    if (!history) return;
+    const current = () => this.transcript === history && this.session === history.session && this.matches(store.get(this.project.manager.id));
+    await history.sync(store, this.project.manager.id, publish, async () => {
+      if (!current() || !await this.foreground(history.session)) return false;
+      await prepare();
+      return current();
+    }, current);
+  }
+
+  async handle(input: ClaudeBridgeRequest, token: string | undefined, store: ManagerStore, publish: Publish, mayStart = () => true,
+    prepareHistory: () => Promise<void> = async () => {}): Promise<Reply | undefined> {
     const id = this.project.manager.id;
     const current = () => this.matches(store.get(id)) && input.generation === this.generation && !this.retired.has(input.session);
     if (!current() || !this.ownsCapability(token)) return;
@@ -143,12 +159,22 @@ export class ClaudeScreen {
     if (!await this.foreground(input.session) || !current()) return;
     if (input.action === 'register') {
       if (this.session && this.session !== input.session) {
+        // The replacement's verified SessionStart seals the previous transcript before releasing it.
+        const previous = this.transcript;
+        if (previous) {
+          const stillOurs = () => current() && this.transcript === previous;
+          await previous.flush(store, id, publish, async () => { await prepareHistory(); return stillOurs(); }, stillOurs)
+            .catch(() => { /* A missing old transcript must not prevent a new manager charter. */ });
+          if (!current()) return;
+        }
+        this.transcript = undefined;
         this.wake.reset(store);
         this.retired.add(this.session);
         this.awaitingReply = undefined;
         this.resumable = false;
       }
       this.session = input.session;
+      if (input.transcript && !this.transcript) this.transcript = new ClaudeTranscript(input.session, this.project.root, this.account, input.transcript);
       for (const message of store.messages(id)) {
         if (!ours(message) || message.terminalDelivery?.status !== 'accepted') continue;
         const delivery = message.terminalDelivery;
@@ -165,6 +191,10 @@ export class ClaudeScreen {
     if (this.session !== input.session) return;
     if (input.action === 'tool') return { ready: true };
     if (input.action === 'stop') {
+      const same = () => current() && this.session === input.session;
+      await this.transcript?.flush(store, id, publish, async () => { await prepareHistory(); return same(); }, same)
+        .catch(() => { /* The periodic reader will retry. */ });
+      if (!same()) return;
       this.wake.finish(store, input.session, input.text, publish);
       if (!this.resumable) {
         this.resumable = true;

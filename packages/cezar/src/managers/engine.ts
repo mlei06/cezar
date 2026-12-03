@@ -1096,9 +1096,11 @@ export class ManagerEngine {
     const manager = this.deps.store.get(id);
     const screen = manager && this.deps.claudeScreen?.(manager);
     if (!screen?.ownsCapability(token) || !manager) return;
-    if (input.action === 'stop' && input.text) await this.agentSecretEnv(await this.sources(manager));
+    let prepared: Promise<void> | undefined;
+    const prepare = () => prepared ??= this.sources(manager).then(sources => this.agentSecretEnv(sources)).then(() => {});
+    if (input.action === 'stop' && input.text) await prepare();
     return screen.handle(input, token, this.deps.store, message => this.publishTerminal(id, message),
-      () => !this.disposed && !this.deps.releaseHoldActive?.() && !this.deps.restartGate?.holding);
+      () => !this.disposed && !this.deps.releaseHoldActive?.() && !this.deps.restartGate?.holding, prepare);
   }
 
   canOpenProjectTerminal(id: string): boolean {
@@ -1611,7 +1613,17 @@ export class ManagerEngine {
   private syncTerminal(manager: Manager): void {
     const id = manager.id;
     if (this.disposed || this.syncingTerminals.has(id)) return;
-    if (this.deps.claudeScreen?.(manager)) {
+    const claude = this.deps.claudeScreen?.(manager);
+    if (claude) {
+      this.syncingTerminals.add(id);
+      const sync = claude.syncHistory(this.deps.store, message => this.publishTerminal(id, message), async () => {
+        await this.agentSecretEnv(await this.sources(manager));
+      });
+      this.settling.add(sync);
+      void sync.catch(() => { /* Reconcile new native rows on the next tick. */ }).finally(() => {
+        this.syncingTerminals.delete(id);
+        this.settling.delete(sync);
+      });
       const state = this.deps.store.state(id);
       if (state.followups.length && !state.terminalWake) this.scheduleFollowup(id);
       return;

@@ -8,7 +8,7 @@ import { runManagerCommand } from './manager-cli.ts';
 import type { ClaudeBridgeRequest } from './claude-screen.ts';
 
 const reply = z.object({ text: z.string().optional(), ticket: z.uuid().optional(), ready: z.boolean().optional(), finished: z.boolean().optional() });
-const hook = z.object({ session_id: z.uuid(), last_assistant_message: z.string().optional() });
+const hook = z.object({ session_id: z.uuid(), transcript_path: z.string().optional(), last_assistant_message: z.string().optional() });
 
 export async function runClaudeBridge(args: string[]): Promise<number> {
   const [origin, managerId, generation, action, ...words] = args;
@@ -40,7 +40,7 @@ export async function runClaudeBridge(args: string[]): Promise<number> {
   const event = hook.parse(JSON.parse(Buffer.concat(chunks).toString('utf8')));
   const base = { generation, session: event.session_id };
   if (action === 'register') {
-    const result = await call({ action, ...base });
+    const result = await call({ action, ...base, transcript: event.transcript_path });
     if (result?.text) console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: result.text } }));
   } else if (action === 'stop') {
     await call({ action, ...base, text: event.last_assistant_message ?? '' });

@@ -101,13 +101,16 @@ def exercise(root, model, shell=False):
         shims = re.findall(r"(/[^ '\\\"]+/[a-f0-9-]+-cez-manager)", text)
         shim = next((s for s in reversed(shims) if Path(s).exists()), None)
         tickets = re.findall(r'Cezar cockpit inbox ticket ([a-f0-9-]{36})', text)
+        latest_user = next((m['content'] for m in reversed(body['messages']) if m['role'] == 'user'), [])
+        if draft in json.dumps(latest_user): return 'Received your terminal message.', None
+        if 'persisted-keyboard-turn' in json.dumps(latest_user): return 'This turn survives a restart.', None
         if tickets and shim:
             ticket = tickets[-1]
             prefix = shlex.quote(shim) + ' inbox '
             if ticket not in read_tickets:
                 read_tickets.add(ticket)
                 return '', prefix + 'read ' + ticket
-            latest = json.dumps(next((m['content'] for m in reversed(body['messages']) if m['role'] == 'user'), []))
+            latest = json.dumps(latest_user)
             if 'BEFORE-ACK-753' in latest:
                 crash_tickets.add(ticket)
                 read_before_crash.set()
@@ -158,6 +161,10 @@ def exercise(root, model, shell=False):
             until('reply in cockpit', lambda: any(r.get('text') == 'Handled the authenticated inbox message.' for r in rows()))
             assert sum(r.get('text') == marker for r in rows()) == 1
             assert seen and all(draft not in request for request in seen) and any('CLAUDE-ROLE-MARKER' in request for request in seen)
+            assert all(draft not in m.get('text','') for m in rows())
+            if shell:
+                until('submitted shell text in the cockpit', lambda: any(m.get('text') == 'first-shell-meeting' for m in rows()))
+                assert all('independent-shell-meeting' not in m.get('text','') for m in rows())
             delivery=confirmed['terminalDelivery']
             generation=delivery['generation'].split(':')[-1]
             def unauthorized(action, session):
@@ -166,6 +173,8 @@ def exercise(root, model, shell=False):
                 else: raise AssertionError('Retired actor was admitted')
             write('\r')
             until('native editor retained exactly the operator draft', lambda: any(draft in request for request in seen))
+            until('submitted terminal prompt and reply in the cockpit', lambda: any(m.get('text') == draft for m in rows())
+                and any(m.get('text') == 'Received your terminal message.' for m in rows()))
             write('/clear'); time.sleep(.3); write('\r')
             until('reset owner', lambda: snapshot().get('session') not in (None, initial))
             unauthorized('tool', initial); unauthorized('read', initial); unauthorized('ack', snapshot()['session'])
@@ -175,6 +184,8 @@ def exercise(root, model, shell=False):
                 and m['terminalDelivery']['threadId'] == snapshot()['session'] for m in rows()))
             assert api(path+'/connect-terminal', {})['session']['id'] == screen['session']['id']
             until('second native answer', lambda: any(m.get('text') == 'Handled the cleared conversation.' for m in rows()))
+            write('persisted-keyboard-turn'); time.sleep(.3); write('\r')
+            until('keyboard answer in the replacement session', lambda: any(m.get('text') == 'This turn survives a restart.' for m in rows()))
             saved = snapshot()['session']
             server.terminate()
             server.wait(timeout=15)
@@ -195,6 +206,10 @@ def exercise(root, model, shell=False):
             until('unattended worker report and job after restarting the cockpit', work_done)
             assert snapshot()['session'] == saved
             history = rows()
+            for text in [draft, 'Received your terminal message.', 'persisted-keyboard-turn', 'This turn survives a restart.',
+                         'Handled the authenticated inbox message.', 'Handled the cleared conversation.']:
+                assert sum(m.get('text') == text for m in history) == 1, text
+            assert not any('Cezar cockpit inbox ticket' in m.get('text','') for m in history)
             for cue, result in [('CEDAR-291','Reviewed the worker result.'), ('OAK-634','Completed the order check.')]:
                 assert sum(label == cue for label, _ in ticket_results.values()) == 1
                 assert sum(m.get('text') == result for m in history if m['kind'] == 'assistant') == 1
@@ -217,7 +232,7 @@ def exercise(root, model, shell=False):
             assert after['terminalWake']['id'] == accepted['id'] and after['followups'][0]['ledger'] == 'sales/worker/crash'
             assert snapshot()['session'] == saved and len(crash_tickets) == 1
             print(json.dumps({'native':subprocess.check_output([claude,'--version'],env=env,text=True).strip(),
-              'session':initial, 'reset':snapshot()['session'], 'cockpitMessage':confirmed['id'],'draftKeptPrivate':True,
+              'session':initial, 'reset':snapshot()['session'], 'cockpitMessage':confirmed['id'],'draftKeptPrivate':True,'keyboardTurnInChat':True,
               'ownerFenced':True,'reopenedWithoutClientInput':True,'scheduledJob':True,'workerFollowup':True,'readWithoutAckRetained':True,'provider':'loopback'},indent=2))
         finally:
             release_provider.set()
