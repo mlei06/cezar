@@ -1,0 +1,140 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { z } from 'zod';
+import { managerAccessOf, type Manager, type ManagerMessage } from '@open-mercato/cezar-contract';
+import { withLifecycleFileLock } from '../worktree-lifecycle/store.ts';
+import { atomicWriteJsonSync } from '../workspace/config.ts';
+import { withCodexTerminal, type CodexTerminal, type CodexTerminalMessage } from './codex-terminal.ts';
+import { liveTerminalOwner, type TerminalOwner } from './terminal-owner.ts';
+import type { ManagerStore } from './store.ts';
+
+type User = Extract<ManagerMessage, { kind: 'user' }>;
+type Delivery = NonNullable<User['terminalDelivery']>;
+
+export function eligibleTerminalOwner(manager: Manager | undefined, dir: string): TerminalOwner | undefined {
+  if (!manager?.autonomous || manager.inactive || manager.projects === 'all' || manager.projects.length !== 1) return;
+  const owner = liveTerminalOwner(dir);
+  if (owner && manager.projects[0] === owner.projectId && managerAccessOf(manager, owner.projectId) === 'write') return owner;
+}
+
+/** Resolve Cezar message IDs against the harness's own transcript before making any retry decision. */
+export async function syncTerminalDelivery(
+  store: ManagerStore, id: string, publish: (message: ManagerMessage) => void,
+  prepareTranscript?: () => Promise<void>,
+) {
+  const dir = store.dir(id);
+  const current = () => eligibleTerminalOwner(store.get(id), dir);
+  const initial = current();
+  if (!initial?.threadId) return;
+  await withLifecycleFileLock(join(dir, 'terminal', 'delivery.lock'), async () => {
+    const owner = current();
+    if (!owner?.threadId || owner.generation !== initial.generation) return;
+    const threadId = owner.threadId;
+    const cursorPath = join(dir, 'terminal', owner.generation + '.cursors.json');
+    let cursors: Record<string, string> = {};
+    try {
+      cursors = z.record(z.string(), z.string()).parse(JSON.parse(readFileSync(cursorPath, 'utf8')));
+    } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+    const sent = (message: User, changes: Partial<Delivery>) => {
+      publish({ ...message, terminalDelivery: { ...message.terminalDelivery!, ...changes } });
+    };
+    const wakeFile = (clientId: string) => join(dir, 'terminal', 'wakes', clientId + '.json');
+    let prepared: Promise<void> | undefined;
+    const project = async (sourceThread: string, native: CodexTerminalMessage) => {
+      if (native.clientId && z.string().uuid().safeParse(native.clientId).success && existsSync(wakeFile(native.clientId))) {
+        const state = store.state(id);
+        if (state.terminalWake?.id === native.clientId && state.terminalWake.turnId !== native.turnId) {
+          store.updateState(id, active => active.terminalWake?.id === native.clientId
+            ? { ...active, terminalWake: { ...active.terminalWake!, turnId: native.turnId } } : active);
+        }
+        return;
+      }
+      const echo = native.clientId && store.message(id, native.clientId);
+      if (echo && echo.kind === 'user' && echo.terminalDelivery?.threadId === sourceThread) {
+        if (echo.terminalDelivery.status !== 'delivered') sent(echo, { status: 'delivered' });
+        return;
+      }
+      const key = `terminal:${sourceThread}:${native.id}`;
+      const existing = store.message(id, key);
+      if (existing && 'text' in existing && existing.text === store.redactText(native.text)) return;
+      prepared ??= prepareTranscript?.();
+      await prepared;
+      const base = { id: key, at: existing?.at ?? new Date().toISOString(), seq: existing?.seq ?? store.nextSeq(id), text: native.text };
+      publish(native.kind === 'user' ? { ...base, kind: 'user' }
+        : { ...base, kind: 'assistant', turn: 'chat', streaming: false, commands: [] });
+    };
+    const projectThread = async (terminal: CodexTerminal, sourceThread: string) => {
+      const pages = [];
+      let cursor: string | null = null;
+      do {
+        const page = await terminal.messages(sourceThread, cursor, 'desc');
+        pages.push(page);
+        if (cursors[sourceThread] && page.turnIds.includes(cursors[sourceThread]!)) break;
+        cursor = page.nextCursor;
+      } while (cursor);
+      const latest = pages[0]?.completedTurns[0];
+      for (const page of pages.reverse()) {
+        for (const turn of [...page.turnIds].reverse()) {
+          for (const item of page.messages) if (item.turnId === turn) await project(sourceThread, item);
+        }
+      }
+      const observed = store.state(id).terminalWake;
+      if (observed?.threadId === sourceThread && observed.turnId && pages.some(page => page.completedTurns.includes(observed.turnId!))) {
+        const heard = new Set(observed.ledgers);
+        store.updateState(id, state => state.terminalWake?.id === observed.id ? {
+          ...state, terminalWake: undefined, followups: state.followups.filter(entry => !heard.has(entry.ledger)),
+        } : state);
+      }
+      if (latest && latest !== cursors[sourceThread]) {
+        cursors[sourceThread] = latest;
+        atomicWriteJsonSync(cursorPath, cursors);
+      }
+    };
+    await withCodexTerminal(async (terminal) => {
+      const threads = new Set(owner.threads);
+      const pendingWake = store.state(id).terminalWake;
+      if (pendingWake?.threadId) threads.add(pendingWake.threadId);
+      for (const message of store.messages(id)) {
+        if (message.kind === 'user' && message.terminalDelivery?.threadId && message.terminalDelivery.status !== 'delivered') {
+          threads.add(message.terminalDelivery.threadId);
+        }
+      }
+      for (const sourceThread of threads) await projectThread(terminal, sourceThread);
+      for (const message of store.messages(id)) {
+        if (message.kind !== 'user' || !message.terminalDelivery) continue;
+        const delivery = message.terminalDelivery;
+        if (delivery.status === 'delivered' || delivery.status === 'accepted') continue;
+        if (delivery.status === 'submitting' || delivery.status === 'uncertain') {
+          if (!delivery.threadId) continue;
+          const receiptId = await terminal.queuedReceipt(delivery.threadId, message.id);
+          if (receiptId) sent(message, { status: 'accepted', receiptId });
+          else if (delivery.status !== 'uncertain') sent(message, { status: 'uncertain' });
+          continue;
+        }
+        const live = current();
+        if (live?.generation !== owner.generation || live.threadId !== threadId) return;
+        const target = { generation: owner.generation, threadId };
+        const paths = message.attachments?.map(file => join(store.attachmentsDir(id), file.file)) ?? [];
+        const content = [message.text, ...(paths.length ? ['Attached files:', ...paths] : [])].filter(Boolean).join('\n');
+        sent(message, { ...target, status: 'submitting' });
+        const receiptId = await terminal.enqueue(threadId, message.id, content);
+        sent(message, { ...target, status: 'accepted', receiptId });
+      }
+      const wake = store.state(id).terminalWake;
+      const live = current();
+      if (!wake || live?.generation !== owner.generation || live.threadId !== threadId || store.get(id)?.followUp === false) return;
+      const updateWake = (change: Partial<typeof wake>) => store.updateState(id, state => state.terminalWake?.id === wake.id
+        ? { ...state, terminalWake: { ...state.terminalWake, ...change } } : state);
+      if (wake.status === 'queued') {
+        atomicWriteJsonSync(wakeFile(wake.id), { ledgers: wake.ledgers, generation: owner.generation, threadId });
+        updateWake({ status: 'submitting', generation: owner.generation, threadId });
+        const receiptId = await terminal.enqueue(threadId, wake.id, wake.text);
+        updateWake({ status: 'accepted', receiptId });
+      } else if (!wake.turnId && wake.threadId && (wake.status === 'submitting' || wake.status === 'uncertain')) {
+        const receiptId = await terminal.queuedReceipt(wake.threadId, wake.id);
+        if (receiptId) updateWake({ status: 'accepted', receiptId });
+        else if (wake.status !== 'uncertain') updateWake({ status: 'uncertain' });
+      }
+    }, owner.socket);
+  }, { wait: false });
+}

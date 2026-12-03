@@ -8,7 +8,7 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 import { cezarHomeDir } from '../paths.ts';
 import { parseArgs } from 'node:util';
 import type { ManagerAgentsResponse, ManagerCancelTaskResponse, ManagerCreateTaskResponse, ManagerFollowTaskResponse, ManagerForwarded, ManagerMemoryResponse, ManagerMessage, ManagerSnapshot, ManagerSnapshotProject, ManagerTaskMessageResponse, WorkflowCatalogEntry } from '@open-mercato/cezar-contract';
-import { managerRecordCommandSchema, managerProjectsResponseSchema, agentStepSecretsSchema, RUNNER_IDS, runnerSchema, runnerDiscoversModels, runnerModelCatalogResponseSchema, runBudgetSchema, secretsListSchema, skillSchema, managerAccessOf, managerMemoryKeySchema, managerMemoryKindSchema, managerTaskEffortSchema, MANAGER_MEMORY_LIMITS, type Manager } from '@open-mercato/cezar-contract';
+import { managerWorkspaceRecordsSchema, managerRecordCommandSchema, managerProjectsResponseSchema, agentStepSecretsSchema, RUNNER_IDS, runnerSchema, runnerDiscoversModels, runnerModelCatalogResponseSchema, runBudgetSchema, secretsListSchema, skillSchema, managerAccessOf, managerMemoryKeySchema, managerMemoryKindSchema, managerTaskEffortSchema, MANAGER_MEMORY_LIMITS, type Manager } from '@open-mercato/cezar-contract';
 import { runAutomationCommand } from '../automations/automation-cli.ts';
 import { missingCockpitMessage } from '../cockpit-address.ts';
 import { parseConnectorTool } from './connectors.ts';
@@ -74,7 +74,7 @@ const USAGE = `cez manager — the tools of a cezar manager's agent (CEZ_MANAGER
                                                  proposes one connector call (--tool may also be the full
                                                  mcp__<key>__<tool>); the user approves it in the chat and
                                                  cezar runs exactly that call
-  cez manager guide                            show the manage-project skill
+  cez manager guide [name]                     read a manager procedure (default: manage-project)
   cez manager skills --project <id>             list the project skills
   cez manager records --project <id> [--id <plan-or-note-id>]
   cez manager records --project <id> --apply '<JSON command>'
@@ -156,13 +156,14 @@ Starts a task.
   scores: 'cez manager scores [--project <id>] [--since <date|7d>] [--group-by scorer|category|target]',
   improve: 'cez manager improve [--project <id>]',
   'task budget': 'cez manager task budget <run> [--project <id>] [--tokens N] [--minutes N] [--usd N] — raise a task budget.',
-  records: `cez manager records --project <id> [--id <record>]
+  records: `cez manager records --project <id> [--id <record> | --brief]
+cez manager records --project <id> --note <title> (--stdin | --file <path>) [--request-id <id>]
 cez manager records --project <id> --apply '<JSON>'
   create-plan: objective, acceptance, nextAction, steps [{id, title, dependsOn?, taskIds?}], prerequisites?, decisions?
   update-plan: id, revision, nextAction?, status?, blocker?, decision?, addSteps?
   update-step: id, revision, stepId, state?, taskIds?, evidence?
   complete-plan: id, revision, evidence
-  create-note: title, body, planId?, evidence?
+  create-note: title, body, requestId?, planId?, evidence?
   acknowledge-note: id, revision, ownerRequestMessageId (owner's current /ack-note <id> message)
   resolve-note: id, revision
 
@@ -464,6 +465,10 @@ export async function runManagerCommand(
   if (!(COMMANDS as readonly string[]).includes(command)) {
     io.error(`cez manager: unknown command '${command}'. Valid: ${COMMANDS.join(', ')}\n\n${USAGE}`);
     return 2;
+  }
+  if (!env.CEZ_MANAGER_ID && env.CODEX_THREAD_ID && !env.CEZ_TASK_ID && !env.CEZ_RUN_ID) {
+    const { terminalToolEnvironment } = await import('./terminal-cli.ts');
+    env = await terminalToolEnvironment(process.cwd(), env) ?? env;
   }
   const url = env.CEZ_API_URL?.replace(/\/+$/, '');
   if (wantsHelp(command, rest)) {
@@ -1011,28 +1016,62 @@ export async function runManagerCommand(
       // falls through: `fail` never returns
 
       case 'guide': {
-        parse('guide', rest, {});
-        const guide = managerSkillSources().get('manage-project');
-        if (!guide) fail('manage-project is unavailable');
+        const { positionals } = parse('guide', rest, {}, true);
+        if (positionals.length > 1) fail('usage: cez manager guide [name]');
+        const name = positionals[0] ?? 'manage-project';
+        const guide = managerSkillSources().get(name);
+        if (!guide) fail(`unknown manager procedure: ${name}`);
         io.log(await readFile(join(guide, 'SKILL.md'), 'utf8'));
         return 0;
       }
       case 'records': {
-        const { values } = parse('records', rest, { project: { type: 'string' }, id: { type: 'string' }, apply: { type: 'string' } });
+        const { values } = parse('records', rest, {
+          project: { type: 'string' }, id: { type: 'string' }, apply: { type: 'string' },
+          brief: { type: 'boolean' }, note: { type: 'string' }, 'request-id': { type: 'string' },
+          file: { type: 'string' }, stdin: { type: 'boolean' },
+        });
         if (!values.project) fail('records requires --project <id>');
-        if (values.apply !== undefined) {
+        if ([values.id, values.apply, values.note, values.brief].filter(value => value !== undefined).length > 1) {
+          fail('choose one of --id, --apply, --note or --brief');
+        }
+        if (values.note === undefined && (values.stdin || values.file !== undefined || values['request-id'] !== undefined)) {
+          fail('--stdin, --file and --request-id are for --note');
+        }
+        if (values.apply !== undefined || values.note !== undefined) {
           if (env.CEZ_MANAGER_TURN === 'watch') fail('a watch check is read-only');
-          if (values.id) fail('put the record ID in the command when using --apply');
-          const command = managerRecordCommandSchema.parse(JSON.parse(values.apply));
+          if (values.note !== undefined && !values.stdin && !values.file) fail('give the note body with --stdin or --file');
+          const command = managerRecordCommandSchema.parse(values.apply !== undefined ? JSON.parse(values.apply) : {
+            action: 'create-note', title: values.note, body: (await contentOf([], values, io, env)).text,
+            requestId: values['request-id'],
+          });
           printJson(await call('/records', { method: 'POST', body: { projectId: values.project, command } }));
         } else {
-          const { projects } = await call<{ projects: Array<{ plans: Array<{ id: string }>; notes: Array<{ id: string }> }> }>(
-            `/records?projectId=${encodeURIComponent(values.project)}`,
-          );
+          const result = await call(`/records?projectId=${encodeURIComponent(values.project)}`);
+          const { projects } = managerWorkspaceRecordsSchema.parse(result);
           if (values.id) {
-            const record = projects.flatMap((project) => [...project.plans, ...project.notes]).find((item) => item.id === values.id);
-            if (!record) fail(`unknown plan or note ${values.id}`);
-            printJson(record);
+            for (const project of projects) {
+              const record = project.plans.find(plan => plan.id === values.id) ?? project.notes.find(note => note.id === values.id);
+              if (record) { printJson(record); return 0; }
+            }
+            fail(`unknown plan or note ${values.id}`);
+          } else if (values.brief) {
+            for (const project of projects) {
+              io.log(`Project brief for ${project.projectId}`);
+              const plans = project.plans.filter(plan => plan.status !== 'done');
+              if (!plans.length) io.log('No active plan.');
+              for (const plan of plans) {
+                io.log(`\n${plan.objective}\nSuccess: ${plan.acceptance}\nNext: ${plan.nextAction}`);
+                if (plan.blocker) io.log(`Waiting on: ${plan.blocker}`);
+              }
+              io.log('\nNotes from your manager');
+              if (!project.notes.length) io.log('No notes.');
+              const notes = [...project.notes].reverse().sort((a, b) =>
+                Number(Boolean(a.acknowledged || a.resolved)) - Number(Boolean(b.acknowledged || b.resolved)));
+              for (const note of notes) {
+                const status = note.resolved ? 'resolved' : note.acknowledged ? 'read' : 'unread';
+                io.log(`\n${note.title} (${status}, ${note.id})\n${note.body}`);
+              }
+            }
           } else printJson(projects);
         }
         return 0;

@@ -177,7 +177,7 @@ describe('views', () => {
     // Notes is numbered after the views; saved layouts are not numbered at all.
     expect(byId.get('view:notes')?.shortcut).toBe('5')
     expect(byId.get('layout:Review')?.shortcut).toBeUndefined()
-    expect(byId.get('tab:5')?.label).toBe('Tab 5: Notes')
+    expect(byId.get('tab:5')?.label).toBe('Tab 5: Handoff')
     expect(byId.has('tab:6')).toBe(false)
   })
 

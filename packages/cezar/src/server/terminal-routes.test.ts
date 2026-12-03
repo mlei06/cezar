@@ -1,9 +1,11 @@
+import { randomUUID } from 'node:crypto';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { ManagerEngine } from '../managers/engine.ts';
+import { claimTerminalOwner } from '../managers/terminal-owner.ts';
 import { ManagerStore } from '../managers/store.ts';
 import { RunStore } from '../runs/store.ts';
 import type { RunManager } from '../workflows/run.ts';
@@ -167,6 +169,37 @@ describe('the workspace terminal routes', () => {
     expect(await resumed.json()).toMatchObject({ label: 'Operator · codex · Harness permissions' });
     expect(commands[1]?.args.slice(0, 2)).toEqual(['resume', 'native-1']);
     expect((await resume()).status).toBe(404);
+  });
+
+  it.runIf(process.platform === 'linux')('checks terminal command ownership on the cockpit host across a reset and exit', async () => {
+    vi.stubEnv('CEZ_HOME', join(repoRoot, 'home'));
+    let engine!: ManagerEngine;
+    const app = makeApp({ onManagerEngine: created => { engine = created; } });
+    try {
+      const manager = await engine.create({ instructions: 'Lead', projects: ['sales'], autonomous: true, cronMinutes: 0 });
+      if ('error' in manager) throw new Error(manager.error);
+      const owner = claimTerminalOwner(new ManagerStore().dir(manager.id), 'sales', repoRoot, '/unused', vi.fn());
+      try {
+        const verify = async (threadId: string, generation = owner.generation, projectId = 'sales') => {
+          const query = new URLSearchParams({ threadId, generation, projectId });
+          return (await apiRequest(app, `/api/v1/workspace/managers/${manager.id}/terminal-owner?${query}`)).status;
+        };
+        const first = randomUUID();
+        owner.bind(first);
+        expect(await verify(first)).toBe(204);
+        expect(await verify(first, randomUUID())).toBe(409);
+        expect(await verify(first, owner.generation, 'other')).toBe(409);
+        const next = randomUUID();
+        owner.bind(next);
+        expect(await verify(first)).toBe(409);
+        expect(await verify(next)).toBe(204);
+        owner.close();
+        expect(await verify(next)).toBe(409);
+      } finally { owner.close(); }
+    } finally {
+      await engine.shutdown();
+      vi.unstubAllEnvs();
+    }
   });
 
   it('opens the saved manager chat in its own terminal and releases it on native exit', async () => {

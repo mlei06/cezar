@@ -229,7 +229,7 @@ describe('the Changes tab route', () => {
       { text: 'Changes', href: '/tasks/r1/changes', current: 'page' },
       { text: 'Commits', href: '/tasks/r1/commits', current: null },
       { text: 'Files', href: '/tasks/r1/files', current: null },
-      { text: 'Notes', href: '/tasks/r1/notes', current: null },
+      { text: 'Handoff', href: '/tasks/r1/notes', current: null },
       { text: 'Preview', href: '/tasks/r1/preview', current: null },
       { text: 'Assets', href: '/tasks/r1/assets', current: null },
     ])

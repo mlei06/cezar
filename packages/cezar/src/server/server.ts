@@ -72,6 +72,7 @@ import {
 } from '@open-mercato/cezar-contract';
 import { describeAction, ensureManagerShim, ManagerEngine, MANAGER_INACTIVE, type ManagerEngineDeps } from '../managers/engine.ts';
 import { ManagerRecordError, ProjectManagerRecords } from '../managers/records.ts';
+import { eligibleTerminalOwner } from '../managers/terminal-delivery.ts';
 import { readColdRuns, type ManagerProjectSource } from '../managers/snapshot.ts';
 import { ManagerStore } from '../managers/store.ts';
 import { watchAutomationReports } from '../managers/automation-reports.ts';
@@ -10563,6 +10564,17 @@ export function createAppParts(deps: ServerDeps) {
   const managersRoutes = new Hono()
     .use('/workspace/managers', requireManagers)
     .use('/workspace/managers/*', requireManagers)
+    .get('/workspace/managers/:id/terminal-owner', paramZodValidator(managerIdParamSchema),
+      queryZodValidator(z.object({ generation: z.string().uuid(), threadId: z.string().uuid(), projectId: z.string() })), (c) => {
+        c.header('Cache-Control', 'no-store');
+        const { id } = c.req.valid('param');
+        const { generation, threadId, projectId } = c.req.valid('query');
+        const owner = eligibleTerminalOwner(managerStore.get(id), managerStore.dir(id));
+        if (owner?.generation !== generation || owner.threadId !== threadId || owner.projectId !== projectId) {
+          return c.json({ error: 'This terminal does not own the project.' }, 409);
+        }
+        return c.body(null, 204);
+      })
     .get('/workspace/managers/:id/native-terminal', paramZodValidator(managerIdParamSchema), async (c) => {
       c.header('Cache-Control', 'no-store');
       const refusal = operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));

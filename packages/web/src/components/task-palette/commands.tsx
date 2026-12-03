@@ -357,7 +357,7 @@ function viewCommands({ run, workspace, terminalAvailable }: TaskCommandInput, o
   commands.push({
     id: 'view:notes',
     group: 'views',
-    label: 'Notes',
+    label: 'Handoff',
     icon: icon(NotebookTextIcon),
     keywords: ['view', 'handoff'],
     ...shortcutOf('notes'),

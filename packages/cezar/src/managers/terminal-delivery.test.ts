@@ -1,0 +1,181 @@
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { WebSocketServer } from 'ws';
+import type { ManagerMessage } from '@open-mercato/cezar-contract';
+import { ManagerStore } from './store.ts';
+import { claimTerminalOwner, liveTerminalOwner } from './terminal-owner.ts';
+import { syncTerminalDelivery } from './terminal-delivery.ts';
+
+let home: string;
+let store: ManagerStore;
+let owner: ReturnType<typeof claimTerminalOwner>;
+let endpoint: ReturnType<typeof createServer>;
+let daemon: WebSocketServer;
+let threadId: string;
+const id = 'sales';
+const queued: Array<{ id: string; clientUserMessageId: string }> = [];
+const turns: Array<{ id: string; status: string; items: unknown[] }> = [];
+let dropReceipt = false;
+const previous = process.env.CEZ_HOME;
+const linux = it.runIf(process.platform === 'linux');
+const sync = () => syncTerminalDelivery(store, id, msg => { store.persistMessage(id, msg); });
+const chat = (text: string) => {
+  const message: ManagerMessage = {
+    kind: 'user', text, id: randomUUID(), seq: store.nextSeq(id), at: new Date().toISOString(),
+    terminalDelivery: { generation: owner.generation, status: 'queued' },
+  };
+  store.persistMessage(id, message);
+  return message.id;
+};
+
+beforeEach(async () => {
+  if (process.platform !== 'linux') return;
+  home = mkdtempSync(join(tmpdir(), 'cez-terminal-delivery-'));
+  process.env.CEZ_HOME = home;
+  store = new ManagerStore();
+  const now = new Date().toISOString();
+  store.mutate(() => [{ id, name: 'Sales', instructions: '', avatar: 0, projects: [id],
+    autonomous: true, cronMinutes: 15, jobs: [], createdAt: now, updatedAt: now }]);
+  turns.length = queued.length = 0;
+  dropReceipt = false;
+  const path = join(home, 'daemon.sock');
+  endpoint = createServer();
+  daemon = new WebSocketServer({ server: endpoint });
+  daemon.on('connection', ws => ws.on('message', bytes => {
+    const { method, params, id: requestId } = JSON.parse(bytes.toString());
+    if (requestId === undefined) return;
+    let result;
+    switch (method) {
+      case 'initialize': result = {}; break;
+      case 'thread/turns/list': result = { data: params.threadId === threadId ? turns : [], nextCursor: null }; break;
+      case 'thread/queue/list': result = { data: queued, nextCursor: null }; break;
+      case 'thread/queue/add': {
+        const receipt = { id: randomUUID(), clientUserMessageId: params.clientUserMessageId };
+        queued.push(receipt);
+        if (dropReceipt) { ws.terminate(); return; }
+        result = { queuedSubmission: receipt };
+        break;
+      }
+      default: throw new Error(`Unexpected native request ${method}`);
+    }
+    ws.send(JSON.stringify({ id: requestId, result }));
+  }));
+  endpoint.listen(path);
+  await once(endpoint, 'listening');
+  owner = claimTerminalOwner(store.dir(id), id, home, path, vi.fn());
+  threadId = randomUUID();
+  owner.bind(threadId);
+});
+
+afterEach(async () => {
+  if (process.platform !== 'linux') return;
+  owner.close();
+  for (const ws of daemon.clients) ws.terminate();
+  daemon.close();
+  await new Promise<void>(resolve => endpoint.close(() => resolve()));
+  if (previous === undefined) delete process.env.CEZ_HOME;
+  else process.env.CEZ_HOME = previous;
+  rmSync(home, { recursive: true, force: true });
+});
+
+linux('elects one manager and keeps its generation across native resets', () => {
+  expect(() => claimTerminalOwner(store.dir(id), id, home, '/other', vi.fn())).toThrow();
+  const nextThread = randomUUID();
+  owner.bind(nextThread);
+  expect(liveTerminalOwner(store.dir(id))).toMatchObject({ generation: owner.generation, threadId: nextThread, threads: [threadId, nextThread] });
+  owner.close();
+  expect(liveTerminalOwner(store.dir(id))).toBeUndefined();
+});
+
+linux('reconciles a lost receipt after restart and projects a single reply, excluding tool output', async () => {
+  const first = chat('same text');
+  dropReceipt = true;
+  await expect(sync()).rejects.toThrow();
+  store = new ManagerStore();
+  dropReceipt = false;
+  await sync();
+  expect(queued.map(row => row.clientUserMessageId)).toEqual([first]);
+  expect(store.message(id, first)).toMatchObject({ terminalDelivery: { status: 'accepted' } });
+  turns.push({ id: 'turn-1', status: 'completed', items: [
+    { type: 'userMessage', id: 'u1', clientId: first, content: [{ type: 'text', text: 'same text' }] },
+    { type: 'commandExecution', id: 'tool', output: 'private tool detail' },
+    { type: 'agentMessage', id: 'reply1', phase: 'final_answer', text: 'Done' },
+  ] });
+  const second = chat('same text');
+  await sync();
+  await sync();
+  expect(queued.map(row => row.clientUserMessageId)).toEqual([first, second]);
+  expect(store.message(id, first)).toMatchObject({ terminalDelivery: { status: 'delivered' } });
+  expect(store.messages(id).filter(row => row.kind === 'assistant')).toHaveLength(1);
+  expect(JSON.stringify(store.messages(id))).not.toContain('private tool detail');
+});
+
+linux('retains an ambiguous submission without repeating it', async () => {
+  const input = chat('Start the task');
+  dropReceipt = true;
+  await expect(sync()).rejects.toThrow();
+  queued.length = 0;
+  dropReceipt = false;
+  await sync();
+  await sync();
+  expect(store.message(id, input)).toMatchObject({ terminalDelivery: { status: 'uncertain' } });
+  expect(queued).toEqual([]);
+});
+
+linux('acknowledges only worker events seen by a completed native turn', async () => {
+  const wake = randomUUID();
+  const first = { ledger: 'worker:1', line: 'First result' };
+  const second = { ledger: 'worker:2', line: 'Later question' };
+  store.updateState(id, state => ({ ...state, followups: [first],
+    terminalWake: { id: wake, ledgers: [first.ledger], generation: owner.generation, text: 'Verify first result', status: 'queued' } }));
+  await sync();
+  store.updateState(id, state => ({ ...state, followups: [...state.followups, second] }));
+  turns.push({ id: 'verify', status: 'inProgress', items: [
+    { type: 'userMessage', id: 'from-cezar', clientId: wake, content: [{ type: 'text', text: 'Verify first result' }] },
+  ] });
+  await sync();
+  expect(store.state(id).followups).toEqual([first, second]);
+  turns[0]!.status = 'completed';
+  store = new ManagerStore();
+  await sync();
+  expect(store.state(id).followups).toEqual([second]);
+  expect(store.messages(id).filter(m => m.kind === 'user')).toEqual([]);
+  expect(queued).toHaveLength(1);
+});
+
+linux('finds the receipt in the original thread after a different terminal takes ownership', async () => {
+  const input = chat('Read the brief');
+  await sync();
+  turns.push({ id: 'original-turn', status: 'completed', items: [
+    { type: 'userMessage', id: 'original-user', clientId: input, content: [{ type: 'text', text: 'Read the brief' }] },
+    { type: 'agentMessage', id: 'original-reply', phase: 'final_answer', text: 'Brief read' },
+  ] });
+  owner.close();
+  owner = claimTerminalOwner(store.dir(id), id, home, join(home, 'daemon.sock'), vi.fn());
+  owner.bind(randomUUID());
+  await sync();
+  expect(store.message(id, input)).toMatchObject({ terminalDelivery: { status: 'delivered', threadId } });
+  expect(store.messages(id).filter(row => row.kind === 'assistant')).toHaveLength(1);
+  expect(queued).toHaveLength(1);
+});
+
+linux('loads redaction values only when new native text is ready to publish', async () => {
+  const prepare = vi.fn(async () => { store.addSecretValues(['private-test-token']); });
+  const publish = vi.fn((message: ManagerMessage) => { store.persistMessage(id, message); });
+  const poll = () => syncTerminalDelivery(store, id, publish, prepare);
+  await poll();
+  expect(prepare).not.toHaveBeenCalled();
+  turns.push({ id: 'native-turn', status: 'completed', items: [
+    { type: 'agentMessage', id: 'r1', phase: 'final_answer', text: 'received private-test-token' },
+  ] });
+  await poll();
+  await poll();
+  expect(prepare).toHaveBeenCalledTimes(1);
+  expect(publish).toHaveBeenCalledTimes(1);
+  expect(JSON.stringify(store.messages(id))).not.toContain('private-test-token');
+});

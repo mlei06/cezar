@@ -2634,7 +2634,7 @@ describe('ManagerEngine', () => {
       expect(first.userPrompt).toContain('harness backlog');
       expect(first.userPrompt).toContain('Progress from a merged PR.');
       expect(first.userPrompt).not.toMatch(/ordinary backlog|Uncommitted draft|Work in progress|Read this in the repo|Read these in the repo|end of backlog/);
-      expect(first.systemPrompt).toContain('Use the manage-harness skill alongside manage-project for these projects: harness.');
+      expect(first.systemPrompt).toContain('For release or public-repository work in these projects, load manage-harness: harness.');
       expect(existsSync(join(store.workdir(harnessId), '.agents/skills/manage-harness/SKILL.md'))).toBe(true);
 
       const other = backend.specs.find((spec) => spec.cwd === store.workdir(ordinaryId))!;
@@ -3083,8 +3083,8 @@ describe('ManagerEngine', () => {
       expect(chat?.bypassPermissions).toBe(true);
       expect(chat?.bashAllowlist).toBeUndefined();
       expect(chat?.bashHookCommand).toBeUndefined();
-      expect(chat?.systemPrompt).toContain('You have the owner’s operational authority and full use');
-      expect(watch?.systemPrompt).not.toContain('owner’s operational authority');
+      expect(chat?.systemPrompt).toContain('The user is your client. You run the project.');
+      expect(watch?.systemPrompt).not.toContain('You run the project.');
       expect(chat?.systemPrompt).not.toContain('only happens when the user approves the card');
       expect(buildClaudeArgs(chat!, {})).toEqual(expect.arrayContaining(['--permission-mode', 'bypassPermissions']));
       expect(watch?.allowedTools).toEqual(['Read', 'Grep', 'Glob', 'Bash']);
@@ -3107,11 +3107,22 @@ describe('ManagerEngine', () => {
       expect(made).toHaveLength(1);
       const manager = store.get(made[0]!)!;
       expect(manager).toMatchObject({ projects: ['alpha'], autonomous: true, cancelAnyTask: true });
-      expect(manager.instructions).toContain('manage-project skill');
-      expect(manager.instructions).toContain('AGENTS.md');
+      expect(manager.instructions).toBe("Lead alpha from the client's brief through verified delivery.");
       expect(await engine.ensureProjectManagers()).toEqual([]);
       await engine.remove(made[0]!);
       expect(await engine.ensureProjectManagers()).toEqual([]);
+    });
+
+    it('updates the old generated goal once and keeps the client’s custom instructions', async () => {
+      const engine = makeEngine({ autoProjectManagers: true });
+      const [id] = await engine.ensureProjectManagers();
+      const legacy = "You lead alpha on the owner's behalf. Carry each outcome from plan to verified delivery using tasks, pull requests, reviews, merges and releases. Follow the manage-project skill. Read .ai/project.md first, then AGENTS.md and the instructions it links for the work at hand.";
+      store.update(id!, manager => ({ ...manager, instructions: legacy }));
+      await engine.ensureProjectManagers();
+      expect(store.get(id!)?.instructions).toBe("Lead alpha from the client's brief through verified delivery.");
+      store.update(id!, manager => ({ ...manager, instructions: legacy + ' Start with the sales requirements.' }));
+      await engine.ensureProjectManagers();
+      expect(store.get(id!)?.instructions).toBe(legacy + ' Start with the sales requirements.');
     });
 
     it('never gives a scratch project a manager, and drops an unused automatic one when its project goes', async () => {

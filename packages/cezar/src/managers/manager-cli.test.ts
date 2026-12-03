@@ -60,6 +60,37 @@ describe('cez manager', () => {
     expect(calls.at(-1)?.body).toMatchObject({ runner: 'claude', agentProfile: 'claude-second', task: 'Review it' });
   });
 
+  it('writes a client note from ordinary prose with a stable retry ID', async () => {
+    const { run, calls } = harness({}, {}, [], { readStdin: async () => 'New sales appear tomorrow morning.\n' });
+    expect(await run('records', '--project', 'alpha', '--note', 'Sales timing', '--stdin', '--request-id', 'report-delay')).toBe(0);
+    expect(calls.at(-1)?.body).toEqual({ projectId: 'alpha', command: {
+      action: 'create-note', title: 'Sales timing', body: 'New sales appear tomorrow morning.', evidence: [], requestId: 'report-delay',
+    } });
+    expect(await run('records', '--project', 'alpha', '--brief', '--stdin')).toBe(1);
+    expect(await run('records', '--project', 'alpha', '--note', 'No body')).toBe(1);
+    expect(calls).toHaveLength(1);
+  });
+
+  it('shows the agreed outcome and unread notes without acknowledging them', async () => {
+    const fetchRecords = vi.fn(async () => Response.json({ projects: [{ projectId: 'alpha', plans: [{
+      id: 'p1', managerId: 'm1', revision: 1, history: [], objective: 'Sales report', acceptance: 'One row per store',
+      nextAction: 'Verify the totals', status: 'active', steps: [{ id: 'step', title: 'Verify totals' }],
+    }], notes: [{ id: 'n1', managerId: 'm1', revision: 1, history: [], title: 'Timing', body: 'Sales appear tomorrow.' }] }] }));
+    const { run, logs } = harness({}, {}, [], { fetch: fetchRecords });
+    expect(await run('records', '--project', 'alpha', '--brief')).toBe(0);
+    expect(logs.join('\n')).toContain('One row per store');
+    expect(logs.join('\n')).toContain('Timing (unread, n1)\nSales appear tomorrow.');
+    expect(fetchRecords).toHaveBeenCalledTimes(1);
+  });
+
+  it('opens a named manager procedure on demand and refuses unknown names', async () => {
+    const { run, logs, calls } = harness();
+    expect(await run('guide', 'recover-task')).toBe(0);
+    expect(logs[0]).toContain('name: recover-task');
+    expect(await run('guide', '../records')).toBe(1);
+    expect(calls).toEqual([]);
+  });
+
   it('lists registered projects through the read-only manager endpoint', async () => {
     const { run, calls, logs } = harness();
     expect(await run('projects', '--all', '--json')).toBe(0);

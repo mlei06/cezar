@@ -71,7 +71,7 @@ describe('the Notes tab route', () => {
     await screen.findByText('Handoff notes')
     expect(
       document.querySelector('[data-slot="run-tabs"] a[aria-current="page"]')?.textContent,
-    ).toBe('Notes')
+    ).toBe('Handoff')
     // Rendered markdown, not echoed source.
     expect(document.querySelector('[data-slot="notes-panel"]')?.textContent).not.toContain('#')
   })

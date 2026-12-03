@@ -1,0 +1,149 @@
+import { execFile } from 'node:child_process';
+import { once } from 'node:events';
+import { isAbsolute } from 'node:path';
+import { promisify } from 'node:util';
+import WebSocket from 'ws';
+import { z } from 'zod';
+import { CodexAppServerRpc, resolveCodexExecutable } from '../core/codex-app-server-transport.ts';
+
+const execute = promisify(execFile);
+const metadata = z.object({
+  id: z.string(), cwd: z.string(), createdAt: z.number(), originator: z.string().nullable(),
+  threadSource: z.string().nullable(), parentThreadId: z.string().nullable(), forkedFromId: z.string().nullable(),
+});
+const loadedPage = z.object({ data: z.array(z.string()), nextCursor: z.string().nullable() });
+const receipt = z.object({ queuedSubmission: z.object({ id: z.string(), clientUserMessageId: z.string() }) });
+const userMessage = z.object({
+  type: z.literal('userMessage'), id: z.string(), clientId: z.string().nullable(),
+  content: z.array(z.object({ type: z.string(), text: z.string().optional() })),
+});
+const assistantMessage = z.object({
+  type: z.literal('agentMessage'), id: z.string(), text: z.string(), phase: z.string().nullable(),
+});
+const queuedPage = z.object({
+  data: z.array(z.object({ id: z.string(), clientUserMessageId: z.string() })), nextCursor: z.string().nullable(),
+});
+const turnPage = z.object({
+  data: z.array(z.object({ id: z.string(), status: z.string(), items: z.array(z.unknown()) })),
+  nextCursor: z.string().nullable(),
+});
+
+export interface CodexTerminalMessage {
+  id: string;
+  turnId: string;
+  kind: 'user' | 'assistant';
+  text: string;
+  clientId?: string;
+}
+
+export async function codexDaemonSocket(): Promise<string> {
+  const version = await execute(resolveCodexExecutable(), ['app-server', 'daemon', 'version'], { timeout: 5000 });
+  const path = z.object({ socketPath: z.string() }).parse(JSON.parse(version.stdout)).socketPath;
+  if (!isAbsolute(path)) throw new Error('Codex daemon did not report a local socket');
+  return path;
+}
+
+/** Connect to the daemon already serving the interactive terminal. Starting a separate app-server
+ * creates another session owner. Each operation gets a bounded connection and closes only its reader. */
+export async function withCodexTerminal<T>(
+  operation: (terminal: CodexTerminal) => Promise<T>,
+  socketPath?: string,
+): Promise<T> {
+  socketPath ??= await codexDaemonSocket();
+  const socket = new WebSocket(`ws+unix://${socketPath}:/`, { handshakeTimeout: 5000 });
+  const rpc = new CodexAppServerRpc((message) => socket.send(JSON.stringify(message)));
+  const rejectPending = () => rpc.rejectPending('Codex terminal connection closed');
+  socket.on('error', rejectPending);
+  socket.on('close', rejectPending);
+  socket.on('message', (data) => {
+    try {
+      rpc.dispatchResponse(JSON.parse(data.toString()));
+    } catch {
+      rpc.rejectPending('Invalid response from the Codex terminal');
+      socket.terminate();
+    }
+  });
+  const timeout = setTimeout(() => socket.terminate(), 15_000);
+  timeout.unref();
+  try {
+    await once(socket, 'open');
+    await rpc.initialize();
+    return await operation(new CodexTerminal(rpc));
+  } finally {
+    clearTimeout(timeout);
+    socket.close();
+  }
+}
+
+export class CodexTerminal {
+  constructor(private readonly rpc: Pick<CodexAppServerRpc, 'request'>) {}
+
+  /** The persisted thread list omits an empty terminal. Read live IDs and compare metadata only. */
+  async projectSessions(projectRoot: string): Promise<string[]> {
+    const candidates = [];
+    let cursor: string | null = null;
+    do {
+      const page = loadedPage.parse(await this.rpc.request('thread/loaded/list', { cursor, limit: 100 }));
+      for (const id of page.data) {
+        const info = await this.rpc.request('thread/read', { threadId: id, includeTurns: false });
+        const thread = metadata.parse(info.thread);
+        if (thread.cwd === projectRoot && thread.originator === 'codex-tui' && thread.threadSource === 'user'
+          && thread.parentThreadId === null && thread.forkedFromId === null) candidates.push(thread);
+      }
+      cursor = page.nextCursor;
+    } while (cursor);
+    return candidates.sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id)).map((thread) => thread.id);
+  }
+
+  async enqueue(threadId: string, clientId: string, text: string): Promise<string> {
+    const result = receipt.parse(await this.rpc.request('thread/queue/add', {
+      threadId, clientUserMessageId: clientId, input: [{ type: 'text', text, text_elements: [] }],
+    }));
+    if (result.queuedSubmission.clientUserMessageId !== clientId) throw new Error('Codex returned a receipt for another input');
+    return result.queuedSubmission.id;
+  }
+
+  async queuedReceipt(threadId: string, clientId: string): Promise<string | undefined> {
+    let cursor: string | null = null;
+    do {
+      const page = queuedPage.parse(await this.rpc.request('thread/queue/list', { threadId, cursor, limit: 100 }));
+      const item = page.data.find((entry) => entry.clientUserMessageId === clientId);
+      if (item) return item.id;
+      cursor = page.nextCursor;
+    } while (cursor);
+    return undefined;
+  }
+
+  async messages(threadId: string, cursor: string | null = null, sortDirection: 'asc' | 'desc' = 'asc') {
+    const response = await this.rpc.request('thread/turns/list', {
+      threadId, cursor, limit: 10, sortDirection, itemsView: 'full',
+    }).catch((error: unknown) => {
+      if (error instanceof Error && error.message.includes('unavailable before first user message')) {
+        return { data: [], nextCursor: null };
+      }
+      throw error;
+    });
+    const page = turnPage.parse(response);
+    const messages: CodexTerminalMessage[] = [];
+    for (const turn of page.data) {
+      for (const item of turn.items) {
+        const user = userMessage.safeParse(item);
+        if (user.success) {
+          const { id, clientId, content } = user.data;
+          messages.push({ id, turnId: turn.id, kind: 'user', ...(clientId ? { clientId } : {}),
+            text: content.filter((part) => part.type === 'text').map((part) => part.text).join('\n') });
+          continue;
+        }
+        const assistant = assistantMessage.safeParse(item);
+        if (assistant.success && assistant.data.phase !== 'commentary') {
+          messages.push({ id: assistant.data.id, turnId: turn.id, kind: 'assistant', text: assistant.data.text });
+        }
+      }
+    }
+    return {
+      messages, nextCursor: page.nextCursor,
+      completedTurns: page.data.filter(turn => turn.status === 'completed').map(turn => turn.id),
+      turnIds: page.data.map(turn => turn.id),
+    };
+  }
+}

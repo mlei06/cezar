@@ -25,7 +25,7 @@ import {
   type ManagerAttachment,
   type ManagerMessage,
 } from '@open-mercato/cezar-contract';
-import { collectSecretValues, redactDeep } from '../core/secret-redaction.ts';
+import { collectSecretValues, redactDeep, redactSecrets } from '../core/secret-redaction.ts';
 import { assertCezarHomeWriteIsSandboxed, managersDir, managersPath } from '../paths.ts';
 import { atomicWriteJsonSync } from '../workspace/config.ts';
 
@@ -90,6 +90,12 @@ const stateSchema = z
     created: z.record(z.string(), z.string()).catch({}),
     /** Followed-task events the follow-up turn has not taken up yet; `ledger` is the event's identity. */
     followups: z.array(z.object({ ledger: z.string(), line: z.string() })).catch([]),
+    /** A submitted batch remains owed until its native turn finishes. Other arrivals retain their own ledger. */
+    terminalWake: z.object({
+      id: z.string().uuid(), ledgers: z.array(z.string()), text: z.string(), generation: z.string(),
+      status: z.enum(['queued', 'submitting', 'accepted', 'uncertain']), threadId: z.string().optional(),
+      receiptId: z.string().optional(), turnId: z.string().optional(),
+    }).optional(),
     /** The MCP servers the last Claude session reported (spec 2026-11-12-manager-connectors). */
     connectors: z
       .object({
@@ -381,6 +387,10 @@ export class ManagerStore {
 
   nextSeq(id: string): number {
     return this.log(id).nextSeq();
+  }
+
+  redactText(text: string): string {
+    return redactSecrets(text, this.secrets);
   }
 
   /** Command output and agent text can quote a token; the chat file outlives the turn. */

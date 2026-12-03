@@ -586,6 +586,12 @@ function MessageBody({
           {message.text ? (
             <p data-slot="manager-user-bubble" className="max-w-[80%] rounded-xl bg-muted px-4 py-2.5 text-sm break-words whitespace-pre-wrap">{message.text}</p>
           ) : null}
+          {message.terminalDelivery && message.terminalDelivery.status !== 'delivered' ? (
+            <span className="text-xs text-muted-foreground" role="status">{{
+              queued: 'Waiting for the terminal', submitting: 'Sending to the terminal',
+              accepted: 'Accepted by the terminal', uncertain: 'Delivery unconfirmed. Check the terminal before sending again.',
+            }[message.terminalDelivery.status]}</span>
+          ) : null}
           {message.attachments ? <UserAttachments managerId={origin.id} attachments={message.attachments} /> : null}
         </div>
       )

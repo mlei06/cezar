@@ -57,7 +57,17 @@ export class CodexAppServerRpc {
   private nextId = 1;
   private readonly pending = new Map<number, PendingRequest>();
 
-  constructor(readonly child: ChildProcessWithoutNullStreams) {
+  private readonly send: (message: unknown) => void;
+
+  constructor(transport: ChildProcessWithoutNullStreams | ((message: unknown) => void)) {
+    if (typeof transport === 'function') {
+      this.send = transport;
+      return;
+    }
+    const child = transport;
+    this.send = (message) => {
+      if (!child.stdin.destroyed) child.stdin.write(`${JSON.stringify(message)}\n`);
+    };
     // A write to a child that already exited reports EPIPE as an async 'error' event, not
     // a throw, so the try/catch in `write` cannot see it. Unhandled, it crashes the host
     // (or a test worker) mid-teardown. The read/exit path owns settlement.
@@ -113,9 +123,8 @@ export class CodexAppServerRpc {
   }
 
   private write(message: unknown): void {
-    if (this.child.stdin.destroyed) return;
     try {
-      this.child.stdin.write(`${JSON.stringify(message)}\n`);
+      this.send(message);
     } catch {
       // The read/exit path owns settlement when stdin disappears.
     }

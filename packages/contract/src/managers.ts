@@ -561,7 +561,12 @@ export type ManagerActivityNotice = z.infer<typeof managerActivityNoticeSchema>;
 
 /** Messages are replaced in place by `id`, newest write wins; `seq` orders the chat. */
 export const managerMessageSchema = z.discriminatedUnion('kind', [
-  z.object({ ...managerMessageBase, kind: z.literal('user'), text: z.string(), attachments: z.array(managerAttachmentSchema).optional() }),
+  z.object({ ...managerMessageBase, kind: z.literal('user'), text: z.string(), attachments: z.array(managerAttachmentSchema).optional(),
+    terminalDelivery: z.object({
+      status: z.enum(['queued', 'submitting', 'accepted', 'delivered', 'uncertain']),
+      generation: z.string(), threadId: z.string().optional(), receiptId: z.string().optional(),
+    }).optional(),
+  }),
   z.object({
     ...managerMessageBase,
     kind: z.literal('assistant'),

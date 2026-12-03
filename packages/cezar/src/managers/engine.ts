@@ -2,7 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, writeFileSync } from 'node:fs';
 import { delimiter, dirname, join, resolve, sep } from 'node:path';
 import { tmpdir } from 'node:os';
-import lockfile from 'proper-lockfile';
+import { eligibleTerminalOwner, syncTerminalDelivery } from './terminal-delivery.ts';
+import { MANAGER_LEASE_STALE_MS, takeManagerLease } from './terminal-owner.ts';
 import {
   isImageMediaType,
   managerAccessOf,
@@ -110,7 +111,7 @@ import { parseUsageLimit } from '../core/usage-limit.ts';
 import type { UiEvent } from '../core/ui-events.ts';
 import { assertCezarHomeWriteIsSandboxed, expandTilde, isAbsolutePath, managersDir } from '../paths.ts';
 import { withoutAgentLogins, type SecretStore } from '../workspace/secrets.ts';
-import { managerSkillSources, provisionManagerSkills } from './manager-skills.ts';
+import { managerSkillIndex, managerSkillSources, provisionManagerSkills } from './manager-skills.ts';
 import { checkoutRef } from '../server/checkout.ts';
 import { hasCommittedCharter, projectCharterPrompt } from './project-charter.ts';
 import { resolveProfileEnvForRoot } from '../workspace/agent-profiles.ts';
@@ -465,7 +466,7 @@ const CHAT_WAIT_MS = 15_000;
 /** A hung agent must not hold a manager forever: watch and job turns have nobody to press Stop. */
 const TURN_LIMIT_MS = 30 * 60_000;
 const TURN_LIMIT_ERROR = 'Stopped: this turn ran for 30 minutes without finishing.';
-const LEASE_STALE_MS = 30_000;
+
 const LEASE_RETRY_MS = 5_000;
 const LEASE_RETRY_LIMIT = 24;
 const TICK_FLOOR_MS = 5_000;
@@ -485,6 +486,10 @@ export function isScratchRoot(root: string): boolean {
 /** The goal an automatic project manager starts with: generic, so it fits any repository. What is
  *  specific to one project belongs in that repository's AGENTS.md, which the manager reads. */
 export function projectManagerGoal(project: string): string {
+  return `Lead ${project} from the client's brief through verified delivery.`;
+}
+
+function previousProjectManagerGoal(project: string): string {
   return `You lead ${project} on the owner's behalf. Carry each outcome from plan to verified delivery using tasks, pull requests, reviews, merges and releases. Follow the manage-project skill. Read .ai/project.md first, then AGENTS.md and the instructions it links for the work at hand.`;
 }
 const MAX_TIMER_MS = 2 ** 31 - 1;
@@ -727,6 +732,8 @@ export class ManagerEngine {
   private readonly settling = new Set<Promise<unknown>>();
   private timer?: NodeJS.Timeout;
   private recoveryTimer?: NodeJS.Timeout;
+  private terminalTimer?: NodeJS.Timeout;
+  private readonly syncingTerminals = new Set<string>();
   /** Managers `recover` could not lease: swept by whichever lease this process takes first. */
   private readonly unrecovered = new Set<string>();
   private started = false;
@@ -788,9 +795,13 @@ export class ManagerEngine {
   start(): void {
     if (this.started || this.disposed) return;
     this.started = true;
+    this.terminalTimer = setInterval(() => {
+      for (const manager of this.deps.store.list()) this.syncTerminal(manager);
+    }, 2_000);
+    this.terminalTimer.unref();
     // A SIGKILL leaves the lease until it goes stale, so a quick restart has to look again.
     if (!this.recover()) {
-      this.recoveryTimer = setTimeout(() => this.recover(), LEASE_STALE_MS + 5_000);
+      this.recoveryTimer = setTimeout(() => this.recover(), MANAGER_LEASE_STALE_MS + 5_000);
       this.recoveryTimer.unref?.();
     }
     this.reschedule();
@@ -856,6 +867,16 @@ export class ManagerEngine {
     const made: string[] = [];
     let changed = false;
     for (const source of sources) {
+      const autoId = created[source.id];
+      if (autoId) {
+        const name = source.name || source.id;
+        const oldGoal = previousProjectManagerGoal(name);
+        if (this.deps.store.get(autoId)?.instructions === oldGoal) {
+          this.deps.store.update(autoId, (current) => current.instructions === oldGoal
+            ? { ...current, instructions: projectManagerGoal(name), updatedAt: this.iso() }
+            : current);
+        }
+      }
       if (known.has(source.id)) continue;
       // A throwaway project (a test sandbox under the temp folder, a task worktree) gets no manager.
       if (isScratchRoot(source.root)) continue;
@@ -963,6 +984,7 @@ export class ManagerEngine {
     if (this.timer) clearTimeout(this.timer);
     if (this.recoveryTimer) clearTimeout(this.recoveryTimer);
     if (this.autoTimer) clearInterval(this.autoTimer);
+    if (this.terminalTimer) clearInterval(this.terminalTimer);
     for (const timer of this.alerts) clearTimeout(timer);
     this.alerts.clear();
     for (const timer of this.followupTimers.values()) clearTimeout(timer);
@@ -1013,14 +1035,7 @@ export class ManagerEngine {
     assertCezarHomeWriteIsSandboxed(dir);
     try {
       // Inside the try: a timer and the boot path call this, and a read-only home must not throw.
-      mkdirSync(dir, { recursive: true, mode: 0o700 });
-      const release = lockfile.lockSync(join(dir, 'lease'), {
-        realpath: false,
-        stale: LEASE_STALE_MS,
-        update: 10_000,
-        // A compromised lease only risks a duplicate reply; it must not throw from a timer.
-        onCompromised: () => this.leases.delete(id),
-      });
+      const release = takeManagerLease(dir, () => this.leases.delete(id));
       const free = () => {
         if (this.leases.get(id) !== free) return;
         this.leases.delete(id);
@@ -1495,6 +1510,26 @@ export class ManagerEngine {
 
   // ---- chat --------------------------------------------------------------------------------
 
+  private syncTerminal(manager: Manager): void {
+    const id = manager.id;
+    if (this.disposed || this.syncingTerminals.has(id) || this.deps.releaseHoldActive?.()
+      || !eligibleTerminalOwner(manager, this.deps.store.dir(id))) return;
+    this.syncingTerminals.add(id);
+    const sync = (async () => {
+      await syncTerminalDelivery(this.deps.store, id, (message) => {
+        this.publish(id, message, true);
+        this.emitChange(id);
+      }, async () => { await this.agentSecretEnv(await this.sources(manager)); });
+      const state = this.deps.store.state(id);
+      if (state.followups.length && !state.terminalWake) this.scheduleFollowup(id);
+    })();
+    this.settling.add(sync);
+    void sync.catch(() => { /* A disconnected daemon retains the durable input for reconciliation. */ }).finally(() => {
+      this.syncingTerminals.delete(id);
+      this.settling.delete(sync);
+    });
+  }
+
   send(id: string, text: string, attachments: AttachmentInput[] = [], askId?: string): boolean {
     if (!this.deps.store.get(id)) return false;
     const messages = this.deps.store.messages(id);
@@ -1532,7 +1567,10 @@ export class ManagerEngine {
     const seq = this.deps.store.nextSeq(id);
     const files = attachments.map((attachment) => this.deps.store.saveAttachment(id, attachment, seq));
     const messageId = randomUUID();
+    const manager = this.deps.store.get(id)!;
+    const terminal = !native && eligibleTerminalOwner(manager, this.deps.store.dir(id));
     this.publish(id, {
+      ...(terminal ? { terminalDelivery: { status: 'queued' as const, generation: terminal.generation } } : {}),
       id: messageId,
       seq,
       at: this.iso(),
@@ -1542,6 +1580,7 @@ export class ManagerEngine {
       ...(files.length > 0 ? { attachments: files.map((file) => file.saved) } : {}),
     }, true);
     if (native) return true;
+    if (terminal) { this.syncTerminal(manager); return true; }
     const images: ContentBlock[] = attachments.flatMap((attachment) => (isImageMediaType(attachment.mediaType)
       ? [{ type: 'image' as const, source: { type: 'base64' as const, media_type: attachment.mediaType, data: attachment.data } }]
       : []));
@@ -2569,6 +2608,21 @@ export class ManagerEngine {
       this.followupTimers.delete(id);
       const runtime = this.runtime(id);
       if (runtime.deleted || !this.deps.store.get(id) || runtime.queue.some((item) => item.kind === 'followup')) return;
+      const manager = this.deps.store.get(id)!;
+      const owner = eligibleTerminalOwner(manager, this.deps.store.dir(id));
+      if (owner) {
+        const state = this.deps.store.state(id);
+        if (manager.followUp === false || !state.followups.length || (state.resume && msOf(state.resume.at) > this.now())) return;
+        if (!state.terminalWake) {
+          const batch = state.followups.slice(0, FOLLOWUP_BATCH_SIZE);
+          this.deps.store.updateState(id, current => current.terminalWake ? current : { ...current,
+            terminalWake: { id: randomUUID(), ledgers: batch.map(entry => entry.ledger), generation: owner.generation, status: 'queued',
+              text: followupPrompt(batch.map(entry => entry.line), [], this.openCards(id)) },
+          });
+        }
+        this.syncTerminal(manager);
+        return;
+      }
       this.enqueue(id, { kind: 'followup' });
     }, delay);
     timer.unref?.();
@@ -2808,9 +2862,11 @@ export class ManagerEngine {
     if (turn.stopped) return { text: '', commands: [], costUsd: 0 };
     // The manager playbook and its kin live only in a manager's own folder, never globally.
     const harnessProjects = sources.filter((source) => source.available && existsSync(join(source.root, '.ai/cezar/HARNESS')));
+    let skillIndex = '';
     try {
       const skills = managerSkillSources();
       if (harnessProjects.length === 0) skills.delete('manage-harness');
+      skillIndex = managerSkillIndex(skills);
       provisionManagerSkills(store.workdir(id), skills);
     } catch (error) {
       console.warn(`[cezar] manager skills: ${error instanceof Error ? error.message : String(error)}`);
@@ -2900,6 +2956,7 @@ export class ManagerEngine {
         {
           textInFiles: runner === 'claude' && writable !== undefined,
           full,
+          skillIndex: full ? skillIndex : undefined,
           harnessProjects: harnessProjects.map((source) => source.id),
           memory: renderMemory(this.memoryFor(id, (profile.env as Record<string, string | undefined>).CLAUDE_CONFIG_DIR ?? process.env.CLAUDE_CONFIG_DIR).entries),
           globalInstructions,
