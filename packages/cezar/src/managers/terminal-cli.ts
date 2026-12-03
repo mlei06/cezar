@@ -146,8 +146,10 @@ async function emitContext() {
   process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext } }));
 }
 
-async function runHarness(runner: 'codex' | 'opencode', args: string[], signal?: AbortSignal) {
-  const child = spawn(runner === 'codex' ? resolveCodexExecutable() : 'opencode', args, { stdio: 'inherit', signal });
+async function runHarness(runner: 'codex' | 'opencode' | 'claude', args: string[], signal?: AbortSignal) {
+  const executable = runner === 'codex' ? resolveCodexExecutable() : runner === 'claude'
+    ? (await import('../core/claude-cli-runner.ts')).resolveClaudeExecutable() : runner;
+  const child = spawn(executable, args, { stdio: 'inherit', signal });
   const [code, exitSignal] = await once(child, 'exit') as [number | null, NodeJS.Signals | null];
   return code ?? (exitSignal === 'SIGINT' ? 130 : 1);
 }
@@ -165,6 +167,13 @@ export async function runTerminalCommand(args: string[]): Promise<number> {
   }
   if (command === 'shell') {
     const launcher = commandPrefix().map(shellQuote).join(' ');
+    const bare = (runner: 'claude' | 'opencode') => `${runner}() {
+  if [ "$#" -eq 0 ] && [ -t 0 ] && [ -t 1 ]; then
+    ${launcher} manager terminal auto-${runner}
+    return "$?"
+  fi
+  command ${runner} "$@"
+}`;
     console.log(`codex() {
   if [ -t 0 ] && [ -t 1 ]; then
     case "\${1-}" in
@@ -176,27 +185,23 @@ export async function runTerminalCommand(args: string[]): Promise<number> {
   fi
   command codex "$@"
 }
-opencode() {
-  if [ "$#" -eq 0 ] && [ -t 0 ] && [ -t 1 ]; then
-    ${launcher} manager terminal auto-opencode
-    return "$?"
-  fi
-  command opencode "$@"
-}`);
+${bare('opencode')}
+${bare('claude')}`);
     return 0;
   }
   if (!command || command === '--help') { console.log(help); return 0; }
   if (command === 'auto' && (!process.stdin.isTTY || !process.stdout.isTTY || !terminalRecoveryArgs(rest))) return runHarness('codex', rest);
   const insideAgent = process.env.CEZ_TASK_ID || process.env.CEZ_RUN_ID || process.env.CEZ_MANAGER_ID || process.env.CODEX_THREAD_ID || process.env.CLAUDECODE || process.env.OPENCODE_SESSION_ID;
   const project = !insideAgent && process.platform === 'linux' ? await terminalProject(process.cwd(), command === 'rollback' ? 'rollback' : undefined) : undefined;
-  if (command === 'auto-opencode') {
+  if (command === 'auto-opencode' || command === 'auto-claude') {
+    const runner = command === 'auto-claude' ? 'claude' : 'opencode';
     if (project && !rest.length && process.stdin.isTTY && process.stdout.isTTY
-      && (project.manager.runner ?? (await loadConfig(project.root)).defaultRunner) === 'opencode') {
+      && (project.manager.runner ?? (await loadConfig(project.root)).defaultRunner) === runner) {
       const origin = await localCockpitOrigin(process.env);
-      const result = origin && await attachProjectTerminal(origin, project.manager.id, { shellRunner: 'opencode' }, false);
+      const result = origin && await attachProjectTerminal(origin, project.manager.id, { shellRunner: runner }, false);
       if (typeof result === 'number') return result;
     }
-    return runHarness('opencode', rest);
+    return runHarness(runner, rest);
   }
   if (command === 'rollback') {
     if (!project || rest.length) throw new Error('Run manager terminal rollback from its registered project root.');
@@ -232,7 +237,7 @@ opencode() {
     if (rest.length) throw new Error('Codex launch options apply only to a Codex project manager.');
     if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error('Open the project manager from an interactive terminal.');
     const origin = await localCockpitOrigin(process.env);
-    const result = origin && await attachProjectTerminal(origin, project.manager.id, undefined, true);
+    const result = origin && await attachProjectTerminal(origin, project.manager.id, runner === 'claude' ? { shellRunner: runner } : undefined, true);
     if (typeof result === 'number') return result;
     throw new Error(`Open Manager terminal in the local cockpit to see the available options for this ${runner} manager.`);
   }

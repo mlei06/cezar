@@ -73,17 +73,17 @@ Use `/quit` or Ctrl+C to detach. The manager keeps following its tasks and runni
 
 On a Linux cockpit host, opening an eligible Codex or OpenCode manager on desktop shows its running project terminal. On the first visit, Cezar starts the configured agent in the project folder. Opening two screens joins the same terminal. Closing either screen leaves the manager running. Close the terminal panel to use chat. A pending decision, chat draft or phone visit opens the conversation.
 
-For Claude Code, choose **Manager terminal → Open experimental Claude project terminal**. After Claude finishes its first turn, the cockpit can reopen the same conversation for a client message, worker report or scheduled job, even with the browser closed. If the cockpit stops after Claude reads a report, Cezar keeps that report pending when it cannot confirm the outcome.
+For Claude Code, choose **Manager terminal → Open experimental Claude project terminal**, or start Claude from an enrolled project shell. After Claude finishes its first turn, the cockpit can reopen the same conversation for a client message, worker report or scheduled job, even with the browser closed. If the cockpit stops after Claude reads a report, Cezar keeps that report pending when it cannot confirm the outcome.
 
 ### Join the manager from your shell
 
-Run `cezar manager terminal open` in the registered project root with the local cockpit running. This joins the same terminal that you see on the manager screen. It works for a project with one active, autonomous manager that has write access. For OpenCode, the command starts or joins the configured OpenCode session. For experimental Claude, open the terminal once in the cockpit and then join it from your shell.
+Run `cezar manager terminal open` in the registered project root with the local cockpit running. This joins the same terminal that you see on the manager screen. It works for a project with one active, autonomous manager that has write access. The command starts or joins the configured Codex, OpenCode or experimental Claude session.
 
 Codex uses your native terminal and permission settings. Review the project hook when Codex prompts. The hook restores the manager's role after `/clear`. With the local cockpit running, a message you send from manager chat reaches this terminal, and both surfaces show the reply.
 
-Add `eval "$(cezar manager terminal shell)"` to your Bash or Zsh startup file. In the registered project root, start the configured agent by typing `codex` or `opencode`. The first eligible launch becomes the project manager. A second ordinary launch opens an independent session. Use `cezar manager terminal open` when you want to join the first session.
+Add `eval "$(cezar manager terminal shell)"` to your Bash or Zsh startup file. In the registered project root, start the configured agent by typing `codex`, `opencode` or `claude`. The first eligible launch becomes the project manager. A second ordinary launch opens an independent session. Use `cezar manager terminal open` when you want to join the first session.
 
-Codex prompts you to review its project hook and supports native model, profile, sandbox and approval options. OpenCode enrolls when launched with no arguments and the local cockpit is running. Run `cezar manager terminal remove` in the root to opt that project out. Use `cezar manager terminal install` there to opt back in.
+Codex prompts you to review its project hook and supports native model, profile, sandbox and approval options. OpenCode and Claude enroll when launched with no arguments and the local cockpit is running. Run `cezar manager terminal remove` in the root to opt that project out. Use `cezar manager terminal install` there to opt back in.
 
 ### Read the project brief
 

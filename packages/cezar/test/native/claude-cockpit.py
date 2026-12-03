@@ -23,7 +23,36 @@ raw = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(raw)
 
 
-def exercise(root, model):
+def enroll_shell(root, project, env, cli, path, api, until, seen):
+    mux = ['tmux', '-S', str(root / 'shell.sock')]
+    def tmux(*args): return subprocess.check_output([*mux, *args], cwd=project, env=env, text=True)
+    setup = subprocess.check_output([*cli, 'manager', 'terminal', 'shell'], cwd=project, env=env, text=True)
+    launcher = root / 'enrolled.bash'
+    launcher.write_text(setup + '\nclaude\n')
+    def open_shell(name):
+        tmux('new-session', '-d', '-s', name, '-x', '120', '-y', '36', shlex.join(['bash', str(launcher)]))
+        until('native editor in ' + name, lambda: 'Claude' in tmux('capture-pane', '-p', '-t', name))
+    def submit(name, marker):
+        tmux('send-keys', '-t', name, '-l', marker)
+        until('editable text in ' + name, lambda: marker in tmux('capture-pane', '-p', '-t', name))
+        tmux('send-keys', '-t', name, 'Enter')
+        return until('model request from ' + name, lambda: next((r for r in seen if marker in r), None))
+    try:
+        open_shell('owner')
+        assert 'CLAUDE-ROLE-MARKER' in submit('owner', 'first-shell-meeting')
+        owner = api(path + '/connect-terminal', {})
+        assert owner['kind'] == 'terminal' and owner['created'] is False
+        open_shell('ordinary')
+        assert 'CLAUDE-ROLE-MARKER' not in submit('ordinary', 'independent-shell-meeting')
+        assert api(path + '/connect-terminal', {})['session']['id'] == owner['session']['id']
+    finally:
+        subprocess.run([*mux, 'kill-server'], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    assert api(path + '/connect-terminal', {})['session']['id'] == owner['session']['id']
+    print('Bare Claude project shell registered the first session. A second shell handled its own first input.', flush=True)
+    return owner
+
+
+def exercise(root, model, shell=False):
     project, home, config = (root / name for name in ['project', 'cezar', 'account'])
     for directory in [project, home, config]: directory.mkdir(mode=0o700)
     subprocess.run(['git', 'init', '-q', str(project)], check=True)
@@ -106,7 +135,10 @@ def exercise(root, model):
                                'projects':['sales'], 'runner':'claude', 'autonomous':True, 'cronMinutes':0})
             path = '/' + manager['id']
             assert api(path+'/connect-terminal', {})['kind'] == 'ordinary'
-            screen = api(path+'/connect-terminal', {'experimentalClaude':True})
+            if shell:
+                screen = enroll_shell(root, project, env, command[:4], path, api, until, seen)
+            else:
+                screen = api(path+'/connect-terminal', {'experimentalClaude':True})
             assert screen['kind'] == 'terminal' and screen['session']['cwd'] == str(project), screen
             pty = path + '/native-terminal/' + screen['session']['id']
             def write(text): return api(pty + '/input', {'data':text})
@@ -195,9 +227,9 @@ def exercise(root, model):
 
 
 if __name__ == '__main__':
-    if sys.argv[1:] != ['--run']: sys.exit(__doc__)
+    if sys.argv[1:] not in (['--run'], ['--run', '--shell']): sys.exit(__doc__)
     with tempfile.TemporaryDirectory(prefix='cez-claude-cockpit-') as directory:
         with ThreadingHTTPServer(('127.0.0.1',0),raw.Messages) as model:
             threading.Thread(target=model.serve_forever,daemon=True).start()
-            try: exercise(Path(directory),model)
+            try: exercise(Path(directory), model, '--shell' in sys.argv)
             finally: model.shutdown()

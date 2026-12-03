@@ -10614,7 +10614,7 @@ export function createAppParts(deps: ServerDeps) {
     return { manager, root, configured: manager.runner ?? (root && (await loadConfig(root)).defaultRunner) };
   }
   type ScreenRequest = {
-    shell?: { runner: 'codex'; args: string[] } | { runner: 'opencode' };
+    shell?: { runner: 'codex'; args: string[] } | { runner: 'opencode' | 'claude' };
     experimentalClaude?: true;
     resume?: ManagedScreenResume;
   };
@@ -10640,7 +10640,7 @@ export function createAppParts(deps: ServerDeps) {
     if (project?.manager.id !== id || existsSync(terminalOptOutFile(root))) return { kind: 'ordinary' as const };
     const savedClaude = runner === 'claude' ? registeredClaude(manager, project.dir) : undefined;
     const previousClaude = savedClaude?.root === root && savedClaude.resumable ? savedClaude.sessionId : undefined;
-    if (runner === 'claude' && !experimentalClaude && !previousClaude) return { kind: 'ordinary' as const, experimentalClaude: true as const };
+    if (runner === 'claude' && shell?.runner !== 'claude' && !experimentalClaude && !previousClaude) return { kind: 'ordinary' as const, experimentalClaude: true as const };
     if (!managerEngine.canOpenProjectTerminal(id)) {
       return { kind: 'waiting' as const, reason: 'Your manager is finishing its current work. The terminal will connect automatically.' };
     }
@@ -10743,7 +10743,7 @@ export function createAppParts(deps: ServerDeps) {
         return c.body(null, 204);
       })
     .post('/workspace/managers/:id/connect-terminal', paramZodValidator(managerIdParamSchema),
-      jsonZodValidator(z.object({ codexArgs: z.array(z.string().max(200)).max(32).optional(), shellRunner: z.literal('opencode').optional(), experimentalClaude: z.literal(true).optional() })), async (c) => {
+      jsonZodValidator(z.object({ codexArgs: z.array(z.string().max(200)).max(32).optional(), shellRunner: z.enum(['opencode', 'claude']).optional(), experimentalClaude: z.literal(true).optional() })), async (c) => {
       const refusal = operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
       if (refusal) return c.json({ kind: 'ordinary' as const });
       const { id } = c.req.valid('param');
