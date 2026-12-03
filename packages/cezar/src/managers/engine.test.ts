@@ -3169,6 +3169,41 @@ describe('ManagerEngine', () => {
       expect(store.get(made!)).toBeUndefined();
     });
 
+    it.runIf(process.platform === 'linux')('keeps a terminal project manager on removal and re-registration before its first message', async () => {
+      let projects = [connected];
+      const engine = makeEngine({ projects: async () => projects });
+      const [id] = await engine.ensureProjectManagers();
+      const owner = claimTerminalOwner(store.dir(id!), 'alpha', connected.root, '/unused', vi.fn());
+      const threadId = randomUUID();
+      owner.bind(threadId);
+      owner.observeTurn(threadId, 'busy', true);
+      expect(engine.activeTurnCount()).toBe(1);
+      owner.observeTurn(threadId, 'busy', false);
+      expect(engine.activeTurnCount()).toBe(0);
+      owner.close();
+      projects = [];
+      await engine.ensureProjectManagers();
+      expect(store.get(id!)).toBeDefined();
+      projects = [connected];
+      expect(await engine.ensureProjectManagers()).toEqual([]);
+      expect(store.list().map(m => m.id)).toEqual([id]);
+    });
+
+    it('preserves a client brief when an automatic manager has no chat messages', async () => {
+      const project = { ...connected, dataDir: join(home, 'project-data') };
+      let projects = [project];
+      const engine = makeEngine({ projects: async () => projects });
+      const [id] = await engine.ensureProjectManagers();
+      const dir = join(project.dataDir, 'manager-records');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'records.json'), JSON.stringify({ plans: [], notes: [{
+        id: 'timing', managerId: id, title: 'Sales timing', body: 'Daily figures arrive at noon.', revision: 1, history: [],
+      }] }));
+      projects = [];
+      await engine.ensureProjectManagers();
+      expect(store.get(id!)).toBeDefined();
+    });
+
     it('links the manager-only skills into its working folder on every turn', async () => {
       const engine = makeEngine();
       const id = await create(engine);

@@ -3,7 +3,7 @@ import { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readF
 import { delimiter, dirname, join, resolve, sep } from 'node:path';
 import { tmpdir } from 'node:os';
 import { eligibleTerminalOwner, nativeNoteRequest, requestsNoteAcknowledgement, syncTerminalDelivery } from './terminal-delivery.ts';
-import { MANAGER_LEASE_STALE_MS, takeManagerLease, type TerminalOwner } from './terminal-owner.ts';
+import { MANAGER_LEASE_STALE_MS, takeManagerLease, terminalOwner, type TerminalOwner } from './terminal-owner.ts';
 import {
   isImageMediaType,
   managerAccessOf,
@@ -76,7 +76,7 @@ import type { AnswerOptions, QuestionResult } from '../questions/types.ts';
 import { DEFAULT_AGENT_ACCOUNT_ID } from '../workspace/agent-accounts.ts';
 import { taskAgentSelection } from '../runs/agent-selection.ts';
 import { loadConfig } from '../config.ts';
-import { loadWorkspaceConfig } from '../workspace/config.ts';
+import { atomicWriteJsonSync, loadWorkspaceConfig } from '../workspace/config.ts';
 import { agentModelsLocked } from '../core/agent-model-policy.ts';
 import { parseAskCloseMarkers, parseAskMarker, stripAskCloseMarkers, stripAskMarker, type AskCloseMarker } from '../core/ask.ts';
 import type { RunRecord } from '../runs/store.ts';
@@ -850,9 +850,13 @@ export class ManagerEngine {
     const path = join(managersDir(), 'auto-projects.json');
     let seen: string[] = [];
     let created: Record<string, string> = {};
+    let recordDirs: Record<string, string> = {};
     try {
-      const parsed = JSON.parse(readFileSync(path, 'utf8')) as { projects?: unknown; created?: unknown };
+      const parsed = JSON.parse(readFileSync(path, 'utf8')) as { projects?: unknown; created?: unknown; recordDirs?: unknown };
       if (Array.isArray(parsed.projects)) seen = parsed.projects.filter((p): p is string => typeof p === 'string');
+      if (parsed.recordDirs && typeof parsed.recordDirs === 'object') {
+        recordDirs = Object.fromEntries(Object.entries(parsed.recordDirs).filter((e): e is [string, string] => typeof e[1] === 'string'));
+      }
       if (parsed.created && typeof parsed.created === 'object') {
         created = Object.fromEntries(Object.entries(parsed.created as Record<string, unknown>).filter((e): e is [string, string] => typeof e[1] === 'string'));
       }
@@ -866,7 +870,12 @@ export class ManagerEngine {
     const made: string[] = [];
     let changed = false;
     for (const source of sources) {
+      const recordsDir = source.dataDir ?? join(source.root, '.ai/cezar');
       const autoId = created[source.id];
+      if (autoId && recordDirs[source.id] !== recordsDir) {
+        recordDirs[source.id] = recordsDir;
+        changed = true;
+      }
       if (autoId) {
         const name = source.name || source.id;
         const oldGoal = previousProjectManagerGoal(name);
@@ -891,14 +900,31 @@ export class ManagerEngine {
       if (!('error' in result)) {
         await this.update(result.id, { cancelAnyTask: true });
         created[source.id] = result.id;
+        recordDirs[source.id] = recordsDir;
         made.push(result.id);
       }
     }
-    // A project that left the cockpit takes its automatic manager along, unless anyone talked to it.
+    // A terminal may have claimed the project or written its brief without ever using cockpit chat.
     const present = new Set(sources.map((source) => source.id));
     for (const [projectId, managerId] of Object.entries(created)) {
       if (present.has(projectId)) continue;
-      if (this.deps.store.get(managerId) && this.deps.store.messages(managerId).length === 0) await this.remove(managerId);
+      if (this.deps.store.get(managerId) && this.deps.store.messages(managerId).length === 0) {
+        const free = this.tryLease(managerId);
+        if (!free) continue;
+        try {
+          const recordsDir = recordDirs[projectId];
+          if (recordsDir && !terminalOwner(this.deps.store.dir(managerId))) {
+            let records;
+            try { records = new ProjectManagerRecords(recordsDir).list(managerId); }
+            catch { continue; } // Preserve the manager when a damaged brief prevents an unused-project check.
+            const state = this.deps.store.state(managerId);
+            if (!records.plans.length && !records.notes.length && !Object.keys(state.follows).length && !Object.keys(state.created).length) {
+              await this.remove(managerId);
+            }
+          }
+        } finally { free(); }
+      }
+      delete recordDirs[projectId];
       delete created[projectId];
       changed = true;
     }
@@ -919,9 +945,7 @@ export class ManagerEngine {
       this.reschedule();
     }
     if (changed) {
-      assertCezarHomeWriteIsSandboxed(dirname(path));
-      mkdirSync(dirname(path), { recursive: true });
-      writeFileSync(path, `${JSON.stringify({ projects: [...known].sort(), created }, null, 2)}\n`);
+      atomicWriteJsonSync(path, { projects: [...known].sort(), created, recordDirs });
     }
     return made;
   }
@@ -1778,9 +1802,7 @@ export class ManagerEngine {
   }
 
   activeTurnCount(): number {
-    let count = 0;
-    for (const runtime of this.runtimes.values()) if (runtime.active) count++;
-    return count;
+    return this.turnsInFlight().length;
   }
 
   resumeAfterReleaseHold(): void {
