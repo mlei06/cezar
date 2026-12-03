@@ -41,6 +41,9 @@ class Model(BaseHTTPRequestHandler):
         request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         content = json.dumps(request['messages'])
         self.server.requests.append(content)
+        # OpenCode also asks the provider to title new sessions. Only the agent turn offers tools.
+        if hasattr(self.server, 'primary_requests') and request.get('tools'):
+            self.server.primary_requests.append(content)
         reply = 'Fixture reply'
         if 'ORIOLE' in content:
             reply += ' with role'
@@ -73,7 +76,7 @@ class Model(BaseHTTPRequestHandler):
         self.wfile.write(b'data: [DONE]\n\n')
 
 
-def probe(root, model):
+def probe(root, model, reset_only=False):
     project = root / 'project'
     project.mkdir()
     env = {'PATH': os.environ['PATH'], 'TERM': 'xterm-256color', 'SHELL': '/bin/sh',
@@ -140,6 +143,10 @@ def probe(root, model):
 
     print(run('opencode', '--version'), flush=True)
     try:
+        if reset_only:
+            reset_probe = runpy.run_path(str(Path(__file__).with_name('opencode-reset.py')))['reset_probe']
+            reset_probe(root, project, model, tmux, visible, type_text, enter, sessions, wait_for, api, screen)
+            return
         tmux('new-session', '-d', '-s', 'probe', '-n', 'bare', '-x', '130', '-y', '40', 'opencode')
         visible('bare', 'Ask anything')
         assert not sessions() and not api('session.active')
@@ -359,12 +366,12 @@ def probe(root, model):
 
 
 if __name__ == '__main__':
-    if sys.argv[1:] == ['--run']:
-        os.execvp('unshare', ['unshare', '-Urn', sys.executable, str(Path(__file__).resolve()), '--isolated'])
-    if sys.argv[1:] != ['--isolated'] or [name for _, name in socket.if_nameindex()] != ['lo']:
+    if sys.argv[1:] in (['--run'], ['--run', '--reset']):
+        os.execvp('unshare', ['unshare', '-Urn', sys.executable, str(Path(__file__).resolve()), '--isolated', *sys.argv[2:]])
+    if sys.argv[1:] not in (['--isolated'], ['--isolated', '--reset']) or [name for _, name in socket.if_nameindex()] != ['lo']:
         sys.exit(__doc__)
     subprocess.run(['ip', 'link', 'set', 'lo', 'up'], check=True)
     with tempfile.TemporaryDirectory(prefix='cezar-opencode-') as tmp, ThreadingHTTPServer(('127.0.0.1', 0), Model) as model:
         threading.Thread(target=model.serve_forever, daemon=True).start()
         model.requests = []
-        probe(Path(tmp), model)
+        probe(Path(tmp), model, '--reset' in sys.argv)
