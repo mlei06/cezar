@@ -18,6 +18,8 @@ import urllib.request
 from http.server import ThreadingHTTPServer
 
 sys.dont_write_bytecode = True
+from worker_reports import finish_workers, verify_reports
+
 here = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("raw_probe", here / "claude-terminal.py")
 raw = importlib.util.module_from_spec(spec)
@@ -85,8 +87,9 @@ def exercise(root, model, shell=False):
         req = urllib.request.Request(base + '/api/v1/workspace/managers' + path, data=json.dumps(body).encode() if body is not None else None,
                                      headers={'Content-Type': 'application/json', **({'x-cezar-claude-screen':token} if token else {})})
         with urllib.request.urlopen(req, timeout=12) as response: return json.loads(response.read() or 'null')
-    def until(label, check):
-        for _ in range(180):
+    def until(label, check, timeout=45):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
             try:
                 result = check()
                 if result: return result
@@ -103,6 +106,7 @@ def exercise(root, model, shell=False):
     read_before_crash = threading.Event()
     release_provider = threading.Event()
     crash_tickets = set()
+    worker_batches = {}
     def respond(body):
         text = json.dumps(body)
         seen.append(text)
@@ -128,7 +132,11 @@ def exercise(root, model, shell=False):
                 release_provider.wait(15)
                 return 'Interrupted after reading the worker report.', None
             cues = {marker:'Handled the authenticated inbox message.', 'AFTER-CLEAR-INBOX':'Handled the cleared conversation.',
-                    'CEDAR-291':'Reviewed the worker result.', 'OAK-634':'Completed the order check.'}
+                    'OAK-634':'Completed the order check.'}
+            batch = re.findall(r'CEDAR-\d{3}', latest)
+            if batch and ticket not in acked_tickets:
+                worker_batches[ticket] = batch
+                cues[batch[0]] = ('Reviewed one worker report.' if len(batch) == 1 else f'Reviewed {len(batch)} worker reports.')
             if ticket not in acked_tickets:
                 for cue, answer in cues.items():
                     if cue in latest:
@@ -219,30 +227,28 @@ def exercise(root, model, shell=False):
             server.terminate()
             server.wait(timeout=15)
             state_file = md / 'state.json'
-            state = json.loads(state_file.read_text()) if state_file.exists() else {}
-            state['followups'] = [{'ledger':'sales/worker/completed', 'line':'Verify the worker result CEDAR-291.'}]
-            state_file.write_text(json.dumps(state))
-            settings_file = home / 'managers.json'
-            settings = json.loads(settings_file.read_text())
-            lead = next(m for m in settings['managers'] if m['id'] == manager['id'])
-            lead['jobs'] = [{'id':'order-check','name':'Order check','prompt':'Check order OAK-634.',
-                             'enabled':True,'everyMinutes':60,'lastRunAt':'2000-01-01T00:00:00Z'}]
-            settings_file.write_text(json.dumps(settings))
+            reports = finish_workers(project, 'sales', manager['id'], env)
             server = subprocess.Popen(command, env=env, cwd=project, stdout=log, stderr=log)
             def work_done():
                 current = json.loads(state_file.read_text())
                 return not current.get('terminalWake') and not current['followups'] and any(m.get('jobName') == 'Order check' for m in rows())
-            until('unattended worker report and job after restarting the cockpit', work_done)
+            try:
+                until('21 reports and one job after restarting the cockpit', work_done, timeout=100)
+            except RuntimeError:
+                current = json.loads(state_file.read_text())
+                wake = current.get('terminalWake') or {}
+                print('Pending reports:', len(current['followups']), 'wake:', wake.get('status'), 'offered:', bool(wake.get('receiptId')),
+                      'completed batch sizes:', list(map(len, worker_batches.values())), flush=True)
+                raise
             assert snapshot()['session'] == saved
             history = rows()
             for text in [draft, 'Received your terminal message.', 'persisted-keyboard-turn', 'This turn survives a restart.',
                          'Handled the authenticated inbox message.', 'Handled the cleared conversation.']:
                 assert sum(m.get('text') == text for m in history) == 1, text
             assert not any('Cezar cockpit inbox ticket' in m.get('text','') for m in history)
-            for cue, result in [('CEDAR-291','Reviewed the worker result.'), ('OAK-634','Completed the order check.')]:
-                assert sum(label == cue for label, _ in ticket_results.values()) == 1
-                assert sum(m.get('text') == result for m in history if m['kind'] == 'assistant') == 1
-                assert not any(cue in m.get('text','') for m in history if m['kind'] == 'user')
+            verify_reports(reports, list(worker_batches.values()), history)
+            for answer in ['Reviewed one worker report.', 'Reviewed 20 worker reports.', 'Completed the order check.']:
+                assert sum(m.get('text') == answer for m in history if m['kind'] == 'assistant') == 1, answer
             # Cut power after the real manager reads the report and before it can acknowledge or finish.
             state = json.loads(state_file.read_text())
             state['followups'] = [{'ledger':'sales/worker/crash', 'line':'Check report BEFORE-ACK-753.'}]
@@ -262,7 +268,7 @@ def exercise(root, model, shell=False):
             assert snapshot()['session'] == saved and len(crash_tickets) == 1
             print(json.dumps({'native':subprocess.check_output([claude,'--version'],env=env,text=True).strip(),
               'session':initial, 'reset':snapshot()['session'], 'cockpitMessage':confirmed['id'],'draftKeptPrivate':True,'keyboardTurnInChat':True,
-              'ownerFenced':True,'reopenedWithoutClientInput':True,'scheduledJob':True,'workerFollowup':True,'readWithoutAckRetained':True,'provider':'loopback'},indent=2))
+              'ownerFenced':True,'reopenedWithoutClientInput':True,'scheduledJob':True,'workerBatchSizes':sorted(map(len, worker_batches.values()), reverse=True),'readWithoutAckRetained':True,'provider':'loopback'},indent=2))
         finally:
             release_provider.set()
             server.terminate()

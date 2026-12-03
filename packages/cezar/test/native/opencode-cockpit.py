@@ -5,12 +5,16 @@ import re
 import shlex
 import socket
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+sys.dont_write_bytecode = True
+from worker_reports import finish_workers, verify_reports
 
 
 def cockpit_probe(root, project, env, model, built=False):
@@ -320,20 +324,12 @@ export default { id: 'fixture.order-stamp', async setup(ctx) {
             subprocess.run(['script', '-qefc', shlex.join(shell), '/dev/null'], env=dict(env, CEZ_CODEX_BIN=str(fake_codex)),
                            cwd=orders, stdin=subprocess.DEVNULL, timeout=15, check=True)
             assert (root / 'ordinary-codex-ran').exists() and not (orders / '.codex/hooks.json').exists()
-            # Rehearse a cold service with a saved worker report and a job already due.
+            # Workers finished while the cockpit was stopped. A job is due at the same time.
             cockpit.terminate()
             cockpit.wait(timeout=15)
             manager_dir = home / 'managers' / other['id']
             state_file = manager_dir / 'state.json'
-            state = json.loads(state_file.read_text()) if state_file.exists() else {}
-            state['followups'] = [{'ledger': 'orders/fixture-worker/completed', 'line': 'Verify the worker result CEDAR-291.'}]
-            state_file.write_text(json.dumps(state))
-            config_file = home / 'managers.json'
-            config = json.loads(config_file.read_text())
-            scheduled = next(m for m in config['managers'] if m['id'] == other['id'])
-            scheduled['jobs'] = [{'id':'check-orders', 'name':'Order check', 'prompt':'Check order OAK-634.',
-                                  'enabled':True, 'everyMinutes':60, 'lastRunAt':'2000-01-01T00:00:00Z'}]
-            config_file.write_text(json.dumps(config))
+            reports = finish_workers(orders, 'orders', other['id'], env)
             # Reconstruct the three possible receipt states across a crash at reset:
             # definitely unsent, an interrupted submission, and a late native receipt.
             log_file = manager_dir / 'chat.ndjson'
@@ -362,11 +358,11 @@ export default { id: 'fixture.order-stamp', async setup(ctx) {
             until('off-screen worker and scheduled job', settled, timeout=90)
             native = json.loads(subprocess.check_output(['opencode', 'api', 'session.message.list', '--param',
                                 'sessionID=' + saved_session], env=env, cwd=orders, text=True))['data']
-            for marker in ['CEDAR-291', 'OAK-634']:
-                assert sum(m['type'] == 'user' and marker in m.get('text','') for m in native) == 1
+            inputs = [m.get('text', '') for m in native if m['type'] == 'user']
+            batches = [batch for text in inputs if (batch := re.findall(r'CEDAR-\d{3}', text))]
+            assert sum('OAK-634' in text for text in inputs) == 1
             history = call(route + '/' + other['id'] + '/messages')['messages']
-            assert not any('CEDAR-291' in m.get('text','') or 'OAK-634' in m.get('text','') for m in history if m['kind'] == 'user')
-            assert sum(m.get('jobName') == 'Order check' for m in history) == 1
+            verify_reports(reports, batches, history)
             def receipt_states():
                 return {m['id']:(m['terminalDelivery']['status'], m['terminalDelivery']['threadId']) for m in
                     call(route + '/' + other['id'] + '/messages')['messages'] if m['id'].endswith('-at-reset')}
@@ -389,7 +385,7 @@ export default { id: 'fixture.order-stamp', async setup(ctx) {
             subprocess.run([*cli, 'manager', 'terminal', 'remove'], env=env, cwd=orders, check=True)
             assert not (orders / hook).is_symlink()
             print('After restart, the replacement received only the unsent input. The retired conversation kept its late and uncertain receipts.', flush=True)
-            print('Off-screen recovery delivered one saved worker report and one due job on the replacement OpenCode session.', flush=True)
+            print('Off-screen recovery delivered 21 worker reports in two batches and one due job on the replacement OpenCode session.', flush=True)
             print('The non-boot project selected its own default OpenCode runner during a concurrent bare Codex launch.', flush=True)
             print('Cezar screen joined one PTY, mirrored a cockpit send/reply, restored the role on /new, '
                   'moved the queued input once, and reopened the replacement session.', flush=True)

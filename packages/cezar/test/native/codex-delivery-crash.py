@@ -2,6 +2,7 @@
 Add --opencode for the managed OpenCode PTY. Pass submitting to test loss of evidence before the native RPC.
 Real cockpit, PTYs and local provider daemon. The isolated loopback Responses fixture starts a worker
 through Codex's shell tool. Each invocation appends the actual attachment bytes once.
+The queued Codex trial also replays 21 offline task completions and a followed CI check across restarts.
 """
 import base64
 import hashlib
@@ -22,6 +23,9 @@ import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+sys.dont_write_bytecode = True
+from worker_reports import finish_workers, verify_reports
 
 HERE = Path(__file__).resolve().parent
 CHECKOUT = HERE.parents[3]
@@ -47,6 +51,7 @@ class Responses(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        self.server.request_count += 1
         contents = request['input']
         last = max((i for i, item in enumerate(contents) if item.get('role') == 'user'), default=-1)
         user = '\n'.join(v.get('text', '') for v in contents[last].get('content', [])) if last >= 0 else ''
@@ -96,6 +101,32 @@ class OpenCodeChat(BaseHTTPRequestHandler):
                      'choices': [{'index': 0, 'delta': delta, 'finish_reason': finish}]}
             self.wfile.write(('data: ' + json.dumps(chunk) + '\n\n').encode())
         self.wfile.write(b'data: [DONE]\n\n')
+
+
+def install_pending_check(root, env, head):
+    bin_dir = root / 'fixture-bin'
+    bin_dir.mkdir()
+    gh = bin_dir / 'gh'
+    polls = root / 'check-polls'
+    passing = root / 'passing-check'
+    gh.write_text('#!' + sys.executable + """
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+if args == ['pr', 'view', '12', '--json', 'headRefOid,mergeable']:
+    print(json.dumps({'headRefOid': HEAD, 'mergeable': 'MERGEABLE'}))
+elif args == ['repo', 'view', '--json', 'nameWithOwner', '--jq', '.nameWithOwner']:
+    print('fixture/orders')
+elif args[:2] == ['api', 'graphql'] and any('object(oid: "' + HEAD + '")' in v for v in args):
+    state = 'SUCCESS' if Path(PASSING).exists() else 'PENDING'
+    with Path(POLLS).open('a') as journal: print(state, file=journal)
+    print(json.dumps({'data': {'repository': {'c0': {'statusCheckRollup': {'state': state}}}}}))
+else:
+    sys.exit(1)
+""".replace('HEAD', repr(head)).replace('PASSING', repr(str(passing))).replace('POLLS', repr(str(polls))))
+    gh.chmod(0o700)
+    env['PATH'] = str(bin_dir) + os.pathsep + env['PATH']
+    return polls, passing
 
 
 def trial(root, boundary, model, runner):
@@ -148,6 +179,7 @@ requires_openai_auth=false
         'attachment = Path(sys.argv[1])\nwith Path(' + repr(str(effects)) + ').open("a") as out:\n'
         '    out.write(json.dumps({"worker":os.getpid(),"path":str(attachment),"body":attachment.read_text()})+"\\n")\n')
     model.root = root
+    model.request_count = 0
     with socket.socket() as s:
         s.bind(('127.0.0.1', 0))
         port = s.getsockname()[1]
@@ -303,6 +335,51 @@ requires_openai_auth=false
         late = subprocess.run([shim, 'status'], cwd=project, env={**env, ('CODEX_THREAD_ID' if runner == 'codex' else 'OPENCODE_SESSION_ID'): old['threadId']},
                               capture_output=True, text=True, timeout=15)
         assert late.returncode != 0 and 'does not own' in late.stderr, late.stderr[-400:]
+        if runner == 'codex' and boundary == 'queued':
+            cockpit.terminate()
+            cockpit.wait(timeout=15)
+            reports = finish_workers(project, 'sales', mid, env)
+            start()
+            def work_done():
+                state = json.loads((manager_dir / 'state.json').read_text())
+                history = call(route + '/messages')['messages']
+                return (not state.get('terminalWake') and not state['followups'] and
+                        sum(bool(m.get('taskReport')) for m in history) == len(reports) and
+                        any(m.get('jobName') == 'Order check' for m in history))
+            wait('off-screen worker reports and scheduled check', work_done, 90)
+            transcript = json.loads(run(*CLI[:3], '--input-type=module', '-e', query, old['socket'], old['threadId']))
+            inputs = [m['text'] for m in transcript['messages'] if m['kind'] == 'user']
+            batches = [batch for text in inputs if (batch := re.findall(r'CEDAR-\d{3}', text))]
+            verify_reports(reports, batches, call(route + '/messages')['messages'])
+            assert sum('OAK-634' in text for text in inputs) == 1
+            requests_before = model.request_count
+            cockpit.terminate()
+            cockpit.wait(timeout=15)
+            head = 'ab' * 20
+            polls, passing = install_pending_check(root, env, head)
+            parked = json.loads(run(*CLI[:3], str(HERE / 'offline-ci-wait.ts'), str(project), 'sales', mid, head))
+            def check_state(): return call('/api/v1/p/sales/runs/' + parked['id'])
+            start()
+            wait('first pending CI observation', lambda: polls.exists() and polls.read_text().splitlines())
+            assert check_state()['ciWait'] == parked['ciWait']
+            cockpit.terminate()
+            cockpit.wait(timeout=15)
+            before = len(polls.read_text().splitlines())
+            start()
+            wait('two more unchanged CI observations after restart', lambda: len(polls.read_text().splitlines()) >= before + 2)
+            assert check_state()['ciWait'] == parked['ciWait'] and set(polls.read_text().splitlines()) == {'PENDING'}
+            assert work_done() and model.request_count == requests_before
+            passing.touch()
+            def check_report():
+                history = call(route + '/messages')['messages']
+                state = json.loads((manager_dir / 'state.json').read_text())
+                return (any(m.get('taskReport', {}).get('runId') == parked['id'] for m in history) and
+                        not state.get('terminalWake') and not state['followups'] and model.request_count > requests_before)
+            wait('manager follows up on completed CI', check_report, 90)
+            assert model.request_count == requests_before + 1
+            assert check_state()['graphState']['outputs']['ci']['status'] == 'passing'
+            assert len(starts.read_text().splitlines()) == 1
+            print('All 21 reports reached Codex in two batches. Pending CI kept its deadline across restart and used zero model requests. Passing CI woke the manager once.', flush=True)
         print(json.dumps({'runner': runner, 'cut': boundary, 'clientId': message['id'], 'attachmentSHA256': hashlib.sha256(payload.encode()).hexdigest(),
                           'harnessReceipt': cut['terminalDelivery'].get('receiptId') or message['terminalDelivery'].get('receiptId'), 'workerStarts': 1, 'effects': 1,
                           'oldOwnerRejected': True, 'sameThread': True}), flush=True)
