@@ -254,7 +254,7 @@ class OpencodeSession implements AgentSession {
   /** Set once `giveUpOnLongRetry` has reported the failure — the held POST's hang-up is not news. */
   private retryGaveUp = false;
   /** One teardown per session — see `terminate()`. */
-  private signalled = false;
+  private terminating = false;
 
   constructor(
     private readonly bin: string,
@@ -417,21 +417,15 @@ class OpencodeSession implements AgentSession {
    *
    * One teardown per session: all three call sites can run for the same session
    * (`interrupt()` on the deadline, then the result promise's `finally`), and
-   * once SIGTERM is out with SIGKILL armed there is nothing a second pass adds.
-   * The old `!child.killed` test deduplicated this as a side effect of being
-   * wrong; `signalled` keeps that property on purpose.
+   * the first caller owns teardown, including the wait for descendant abort requests.
    */
-  private terminate(): void {
-    if (this.signalled || this.hasExited()) return;
-    // Abort requests need the server alive: killing it first leaves the execution claims unreleased,
-    // which the next server start resumes (#2468).
-    if (this.drain) {
-      const drain = this.drain;
-      this.drain = undefined;
-      void drain.then(() => this.terminate());
-      return;
-    }
-    this.signalled = true;
+  private async terminate(): Promise<void> {
+    if (this.terminating || this.hasExited()) return;
+    this.terminating = true;
+    // Interrupting startup also reaches the result finalizer. Both must leave the
+    // server running until it releases the task's execution claims (#2468).
+    if (this.drain) await this.drain;
+    if (this.hasExited()) return;
     signalServer(this.child, 'SIGTERM');
     setTimeout(() => {
       if (this.hasExited()) return;

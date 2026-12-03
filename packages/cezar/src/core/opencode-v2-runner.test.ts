@@ -149,9 +149,11 @@ describe('OpenCode V1 + V2 runner compatibility', () => {
 
     it('aborts the root and every descendant on interrupt, and never touches a foreign session', async () => {
       const log = treeLog();
-      const { session, events } = start('#quiet', false, { MOCK_TREE_LOG: log.file });
-      await expect.poll(() => events.some((e) => e.type === 'session')).toBe(true);
-      session.interrupt();
+      // Interrupt as soon as the root exists, while its event stream is still opening.
+      const session = new OpencodeServerRunner({ bin }).startSession({
+        cwd: process.cwd(), userPrompt: '#quiet', env: { MOCK_TREE_LOG: log.file },
+      }, event => { if (event.type === 'session') session.interrupt(); }, { autoEndAfterFirstTurn: false });
+      sessions.push(session);
       await session.result;
       const calls = log.read();
       expect(calls).toEqual(expect.arrayContaining(['ses_v2_mock', 'ses_child_1', 'ses_grandchild']));
