@@ -500,7 +500,7 @@ describe('a relay request is a hosted request', () => {
     });
     /** Process-level state, the WebSocket upgrade, or fields `narrowForRelay` leaves alone. */
     const ALLOWED: Record<string, number> = {
-      'index.ts': 4, // webhook mode, singleProject and the boot RunManager's `hosted` at boot; self-update wraps it in narrowForRelay.
+      'cli.ts': 4, // webhook mode, singleProject and the boot RunManager's `hosted` at boot; self-update wraps it in narrowForRelay.
       'automations/builtin-skill.ts': 1,
       'managers/project-charter.ts': 1, // single-project mode disables sibling context
       'workflows/run.ts': 1, // `dispatch`
@@ -523,7 +523,7 @@ describe('a relay request is a hosted request', () => {
       const server = readFileSync(join(root, 'server/server.ts'), 'utf8');
       expect(server).toContain('const capabilities = () => narrowForRelay(resolveCapabilities(process.env, bindHost));');
       expect(server).toContain('const isHostedMode = () => !capabilities().localHandoff;');
-      const index = readFileSync(join(root, 'index.ts'), 'utf8');
+      const index = readFileSync(join(root, 'cli.ts'), 'utf8');
       expect(index).toContain('trimPaths: () => !narrowForRelay(resolveCapabilities(process.env, bindHost)).localHandoff');
     });
 

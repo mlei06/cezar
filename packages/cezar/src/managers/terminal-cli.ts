@@ -20,11 +20,9 @@ import { codexDaemonSocket } from './codex-terminal.ts';
 import { attachProjectTerminal } from './terminal-attach.ts';
 import { openCodexTerminalConnection } from './codex-terminal-launch.ts';
 import { managerSkillIndex, managerSkillSources } from './manager-skills.ts';
-import { runManagerCommand } from './manager-cli.ts';
 import { managerSystemPrompt } from './prompts.ts';
 import { ProjectManagerRecords, managerRecordPointers } from './records.ts';
 import { ManagerStore } from './store.ts';
-import { rollbackTerminal } from './terminal-rollback.ts';
 import { claimTerminalOwner, liveTerminalOwner, terminalOwner, terminalRecoveryArgs } from './terminal-owner.ts';
 
 const help = 'cezar manager terminal install | remove | rollback | open [Codex options] | shell';
@@ -165,6 +163,7 @@ export async function runTerminalCommand(args: string[]): Promise<number> {
     const [root, generation, ...words] = rest;
     const env = root && generation && await terminalToolEnvironment(root, process.env, generation);
     if (!env) throw new Error('This terminal does not own the project.');
+    const { runManagerCommand } = await import('./manager-cli.ts');
     return runManagerCommand(words, env);
   }
   if (command === 'shell') {
@@ -188,6 +187,7 @@ export async function runTerminalCommand(args: string[]): Promise<number> {
   const project = !insideAgent && process.platform === 'linux' ? await terminalProject(process.cwd(), command === 'rollback' ? 'rollback' : undefined) : undefined;
   if (command === 'rollback') {
     if (!project || rest.length) throw new Error('Run manager terminal rollback from its registered project root.');
+    const { rollbackTerminal } = await import('./terminal-rollback.ts');
     await rollbackTerminal(project.manager.id, project.root, () => configureTerminalHook(project.root, 'remove'));
     return 0;
   }
