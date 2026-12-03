@@ -3,9 +3,11 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { managerRecordCommandSchema } from '@open-mercato/cezar-contract';
 import { attachProjectTerminal } from './terminal-attach.ts';
-import { configureTerminalHook, terminalProject } from './terminal-cli.ts';
+import { configureTerminalHook, terminalProject, terminalRole } from './terminal-cli.ts';
 import { hasTerminalHook } from './terminal-hook.ts';
+import { ProjectManagerRecords } from './records.ts';
 import { ManagerStore } from './store.ts';
 
 let home: string;
@@ -17,6 +19,32 @@ beforeEach(() => {
   vi.stubEnv('CEZ_HOME', home);
 });
 afterEach(() => { vi.unstubAllEnvs(); rmSync(home, { recursive: true, force: true }); });
+
+function registerLead(path: string) {
+  writeFileSync(join(home, 'config.json'), JSON.stringify({ projects: [{ root: path, id: 'sales', name: 'Sales' }] }));
+  const now = new Date().toISOString();
+  new ManagerStore().mutate(() => [{ id: 'lead', name: 'Lead', instructions: 'Follow our cez-manager conventions.', avatar: 0,
+    projects: ['sales'], autonomous: true, cronMinutes: 15, jobs: [], createdAt: now, updatedAt: now }]);
+}
+
+it('restores outstanding work and omits an empty brief from a fresh manager’s instructions', async () => {
+  execFileSync('git', ['init', '-q', root]);
+  registerLead(root);
+  const project = await terminalProject(root);
+  if (!project) throw new Error('Expected the registered project.');
+  const cli = join(home, 'terminal tools', 'cez-manager');
+  const fresh = terminalRole(project, cli);
+  expect(fresh).not.toContain('--brief');
+  expect(fresh).not.toContain('MANAGER:IMPORTANT');
+  expect(fresh.split(cli)).toHaveLength(2);
+  expect(fresh).toContain('Follow our cez-manager conventions.');
+  const records = new ProjectManagerRecords(join(root, '.ai', 'cezar'));
+  await records.apply('lead', managerRecordCommandSchema.parse({ action: 'create-plan', objective: 'Deliver the report', acceptance: 'Verify the totals',
+    nextAction: 'Check the report', steps: [{ id: 'check', title: 'Check the report' }] }), { type: 'manager', managerId: 'lead' }, () => false);
+  const resumed = terminalRole(project, cli);
+  expect(resumed).toContain('Deliver the report');
+  expect(resumed).toContain('--brief');
+});
 
 it('automatically enrolls once, preserves user hooks and honors opt-out across launches', async () => {
   const path = join(root, '.codex', 'hooks.json');
@@ -41,13 +69,9 @@ it('leaves a linked worker worktree ordinary even if it is listed in the project
   execFileSync('git', ['-C', root, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'fixture']);
   const worker = join(home, 'worker');
   execFileSync('git', ['-C', root, 'worktree', 'add', '-qd', worker]);
-  const register = (path: string) => writeFileSync(join(home, 'config.json'), JSON.stringify({ projects: [{ root: path, id: 'sales', name: 'Sales' }] }));
-  const now = new Date().toISOString();
-  new ManagerStore().mutate(() => [{ id: 'lead', name: 'Lead', instructions: '', avatar: 0, projects: ['sales'], autonomous: true,
-    cronMinutes: 15, jobs: [], createdAt: now, updatedAt: now }]);
-  register(root);
+  registerLead(root);
   expect((await terminalProject(root))?.manager.id).toBe('lead');
-  register(worker);
+  registerLead(worker);
   expect(await terminalProject(worker)).toBeUndefined();
 });
 

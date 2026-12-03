@@ -27,3 +27,5 @@ Put a bug report or request in the Backlog. Reproduce the bug in a small task un
 For deployments, use the project's deploy workflow and instructions. Inspect the diff from the deployed version for migrations, secret or environment changes, and infrastructure changes. For a risky rollout, follow the project's backup and rehearsal procedure before switching. If rehearsal fails, keep production untouched. The harness project uses `manage-harness` for its release procedure.
 
 Verify the reported behavior in the environment where it was reported. A successful pipeline or healthy endpoint alone is insufficient. If verification fails, reopen the outcome, roll back through the project's procedure when needed, and continue with the evidence. Close the plan when its acceptance checks pass. Leave a short note only if the client would otherwise miss a lasting consequence. Explain what changes for them. Keep technical detail in the worker handoff.
+
+If the verified outcome materially changes what the client will receive and they need to know immediately, start the first line with `MANAGER:IMPORTANT` and explain the consequence. Give routine results in the conversation.

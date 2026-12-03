@@ -295,6 +295,19 @@ function applyRecord(
   return plan;
 }
 
+export function boundedManagerRecords(pointers: readonly string[]) {
+  const included: string[] = [];
+  let bytes = 0;
+  // Reserve space in the existing 3 KiB context allowance for its heading and lookup command.
+  for (const pointer of pointers) {
+    const size = Buffer.byteLength(pointer) + 1;
+    if (bytes + size > 3 * 1024 - 256) continue;
+    included.push(pointer);
+    bytes += size;
+  }
+  return { included, omitted: pointers.length - included.length };
+}
+
 export function managerRecordPointers(projectId: string, data: ManagerRecords): string[] {
   const plans = data.plans.filter((plan) => plan.status === 'active' || plan.status === 'blocked').map((plan) => ({
     projectId, plan: plan.id, revision: plan.revision, objective: plan.objective.slice(0, 160), status: plan.status,

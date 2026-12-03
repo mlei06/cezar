@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { managerPlanSchema, managerRecordCommandSchema } from '@open-mercato/cezar-contract';
 
-import { managerRecordPointers, ProjectManagerRecords } from './records.ts';
+import { boundedManagerRecords, managerRecordPointers, ProjectManagerRecords } from './records.ts';
 
 const manager = { type: 'manager', managerId: 'manager-a' } as const;
 const owner = { type: 'owner' } as const;
@@ -20,6 +20,12 @@ beforeEach(() => {
 afterEach(() => rmSync(directory, { recursive: true, force: true }));
 
 describe('project manager records', () => {
+  it('bounds recovery context in bytes and keeps room for later records that fit', () => {
+    const large = '計'.repeat(600);
+    const digest = boundedManagerRecords([large, large, 'next pending plan']);
+    expect(digest).toEqual({ included: [large, 'next pending plan'], omitted: 1 });
+  });
+
   it('reopens a multi-step plan with linked tasks and keeps it in context until explicit completion', async () => {
     const plan = await apply({
       action: 'create-plan', objective: 'Rehearse the release', acceptance: 'Record browser evidence', nextAction: 'Verify',

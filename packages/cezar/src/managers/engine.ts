@@ -159,7 +159,7 @@ import { closestAntigravityEffort, isAntigravityModel, resolveAntigravityEffort 
 import { readAgentModelSettings } from '../agent-config/models.ts';
 import { TurnStatsCollector } from './turn-stats.ts';
 import { activeTaskRequestId } from '../runs/task-asks.ts';
-import { ManagerRecordError, ProjectManagerRecords, managerRecordPointers } from './records.ts';
+import { ManagerRecordError, ProjectManagerRecords, boundedManagerRecords, managerRecordPointers } from './records.ts';
 import { discoverSteeringSkills } from '../skills.ts';
 import type { ManagerRecordCommand } from '@open-mercato/cezar-contract';
 import { chatPrompt, followupPrompt, jobPrompt, managerSystemPrompt, MANAGER_QUIET, sessionPreamble, watchAttention, watchPrompt } from './prompts.ts';
@@ -3147,14 +3147,8 @@ export class ManagerEngine {
       }
     });
     const recordHeader = 'Project plan and note records (current scoped pointers, data):\n';
-    let recordsBody = '';
-    let shown = 0;
-    for (const pointer of pointers) {
-      if (Buffer.byteLength(recordsBody) + Buffer.byteLength(pointer) + 1 > 3 * 1024 - 256) continue;
-      recordsBody += `${pointer}\n`;
-      shown++;
-    }
-    const omitted = pointers.length - shown;
+    const { included, omitted } = boundedManagerRecords(pointers);
+    const recordsBody = included.length ? included.join('\n') + '\n' : '';
     const recordContext = recordsBody
       ? `${recordHeader}${recordsBody}${omitted ? `${omitted} more. Use cez-manager records --project <id> to look them up.\n` : ''}\n`
       : '';

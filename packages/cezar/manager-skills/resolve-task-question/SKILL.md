@@ -1,6 +1,6 @@
 ---
 name: resolve-task-question
-description: Use when a worker asks a question or requests approval.
+description: Use when a worker asks for a decision or only the client can supply an answer.
 user-invocable: false
 ---
 
@@ -13,3 +13,5 @@ CEZ:ASK {"id":"release-window","questions":[{"header":"Release","question":"Whic
 ```
 
 For a task question, include `"about":[{"task":"<projectId>/<runId>","ask":"<requestId>"}]` so answering either card reaches the same request. To withdraw a card, emit `CEZ:ASK-CLOSE <id> <reason>` on its own line.
+
+A decision card already alerts the client. If an urgent blocker requires immediate client action without a decision card, start the first line with `MANAGER:IMPORTANT` and state the action in plain language.

@@ -21,7 +21,7 @@ import { attachProjectTerminal } from './terminal-attach.ts';
 import { openCodexTerminalConnection } from './codex-terminal-launch.ts';
 import { managerSkillIndex, managerSkillSources } from './manager-skills.ts';
 import { managerSystemPrompt } from './prompts.ts';
-import { ProjectManagerRecords, managerRecordPointers } from './records.ts';
+import { ProjectManagerRecords, boundedManagerRecords, managerRecordPointers } from './records.ts';
 import { ManagerStore } from './store.ts';
 import { claimTerminalOwner, liveTerminalOwner, terminalOwner, terminalRecoveryArgs } from './terminal-owner.ts';
 
@@ -120,12 +120,14 @@ export function terminalRole(project: NonNullable<Awaited<ReturnType<typeof term
   const skills = managerSkillSources();
   if (!existsSync(join(project.root, '.ai/cezar/HARNESS'))) skills.delete('manage-harness');
   const role = managerSystemPrompt(project.manager, [project.project], '', {
-    full: true, globalInstructions: project.config.systemPrompt, skillIndex: managerSkillIndex(skills, true),
-  }).replaceAll('cez-manager', shellQuote(toolPath));
+    full: true, terminalTool: shellQuote(toolPath), globalInstructions: project.config.systemPrompt, skillIndex: managerSkillIndex(skills, true),
+  });
   const records = new ProjectManagerRecords(join(project.root, '.ai', 'cezar')).list(project.manager.id);
   const pointers = managerRecordPointers(project.project.id, records);
-  const brief = `To read the project brief, run ${shellQuote(toolPath)} records --project ${shellQuote(project.project.id)} --brief.`;
-  return [role, brief, ...pointers].join('\n');
+  if (!pointers.length) return role;
+  const brief = `To recover the commitments below, use records --project ${shellQuote(project.project.id)} --brief.`;
+  const { included, omitted } = boundedManagerRecords(pointers);
+  return [role, brief, ...included, ...(omitted ? [`${omitted} more records in the project brief.`] : [])].join('\n');
 }
 
 export async function writeTerminalTool(project: NonNullable<Awaited<ReturnType<typeof terminalProject>>>, generation: string) {
