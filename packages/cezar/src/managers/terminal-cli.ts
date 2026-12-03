@@ -146,9 +146,14 @@ async function emitContext() {
   process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext } }));
 }
 
-async function runHarness(runner: 'codex' | 'opencode' | 'claude', args: string[], signal?: AbortSignal) {
-  const executable = runner === 'codex' ? resolveCodexExecutable() : runner === 'claude'
-    ? (await import('../core/claude-cli-runner.ts')).resolveClaudeExecutable() : runner;
+const terminalExecutables = {
+  codex: resolveCodexExecutable,
+  claude: async () => (await import('../core/claude-cli-runner.ts')).resolveClaudeExecutable(),
+  opencode: () => 'opencode',
+};
+
+async function runHarness(runner: keyof typeof terminalExecutables, args: string[], signal?: AbortSignal) {
+  const executable = await terminalExecutables[runner]();
   const child = spawn(executable, args, { stdio: 'inherit', signal });
   const [code, exitSignal] = await once(child, 'exit') as [number | null, NodeJS.Signals | null];
   return code ?? (exitSignal === 'SIGINT' ? 130 : 1);
@@ -167,7 +172,7 @@ export async function runTerminalCommand(args: string[]): Promise<number> {
   }
   if (command === 'shell') {
     const launcher = commandPrefix().map(shellQuote).join(' ');
-    const bare = (runner: 'claude' | 'opencode') => `${runner}() {
+    const bare = (runner: Exclude<keyof typeof terminalExecutables, 'codex'>) => `${runner}() {
   if [ "$#" -eq 0 ] && [ -t 0 ] && [ -t 1 ]; then
     ${launcher} manager terminal auto-${runner}
     return "$?"
