@@ -202,6 +202,42 @@ describe('the workspace terminal routes', () => {
     }
   });
 
+  it.runIf(process.platform === 'linux')('opens one project owner for two screens and queues the first chat during launch', async () => {
+    const home = join(repoRoot, 'home');
+    vi.stubEnv('CEZ_HOME', home);
+    mkdirSync(home);
+    writeFileSync(join(home, 'config.json'), JSON.stringify({ projects: [{ id: 'sales', name: 'Sales', root: repoRoot }] }));
+    let engine!: ManagerEngine;
+    const app = makeApp({ onManagerEngine: created => { engine = created; } });
+    try {
+      const manager = await engine.create({ instructions: 'Lead', projects: ['sales'], autonomous: true, runner: 'codex', cronMinutes: 0 });
+      if ('error' in manager) throw Error(manager.error);
+      const route = '/api/v1/workspace/managers/' + manager.id;
+      const connect = () => apiRequest(app, route + '/connect-terminal', { method: 'POST',
+        headers: { 'content-type': 'application/json' }, body: '{}' });
+      const previous = new ManagerStore();
+      previous.updateState(manager.id, state => ({ ...state, sessionId: 'previous-chat', sessionKey: 'codex|' }));
+      const screens = await Promise.all([connect(), connect()]);
+      const results = await Promise.all(screens.map(res => res.json() as Promise<{ created: boolean; session: { id: string } }>));
+      expect(new Set(results.map(row => row.session.id)).size).toBe(1);
+      expect(results.filter(row => row.created)).toHaveLength(1);
+      expect(commands).toHaveLength(1);
+      expect(commands[0]?.args.slice(-4)).toEqual(['manager', 'terminal', 'screen', manager.id]);
+      expect(spawned[0]?.cwd).toBe(repoRoot);
+      expect(previous.state(manager.id).sessionId).toBe('previous-chat');
+      expect((await apiRequest(app, route + '/messages', { method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text: 'Please review the brief' }) })).status).toBe(200);
+      expect(new ManagerStore().messages(manager.id).at(-1)).toMatchObject({ kind: 'user', terminalDelivery: { status: 'queued' } });
+      ptys[0]?.exit();
+      const lease = claimTerminalOwner(new ManagerStore().dir(manager.id), 'sales', repoRoot, '/unused', vi.fn());
+      try {
+        lease.bind(randomUUID());
+        expect(await (await connect()).json()).toEqual({ kind: 'external', generation: lease.generation });
+        expect(commands).toHaveLength(1);
+      } finally { lease.close(); }
+    } finally { await engine.shutdown(); vi.unstubAllEnvs(); }
+  });
+
   it('opens the saved manager chat in its own terminal and releases it on native exit', async () => {
     vi.stubEnv('CEZ_HOME', join(repoRoot, 'home'));
     try {

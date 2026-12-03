@@ -2180,6 +2180,10 @@ export async function openWorkspaceOperator(input: import('@open-mercato/cezar-a
   return unwrap(await cez.api.v1.workspace.operator.open.$post({ json: input }), '/workspace/operator/open')
 }
 
+export async function connectManagerTerminal(id: string) {
+  return unwrap(await cez.api.v1.workspace.managers[':id']['connect-terminal'].$post({ param: { id }, json: {} }), '/workspace/managers/connect-terminal')
+}
+
 const managerNativeTerminal = cez.api.v1.workspace.managers[':id']['native-terminal']
 
 export async function getManagerNativeTerminal(id: string): Promise<TerminalState> {

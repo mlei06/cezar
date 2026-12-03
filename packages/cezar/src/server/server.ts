@@ -72,7 +72,8 @@ import {
 } from '@open-mercato/cezar-contract';
 import { describeAction, ensureManagerShim, ManagerEngine, MANAGER_INACTIVE, type ManagerEngineDeps } from '../managers/engine.ts';
 import { ManagerRecordError, ProjectManagerRecords } from '../managers/records.ts';
-import { terminalRecoveryProgram } from '../managers/terminal-hook.ts';
+import { terminalRecoveryArgs } from '../managers/terminal-owner.ts';
+import { terminalRecoveryProgram, terminalScreenProgram } from '../managers/terminal-hook.ts';
 import { eligibleTerminalOwner } from '../managers/terminal-delivery.ts';
 import { readColdRuns, type ManagerProjectSource } from '../managers/snapshot.ts';
 import { ManagerStore } from '../managers/store.ts';
@@ -10589,6 +10590,37 @@ export function createAppParts(deps: ServerDeps) {
   const managerTerminalParams = managerIdParamSchema.extend({ sessionId: projectTerminalSessionParamsSchema.shape.sessionId });
   const managerTerminalFor = (id: string, sessionId: string) =>
     terminalSessions.get(sessionId)?.runId === managerTerminalOwner(id);
+  const screenTerminals = new Map<string, string>();
+  async function connectManagerScreen(id: string, shellArgs?: string[]) {
+    const manager = managerStore.get(id);
+    if (!manager || manager.inactive || !manager.autonomous) return { kind: 'ordinary' as const };
+    const runId = managerTerminalOwner(id);
+    const active = terminalSessions.listFor(runId).find(session => session.exitCode === null);
+    if (active) return { kind: 'terminal' as const, session: withTopic(active), created: false };
+    const live = eligibleTerminalOwner(manager, managerStore.dir(id));
+    if (live) return { kind: 'external' as const, generation: live.generation };
+    if (process.platform !== 'linux' || manager.projects === 'all' || manager.projects.length !== 1
+      || (!shellArgs && (manager.runner ?? (await loadConfig(bootRoot)).defaultRunner) !== 'codex')) return { kind: 'ordinary' as const };
+    const root = await projectRootFor(manager.projects[0]!);
+    if (!root) return { kind: 'ordinary' as const };
+    const { terminalProject, configureTerminalHook } = await import('../managers/terminal-cli.ts');
+    if ((await terminalProject(root))?.manager.id !== id) return { kind: 'ordinary' as const };
+    const prior = eligibleTerminalOwner(manager, managerStore.dir(id), 'recoverable');
+    if (!managerEngine.canOpenProjectTerminal(id)) throw new Error('The current manager turn is still running. Reopen its terminal when it finishes.');
+    if (deps.semaphore?.releaseHold?.current() || deps.semaphore?.restartGate.holding) throw new Error('A cockpit restart is pending.');
+    const profile = await handoffEnv('codex', manager.agentProfile);
+    if ('error' in profile) throw new Error(profile.error);
+    if (!await configureTerminalHook(root, 'auto')) return { kind: 'ordinary' as const };
+    const result = await terminalSessions.create({
+      runId, cwd: root, label: 'Project manager · Codex', program: prior ? terminalRecoveryProgram(prior.generation) : terminalScreenProgram(id, shellArgs),
+      env: { ...profile.env, CODEX_THREAD_ID: '', CLAUDECODE: '', CEZ_MANAGER_ID: '', CEZ_TASK_ID: '', CEZ_RUN_ID: '' },
+    });
+    if (!result.ok) throw new Error(result.reason);
+    screenTerminals.set(id, result.session.id);
+    registerTerminalTopic(result.session.id);
+    return { kind: 'terminal' as const, session: withTopic(result.session), created: true };
+  }
+  const connectingScreens = new Map<string, ReturnType<typeof connectManagerScreen>>();
   const managersRoutes = new Hono()
     .use('/workspace/managers', requireManagers)
     .use('/workspace/managers/*', requireManagers)
@@ -10603,6 +10635,25 @@ export function createAppParts(deps: ServerDeps) {
         }
         return c.body(null, 204);
       })
+    .post('/workspace/managers/:id/connect-terminal', paramZodValidator(managerIdParamSchema),
+      jsonZodValidator(z.object({ codexArgs: z.array(z.string().max(200)).max(32).optional() })), async (c) => {
+      const refusal = operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
+      if (refusal) return c.json({ kind: 'ordinary' as const });
+      const { id } = c.req.valid('param');
+      const { codexArgs } = c.req.valid('json');
+      if (codexArgs && !terminalRecoveryArgs(codexArgs)) return c.json({ error: 'Unsupported terminal launch options.' }, 400);
+      let pending = connectingScreens.get(id);
+      const joining = !!pending;
+      if (!pending) {
+        pending = connectManagerScreen(id, codexArgs).finally(() => connectingScreens.delete(id));
+        connectingScreens.set(id, pending);
+      }
+      try {
+        const state = await pending;
+        return c.json(joining && state.kind === 'terminal' ? { ...state, created: false } : state);
+      }
+      catch (error) { return c.json({ error: error instanceof Error ? error.message : 'Could not open the manager terminal.' }, 409); }
+    })
     .get('/workspace/managers/:id/native-terminal', paramZodValidator(managerIdParamSchema), async (c) => {
       c.header('Cache-Control', 'no-store');
       const refusal = operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
@@ -10735,7 +10786,10 @@ export function createAppParts(deps: ServerDeps) {
         }
         if (reactivate === true && managerStore.get(id)?.inactive) await managerEngine.update(id, { active: true });
         if (deps.semaphore?.releaseHold?.current()) return c.json({ error: 'Wait for the harness release before sending a manager message.' }, 409);
-        if (!managerEngine.send(id, text, attachments, askId)) return c.json(MANAGER_NOT_FOUND, 404);
+        const starting = await connectingScreens.get(id);
+        const pty = starting?.kind === 'terminal' ? starting.session.id : screenTerminals.get(id);
+        const opening = pty && terminalSessions.get(pty)?.exitCode === null ? pty : undefined;
+        if (!managerEngine.send(id, text, attachments, askId, opening)) return c.json(MANAGER_NOT_FOUND, 404);
         return c.json((answered = { ok: true as const, attachments: attachments.length }));
       } finally {
         if (receipt) receipt.settle(answered);

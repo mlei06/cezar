@@ -1,7 +1,7 @@
 import { useMutation, useQuery } from '@tanstack/react-query'
-import { lazy, Suspense, useState } from 'react'
+import { lazy, Suspense, useEffect, useState } from 'react'
 import { TerminalIcon } from 'lucide-react'
-import { getManagerNativeTerminal, managerNativeTerminalIo, openManagerNativeTerminal } from '@/api/client'
+import { connectManagerTerminal, getManagerNativeTerminal, managerNativeTerminalIo, openManagerNativeTerminal } from '@/api/client'
 import { useHealth } from '@/api/queries'
 import { Switch } from '@/components/ui/switch'
 import { Button } from '@/components/ui/button'
@@ -13,6 +13,19 @@ export function ManagerNativeTerminal({ id }: { id: string }) {
   const caps = useHealth().data?.capabilities
   const [open, setOpen] = useState(false)
   const [fullAccess, setFullAccess] = useState(false)
+  const connection = useQuery({
+    queryKey: ['manager', id, 'connect-terminal'],
+    queryFn: () => connectManagerTerminal(id),
+    enabled: !!caps?.terminal && !caps.singleProject,
+    retry: false,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+    staleTime: Infinity,
+    gcTime: 0,
+  })
+  useEffect(() => {
+    if (connection.data?.kind === 'terminal' && connection.data.created) setOpen(true)
+  }, [connection.data])
   const state = useQuery({
     queryKey: ['manager', id, 'native-terminal'],
     queryFn: () => getManagerNativeTerminal(id),
@@ -25,9 +38,11 @@ export function ManagerNativeTerminal({ id }: { id: string }) {
   })
   if (!caps?.terminal || caps.singleProject) return null
   const session = state.data?.sessions.find((entry) => entry.exitCode === null) ?? state.data?.sessions.at(-1)
+    ?? (connection.data?.kind === 'terminal' ? connection.data.session : undefined)
+  const external = connection.data?.kind === 'external'
   return (
     <>
-      <Button variant="ghost" size="icon" type="button" aria-label="Manager terminal" title="Manager terminal" onClick={() => setOpen(true)}>
+      <Button variant="ghost" size="icon" type="button" aria-label="Manager terminal" title="Manager terminal" onClick={() => { setOpen(true); void connection.refetch() }}>
         <TerminalIcon />
       </Button>
       <Dialog open={open} onOpenChange={setOpen}>
@@ -35,10 +50,12 @@ export function ManagerNativeTerminal({ id }: { id: string }) {
           <DialogHeader>
             <DialogTitle>Manager terminal</DialogTitle>
             <DialogDescription>
-              Attach from a shell on the cockpit host to share this conversation. Open a native session for direct harness control and exit it to return control to Cezar.
+              {external ? 'Connected to your project terminal. Messages here and in the terminal share one conversation.'
+                : 'Use the manager terminal for native skills, commands and project work.'}
             </DialogDescription>
           </DialogHeader>
-          <code className="select-all overflow-x-auto rounded bg-muted p-2 text-sm">cezar manager attach {id}</code>
+          {connection.data?.kind === 'ordinary' && <code className="select-all overflow-x-auto rounded bg-muted p-2 text-sm">cezar manager attach {id}</code>}
+          {connection.data?.kind === 'terminal' && <p className="text-sm">To join from the project folder, run <code>cezar manager terminal open</code>.</p>}
           {open && session && (
             <div className="relative h-96">
               <Suspense fallback={<p>Loading terminal…</p>}>
@@ -47,7 +64,10 @@ export function ManagerNativeTerminal({ id }: { id: string }) {
             </div>
           )}
           {session?.exitCode === null && <p className="text-sm text-muted-foreground">{session.label}</p>}
-          {session?.exitCode !== null && (
+          {session && session.exitCode !== null && connection.data?.kind === 'terminal' && (
+            <Button disabled={connection.isFetching} onClick={() => { void connection.refetch().then(() => state.refetch()) }}>Reopen manager terminal</Button>
+          )}
+          {!external && connection.data?.kind === 'ordinary' && session?.exitCode !== null && (
             <div className="flex flex-wrap items-center gap-3">
               <label className="flex items-center gap-2 text-sm">
                 <Switch checked={fullAccess} onCheckedChange={setFullAccess} /> Full access for this launch
@@ -57,8 +77,8 @@ export function ManagerNativeTerminal({ id }: { id: string }) {
               </Button>
             </div>
           )}
-          {(state.error || launch.error || state.data?.reason) && (
-            <p role="alert">{(launch.error ?? state.error)?.message ?? state.data?.reason}</p>
+          {(state.error || connection.error || launch.error || state.data?.reason) && (
+            <p role="alert">{(launch.error ?? connection.error ?? state.error)?.message ?? state.data?.reason}</p>
           )}
         </DialogContent>
       </Dialog>

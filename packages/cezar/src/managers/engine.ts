@@ -1092,6 +1092,11 @@ export class ManagerEngine {
     }
   }
 
+  canOpenProjectTerminal(id: string): boolean {
+    const runtime = this.runtimes.get(id);
+    return !runtime?.active && !runtime?.queue.length && !this.nativeChats.has(id) && !this.deps.store.state(id).resume;
+  }
+
   hasNativeChat(id: string): boolean { return this.nativeChats.has(id); }
 
   /** Claim a saved native chat with the same lease used by cockpit turns. */
@@ -1596,7 +1601,7 @@ export class ManagerEngine {
     });
   }
 
-  send(id: string, text: string, attachments: AttachmentInput[] = [], askId?: string): boolean {
+  send(id: string, text: string, attachments: AttachmentInput[] = [], askId?: string, openingTerminal?: string): boolean {
     if (!this.deps.store.get(id)) return false;
     const messages = this.deps.store.messages(id);
     // A second answer to one card is a double submit: the first already woke the manager (#2293).
@@ -1634,9 +1639,12 @@ export class ManagerEngine {
     const files = attachments.map((attachment) => this.deps.store.saveAttachment(id, attachment, seq));
     const messageId = randomUUID();
     const manager = this.deps.store.get(id)!;
-    const terminal = !native && eligibleTerminalOwner(manager, this.deps.store.dir(id), this.deps.reopenTerminal ? 'recoverable' : undefined);
+    const terminal = !native && eligibleTerminalOwner(manager, this.deps.store.dir(id), 'registered');
+    const launching = manager.autonomous && !manager.inactive && manager.projects !== 'all' && manager.projects.length === 1
+      && managerAccessOf(manager, manager.projects[0]!) === 'write' ? openingTerminal : undefined;
+    const generation = !native && (terminal ? terminal.generation : launching);
     this.publish(id, {
-      ...(terminal ? { terminalDelivery: { status: 'queued' as const, generation: terminal.generation } } : {}),
+      ...(generation ? { terminalDelivery: { status: 'queued' as const, generation } } : {}),
       id: messageId,
       seq,
       at: this.iso(),
@@ -1646,7 +1654,7 @@ export class ManagerEngine {
       ...(files.length > 0 ? { attachments: files.map((file) => file.saved) } : {}),
     }, true);
     if (native) return true;
-    if (terminal) { this.syncTerminal(manager); return true; }
+    if (generation) { this.syncTerminal(manager); return true; }
     const images: ContentBlock[] = attachments.flatMap((attachment) => (isImageMediaType(attachment.mediaType)
       ? [{ type: 'image' as const, source: { type: 'base64' as const, media_type: attachment.mediaType, data: attachment.data } }]
       : []));

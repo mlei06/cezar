@@ -16,6 +16,7 @@ import { localCockpitOrigin } from '../workspace/operator.ts';
 import { atomicWriteJsonSync, loadWorkspaceConfig } from '../workspace/config.ts';
 import { withLifecycleFileLock } from '../worktree-lifecycle/store.ts';
 import { codexDaemonSocket } from './codex-terminal.ts';
+import { attachProjectTerminal } from './terminal-attach.ts';
 import { openCodexTerminalConnection } from './codex-terminal-launch.ts';
 import { managerSkillIndex, managerSkillSources } from './manager-skills.ts';
 import { runManagerCommand } from './manager-cli.ts';
@@ -167,17 +168,28 @@ export async function runTerminalCommand(args: string[]): Promise<number> {
     await configureTerminalHook(await realpath(process.cwd()), command);
     return 0;
   }
+  const screen = command === 'screen';
+  if (screen && (!project || project.manager.id !== rest[0] || !terminalRecoveryArgs(rest.slice(1)))) return 1;
   const recover = command === 'recover';
-  if (command !== 'open' && command !== 'auto' && !recover) throw new Error(help);
+  if (command !== 'open' && command !== 'auto' && !screen && !recover) throw new Error(help);
   if (recover && (!project || rest.length !== 1 || !z.string().uuid().safeParse(rest[0]).success)) return 1;
   if (!project) return runCodex(rest);
   if (recover && !hasTerminalHook(project.root)) return 1;
-  if (command === 'auto' && !await configureTerminalHook(project.root, 'auto')) return runCodex(rest);
+  if ((command === 'auto' || screen) && !await configureTerminalHook(project.root, 'auto')) return screen ? 1 : runCodex(rest);
+  if ((command === 'auto' || command === 'open') && process.stdin.isTTY && process.stdout.isTTY && terminalRecoveryArgs(rest)) {
+    if (command === 'auto' && liveTerminalOwner(project.dir)) return runCodex(rest);
+    if (command === 'open') await configureTerminalHook(project.root, 'install');
+    const origin = await localCockpitOrigin(process.env);
+    if (origin) {
+      const result = await attachProjectTerminal(origin, project.manager.id, rest, command === 'open');
+      if (result !== undefined) return result;
+    }
+  }
   const socket = await codexDaemonSocket();
   const prior = recover ? terminalOwner(project.dir) : undefined;
   if (recover && (!prior?.recovery || prior.generation !== rest[0] || prior.root !== project.root
     || prior.projectId !== project.project.id || socket !== prior.socket || !terminalRecoveryArgs(prior.recovery.args))) return 1;
-  const options = prior?.recovery?.args ?? rest;
+  const options = screen ? rest.slice(1) : prior?.recovery?.args ?? rest;
   const resume = prior?.threadId ?? prior?.recovery?.resume;
   const savedArgs = terminalRecoveryArgs(options);
   const controller = new AbortController();
@@ -187,7 +199,7 @@ export async function runTerminalCommand(args: string[]): Promise<number> {
     claim = claimTerminalOwner(project.dir, project.project.id, project.root, socket, () => controller.abort(new Error('The project manager lost its terminal lease.')),
       savedArgs && { args: savedArgs, resume, policy: prior?.recovery?.policy }, prior?.generation);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ELOCKED') return recover ? 0 : runCodex(rest);
+    if ((error as NodeJS.ErrnoException).code === 'ELOCKED') return recover || screen ? 0 : runCodex(rest);
     throw error;
   }
   try {
