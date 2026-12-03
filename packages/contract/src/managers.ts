@@ -570,6 +570,7 @@ export const managerMessageSchema = z.discriminatedUnion('kind', [
   z.object({
     ...managerMessageBase,
     kind: z.literal('assistant'),
+    nativeReplyHash: z.string().length(64).optional(),
     /** Markdown. `[[task:<projectId>/<runId>]]` and `[[pr:<projectId>/<number>]]` render as cards. */
     text: z.string(),
     turn: managerTurnKindSchema,

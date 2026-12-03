@@ -1,3 +1,4 @@
+import { nativeMessageUnchanged } from './native-reply.ts';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, readFile, rm } from 'node:fs/promises';
@@ -112,7 +113,7 @@ export class OpenCodeScreens {
       }
       const key = `terminal:${terminal.sessionId}:${row.id}`;
       const prev = store.message(id, key);
-      if (prev && 'text' in prev && prev.text === store.redactText(row.text)) continue;
+      if (nativeMessageUnchanged(prev, store.redactText(row.text))) continue;
       const base = { id: key, at: new Date(row.at ?? Date.now()).toISOString(), seq: prev?.seq ?? store.nextSeq(id), text: row.text };
       publish(row.kind === 'user' ? { ...base, kind: 'user' } :
         { ...base, kind: 'assistant', turn: 'chat', streaming: false, commands: [] });

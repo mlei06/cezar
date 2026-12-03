@@ -22,7 +22,6 @@ import {
   type Manager,
   type AttachmentInput,
   type ManagerActionRequest,
-  type ManagerAsk,
   type ManagerActionStatus,
   type ManagerActivityNotice,
   type ManagerCancelTaskInput,
@@ -79,7 +78,8 @@ import { taskAgentSelection } from '../runs/agent-selection.ts';
 import { loadConfig } from '../config.ts';
 import { atomicWriteJsonSync, loadWorkspaceConfig } from '../workspace/config.ts';
 import { agentModelsLocked } from '../core/agent-model-policy.ts';
-import { parseAskCloseMarkers, parseAskMarker, stripAskCloseMarkers, stripAskMarker, type AskCloseMarker } from '../core/ask.ts';
+import { parseAskCloseMarkers, stripAskCloseMarkers, type AskCloseMarker } from '../core/ask.ts';
+import { HEADLINE_LIMIT, judged, judgedFields, nativeReply, type Judged } from './native-reply.ts';
 import type { RunRecord } from '../runs/store.ts';
 import { isIdleParked, readRunEvents } from '../runs/store.ts';
 import { summarizeRunMetrics } from '../runs/task-metrics.ts';
@@ -161,7 +161,7 @@ import { activeTaskRequestId } from '../runs/task-asks.ts';
 import { ManagerRecordError, ProjectManagerRecords, managerRecordPointers } from './records.ts';
 import { discoverSteeringSkills } from '../skills.ts';
 import type { ManagerRecordCommand } from '@open-mercato/cezar-contract';
-import { chatPrompt, followupPrompt, jobPrompt, MANAGER_IMPORTANT, managerSystemPrompt, MANAGER_QUIET, sessionPreamble, watchAttention, watchPrompt } from './prompts.ts';
+import { chatPrompt, followupPrompt, jobPrompt, managerSystemPrompt, MANAGER_QUIET, sessionPreamble, watchAttention, watchPrompt } from './prompts.ts';
 import { claudeAutoMemory, memoryBytes, readMemory, removeMemoryEntry, renderMemory, setMemoryEntry, writeMemory, type MemoryFile } from './memory.ts';
 import { buildSnapshot, findRun, gateAttention, openTaskAskId, prTie, taskDetailRows, taskBudgetEvents, taskEventOf, type ManagerGithubFacts, type ManagerProjectSource, type TaskEvent } from './snapshot.ts';
 import {
@@ -645,8 +645,6 @@ const onePlainLine = (text: string): string =>
     .replace(/[`*_#>]/g, '').replace(/\s+/g, ' ').trim().slice(0, PREVIEW_LIMIT);
 
 const QUIET_LINE = new RegExp(`(^|\\n)\\s*${MANAGER_QUIET}\\s*$`);
-const IMPORTANT_LINE = new RegExp(`^\\s*${MANAGER_IMPORTANT}\\b[ \\t:]*(.*)(?:\\n|$)`, 'm');
-const HEADLINE_LIMIT = 140;
 /** Long enough for an open tab to mark the message read, so nobody is told what they are reading. */
 const SYSTEM_NOTIFY_DELAY_MS = 3_000;
 const READ_STREAMING_LIMIT = 20;
@@ -667,38 +665,6 @@ const turnFailure = (cause: unknown): DriveResult => ({ text: '', commands: [], 
 
 /** A half-streamed `CEZ:ASK` line is not text yet: parsing it waits for the final frame. */
 const STREAMING_ASK = /^[ \t]*CEZ:ASK\b[\s\S]*$/m;
-
-interface Judged {
-  text: string;
-  important: boolean;
-  headline?: string;
-  ask?: ManagerAsk;
-  /** `CEZ:ASK-CLOSE` lines, stripped from `text` (Questions inbox spec). */
-  closes: AskCloseMarker[];
-}
-
-function judged(raw: string): Judged {
-  const closes = parseAskCloseMarkers(raw);
-  // Before the ask parse: a close line after `CEZ:ASK` would end up in its JSON.
-  const plain = closes.length > 0 ? stripAskCloseMarkers(raw) : raw;
-  const ask = parseAskMarker(plain) ?? undefined;
-  const body = ask ? stripAskMarker(plain) : plain;
-  const match = IMPORTANT_LINE.exec(body);
-  const headline = (match?.[1] ?? '').trim().slice(0, HEADLINE_LIMIT);
-  return {
-    text: (match ? body.replace(IMPORTANT_LINE, '') : body).trim(),
-    important: match !== null,
-    ...(headline ? { headline } : {}),
-    ...(ask ? { ask } : {}),
-    closes,
-  };
-}
-
-const judgedFields = ({ important, headline, ask }: Judged) => ({
-  ...(important ? { important } : {}),
-  ...(headline ? { headline } : {}),
-  ...(ask ? { ask } : {}),
-});
 
 /** A task report's push kind; any other headline is an important message. */
 const reportKind = (fields: unknown): AttentionKind => {
@@ -1582,8 +1548,20 @@ export class ManagerEngine {
       && m.terminalDelivery.status !== 'delivered' && m.terminalDelivery.status !== 'queued');
     const wake = store.state(id).terminalWake;
     if (!pending && (!wake || wake.status === 'queued' || wake.turnId)) return;
-    await syncTerminalDelivery(store, id, message => { this.publish(id, message, true); }, async () => {
+    await syncTerminalDelivery(store, id, message => this.publishTerminal(id, message), async () => {
       await this.agentSecretEnv(await this.sources(manager));
+  private publishTerminal(id: string, message: ManagerMessage): void {
+    if (message.kind === 'assistant') {
+      const reply = nativeReply(this.deps.store, id, message);
+      if (!reply) return;
+      const written = this.publish(id, reply.message, true);
+      this.settleAsks(id, written, reply.judgement.closes);
+      const body = alertBody(reply.judgement);
+      if (body && reply.firstAttention) this.alert(id, written, body, reply.judgement.important ? 'message' : 'question');
+    } else this.publish(id, message, true);
+    this.emitChange(id);
+  }
+
     }, () => false, () => this.now(), { generation: owner.generation });
   }
 
@@ -1609,10 +1587,7 @@ export class ManagerEngine {
         const sources = await this.sources(manager);
         if (!sources.some(s => s.available && s.id === screen.projectId && s.root === screen.root)) return;
         await this.agentSecretEnv(sources);
-        await openCode.sync(this.deps.store, id, message => {
-          this.publish(id, message, true);
-          this.emitChange(id);
-        }, maySubmit);
+        await openCode.sync(this.deps.store, id, message => this.publishTerminal(id, message), maySubmit);
       })();
       this.settling.add(sync);
       void sync.catch(() => { /* The same input ID can be reconciled when the TUI returns. */ }).finally(() => {
@@ -1653,10 +1628,7 @@ export class ManagerEngine {
         return;
       }
       if (live?.threadId) this.terminalRetryAt.delete(id);
-      await syncTerminalDelivery(this.deps.store, id, (message) => {
-        this.publish(id, message, true);
-        this.emitChange(id);
-      }, async () => { await this.agentSecretEnv(await this.sources(manager)); }, maySubmit, () => this.now());
+      await syncTerminalDelivery(this.deps.store, id, message => this.publishTerminal(id, message), async () => { await this.agentSecretEnv(await this.sources(manager)); }, maySubmit, () => this.now());
       const state = this.deps.store.state(id);
       if (state.followups.length && !state.terminalWake) this.scheduleFollowup(id);
     })();

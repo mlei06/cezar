@@ -1,3 +1,4 @@
+import { nativeMessageUnchanged } from './native-reply.ts';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
@@ -113,7 +114,7 @@ export async function syncTerminalDelivery(
       }
       const key = `terminal:${sourceThread}:${native.id}`;
       const existing = store.message(id, key);
-      if (existing && 'text' in existing && existing.text === store.redactText(native.text)) return;
+      if (nativeMessageUnchanged(existing, store.redactText(native.text))) return;
       prepared ??= prepareTranscript?.();
       await prepared;
       verifyOwner();

@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { type ManagerMessage } from '@open-mercato/cezar-contract';
 import { withLifecycleFileLock } from '../worktree-lifecycle/store.ts';
 import { SecretStore } from '../workspace/secrets.ts';
+import { nativeReply } from './native-reply.ts';
 import { ProjectManagerRecords } from './records.ts';
 import { ManagerStore } from './store.ts';
 import { syncTerminalDelivery } from './terminal-delivery.ts';
@@ -29,7 +30,10 @@ export async function rollbackTerminal(
     const hasNativeReceipt = () => pending().some(message => message.terminalDelivery!.status !== 'queued')
       || (store.state(id).terminalWake?.status ?? 'queued') !== 'queued';
     if (owner && (owner.activeTurnId || hasNativeReceipt())) {
-      await syncTerminalDelivery(store, id, message => { store.persistMessage(id, message); }, async () => {
+      await syncTerminalDelivery(store, id, message => {
+        const prepared = message.kind === 'assistant' ? nativeReply(store, id, message)?.message : message;
+        if (prepared) store.persistMessage(id, prepared);
+      }, async () => {
         const { values } = await new SecretStore().resolve({ projectId: owner.projectId, root }, 'agents', undefined, { requireReadableProject: true });
         store.addSecretValues(Object.values(values));
       }, () => false, Date.now, { generation: owner.generation, rollback: true });
