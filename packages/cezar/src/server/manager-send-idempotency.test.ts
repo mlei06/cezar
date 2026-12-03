@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { ManagerMessage, ManagerSummary } from '@open-mercato/cezar-contract';
 import type { AgentRunner, AgentSession } from '../core/agent-runner.ts';
 import type { ManagerEngine } from '../managers/engine.ts';
+import { ManagerStore } from '../managers/store.ts';
 import { RunStore } from '../runs/store.ts';
 import type { RunManager } from '../workflows/run.ts';
 import { createApp, WorkspaceEventBus } from './server.ts';
@@ -80,6 +81,19 @@ describe('POST /workspace/managers/:id/messages with an idempotencyKey', () => {
     expect(resent.status).toBe(200);
     expect(await resent.json()).toEqual(await first.json());
     expect(await userTexts(id)).toEqual(['are you there?']);
+  });
+
+  it('recovers the response from the durable message after losing its in-memory receipt', async () => {
+    const id = await createManager();
+    const key = '0190f5d6-1c2b-7a3d-8e4f-5a6b7c8d9e35';
+    new ManagerStore().persistMessage(id, {
+      id: `client:${key}`, seq: 0, at: new Date().toISOString(), kind: 'user', text: 'landed',
+      attachments: [{ file: 'pasted-0-order.txt', name: 'order.txt', mediaType: 'text/plain' }],
+    });
+    const retry = await send(id, { text: 'landed', images: [{ uploadId: 'a'.repeat(24) }], idempotencyKey: key });
+    expect(retry.status).toBe(200);
+    expect(await retry.json()).toEqual({ ok: true, attachments: 1 });
+    expect(await userTexts(id)).toEqual(['landed']);
   });
 
   it('appends once when the resend races the first attempt', async () => {

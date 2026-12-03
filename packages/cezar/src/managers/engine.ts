@@ -1639,7 +1639,7 @@ export class ManagerEngine {
     });
   }
 
-  send(id: string, text: string, attachments: AttachmentInput[] = [], askId?: string, openingTerminal?: string): boolean {
+  send(id: string, text: string, attachments: AttachmentInput[] = [], askId?: string, openingTerminal?: string, messageId: string = randomUUID()): boolean {
     if (!this.deps.store.get(id)) return false;
     const messages = this.deps.store.messages(id);
     // A second answer to one card is a double submit: the first already woke the manager (#2293).
@@ -1675,7 +1675,6 @@ export class ManagerEngine {
     }
     const seq = this.deps.store.nextSeq(id);
     const files = attachments.map((attachment) => this.deps.store.saveAttachment(id, attachment, seq));
-    const messageId = randomUUID();
     const manager = this.deps.store.get(id)!;
     const terminal = !native && eligibleTerminalOwner(manager, this.deps.store.dir(id), 'registered');
     const launching = manager.autonomous && !manager.inactive && manager.projects !== 'all' && manager.projects.length === 1

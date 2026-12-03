@@ -1,0 +1,234 @@
+"""Linux T5. With Node, tsx, a local Codex CLI, ip and tmux on PATH, run this file with --run.
+Real cockpit, PTYs and Codex daemon. The isolated loopback Responses fixture starts a worker
+through Codex's shell tool. Each invocation appends the actual attachment bytes once.
+"""
+import base64
+import hashlib
+import http.client
+import json
+import os
+import re
+import shlex
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+CHECKOUT = HERE.parents[3]
+CLI = ['node', '--import', str(CHECKOUT / 'node_modules/tsx/dist/loader.mjs'), str(CHECKOUT / 'packages/cezar/src/index.ts')]
+ORDER = 'T5 fixture order'
+
+
+def wait(label, read, timeout=45):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        value = read()
+        if value:
+            return value
+        time.sleep(.15)
+    raise RuntimeError('Timed out waiting for ' + label)
+
+
+class Responses(BaseHTTPRequestHandler):
+    def log_message(self, *args): pass
+
+    def do_POST(self):
+        if not self.path.endswith('/responses'):
+            self.send_error(404)
+            return
+        request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        contents = request['input']
+        last = max((i for i, item in enumerate(contents) if item.get('role') == 'user'), default=-1)
+        user = '\n'.join(v.get('text', '') for v in contents[last].get('content', [])) if last >= 0 else ''
+        output = any(item.get('type') == 'function_call_output' for item in contents[last+1:])
+        n = uuid.uuid4().hex
+        if ORDER in user and not output:
+            match = re.search(r'Attached files:\s*(/[^\n]+)', user)
+            assert match, user[-500:]
+            command = shlex.join([sys.executable, str(self.server.root / 'worker.py'), match[1].strip()])
+            item = {'type': 'function_call', 'name': 'exec_command', 'arguments': json.dumps({'cmd': command, 'login': False}),
+                    'call_id': 'call_' + n}
+        else:
+            item = {'type': 'message', 'id': 'msg_' + n, 'role': 'assistant', 'status': 'completed',
+                    'content': [{'type': 'output_text', 'text': 'T5 fixture complete'}]}
+        events = [
+            {'type': 'response.created', 'response': {'id': 'resp_' + n, 'status': 'in_progress'}},
+            {'type': 'response.output_item.done', 'output_index': 0, 'item': item},
+            {'type': 'response.completed', 'response': {'id': 'resp_' + n, 'status': 'completed',
+             'output': [item], 'usage': {'input_tokens': 10, 'output_tokens': 5, 'total_tokens': 15}}},
+        ]
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream')
+        self.end_headers()
+        self.wfile.write(''.join('data: ' + json.dumps(x) + '\n\n' for x in events).encode())
+
+
+def trial(root, boundary, model):
+    project = root / 'project'
+    home = root / 'home'
+    codex = root / 'codex'
+    for path in [project, home, codex, root / 'user', root / 'runtime']: path.mkdir(mode=0o700)
+    env = {'HOME': str(root / 'user'), 'PATH': os.environ['PATH'], 'LANG': 'C.UTF-8', 'TERM': 'xterm-256color',
+           'CODEX_HOME': str(codex), 'XDG_RUNTIME_DIR': str(root / 'runtime'), 'CEZ_HOME': str(home),
+           'OPENAI_API_KEY': 'fixture-local', 'CEZ_AUTO_PROJECT_MANAGERS': '0', 'CEZ_TELEMETRY': '0',
+           'CEZ_NO_BANNER': '1', 'CEZ_SKILLS_AUTO_UPDATE': '0'}
+    def run(*args, **kwargs):
+        return subprocess.run(args, cwd=project, env=env, check=True, capture_output=True, text=True, timeout=45, **kwargs).stdout
+    run('git', 'init', '-q')
+    (home / 'config.json').write_text(json.dumps({'projects': [{'id': 'sales', 'name': 'Sales', 'root': str(project)}]}))
+    (codex / 'config.toml').write_text(f'''model_provider="fixture"
+check_for_update_on_startup=false
+model="gpt-6.2-sol"
+model_reasoning_effort="low"
+[features]
+hooks=true
+[projects."{project}"]
+trust_level="trusted"
+[analytics]
+enabled=false
+[tui]
+screen_reader_detection_done=true
+[tui.model_availability_nux]
+"gpt-6.1-sol" = 2
+[model_providers.fixture]
+name="Loopback fixture"
+base_url="http://127.0.0.1:{model.server_port}/v1"
+wire_api="responses"
+requires_openai_auth=false
+''')
+    effects = project / 'effects.jsonl'
+    (root / 'worker.py').write_text('import json, os, sys\nfrom pathlib import Path\n'
+        'attachment = Path(sys.argv[1])\nwith Path(' + repr(str(effects)) + ').open("a") as out:\n'
+        '    out.write(json.dumps({"worker":os.getpid(),"path":str(attachment),"body":attachment.read_text()})+"\\n")\n')
+    model.root = root
+    with socket.socket() as s:
+        s.bind(('127.0.0.1', 0))
+        port = s.getsockname()[1]
+    origin = f'http://127.0.0.1:{port}'
+    env['CEZ_API_URL'] = origin
+    base = '/api/v1/workspace/managers'
+    def call(path, body=None):
+        req = urllib.request.Request(origin + path, data=json.dumps(body).encode() if body is not None else None,
+                                     headers={'Content-Type': 'application/json'})
+        with urllib.request.urlopen(req, timeout=12) as r:
+            data = r.read()
+            return json.loads(data) if data else None
+    def reachable():
+        try: return call(base)
+        except (ConnectionError, urllib.error.URLError): return None
+    log = (root / 'cockpit.log').open('w')
+    cockpit = None
+    def start(fault=False):
+        nonlocal cockpit
+        args = CLI[:]
+        if fault: args[1:1] = ['--require', str(HERE / 'codex-crash-cut.cjs')]
+        cockpit = subprocess.Popen([*args, '--repo', str(project), '--port', str(port), '--no-open'], cwd=project,
+                    env=dict(env, CEZ_CRASH_TRIAL=str(root), CEZ_CRASH_BOUNDARY=boundary), stdout=log, stderr=log)
+        wait('cockpit startup', reachable)
+    def owner():
+        pointer = manager_dir / 'terminal/current.json'
+        if pointer.exists():
+            value = json.loads((pointer.parent / (json.loads(pointer.read_text()) + '.json')).read_text())
+            if not value.get('endedAt') and value.get('threadId'): return value
+    def tmux(*args): return run('tmux', '-S', str(root / 'mux'), *args)
+    try:
+        run('codex', 'app-server', 'daemon', 'start')
+        start(True)
+        manager = call(base, {'instructions': 'Use the fixture worker for each order.', 'projects': ['sales'],
+                              'autonomous': True, 'runner': 'codex', 'cronMinutes': 0})
+        mid = manager['id']
+        manager_dir = home / 'managers' / mid
+        route = base + '/' + mid
+        tmux('new-session', '-d', '-s', 'owner', '-x', '140', '-y', '40',
+             shlex.join([*CLI, 'manager', 'terminal', 'screen', mid, '--sandbox', 'danger-full-access', '--ask-for-approval', 'never']))
+        def registered():
+            live = owner()
+            if live: return live
+            screen = tmux('capture-pane', '-p', '-t', 'owner')
+            if 'Trust all and continue' in screen:
+                tmux('send-keys', '-t', 'owner', '2', 'Enter')
+            elif any(x in screen.lower() for x in ['enter to continue', 'trust this', 'trust and enable', 'press enter']): tmux('send-keys', '-t', 'owner', 'Enter')
+        old = wait('native terminal registration', registered)
+        key = str(uuid.uuid4())
+        payload = 'T5 attached receipt ' + key
+        attachment = {'mediaType': 'text/plain', 'name': 'order.txt', 'data': base64.b64encode(payload.encode()).decode()}
+        send = {'text': ORDER, 'images': [attachment], 'idempotencyKey': key}
+        try: call(route + '/messages', send)
+        except (ConnectionError, http.client.RemoteDisconnected): pass
+        wait('controlled process crash', lambda: cockpit.poll() == -signal.SIGKILL)
+        cut = json.loads((root / 'cut.json').read_text())['message']
+        rows = [json.loads(line) for line in (manager_dir / 'chat.ndjson').read_text().splitlines()]
+        state = [r for r in rows if r.get('id') == cut['id']][-1]['terminalDelivery']['status']
+        assert state == ('queued' if boundary == 'queued' else 'submitting'), state
+        print(f'{boundary}: cockpit killed with durable status {state}', flush=True)
+        start()
+        # A client can lose the HTTP response at either boundary.
+        call(route + '/messages', send)
+        def completed():
+            rows = call(route + '/messages')['messages']
+            found = [m for m in rows if m.get('text') == ORDER]
+            if len(found) > 1: raise AssertionError(f'HTTP retry created {len(found)} distinct order IDs')
+            return (found and found[0].get('terminalDelivery', {}).get('status') == 'delivered' and
+                    any(m.get('text') == 'T5 fixture complete' for m in rows) and effects.exists())
+        wait('one delivered input and downstream worker', completed, 95)
+        rows = call(route + '/messages')['messages']
+        message, = [m for m in rows if m.get('text') == ORDER]
+        effect, = [json.loads(line) for line in effects.read_text().splitlines()]
+        assert effect['body'] == payload and cut['id'] == message['id'] and cut['attachments'] == message['attachments']
+        query = '''import { withCodexTerminal } from MODULE;
+          const [socket, thread] = process.argv.slice(1);
+          console.log(JSON.stringify(await withCodexTerminal(t => t.messages(thread), socket)));'''.replace(
+            'MODULE', json.dumps((CHECKOUT / 'packages/cezar/src/managers/codex-terminal.ts').as_uri()))
+        transcript = json.loads(run(*CLI[:3], '--input-type=module', '-e', query, old['socket'], old['threadId']))
+        native, = [item for item in transcript['messages'] if item.get('kind') == 'user' and ORDER in item['text']]
+        assert native['clientId'] == message['id'] == 'client:' + key
+        assert effect['path'] in native['text'] and list((manager_dir / 'attachments').iterdir()) == [Path(effect['path'])]
+        tmux('send-keys', '-l', '-t', 'owner', '/exit')
+        wait('native exit command', lambda: '/exit' in tmux('capture-pane', '-p', '-t', 'owner'))
+        tmux('send-keys', '-t', 'owner', 'Enter')
+        wait('old owner released', lambda: not owner())
+        screen = call(route + '/connect-terminal', {})
+        assert screen['kind'] == 'terminal', screen
+        new = wait('replacement bound', lambda: (o if (o := owner()) and o['generation'] != old['generation'] else None))
+        assert new['threadId'] == old['threadId']
+        shim = manager_dir / 'terminal' / (old['generation'] + '-cez-manager')
+        late = subprocess.run([shim, 'status'], cwd=project, env=dict(env, CODEX_THREAD_ID=old['threadId']),
+                              capture_output=True, text=True, timeout=15)
+        assert late.returncode != 0 and 'does not own' in late.stderr, late.stderr[-400:]
+        print(json.dumps({'cut': boundary, 'clientId': message['id'], 'attachmentSHA256': hashlib.sha256(payload.encode()).hexdigest(),
+                          'harnessReceipt': cut['terminalDelivery'].get('receiptId') or message['terminalDelivery'].get('receiptId'), 'workerStarts': 1, 'effects': 1,
+                          'oldOwnerRejected': True, 'sameThread': True}), flush=True)
+    except Exception:
+        if (root / 'mux').exists():
+            try: print(tmux('capture-pane', '-p', '-t', 'owner')[-1800:], flush=True)
+            except Exception: pass
+        raise
+    finally:
+        subprocess.run(['tmux','-S',str(root/'mux'),'kill-server'],env=env,capture_output=True)
+        if cockpit and cockpit.poll() is None:
+            cockpit.terminate()
+            try: cockpit.wait(timeout=8)
+            except subprocess.TimeoutExpired: cockpit.kill(); cockpit.wait()
+        subprocess.run(['codex','app-server','daemon','stop'],env=env,capture_output=True,timeout=20)
+        log.close()
+
+
+if __name__ == '__main__':
+    if sys.argv[1:2] == ['--run']:
+        os.execvp('unshare', ['unshare','-Urn',sys.executable,str(Path(__file__).resolve()),'--isolated',*sys.argv[2:]])
+    if sys.argv[1:2] != ['--isolated'] or [n for _,n in socket.if_nameindex()] != ['lo']: sys.exit(__doc__)
+    subprocess.run(['ip','link','set','lo','up'], check=True)
+    for cut in sys.argv[2:] or ['queued','accepted']:
+        assert cut in ('queued','accepted')
+        with tempfile.TemporaryDirectory(prefix='cez-t5-') as directory, ThreadingHTTPServer(('127.0.0.1',0),Responses) as model:
+            threading.Thread(target=model.serve_forever,daemon=True).start()
+            trial(Path(directory),cut,model)

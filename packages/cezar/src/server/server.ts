@@ -10816,13 +10816,17 @@ export function createAppParts(deps: ServerDeps) {
     .post('/workspace/managers/:id/messages', paramZodValidator(managerIdParamSchema), jsonZodValidator(sendManagerMessageInputSchema), async (c) => {
       const { text, images, askId, idempotencyKey, reactivate } = c.req.valid('json');
       const { id } = c.req.valid('param');
-      // A message is a model turn: an inactive manager takes one only once the user confirmed reactivating it.
-      if (managerStore.get(id)?.inactive && reactivate !== true) return c.json({ error: MANAGER_INACTIVE }, 409);
       // Claimed before the uploads are read: a landed send consumed them, so its resend would 400.
       const receipt = idempotencyKey ? await managerSendReceipts.claim(`${id}:${idempotencyKey}`) : undefined;
       if (receipt && 'prior' in receipt) return c.json(receipt.prior);
       let answered: { ok: true; attachments: number } | undefined;
       try {
+        const manager = managerStore.get(id);
+        if (!manager) return c.json(MANAGER_NOT_FOUND, 404);
+        const messageId = idempotencyKey && `client:${idempotencyKey}`;
+        const landed = messageId ? managerStore.message(id, messageId) : undefined;
+        if (landed?.kind === 'user') return c.json((answered = { ok: true as const, attachments: landed.attachments?.length ?? 0 }));
+        if (manager.inactive && reactivate !== true) return c.json({ error: MANAGER_INACTIVE }, 409);
         const attachments = readAttachments(images ?? []);
         if (typeof attachments === 'string') return c.json({ error: attachments }, 400);
         // A card answered, dismissed or closed elsewhere (another tab, the Questions page) takes no second answer.
@@ -10835,7 +10839,7 @@ export function createAppParts(deps: ServerDeps) {
         const starting = await connectingScreens.get(id)?.ready;
         const pty = starting?.kind === 'terminal' ? starting.session.id : screenTerminals.get(id);
         const opening = pty && terminalSessions.get(pty)?.exitCode === null ? pty : undefined;
-        if (!managerEngine.send(id, text, attachments, askId, opening)) return c.json(MANAGER_NOT_FOUND, 404);
+        if (!managerEngine.send(id, text, attachments, askId, opening, messageId)) return c.json(MANAGER_NOT_FOUND, 404);
         return c.json((answered = { ok: true as const, attachments: attachments.length }));
       } finally {
         if (receipt) receipt.settle(answered);
