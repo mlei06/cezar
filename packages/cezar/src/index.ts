@@ -102,6 +102,7 @@ Usage:
   cezar task <create|report|list>  dispatch or report from inside a running task (CEZ_DISPATCH=0 turns it off)
   cezar automation <add|create|check|run|list|…>  create and manage automations (GitHub polls, schedules) on a running cockpit
   cezar manager terminal open          open the native Codex project manager in this terminal
+  cezar manager terminal rollback      return a paused Codex manager's pending work to the previous engine
   cezar manager attach <name-or-id>    open the live manager conversation in your terminal
   cezar manager <status|tasks|merge|…>  the tools a manager's agent calls on a running cockpit (needs CEZ_MANAGER_ID)
   cezar browser <command>   control project browser sessions from an authorized task

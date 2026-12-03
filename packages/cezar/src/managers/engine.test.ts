@@ -217,6 +217,47 @@ describe('ManagerEngine', () => {
     expect(backend.specs).toHaveLength(0);
   });
 
+  it.runIf(process.platform === 'linux')('pause wins an in-flight terminal recovery check and preserves its worker ledger across restart', async () => {
+    const root = join(home, 'project');
+    mkdirSync(join(root, '.codex'), { recursive: true });
+    writeFileSync(join(root, '.codex', 'hooks.json'), JSON.stringify({ hooks: { SessionStart: [
+      { hooks: [{ type: 'command', command: hookCommand() }] },
+    ] } }));
+    let finishCheck!: () => void;
+    const checkingAccount = new Promise<void>(resolve => { finishCheck = resolve; });
+    const checking = vi.fn(async () => {
+      await checkingAccount;
+      return { account: 'primary', label: 'Primary' };
+    });
+    const reopenTerminal = vi.fn(async () => {});
+    const deps = { projects: async () => [{ ...connected, root }], accountLimit: checking, reopenTerminal };
+    const engine = makeEngine(deps);
+    const manager = await engine.create({ instructions: 'Lead', projects: ['alpha'], autonomous: true, cronMinutes: 0 });
+    if ('error' in manager) throw new Error(manager.error);
+    const id = manager.id;
+    const owner = claimTerminalOwner(store.dir(id), 'alpha', root, '/unused', vi.fn(), { args: [] });
+    owner.bind(randomUUID(), 'fixture-policy');
+    owner.close();
+    const owed = { ledger: 'alpha/worker:done:1', line: 'Verify the worker result.' };
+    store.updateState(id, state => ({ ...state, followups: [owed] }));
+    engine.send(id, 'Carry the report through');
+    await vi.waitFor(() => expect(checking).toHaveBeenCalled());
+    await engine.update(id, { active: false });
+    finishCheck();
+    await engine.shutdown();
+    expect(reopenTerminal).not.toHaveBeenCalled();
+    expect(store.state(id).followups).toEqual([owed]);
+    const restarted = makeEngine(deps);
+    restarted.start();
+    restarted.tick();
+    expect(store.get(id)?.inactive).toBeDefined();
+    expect(backend.specs).toHaveLength(0);
+    await restarted.update(id, { active: true });
+    await vi.waitFor(() => expect(reopenTerminal).toHaveBeenCalledOnce(), { timeout: 4000 });
+    expect(store.state(id).followups).toEqual([owed]);
+    expect(backend.specs).toHaveLength(0);
+  });
+
   const nativeAsk: UiEvent = {
     type: 'ask.requested', requestId: 'native-42', managerMayAnswer: true,
     questions: [{ header: 'Scope', question: 'Which scope?', options: [{ label: 'Small' }, { label: 'Large' }] }],
@@ -6159,6 +6200,28 @@ describe('ManagerEngine', () => {
       await vi.waitFor(() => expect(backend.specs).toHaveLength(2), { timeout: 8_000 });
       await settled(engine);
       expect(store.state(id).followups).toEqual([]);
+    });
+
+    it.runIf(process.platform === 'linux')('retains distinct same-time worker outcomes before and during a terminal pause', async () => {
+      const engine = followedEngine();
+      const id = await started(engine);
+      await engine.update(id, { autonomous: true, projects: ['alpha'] });
+      const at = later(1);
+      store.updateState(id, state => ({ ...state, follows: { ...state.follows, 'alpha/second': { at } } }));
+      const owner = claimTerminalOwner(store.dir(id), 'alpha', root, '/unused', vi.fn());
+      try {
+        const first = run({ id: 'new-run', status: 'done', finishedAt: at });
+        const second = run({ id: 'second', status: 'done', finishedAt: at });
+        engine.taskChanged('alpha', dataDir(), first, () => undefined);
+        await engine.update(id, { active: false });
+        engine.reconcileProject('alpha', dataDir(), [first, second]);
+        engine.reconcileProject('alpha', dataDir(), [first, second]);
+        expect(store.state(id).followups.map(entry => entry.ledger)).toEqual([
+          `alpha/new-run:success:${at}`, `alpha/second:success:${at}`,
+        ]);
+        expect(cards(id)).toHaveLength(2);
+        expect(backend.specs).toHaveLength(0);
+      } finally { owner.close(); }
     });
 
     it('an inactive manager still gets the card and the note, but no follow-up turn and no alert (spec 2026-11-19-manager-deactivate)', async () => {

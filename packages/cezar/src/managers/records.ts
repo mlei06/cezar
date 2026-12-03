@@ -24,6 +24,38 @@ function includeDispatchedWorkers(tasks: Set<string>, runs: RunRecord[]): void {
   for (const id of tasks) for (const child of childrenOf(runs, id)) tasks.add(child.id);
 }
 
+// An older writer strips unknown fields. Its closed status and free-form history action
+// survive an unrelated edit, including the client's choice about workers already running.
+const withdrawAndFinish = 'withdraw-plan-finish-in-flight';
+
+function planForDisk(plan: ManagerPlan): ManagerPlan {
+  if (plan.status !== 'withdrawn') return plan;
+  const history = [...plan.history];
+  const last = history.at(-1);
+  if (last && plan.finishInFlight) history[history.length - 1] = { ...last, action: withdrawAndFinish };
+  return { ...plan, status: 'done', history };
+}
+
+function restoreWithdrawal(plan: ManagerPlan): ManagerPlan {
+  const last = plan.history.at(-1);
+  if (plan.status !== 'done' || !last || (last.action !== 'withdraw-plan' && last.action !== withdrawAndFinish)) return plan;
+  return { ...plan, status: 'withdrawn', ...(last.action === withdrawAndFinish ? { finishInFlight: true } : {}),
+    history: [...plan.history.slice(0, -1), { ...last, action: 'withdraw-plan' }] };
+}
+
+function noteForDisk(note: ManagerNote): ManagerNote {
+  const [created, ...changes] = note.history;
+  if (!note.requestId || created?.action !== 'create-note') return note;
+  return { ...note, history: [{ ...created, detail: note.requestId }, ...changes] };
+}
+
+function restoreNoteRequest(note: ManagerNote): ManagerNote {
+  const [created, ...changes] = note.history;
+  if (created?.action !== 'create-note' || !created.detail) return note;
+  const { detail: requestId, ...entry } = created;
+  return { ...note, requestId, history: [entry, ...changes] };
+}
+
 export class ProjectManagerRecords {
   private readonly path: string;
   constructor(dataDir: string) {
@@ -32,11 +64,27 @@ export class ProjectManagerRecords {
 
   private read(): ManagerRecords {
     try {
-      return managerRecordsSchema.parse(JSON.parse(readFileSync(this.path, 'utf8')));
+      const data = managerRecordsSchema.parse(JSON.parse(readFileSync(this.path, 'utf8')));
+      return { plans: data.plans.map(restoreWithdrawal), notes: data.notes.map(restoreNoteRequest) };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { plans: [], notes: [] };
       throw error;
     }
+  }
+
+  /** Rewrite any first-generation withdrawal literals before a previous release opens this project. */
+  async prepareRollback(): Promise<void> {
+    await withLifecycleFileLock(`${this.path}.lock`, async () => {
+      const data = this.read();
+      const waiting = data.plans.find(plan => plan.status === 'blocked' && plan.credentialWait);
+      if (waiting) throw new ManagerRecordError(
+        `Plan ${waiting.id} is waiting for a project credential. Resolve or withdraw it before rolling back this project.`, 409);
+      if (data.plans.length || data.notes.length) this.write(data);
+    });
+  }
+
+  private write(data: ManagerRecords): void {
+    atomicWriteJsonSync(this.path, { plans: data.plans.map(planForDisk), notes: data.notes.map(noteForDisk) });
   }
 
   list(managerId?: string): ManagerRecords {
@@ -103,7 +151,7 @@ export class ProjectManagerRecords {
           previousWrite = await readCredentialWrite(command.name);
         }
         const result = applyRecord(data, managerId, command, actor, taskExists, previousWrite);
-        atomicWriteJsonSync(this.path, data);
+        this.write(data);
         await afterWrite?.(result);
         return result;
       });

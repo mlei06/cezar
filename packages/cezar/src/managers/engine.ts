@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, writeFileSync } from 'node:fs';
 import { delimiter, dirname, join, resolve, sep } from 'node:path';
 import { tmpdir } from 'node:os';
-import { eligibleTerminalOwner, nativeNoteRequest, requestsNoteAcknowledgement, syncTerminalDelivery, terminalWakeEnabled } from './terminal-delivery.ts';
+import { eligibleTerminalOwner, nativeNoteRequest, requestsNoteAcknowledgement, scopedTerminalOwner, syncTerminalDelivery, terminalWakeEnabled } from './terminal-delivery.ts';
 import { LifecycleConflictError, withLifecycleFileLock } from '../worktree-lifecycle/store.ts';
 import { MANAGER_LEASE_STALE_MS, takeManagerLease, terminalOwner, type TerminalOwner } from './terminal-owner.ts';
 import {
@@ -973,6 +973,11 @@ export class ManagerEngine {
     return this.deps.store.get(id)?.inactive !== undefined;
   }
 
+  /** A registered terminal retains delivery through a pause; legacy managers summarize missed reports. */
+  private keepsFollowups(manager: Manager): boolean {
+    return manager.followUp !== false && (!manager.inactive || !!scopedTerminalOwner(manager, this.deps.store.dir(manager.id), 'registered'));
+  }
+
   /** A `streaming` message at boot is a turn that died with its process — unless a second cockpit
    *  still holds that manager's lease, in which case the turn is alive over there. False when a
    *  lease kept it from looking at every manager. */
@@ -1371,6 +1376,7 @@ export class ManagerEngine {
     // A toggle alone writes nothing else, and one already in that state is a no-op.
     if (Object.keys(input).every((key) => key === 'active' || key === 'catchUp')) {
       if (input.active !== undefined) this.applyActivity(id, input.active, input.catchUp === true);
+      if (input.active === false) await this.retractPausedInputs(id);
       const generation = this.nextChange(id);
       const summary = await this.summarize(this.deps.store.get(id) ?? current);
       this.emitSummary(id, generation, summary);
@@ -1447,6 +1453,7 @@ export class ManagerEngine {
     // Editing the chain, or "Switch back now", answers with #1 from the next turn.
     if (input.switchToPrimary || chainChanged(current, updated)) this.resetChain(id, updated, input.switchToPrimary === true);
     if (input.active !== undefined && this.applyActivity(id, input.active, input.catchUp === true)) updated = this.deps.store.get(id) ?? updated;
+    if (input.active === false) await this.retractPausedInputs(id);
     // "Use another account" (spec 2026-11-18-inline-account-reconnect): the chat turn the old login
     // failed re-runs on the new one, in a fresh session (the session key follows the account).
     if ((current.agentProfile !== updated.agentProfile || current.runner !== updated.runner) && !updated.inactive) this.retryAuthFailedChat(id);
@@ -1475,8 +1482,8 @@ export class ManagerEngine {
 
   /**
    * Deactivate or reactivate (spec 2026-11-19-manager-deactivate); false when already in that state.
-   * Deactivating stops the turn in flight and drops everything owed a turn; reactivating floors every
-   * due time at now and posts what happened meanwhile. Only `catchUp` buys a model call.
+   * A terminal retains outstanding receipts through a pause. A legacy manager summarizes missed work.
+   * Reactivating starts the next scheduled interval at now.
    */
   private applyActivity(id: string, active: boolean, catchUp = false): boolean {
     const { store } = this.deps;
@@ -1494,13 +1501,15 @@ export class ManagerEngine {
       if (followup) clearTimeout(followup);
       this.followupTimers.delete(id);
       this.interrupt(runtime);
-      this.clearResume(id, false);
-      // Not queued: a queue would burst into N turns on reactivation. The next chat hears them as notes.
-      store.updateState(id, (state) => (state.followups.length === 0 ? state : {
-        ...state,
-        notes: [...state.notes, ...state.followups.map((entry) => followupHeadline(entry.line))].slice(-20),
-        followups: [],
-      }));
+      // Legacy managers summarize missed work. A registered terminal keeps the batch and its retry window.
+      if (!eligibleTerminalOwner(current, store.dir(id), 'registered')) {
+        this.clearResume(id, false);
+        store.updateState(id, (state) => (state.followups.length === 0 ? state : {
+          ...state,
+          notes: [...state.notes, ...state.followups.map((entry) => followupHeadline(entry.line))].slice(-20),
+          followups: [],
+        }));
+      }
       this.pushedAttention.delete(id);
       this.addActivityNotice(id, 'Deactivated by you', { change: 'deactivated' });
     } else {
@@ -1519,6 +1528,7 @@ export class ManagerEngine {
       this.addActivityNotice(id, `Reactivated by you.${meanwhile ? ` While inactive: ${meanwhile}.` : ''}${catchUp ? ' Catching up now.' : ''}`, {
         change: 'reactivated', since, taskUpdates, automationReports, checksSkipped, jobRunsSkipped, catchUp,
       });
+      if (store.state(id).followups.length > 0) this.scheduleFollowup(id);
       if (catchUp) this.enqueue(id, { kind: 'watch', forced: true });
     }
     this.reschedule();
@@ -1561,10 +1571,35 @@ export class ManagerEngine {
 
   // ---- chat --------------------------------------------------------------------------------
 
+  private async retractPausedInputs(id: string): Promise<void> {
+    const { store } = this.deps;
+    const manager = store.get(id);
+    if (!manager?.inactive) return;
+    const owner = scopedTerminalOwner(manager, store.dir(id), 'registered');
+    if (!owner?.threadId) return;
+    const pending = store.messages(id).some(m => m.kind === 'user' && m.terminalDelivery
+      && m.terminalDelivery.status !== 'delivered' && m.terminalDelivery.status !== 'queued');
+    const wake = store.state(id).terminalWake;
+    if (!pending && (!wake || wake.status === 'queued' || wake.turnId)) return;
+    await syncTerminalDelivery(store, id, message => { this.publish(id, message, true); }, async () => {
+      await this.agentSecretEnv(await this.sources(manager));
+    }, () => false, () => this.now(), { generation: owner.generation });
+  }
+
   private syncTerminal(manager: Manager): void {
     const id = manager.id;
     if (this.disposed || this.syncingTerminals.has(id)) return;
-    const maySubmit = () => !this.deps.releaseHoldActive?.() && !this.deps.restartGate?.holding;
+    if (manager.inactive) {
+      this.syncingTerminals.add(id);
+      const retract = this.retractPausedInputs(id);
+      this.settling.add(retract);
+      void retract.catch(() => { /* Reconcile the receipt when the daemon is reachable. */ }).finally(() => {
+        this.syncingTerminals.delete(id);
+        this.settling.delete(retract);
+      });
+      return;
+    }
+    const maySubmit = () => !this.disposed && !this.deps.releaseHoldActive?.() && !this.deps.restartGate?.holding;
     const dir = this.deps.store.dir(id);
     const live = eligibleTerminalOwner(manager, dir);
     const reopen = this.deps.reopenTerminal;
@@ -1588,7 +1623,12 @@ export class ManagerEngine {
           this.terminalRetryAt.set(id, account.until);
           return;
         }
-        await reopen(manager, owner);
+        const current = this.deps.store.get(id);
+        if (this.disposed || !maySubmit() || !current || eligibleTerminalOwner(current, dir, 'recoverable')?.generation !== owner.generation) {
+          this.terminalRetryAt.delete(id);
+          return;
+        }
+        await reopen(current, owner);
         return;
       }
       if (live?.threadId) this.terminalRetryAt.delete(id);
@@ -1850,7 +1890,7 @@ export class ManagerEngine {
       return;
     }
     const observingTerminal = runtime.queue.every(item => item.kind === 'watch')
-      && !!eligibleTerminalOwner(this.deps.store.get(id), this.deps.store.dir(id), this.deps.reopenTerminal ? 'recoverable' : undefined);
+      && !!eligibleTerminalOwner(this.deps.store.get(id), this.deps.store.dir(id), 'registered');
     let release;
     if (observingTerminal) {
       // Only a fenced observation uses this independent lock. The interactive owner keeps the manager lease.
@@ -2582,7 +2622,7 @@ export class ManagerEngine {
       if (store.message(manager.id, messageId)) continue;
       const text = `[[task:${projectId}/${run.id}]] Manager steering ${receipt.id} could not be delivered. ${receipt.reason ?? ''}`.trim();
       const withdrawn = new ProjectManagerRecords(dataDir).withdrawnTasks(manager.id, workerAncestry(run, getRun));
-      if (manager.followUp !== false && !this.inactive(manager.id) && !withdrawn.has(run.id)) {
+      if (this.keepsFollowups(manager) && !withdrawn.has(run.id)) {
         store.updateState(manager.id, (state) => state.followups.some((entry) => entry.ledger === messageId) ? state : ({
           ...state,
           followups: [...state.followups, { ledger: messageId, line: text }],
@@ -2677,7 +2717,7 @@ export class ManagerEngine {
       : event.state === 'done' || event.state === 'review' || event.state === 'needs-you' ? finalAssistantText(dataDir, run.id) : undefined;
     const clipped = final && final.length > TASK_REPORT_TEXT_LIMIT ? `${final.slice(0, TASK_REPORT_TEXT_LIMIT)}…` : final;
     const historyOnly = new ProjectManagerRecords(dataDir).withdrawnTasks(id, workerAncestry(run, getRun)).has(run.id);
-    const shouldWake = !historyOnly && manager.followUp !== false && event.state !== 'cancelled' && !resumes && !this.inactive(id);
+    const shouldWake = !historyOnly && this.keepsFollowups(manager) && event.state !== 'cancelled' && !resumes;
     const ownsBlocker = shouldWake && manager.autonomous && managerAccessOf(manager, projectId) === 'write';
     const important = !historyOnly && !ownsBlocker && (event.state === 'failed' || event.state === 'needs-you');
     const switched = run.agentSwitch?.summary;
@@ -2735,13 +2775,13 @@ export class ManagerEngine {
 
   /** Coalesced: a burst of events, or a tree settling, is one turn. The queue keeps it behind a chat. */
   private scheduleFollowup(id: string, delay = FOLLOWUP_COALESCE_MS): void {
-    if (this.disposed || this.followupTimers.has(id)) return;
+    if (this.disposed || this.inactive(id) || this.followupTimers.has(id)) return;
     const timer = setTimeout(() => {
       this.followupTimers.delete(id);
       const runtime = this.runtime(id);
       if (runtime.deleted || !this.deps.store.get(id) || runtime.queue.some((item) => item.kind === 'followup')) return;
       const manager = this.deps.store.get(id)!;
-      const owner = eligibleTerminalOwner(manager, this.deps.store.dir(id), this.deps.reopenTerminal ? 'recoverable' : undefined);
+      const owner = eligibleTerminalOwner(manager, this.deps.store.dir(id), 'registered');
       if (owner) {
         this.trackTerminalTimer(this.stageTerminalWake(id, 'followup'));
         return;
@@ -2764,7 +2804,7 @@ export class ManagerEngine {
     const { store } = this.deps;
     await withLifecycleFileLock(join(store.dir(id), 'terminal', 'delivery.lock'), async () => {
       const manager = store.get(id);
-      const owner = eligibleTerminalOwner(manager, store.dir(id), kind === 'job' ? 'registered' : this.deps.reopenTerminal ? 'recoverable' : undefined);
+      const owner = eligibleTerminalOwner(manager, store.dir(id), 'registered');
       if (this.disposed || !manager || !owner) return;
       const state = store.state(id);
       if (state.resume && msOf(state.resume.at) > this.now()) return;
@@ -4673,7 +4713,7 @@ export class ManagerEngine {
       ...report.changes.map((change) => `- ${change}`),
     ].join('\n');
     this.postDirect(manager.id, { messageId, turn: 'watch', text, headline, fields: {}, attentionKeys: [] });
-    if (manager.followUp === false || this.inactive(manager.id)) {
+    if (!this.keepsFollowups(manager)) {
       this.addNote(manager.id, `${headline}. Cezar posted the report in this chat.`);
       return true;
     }

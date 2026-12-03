@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -59,6 +59,37 @@ describe('project manager records', () => {
     await expect(apply({ action: 'update-plan', id: plan.id, revision: 3, status: 'active' })).rejects.toMatchObject({ status: 409 });
     await apply({ action: 'create-plan', ...fields, objective: 'Weekly sales' });
     expect(store.withdrawnTasks(manager.managerId).size).toBe(0);
+  });
+
+  it.each([false, true])('keeps a withdrawal closed across a writer that drops new fields (finish in flight %s)', async finishInFlight => {
+    const plan = await apply({ action: 'create-plan', objective: 'Sales', acceptance: 'Review', nextAction: 'Collect',
+      steps: [{ id: 'report', title: 'Compile', taskIds: ['task-1'] }] });
+    const withdrawn = await apply({ action: 'withdraw-plan', id: plan.id, revision: 1, instruction: 'Stop', finishInFlight });
+    const path = join(directory, 'manager-records', 'records.json');
+    const saved = JSON.parse(readFileSync(path, 'utf8'));
+    expect(saved.plans[0].status).toBe('done');
+    delete saved.plans[0].finishInFlight;
+    writeFileSync(path, JSON.stringify(saved));
+    expect(store.list().plans).toEqual([withdrawn]);
+
+    // Convert a records file created by the release that wrote the withdrawn literal directly.
+    writeFileSync(path, JSON.stringify({ plans: [withdrawn], notes: [] }));
+    await store.prepareRollback();
+    expect(JSON.parse(readFileSync(path, 'utf8')).plans[0].status).toBe('done');
+    expect(store.list().plans).toEqual([withdrawn]);
+  });
+
+  it('retains a project credential subscription when a rollback is requested', async () => {
+    const plan = await apply({ action: 'create-plan', objective: 'Totals', acceptance: 'Check', nextAction: 'Read supplier',
+      steps: [{ id: 'read', title: 'Read' }] });
+    await store.apply(manager.managerId, { action: 'wait-for-credential', id: plan.id, revision: 1, name: 'SUPPLIER' },
+      manager, () => true, undefined, async () => null);
+    const waiting = store.list();
+    await expect(store.prepareRollback()).rejects.toMatchObject({ status: 409 });
+    expect(store.list()).toEqual(waiting);
+    await apply({ action: 'withdraw-plan', id: plan.id, revision: 2, instruction: 'Cancel', finishInFlight: false });
+    await store.prepareRollback();
+    expect(store.list().plans[0]?.status).toBe('withdrawn');
   });
 
   it('rejects cycles and serializes concurrent writes against the expected revision', async () => {

@@ -23,13 +23,14 @@ import { runManagerCommand } from './manager-cli.ts';
 import { managerSystemPrompt } from './prompts.ts';
 import { ProjectManagerRecords, managerRecordPointers } from './records.ts';
 import { ManagerStore } from './store.ts';
+import { rollbackTerminal } from './terminal-rollback.ts';
 import { claimTerminalOwner, liveTerminalOwner, terminalOwner, terminalRecoveryArgs } from './terminal-owner.ts';
 
-const help = 'cezar manager terminal install | remove | open [Codex options] | shell';
+const help = 'cezar manager terminal install | remove | rollback | open [Codex options] | shell';
 const hookSettings = z.object({ hooks: z.record(z.string(), z.unknown()).optional() }).passthrough();
 const hookGroup = z.object({ hooks: z.array(z.unknown()) }).passthrough();
 const sessionEvent = z.object({ hook_event_name: z.literal('SessionStart'), session_id: z.string().uuid(), cwd: z.string() });
-export async function terminalProject(cwd: string) {
+export async function terminalProject(cwd: string, mode?: 'rollback') {
   const root = await realpath(cwd);
   const config = await loadWorkspaceConfig();
   const projects = config.projects.filter((p) => p.root === root);
@@ -43,7 +44,7 @@ export async function terminalProject(cwd: string) {
   const store = new ManagerStore();
   const managers = store.list().filter((m) => m.projects !== 'all' && m.projects.length === 1 && m.projects[0] === project.id);
   const manager = managers.length === 1 ? managers[0] : undefined;
-  if (!manager || manager.inactive || !manager.autonomous || managerAccessOf(manager, project.id) !== 'write') return;
+  if (!manager || (manager.inactive && mode !== 'rollback') || !manager.autonomous || managerAccessOf(manager, project.id) !== 'write') return;
   return { root, config, project, manager, dir: store.dir(manager.id) };
 }
 
@@ -160,7 +161,12 @@ export async function runTerminalCommand(args: string[]): Promise<number> {
   if (!command || command === '--help') { console.log(help); return 0; }
   if (command === 'auto' && (!process.stdin.isTTY || !process.stdout.isTTY || !terminalRecoveryArgs(rest))) return runCodex(rest);
   const insideAgent = process.env.CEZ_TASK_ID || process.env.CEZ_RUN_ID || process.env.CEZ_MANAGER_ID || process.env.CODEX_THREAD_ID || process.env.CLAUDECODE;
-  const project = !insideAgent && process.platform === 'linux' ? await terminalProject(process.cwd()) : undefined;
+  const project = !insideAgent && process.platform === 'linux' ? await terminalProject(process.cwd(), command === 'rollback' ? 'rollback' : undefined) : undefined;
+  if (command === 'rollback') {
+    if (!project || rest.length) throw new Error('Run manager terminal rollback from its registered project root.');
+    await rollbackTerminal(project.manager.id, project.root, () => configureTerminalHook(project.root, 'remove'));
+    return 0;
+  }
   if (command === 'install' || command === 'remove') {
     if (rest.length) throw new Error(help);
     // Removal also works after deactivation or unregistering.

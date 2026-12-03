@@ -9,6 +9,7 @@ import { WebSocketServer } from 'ws';
 import type { ManagerMessage } from '@open-mercato/cezar-contract';
 import { ManagerStore } from './store.ts';
 import { claimTerminalOwner, liveTerminalOwner, terminalRecoveryArgs } from './terminal-owner.ts';
+import { rollbackTerminal } from './terminal-rollback.ts';
 import { nativeNoteRequest, syncTerminalDelivery } from './terminal-delivery.ts';
 
 let home: string;
@@ -22,6 +23,8 @@ const queued: Array<{ id: string; clientUserMessageId: string }> = [];
 const startedReceipts: string[] = [];
 const turns: Array<{ id: string; status: string; items: unknown[] }> = [];
 let dropReceipt = false;
+let turnsListReady = true;
+let beforeQueueDelete: (() => void) | undefined;
 let beforeQueueList: (() => void) | undefined;
 const previous = process.env.CEZ_HOME;
 const linux = it.runIf(process.platform === 'linux');
@@ -45,7 +48,9 @@ beforeEach(async () => {
     autonomous: true, cronMinutes: 15, jobs: [], createdAt: now, updatedAt: now }]);
   startedReceipts.length = turns.length = queued.length = 0;
   dropReceipt = false;
+  turnsListReady = true;
   beforeQueueList = undefined;
+  beforeQueueDelete = undefined;
   const path = join(home, 'daemon.sock');
   endpoint = createServer();
   daemon = new WebSocketServer({ server: endpoint });
@@ -55,11 +60,22 @@ beforeEach(async () => {
     let result;
     switch (method) {
       case 'initialize': result = {}; break;
-      case 'thread/turns/list': result = { data: params.threadId === threadId ? turns : [], nextCursor: null }; break;
+      case 'thread/turns/list':
+        if (!turnsListReady) { ws.send(JSON.stringify({ id: requestId, error: { message: 'list_turns is not supported yet' } })); return; }
+        result = { data: params.threadId === threadId ? turns : [], nextCursor: null };
+        break;
+      case 'thread/read': result = { thread: { turns: [...turns].reverse() } }; break;
       case 'thread/queue/list':
         beforeQueueList?.();
         result = { data: queued, nextCursor: null };
         break;
+      case 'thread/queue/delete': {
+        beforeQueueDelete?.();
+        const index = queued.findIndex(item => item.id === params.queuedSubmissionId);
+        if (index !== -1) queued.splice(index, 1);
+        result = { deleted: index !== -1 };
+        break;
+      }
       case 'thread/queue/start': {
         const first = queued.shift();
         if (!first || first.id !== params.queuedSubmissionId) throw new Error('Only the head can start');
@@ -155,6 +171,69 @@ linux('resumes a confirmed client input left in the native queue after an interr
   await sync();
   expect(startedReceipts).toEqual([receipt.id]);
   expect(store.message(id, input)).toMatchObject({ terminalDelivery: { status: 'accepted', receiptId: receipt.id } });
+});
+
+linux('rolls a paused terminal back to the old chat replay without stealing an unrelated native input', async () => {
+  const accepted = chat('Accepted native instruction');
+  await sync();
+  const waiting = chat('Locally queued instruction');
+  const foreign = { id: randomUUID(), clientUserMessageId: randomUUID() };
+  queued.unshift(foreign);
+  turnsListReady = false;
+  store.update(id, manager => ({ ...manager, inactive: { since: new Date().toISOString() } }));
+  const removeHook = vi.fn(async () => {});
+  await expect(rollbackTerminal(id, home, removeHook)).rejects.toThrow('Exit the manager terminal');
+  owner.close();
+  await rollbackTerminal(id, home, removeHook);
+  await rollbackTerminal(id, home, removeHook);
+  expect(queued).toEqual([foreign]);
+  expect(startedReceipts).toEqual([]);
+  expect(store.state(id).resume?.chat).toEqual({
+    text: 'Accepted native instruction\n\nLocally queued instruction', messageIds: [accepted, waiting], paths: [],
+  });
+  expect(new ManagerStore().messages(id).map(message => message.id)).toEqual([accepted, waiting]);
+  expect(store.get(id)?.inactive).toBeDefined();
+});
+
+linux('returns a deleted native receipt to Cezar when the client resumes during deletion', async () => {
+  const input = chat('Accepted native instruction');
+  await sync();
+  store.update(id, manager => ({ ...manager, inactive: { since: new Date().toISOString() } }));
+  beforeQueueDelete = () => store.update(id, ({ inactive: _, ...manager }) => manager);
+  await syncTerminalDelivery(store, id, message => { store.persistMessage(id, message); },
+    undefined, () => false, Date.now, { generation: owner.generation });
+  expect(queued).toEqual([]);
+  expect(store.message(id, input)).toMatchObject({ terminalDelivery: { status: 'queued' } });
+  await sync();
+  expect(queued.map(row => row.clientUserMessageId)).toEqual([input]);
+});
+
+linux('leaves an owed scheduled job with its existing execution policy during rollback', async () => {
+  const job = { id: 'daily', name: 'Totals', prompt: 'Verify totals', everyMinutes: 15, enabled: true };
+  const now = new Date().toISOString();
+  store.update(id, manager => ({ ...manager, jobs: [job], inactive: { since: now } }));
+  store.updateState(id, state => ({ ...state, terminalWake: { id: randomUUID(), generation: owner.generation,
+    ledgers: [], text: job.prompt, status: 'queued', job: { id: job.id, name: job.name, runAt: now } } }));
+  owner.close();
+  const removeHook = vi.fn(async () => {});
+  await expect(rollbackTerminal(id, home, removeHook)).rejects.toThrow('scheduled job');
+  expect(removeHook).not.toHaveBeenCalled();
+  expect(store.state(id).terminalWake?.job?.id).toBe(job.id);
+  expect(store.state(id).resume).toBeUndefined();
+});
+
+linux('keeps an ambiguous receipt with its original consumer across a rollback attempt', async () => {
+  const input = chat('Check the report');
+  dropReceipt = true;
+  await expect(sync()).rejects.toThrow();
+  queued.length = 0;
+  store.update(id, manager => ({ ...manager, inactive: { since: new Date().toISOString() } }));
+  owner.close();
+  const removeHook = vi.fn(async () => {});
+  await expect(rollbackTerminal(id, home, removeHook)).rejects.toThrow('receipt or completed turn');
+  expect(removeHook).not.toHaveBeenCalled();
+  expect(store.state(id).resume).toBeUndefined();
+  expect(store.message(id, input)).toMatchObject({ terminalDelivery: { status: 'submitting' } });
 });
 
 linux('retains an ambiguous submission without repeating it', async () => {

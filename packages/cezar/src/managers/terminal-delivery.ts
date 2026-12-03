@@ -15,7 +15,14 @@ type Delivery = NonNullable<User['terminalDelivery']>;
 export function eligibleTerminalOwner(
   manager: Manager | undefined, dir: string, includeClosed?: 'recoverable' | 'registered',
 ): TerminalOwner | undefined {
-  if (!manager?.autonomous || manager.inactive || manager.projects === 'all' || manager.projects.length !== 1) return;
+  if (!manager || manager.inactive) return;
+  return scopedTerminalOwner(manager, dir, includeClosed);
+}
+
+export function scopedTerminalOwner(
+  manager: Manager, dir: string, includeClosed?: 'recoverable' | 'registered',
+): TerminalOwner | undefined {
+  if (!manager.autonomous || manager.projects === 'all' || manager.projects.length !== 1) return;
   const live = liveTerminalOwner(dir);
   const owner = live ?? (includeClosed && terminalOwner(dir));
   if (!live && (!owner || !hasTerminalHook(owner.root) || (includeClosed === 'recoverable' && !owner.recovery?.policy))) return;
@@ -51,9 +58,15 @@ export async function nativeNoteRequest(store: ManagerStore, id: string, noteId:
 export async function syncTerminalDelivery(
   store: ManagerStore, id: string, publish: (message: ManagerMessage) => void,
   prepareTranscript?: () => Promise<void>, maySubmit: () => boolean = () => true, now = Date.now,
+  paused?: { generation: string; rollback?: true },
 ) {
   const dir = store.dir(id);
-  const current = () => eligibleTerminalOwner(store.get(id), dir);
+  const current = () => {
+    const manager = store.get(id);
+    if (!paused) return eligibleTerminalOwner(manager, dir);
+    const owner = manager?.inactive && terminalOwner(dir);
+    return owner?.generation === paused.generation ? owner : undefined;
+  };
   const initial = current();
   if (!initial?.threadId) return;
   await withLifecycleFileLock(join(dir, 'terminal', 'delivery.lock'), async () => {
@@ -114,6 +127,9 @@ export async function syncTerminalDelivery(
         if (cursors[sourceThread] && page.turnIds.includes(cursors[sourceThread]!)) break;
         cursor = page.nextCursor;
       } while (cursor);
+      if (paused?.rollback && pages.some(page => page.activeTurns.length > 0)) {
+        throw new Error('A native turn is still running. Wait for it to settle before rollback.');
+      }
       if (sourceThread === threadId) foregroundInterrupted = pages[0]?.latestStatus === 'interrupted';
       const latest = pages[0]?.completedTurns[0];
       for (const page of pages.reverse()) {
@@ -146,7 +162,19 @@ export async function syncTerminalDelivery(
       for (const message of store.messages(id)) {
         if (message.kind !== 'user' || !message.terminalDelivery) continue;
         const delivery = message.terminalDelivery;
-        if (delivery.status === 'delivered' || delivery.status === 'accepted') continue;
+        if (delivery.status === 'delivered') continue;
+        if (paused && delivery.status !== 'queued' && delivery.threadId) {
+          const receiptId = await terminal.queuedReceipt(delivery.threadId, message.id);
+          verifyOwner();
+          if (receiptId && (!delivery.receiptId || receiptId === delivery.receiptId)
+            && await terminal.deleteQueued(delivery.threadId, receiptId)) {
+            // The daemon has removed this receipt. A concurrent resume must see the input
+            // back in Cezar even if pause ended during the RPC. Delivery still holds the lock.
+            publish({ ...message, terminalDelivery: { status: 'queued', generation: delivery.generation } });
+          }
+          continue;
+        }
+        if (delivery.status === 'accepted') continue;
         if (delivery.status === 'submitting' || delivery.status === 'uncertain') {
           if (!delivery.threadId) continue;
           const receiptId = await terminal.queuedReceipt(delivery.threadId, message.id);
@@ -155,7 +183,7 @@ export async function syncTerminalDelivery(
           continue;
         }
         const live = current();
-        if (!maySubmit() || live?.generation !== owner.generation || live.threadId !== threadId) continue;
+        if (paused || !maySubmit() || live?.generation !== owner.generation || live.threadId !== threadId) continue;
         const target = { generation: owner.generation, threadId };
         const paths = message.attachments?.map(file => join(store.attachmentsDir(id), file.file)) ?? [];
         const content = [message.text, ...(paths.length ? ['Attached files:', ...paths] : [])].filter(Boolean).join('\n');
@@ -164,7 +192,7 @@ export async function syncTerminalDelivery(
         sent(message, { ...target, status: 'accepted', receiptId });
       }
       const wake = store.state(id).terminalWake;
-      if (foregroundInterrupted && maySubmit()) {
+      if (!paused && foregroundInterrupted && maySubmit()) {
         const receipts = new Map<string, string>();
         for (const message of store.messages(id)) {
           if (message.kind !== 'user') continue;
@@ -185,7 +213,17 @@ export async function syncTerminalDelivery(
       if (!wake || live?.generation !== owner.generation || live.threadId !== threadId) return;
       const updateWake = (change: Partial<typeof wake>) => store.updateState(id, state => state.terminalWake?.id === wake.id
         ? { ...state, terminalWake: { ...state.terminalWake, ...change } } : state);
+      if (paused && wake.status !== 'queued' && !wake.turnId && wake.threadId) {
+        const receiptId = await terminal.queuedReceipt(wake.threadId, wake.id);
+        verifyOwner();
+        if (receiptId && (!wake.receiptId || wake.receiptId === receiptId)
+          && await terminal.deleteQueued(wake.threadId, receiptId)) {
+          updateWake({ status: 'queued', receiptId: undefined, threadId: undefined });
+        }
+        return;
+      }
       if (wake.status === 'queued') {
+        if (paused) return;
         if (!terminalWakeEnabled(store.get(id), wake)) {
           store.updateState(id, state => state.terminalWake?.id === wake.id ? { ...state, terminalWake: undefined } : state);
           return;
@@ -208,5 +246,5 @@ export async function syncTerminalDelivery(
         else if (wake.status !== 'uncertain') updateWake({ status: 'uncertain' });
       }
     }, owner.socket);
-  }, { wait: false });
+  }, { wait: !!paused });
 }

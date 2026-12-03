@@ -112,6 +112,12 @@ export class CodexTerminal {
     }
   }
 
+  async deleteQueued(threadId: string, receiptId: string): Promise<boolean> {
+    return z.object({ deleted: z.boolean() }).parse(await this.rpc.request('thread/queue/delete', {
+      threadId, queuedSubmissionId: receiptId,
+    })).deleted;
+  }
+
   async queuedReceipt(threadId: string, clientId: string): Promise<string | undefined> {
     let cursor: string | null = null;
     do {
@@ -126,7 +132,13 @@ export class CodexTerminal {
   async messages(threadId: string, cursor: string | null = null, sortDirection: 'asc' | 'desc' = 'asc') {
     const response = await this.rpc.request('thread/turns/list', {
       threadId, cursor, limit: 10, sortDirection, itemsView: 'full',
-    }).catch((error: unknown) => {
+    }).catch(async (error: unknown) => {
+      // On the first live turn 0.172 can expose thread/read before the paginated log is ready.
+      if (error instanceof Error && error.message.includes('list_turns is not supported yet')) {
+        const result = await this.rpc.request('thread/read', { threadId, includeTurns: true });
+        const { turns } = z.object({ turns: turnPage.shape.data }).parse(result.thread);
+        return { data: sortDirection === 'desc' ? turns.reverse() : turns, nextCursor: null };
+      }
       if (error instanceof Error && error.message.includes('unavailable before first user message')) {
         return { data: [], nextCursor: null };
       }
