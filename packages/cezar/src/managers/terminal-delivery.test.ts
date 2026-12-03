@@ -8,7 +8,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { WebSocketServer } from 'ws';
 import type { ManagerMessage } from '@open-mercato/cezar-contract';
 import { ManagerStore } from './store.ts';
-import { claimTerminalOwner, liveTerminalOwner } from './terminal-owner.ts';
+import { claimTerminalOwner, liveTerminalOwner, terminalRecoveryArgs } from './terminal-owner.ts';
 import { syncTerminalDelivery } from './terminal-delivery.ts';
 
 let home: string;
@@ -178,4 +178,14 @@ linux('loads redaction values only when new native text is ready to publish', as
   expect(prepare).toHaveBeenCalledTimes(1);
   expect(publish).toHaveBeenCalledTimes(1);
   expect(JSON.stringify(store.messages(id))).not.toContain('private-test-token');
+});
+
+it('saves only reproducible terminal settings for unattended recovery', () => {
+  expect(terminalRecoveryArgs([])).toEqual([]);
+  const options = ['--sandbox', 'read-only', '--ask-for-approval', 'never', '-m', 'fixture-model'];
+  expect(terminalRecoveryArgs(options)).toEqual(options);
+  for (const unsafe of [
+    ['a private client prompt'], ['--remote', 'https://another-host'], ['-C', '/other'],
+    ['-c', 'provider.secret="fixture-token"'], ['--sandbox'], ['constructor', 'value'],
+  ]) expect(terminalRecoveryArgs(unsafe)).toBeUndefined();
 });

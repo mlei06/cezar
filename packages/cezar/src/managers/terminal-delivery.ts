@@ -5,15 +5,18 @@ import { managerAccessOf, type Manager, type ManagerMessage } from '@open-mercat
 import { withLifecycleFileLock } from '../worktree-lifecycle/store.ts';
 import { atomicWriteJsonSync } from '../workspace/config.ts';
 import { withCodexTerminal, type CodexTerminal, type CodexTerminalMessage } from './codex-terminal.ts';
-import { liveTerminalOwner, type TerminalOwner } from './terminal-owner.ts';
+import { hasTerminalHook } from './terminal-hook.ts';
+import { liveTerminalOwner, terminalOwner, type TerminalOwner } from './terminal-owner.ts';
 import type { ManagerStore } from './store.ts';
 
 type User = Extract<ManagerMessage, { kind: 'user' }>;
 type Delivery = NonNullable<User['terminalDelivery']>;
 
-export function eligibleTerminalOwner(manager: Manager | undefined, dir: string): TerminalOwner | undefined {
+export function eligibleTerminalOwner(manager: Manager | undefined, dir: string, recover = false): TerminalOwner | undefined {
   if (!manager?.autonomous || manager.inactive || manager.projects === 'all' || manager.projects.length !== 1) return;
-  const owner = liveTerminalOwner(dir);
+  const live = liveTerminalOwner(dir);
+  const owner = live ?? (recover ? terminalOwner(dir) : undefined);
+  if (!live && (!owner?.recovery?.policy || !hasTerminalHook(owner.root))) return;
   if (owner && manager.projects[0] === owner.projectId && managerAccessOf(manager, owner.projectId) === 'write') return owner;
 }
 

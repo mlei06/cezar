@@ -20,6 +20,7 @@ export function takeManagerLease(dir: string, onCompromised: () => void): () => 
 const ownerSchema = z.object({
   generation: z.string().uuid(), projectId: z.string(), root: z.string(), socket: z.string(),
   pid: z.number().int().positive(), processBirth: z.string(), startedAt: z.string(),
+  recovery: z.object({ args: z.array(z.string()), policy: z.string().optional(), resume: z.string().uuid().optional() }).optional(),
   threads: z.array(z.string().uuid()), threadId: z.string().uuid().optional(), endedAt: z.string().optional(),
 });
 export type TerminalOwner = z.infer<typeof ownerSchema>;
@@ -55,17 +56,42 @@ export function liveTerminalOwner(dir: string): TerminalOwner | undefined {
   return owner && !owner.endedAt && processBirth(owner.pid) === owner.processBirth ? owner : undefined;
 }
 
-export function claimTerminalOwner(dir: string, projectId: string, root: string, socket: string, onLost: () => void) {
+/** Prompts and arbitrary config can contain credentials or change the launch target. Only persist reproducible options. */
+export function terminalRecoveryArgs(args: readonly string[]): string[] | undefined {
+  const flags: Readonly<Record<string, RegExp>> = {
+    '--sandbox': /^(read-only|workspace-write|danger-full-access)$/, '-s': /^(read-only|workspace-write|danger-full-access)$/,
+    '--ask-for-approval': /^(untrusted|on-request|never)$/, '-a': /^(untrusted|on-request|never)$/,
+    '--model': /^[a-zA-Z0-9._-]+$/, '-m': /^[a-zA-Z0-9._-]+$/,
+    '--profile': /^[a-zA-Z0-9._-]+$/, '-p': /^[a-zA-Z0-9._-]+$/,
+    '-c': /^model_reasoning_effort="(low|medium|high|xhigh)"$/,
+  };
+  for (let i = 0; i < args.length; i += 2) {
+    const value = args[i + 1];
+    if (!value || !Object.hasOwn(flags, args[i]!) || !flags[args[i]!]!.test(value)) return;
+  }
+  return [...args];
+}
+
+export function claimTerminalOwner(dir: string, projectId: string, root: string, socket: string, onLost: () => void,
+  recovery?: TerminalOwner['recovery'], expectedGeneration?: string) {
   const birth = processBirth(process.pid);
   if (!birth) throw new Error('Cannot establish terminal process identity on this host');
   let valid = true;
-  const release = takeManagerLease(dir, () => { valid = false; onLost(); });
+
   const owner: TerminalOwner = {
     generation: randomUUID(), projectId, root, socket, pid: process.pid, processBirth: birth,
-    startedAt: new Date().toISOString(), threads: [],
+    startedAt: new Date().toISOString(), threads: [], recovery,
   };
   const persist = () => atomicWriteJsonSync(generationFile(dir, owner.generation), owner);
+  const release = takeManagerLease(dir, () => {
+    valid = false;
+    owner.endedAt = new Date().toISOString();
+    try { persist(); } finally { onLost(); }
+  });
   try {
+    if (expectedGeneration && terminalOwner(dir)?.generation !== expectedGeneration) {
+      throw new Error('Another terminal has already taken ownership.');
+    }
     persist();
     atomicWriteJsonSync(join(dir, 'terminal', 'current.json'), owner.generation);
   } catch (error) {
@@ -75,12 +101,13 @@ export function claimTerminalOwner(dir: string, projectId: string, root: string,
   return {
     generation: owner.generation,
     /** Only the launcher that holds this connection writes this generation's file. */
-    bind(threadId: string | undefined) {
+    bind(threadId: string | undefined, policy?: string) {
       if (!valid) throw new Error('Terminal ownership expired');
       if (threadId !== undefined) {
         z.string().uuid().parse(threadId);
         if (!owner.threads.includes(threadId)) owner.threads.push(threadId);
       }
+      if (owner.recovery && threadId) owner.recovery.policy = policy;
       owner.threadId = threadId;
       persist();
     },

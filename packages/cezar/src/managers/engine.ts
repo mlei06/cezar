@@ -3,7 +3,7 @@ import { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readF
 import { delimiter, dirname, join, resolve, sep } from 'node:path';
 import { tmpdir } from 'node:os';
 import { eligibleTerminalOwner, syncTerminalDelivery } from './terminal-delivery.ts';
-import { MANAGER_LEASE_STALE_MS, takeManagerLease } from './terminal-owner.ts';
+import { MANAGER_LEASE_STALE_MS, takeManagerLease, type TerminalOwner } from './terminal-owner.ts';
 import {
   isImageMediaType,
   managerAccessOf,
@@ -226,6 +226,7 @@ export interface ManagerEngineDeps {
   /** Settings → Resources' auto-resume switch; off keeps a usage limit a plain failure. Absent = on. */
   autoResume?: () => boolean;
   releaseHoldActive?: () => boolean;
+  reopenTerminal?: (manager: Manager, owner: TerminalOwner) => Promise<void>;
   factoryWeeklyReport?: (project: ManagerProjectSource, now: Date) => Promise<{ name: string; text: string }>;
   /** Raises the OS notification; absent where there is nobody at the machine. */
   notifySystem?: (title: string, body: string) => void;
@@ -734,6 +735,7 @@ export class ManagerEngine {
   private recoveryTimer?: NodeJS.Timeout;
   private terminalTimer?: NodeJS.Timeout;
   private readonly syncingTerminals = new Set<string>();
+  private readonly terminalRetryAt = new Map<string, number>();
   /** Managers `recover` could not lease: swept by whichever lease this process takes first. */
   private readonly unrecovered = new Set<string>();
   private started = false;
@@ -973,7 +975,10 @@ export class ManagerEngine {
         this.publish(id, { ...message, status: 'failed', result: 'cezar restarted before this finished. Check it before trying again.' }, true);
       }
     }
-    if (!answering && messages.at(-1)?.kind === 'user') this.addNotice(id, 'cezar restarted before answering this. Send it again if you still need it.');
+    const last = messages.at(-1);
+    if (!answering && last?.kind === 'user' && !last.terminalDelivery && !last.id.startsWith('terminal:')) {
+      this.addNotice(id, 'cezar restarted before answering this. Send it again if you still need it.');
+    }
     this.collapseDuplicateCards(id);
   }
 
@@ -1512,10 +1517,33 @@ export class ManagerEngine {
 
   private syncTerminal(manager: Manager): void {
     const id = manager.id;
-    if (this.disposed || this.syncingTerminals.has(id) || this.deps.releaseHoldActive?.()
-      || !eligibleTerminalOwner(manager, this.deps.store.dir(id))) return;
+    if (this.disposed || this.syncingTerminals.has(id) || this.deps.releaseHoldActive?.()) return;
+    const dir = this.deps.store.dir(id);
+    const live = eligibleTerminalOwner(manager, dir);
+    const reopen = this.deps.reopenTerminal;
+    const owner = live ?? (reopen && eligibleTerminalOwner(manager, dir, true));
+    if (!owner) return;
+    if (!live && ((this.terminalRetryAt.get(id) ?? 0) > this.now() || this.deps.restartGate?.holding)) return;
     this.syncingTerminals.add(id);
     const sync = (async () => {
+      if (!live && reopen) {
+        const state = this.deps.store.state(id);
+        const hasWork = (manager.followUp !== false && state.followups.length > 0)
+          || this.deps.store.messages(id).some(m => m.kind === 'user' && m.terminalDelivery && m.terminalDelivery.status !== 'delivered');
+        if (!hasWork) return;
+        // Give the new TUI time to attach. A crash can also leave the old lease until its timeout.
+        this.terminalRetryAt.set(id, this.now() + MANAGER_LEASE_STALE_MS);
+        const source = (await this.sources(manager)).find(project => project.id === owner.projectId && project.root === owner.root && project.available);
+        if (!source) return;
+        const account = await this.deps.accountLimit?.('codex', manager.agentProfile, source.root);
+        if (account?.until && account.until > this.now()) {
+          this.terminalRetryAt.set(id, account.until);
+          return;
+        }
+        await reopen(manager, owner);
+        return;
+      }
+      if (live?.threadId) this.terminalRetryAt.delete(id);
       await syncTerminalDelivery(this.deps.store, id, (message) => {
         this.publish(id, message, true);
         this.emitChange(id);
@@ -1568,7 +1596,7 @@ export class ManagerEngine {
     const files = attachments.map((attachment) => this.deps.store.saveAttachment(id, attachment, seq));
     const messageId = randomUUID();
     const manager = this.deps.store.get(id)!;
-    const terminal = !native && eligibleTerminalOwner(manager, this.deps.store.dir(id));
+    const terminal = !native && eligibleTerminalOwner(manager, this.deps.store.dir(id), !!this.deps.reopenTerminal);
     this.publish(id, {
       ...(terminal ? { terminalDelivery: { status: 'queued' as const, generation: terminal.generation } } : {}),
       id: messageId,
@@ -2609,7 +2637,7 @@ export class ManagerEngine {
       const runtime = this.runtime(id);
       if (runtime.deleted || !this.deps.store.get(id) || runtime.queue.some((item) => item.kind === 'followup')) return;
       const manager = this.deps.store.get(id)!;
-      const owner = eligibleTerminalOwner(manager, this.deps.store.dir(id));
+      const owner = eligibleTerminalOwner(manager, this.deps.store.dir(id), !!this.deps.reopenTerminal);
       if (owner) {
         const state = this.deps.store.state(id);
         if (manager.followUp === false || !state.followups.length || (state.resume && msOf(state.resume.at) > this.now())) return;

@@ -72,6 +72,7 @@ import {
 } from '@open-mercato/cezar-contract';
 import { describeAction, ensureManagerShim, ManagerEngine, MANAGER_INACTIVE, type ManagerEngineDeps } from '../managers/engine.ts';
 import { ManagerRecordError, ProjectManagerRecords } from '../managers/records.ts';
+import { terminalRecoveryProgram } from '../managers/terminal-hook.ts';
 import { eligibleTerminalOwner } from '../managers/terminal-delivery.ts';
 import { readColdRuns, type ManagerProjectSource } from '../managers/snapshot.ts';
 import { ManagerStore } from '../managers/store.ts';
@@ -10216,6 +10217,19 @@ export function createAppParts(deps: ServerDeps) {
   deps.onDispose?.(() => phonePairing.dispose());
   const managerEngine = new ManagerEngine({
     store: managerStore,
+    reopenTerminal: async (manager, owner) => {
+      if (operatorTerminalRefusal(undefined)) return;
+      const runId = managerTerminalOwner(manager.id);
+      if (terminalSessions.listFor(runId).some(session => session.exitCode === null)) return;
+      const account = await handoffEnv('codex', manager.agentProfile);
+      if ('error' in account) throw new Error(account.error);
+      const result = await terminalSessions.create({
+        runId, cwd: owner.root, label: 'Project manager · Codex', program: terminalRecoveryProgram(owner.generation),
+        env: { ...account.env, CODEX_THREAD_ID: '', CLAUDECODE: '', CEZ_MANAGER_ID: '', CEZ_TASK_ID: '', CEZ_RUN_ID: '' },
+      });
+      if (!result.ok) throw new Error(result.reason);
+      registerTerminalTopic(result.session.id);
+    },
     // Every manager acts like the user's own agent, and every project gets one (opt out with 0).
     autonomousDefault: process.env.CEZ_MANAGER_AUTONOMOUS_DEFAULT !== '0',
     autoProjectManagers: process.env.CEZ_AUTO_PROJECT_MANAGERS !== '0',
@@ -10557,7 +10571,7 @@ export function createAppParts(deps: ServerDeps) {
   };
   const MANAGER_NOT_FOUND = { error: 'manager not found' } as const;
 
-  const managerTerminalOwner = (id: string) => `manager-native:${id}`;
+  function managerTerminalOwner(id: string) { return `manager-native:${id}`; }
   const managerTerminalParams = managerIdParamSchema.extend({ sessionId: projectTerminalSessionParamsSchema.shape.sessionId });
   const managerTerminalFor = (id: string, sessionId: string) =>
     terminalSessions.get(sessionId)?.runId === managerTerminalOwner(id);

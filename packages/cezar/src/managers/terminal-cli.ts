@@ -3,7 +3,7 @@ import { once } from 'node:events';
 import { existsSync } from 'node:fs';
 import { lstat, readFile, realpath, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { commandPrefix, hookCommand, hasTerminalHook } from './terminal-hook.ts';
 import { z } from 'zod';
 import { managerAccessOf } from '@open-mercato/cezar-contract';
 import { resolveCodexExecutable } from '../core/codex-app-server-transport.ts';
@@ -19,19 +19,12 @@ import { runManagerCommand } from './manager-cli.ts';
 import { managerSystemPrompt } from './prompts.ts';
 import { ProjectManagerRecords, managerRecordPointers } from './records.ts';
 import { ManagerStore } from './store.ts';
-import { claimTerminalOwner, liveTerminalOwner, terminalOwner } from './terminal-owner.ts';
+import { claimTerminalOwner, liveTerminalOwner, terminalOwner, terminalRecoveryArgs } from './terminal-owner.ts';
 
 const help = 'cezar manager terminal install | remove | open [Codex options] | shell';
 const hookSettings = z.object({ hooks: z.record(z.string(), z.unknown()).optional() }).passthrough();
 const hookGroup = z.object({ hooks: z.array(z.unknown()) }).passthrough();
 const sessionEvent = z.object({ hook_event_name: z.literal('SessionStart'), session_id: z.string().uuid(), cwd: z.string() });
-const entrypoint = fileURLToPath(new URL(import.meta.url.endsWith('.ts') ? '../index.ts' : '../index.js', import.meta.url));
-
-function commandPrefix() {
-  // Only the tsx loader is needed to run the source checkout. Other execArgv belong to the parent.
-  return [process.execPath, ...(entrypoint.endsWith('.ts') ? ['--import', import.meta.resolve('tsx')] : []), entrypoint];
-}
-
 export async function terminalProject(cwd: string) {
   const root = await realpath(cwd);
   const config = await loadWorkspaceConfig();
@@ -64,10 +57,6 @@ export async function terminalToolEnvironment(root: string, env: NodeJS.ProcessE
   if (response.status === 409 || response.status === 404) return;
   if (response.status !== 204) throw new Error(`The local cockpit could not verify terminal ownership (HTTP ${response.status}).`);
   return { ...env, CEZ_API_URL: origin, CEZ_MANAGER_ID: project.manager.id, CEZ_MANAGER_TURN: 'chat' };
-}
-
-function hookCommand() {
-  return `CEZ_HOME=${shellQuote(cezarHomeDir())} ${commandPrefix().map(shellQuote).join(' ')} manager terminal context`;
 }
 
 async function configureHook(root: string, install: boolean) {
@@ -121,10 +110,10 @@ async function emitContext() {
   process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext } }));
 }
 
-async function runCodex(args: string[]) {
-  const child = spawn(resolveCodexExecutable(), args, { stdio: 'inherit' });
-  const [code, signal] = await once(child, 'exit') as [number | null, NodeJS.Signals | null];
-  return code ?? (signal === 'SIGINT' ? 130 : 1);
+async function runCodex(args: string[], signal?: AbortSignal) {
+  const child = spawn(resolveCodexExecutable(), args, { stdio: 'inherit', signal });
+  const [code, exitSignal] = await once(child, 'exit') as [number | null, NodeJS.Signals | null];
+  return code ?? (exitSignal === 'SIGINT' ? 130 : 1);
 }
 
 export async function runTerminalCommand(args: string[]): Promise<number> {
@@ -151,29 +140,46 @@ export async function runTerminalCommand(args: string[]): Promise<number> {
     await configureHook(await realpath(process.cwd()), command === 'install');
     return 0;
   }
-  if (command !== 'open' && command !== 'auto') throw new Error(help);
-  if (command === 'auto' && project) {
-    const settings = await readFile(join(project.root, '.codex/hooks.json'), 'utf8').catch(() => '');
-    if (!settings.includes(JSON.stringify(hookCommand()))) return runCodex(rest);
+  const recover = command === 'recover';
+  if (command !== 'open' && command !== 'auto' && !recover) throw new Error(help);
+  if (recover && (!project || rest.length !== 1 || !z.string().uuid().safeParse(rest[0]).success)) return 1;
+  if ((command === 'auto' || recover) && project) {
+    if (!hasTerminalHook(project.root)) return recover ? 1 : runCodex(rest);
   }
   if (!project) return runCodex(rest);
   const socket = await codexDaemonSocket();
+  const prior = recover ? terminalOwner(project.dir) : undefined;
+  if (recover && (!prior?.recovery || prior.generation !== rest[0] || prior.root !== project.root
+    || prior.projectId !== project.project.id || socket !== prior.socket || !terminalRecoveryArgs(prior.recovery.args))) return 1;
+  const options = prior?.recovery?.args ?? rest;
+  const resume = prior?.threadId ?? prior?.recovery?.resume;
+  const savedArgs = terminalRecoveryArgs(options);
+  const controller = new AbortController();
   let connection: Awaited<ReturnType<typeof openCodexTerminalConnection>> | undefined;
   let claim: ReturnType<typeof claimTerminalOwner>;
   try {
-    claim = claimTerminalOwner(project.dir, project.project.id, project.root, socket, () => { void connection?.close(); });
+    claim = claimTerminalOwner(project.dir, project.project.id, project.root, socket, () => controller.abort(new Error('The project manager lost its terminal lease.')),
+      savedArgs && { args: savedArgs, resume, policy: prior?.recovery?.policy }, prior?.generation);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ELOCKED') return runCodex(rest);
+    if ((error as NodeJS.ErrnoException).code === 'ELOCKED') return recover ? 0 : runCodex(rest);
     throw error;
   }
   try {
-    await configureHook(project.root, true);
+    if (!recover) await configureHook(project.root, true);
     const origin = await localCockpitOrigin(process.env);
     const toolPath = join(project.dir, 'terminal', claim.generation + '-cez-manager');
     const prefix = commandPrefix().map(shellQuote).join(' ');
     await writeFile(toolPath, `#!/bin/sh\nexport CEZ_HOME=${shellQuote(cezarHomeDir())}\n${origin ? `export CEZ_API_URL=${shellQuote(origin)}\n` : ''}exec ${prefix} manager terminal tool ${shellQuote(project.root)} ${shellQuote(claim.generation)} "$@"\n`, { flag: 'wx', mode: 0o700 });
-    connection = await openCodexTerminalConnection(socket, project.root, (id) => claim.bind(id));
-    return await runCodex(['--remote', 'unix://' + connection.path, '-C', project.root, ...rest]);
+    let verifyResume = !!resume;
+    connection = await openCodexTerminalConnection(socket, project.root, (id, policy) => {
+      if (verifyResume && (id !== resume || !policy || policy !== prior?.recovery?.policy)) {
+        controller.abort(new Error('Codex resumed with different permissions or a different thread.'));
+        return;
+      }
+      verifyResume = false;
+      claim.bind(id, policy);
+    });
+    return await runCodex(['--remote', 'unix://' + connection.path, '-C', project.root, ...(resume ? ['resume', resume] : options)], controller.signal);
   } finally {
     try { await connection?.close(); } finally { claim.close(); }
   }

@@ -23,6 +23,9 @@ import { followupPrompt, MANAGER_GLOBAL_INSTRUCTIONS_HEADING, MANAGER_QUIET, man
 import { readColdRuns, type ManagerProjectSource } from './snapshot.ts';
 import type { RunRecord } from '../runs/store.ts';
 import { ManagerStore } from './store.ts';
+import { claimTerminalOwner } from './terminal-owner.ts';
+import { hookCommand } from './terminal-hook.ts';
+import { randomUUID } from 'node:crypto';
 import { RestartGate } from '../workspace/restart-gate.ts';
 import { createManagerQuestionProvider } from './questions.ts';
 
@@ -183,6 +186,34 @@ describe('ManagerEngine', () => {
     await Promise.all(engines.map((engine) => engine.shutdown()));
     process.env.CEZ_HOME = previous;
     rmSync(home, { recursive: true, force: true });
+  });
+
+  it.runIf(process.platform === 'linux')('keeps a client message queued through a release hold and reopens its closed terminal once', async () => {
+    let hold = true;
+    const reopenTerminal = vi.fn(async () => {});
+    const root = join(home, 'repo');
+    mkdirSync(join(root, '.codex'), { recursive: true });
+    writeFileSync(join(root, '.codex', 'hooks.json'), JSON.stringify({ hooks: { SessionStart: [
+      { hooks: [{ type: 'command', command: hookCommand() }] },
+    ] } }));
+    const engine = makeEngine({ projects: async () => [{ ...connected, root }],
+      releaseHoldActive: () => hold, reopenTerminal });
+    const manager = await engine.create({ instructions: 'Lead', projects: ['alpha'], autonomous: true, cronMinutes: 0 });
+    if ('error' in manager) throw new Error(manager.error);
+    const owner = claimTerminalOwner(store.dir(manager.id), 'alpha', root, '/unused', vi.fn(), { args: [] });
+    owner.bind(randomUUID(), 'fixture-policy');
+    owner.close();
+    engine.send(manager.id, 'Please finish the approved work');
+    expect(reopenTerminal).not.toHaveBeenCalled();
+    expect(store.messages(manager.id).at(-1)).toMatchObject({ terminalDelivery: { status: 'queued' } });
+    engine.recover();
+    expect(store.messages(manager.id).at(-1)?.kind).toBe('user');
+    hold = false;
+    engine.send(manager.id, 'Use the same brief');
+    await vi.waitFor(() => expect(reopenTerminal).toHaveBeenCalledOnce());
+    engine.send(manager.id, 'One more detail');
+    expect(reopenTerminal).toHaveBeenCalledOnce();
+    expect(backend.specs).toHaveLength(0);
   });
 
   const nativeAsk: UiEvent = {

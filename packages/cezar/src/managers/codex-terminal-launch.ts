@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { canonicalJson } from './connectors.ts';
 import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -8,7 +10,9 @@ import { z } from 'zod';
 
 const frame = z.object({
   method: z.string().optional(), id: z.union([z.number(), z.string()]).optional(),
-  result: z.object({ thread: z.unknown().optional() }).optional(),
+  result: z.object({
+    thread: z.unknown().optional(), sandbox: z.unknown(), approvalPolicy: z.unknown(), approvalsReviewer: z.unknown(),
+  }).optional(),
 });
 const thread = z.object({
   id: z.string().uuid(), cwd: z.string(), originator: z.literal('codex-tui'), threadSource: z.literal('user'),
@@ -17,7 +21,7 @@ const thread = z.object({
 
 /** Observe thread selection on one terminal connection. The shared daemon can keep a cleared
  * conversation loaded for a while. Only this connection proves which conversation replaced it. */
-export async function openCodexTerminalConnection(daemonPath: string, projectRoot: string, bind: (id?: string) => void) {
+export async function openCodexTerminalConnection(daemonPath: string, projectRoot: string, bind: (id?: string, policy?: string) => void) {
   const dir = await mkdtemp(join(tmpdir(), 'cez-manager-'));
   const path = join(dir, 'terminal.sock');
   const server = createServer();
@@ -58,7 +62,11 @@ export async function openCodexTerminalConnection(daemonPath: string, projectRoo
             // A title, review or other background session never changes the foreground owner.
             if (z.object({ threadSource: z.literal('user') }).safeParse(value).success) {
               const selected = thread.safeParse(value);
-              bind(selected.success && selected.data.cwd === projectRoot ? selected.data.id : undefined);
+              const settings = response.data.result;
+              const policy = settings?.sandbox && settings.approvalPolicy && settings.approvalsReviewer
+                ? createHash('sha256').update(canonicalJson([settings.sandbox, settings.approvalPolicy, settings.approvalsReviewer])).digest('hex')
+                : undefined;
+              bind(selected.success && selected.data.cwd === projectRoot ? selected.data.id : undefined, policy);
             }
           }
         }
