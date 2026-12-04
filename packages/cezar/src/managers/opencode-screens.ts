@@ -12,7 +12,7 @@ import { atomicWriteJsonSync } from '../workspace/config.ts';
 import { OpenCodeForegroundError, openCodeInputId, prepareOpenCodeTerminal, type OpenCodeTerminal } from './opencode-terminal.ts';
 import { terminalOptOutFile, terminalRole, writeTerminalTool, terminalProject } from './terminal-cli.ts';
 import { takeManagerLease } from './terminal-owner.ts';
-import { finishTerminalWake, interruptClientDelivery, obsoleteCredentialWake, recordTerminalJobStart, terminalWakeEnabled } from './terminal-wake.ts';
+import { finishTerminalWake, interruptClientDelivery, obsoletePlanWake, recordTerminalJobStart, terminalWakeEnabled } from './terminal-wake.ts';
 import type { ManagerStore } from './store.ts';
 
 // Only queued work is known never to have reached the old conversation.
@@ -281,7 +281,7 @@ export class OpenCodeScreens {
     } else if (wake.status === 'submitting') {
       update('uncertain');
     } else if (wake.status === 'queued') {
-      if (obsoleteCredentialWake(state) || !terminalWakeEnabled(store.get(id), wake)) {
+      if (obsoletePlanWake(state) || !terminalWakeEnabled(store.get(id), wake)) {
         store.updateState(id, next => next.terminalWake?.id === wake.id ? { ...next, terminalWake: undefined } : next);
         return;
       }
@@ -292,7 +292,7 @@ export class OpenCodeScreens {
           && ['queued', 'submitting', 'accepted'].includes(m.terminalDelivery.status))) return;
       if (!maySubmit() || (state.resume && Date.parse(state.resume.at) > now) || !await terminal.foreground(sessionId)) return;
       const latest = store.state(id);
-      if (!current() || !maySubmit() || terminal.activity() !== 'idle' || latest.terminalWake?.id !== wake.id || obsoleteCredentialWake(latest)
+      if (!current() || !maySubmit() || terminal.activity() !== 'idle' || latest.terminalWake?.id !== wake.id || obsoletePlanWake(latest)
         || !terminalWakeEnabled(store.get(id), wake) || (latest.resume && Date.parse(latest.resume.at) > now)) return;
       recordTerminalJobStart(store, id, wake, now);
       atomicWriteJsonSync(wakeFile(nativeId), { threadId: sessionId, jobName: wake.job?.name });

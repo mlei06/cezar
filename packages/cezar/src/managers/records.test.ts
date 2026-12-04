@@ -1,7 +1,7 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { managerPlanSchema, managerRecordCommandSchema } from '@open-mercato/cezar-contract';
 
 import { boundedManagerRecords, managerRecordPointers, ProjectManagerRecords } from './records.ts';
@@ -83,6 +83,27 @@ describe('project manager records', () => {
     await store.prepareRollback();
     expect(JSON.parse(readFileSync(path, 'utf8')).plans[0].status).toBe('done');
     expect(store.list().plans).toEqual([withdrawn]);
+  });
+
+  it('keeps a retry across reopen, backs off on failure and drops it when the brief changes', async () => {
+    const plan = await apply({ action: 'create-plan', objective: 'Sales', acceptance: 'Published', nextAction: 'Check supplier',
+      steps: [{ id: 'report', title: 'Publish' }] });
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const start = Date.parse('2026-12-04T12:00:00Z');
+      vi.setSystemTime(start);
+      const arm = (revision: number) => apply({ action: 'retry-connection', id: plan.id, revision });
+      const pending = await arm(1);
+      expect(pending).toMatchObject({ status: 'active', revision: 2, connectionRetry: { attempt: 1, at: new Date(start + 30_000).toISOString() } });
+      expect(await arm(2)).toEqual(pending);
+      expect(new ProjectManagerRecords(directory).list().plans).toEqual([pending]);
+      await expect(store.prepareRollback()).rejects.toMatchObject({ status: 409 });
+      vi.setSystemTime(start + 30_000);
+      expect(await arm(2)).toMatchObject({ revision: 3, connectionRetry: { attempt: 2, at: new Date(start + 90_000).toISOString() } });
+      await apply({ action: 'update-plan', id: plan.id, revision: 3, objective: 'Publish local totals only' });
+      expect(store.list().plans[0]).not.toHaveProperty('connectionRetry');
+      await store.prepareRollback();
+    } finally { vi.useRealTimers(); }
   });
 
   it('retains a project credential subscription when a rollback is requested', async () => {

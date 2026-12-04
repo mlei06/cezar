@@ -8,7 +8,7 @@ import { atomicWriteJsonSync } from '../workspace/config.ts';
 import { withCodexTerminal, type CodexTerminal, type CodexTerminalMessage } from './codex-terminal.ts';
 import { hasTerminalHook } from './terminal-hook.ts';
 import { liveTerminalOwner, terminalOwner, type TerminalOwner } from './terminal-owner.ts';
-import { finishTerminalWake, interruptClientDelivery, obsoleteCredentialWake, recordTerminalJobStart, terminalWakeEnabled } from './terminal-wake.ts';
+import { finishTerminalWake, interruptClientDelivery, obsoletePlanWake, recordTerminalJobStart, terminalWakeEnabled } from './terminal-wake.ts';
 import type { ManagerStore } from './store.ts';
 
 type User = Extract<ManagerMessage, { kind: 'user' }>;
@@ -212,7 +212,7 @@ export async function syncTerminalDelivery(
           if (!maySubmit()) return false;
           if (clientId !== wake?.id) return true;
           const state = store.state(id);
-          return state.terminalWake?.id === clientId && !obsoleteCredentialWake(state) && terminalWakeEnabled(store.get(id), state.terminalWake)
+          return state.terminalWake?.id === clientId && !obsoletePlanWake(state) && terminalWakeEnabled(store.get(id), state.terminalWake)
             && (!state.resume || Date.parse(state.resume.at) <= now());
         });
       }
@@ -222,7 +222,7 @@ export async function syncTerminalDelivery(
         ? { ...state, terminalWake: { ...state.terminalWake, ...change } } : state);
       const pending = store.state(id);
       if (pending.terminalWake?.id !== wake.id) return;
-      const obsolete = obsoleteCredentialWake(pending);
+      const obsolete = obsoletePlanWake(pending);
       const clearWake = () => store.updateState(id, state => state.terminalWake?.id === wake.id ? { ...state, terminalWake: undefined } : state);
       if ((paused || obsolete) && wake.status !== 'queued' && !wake.turnId && wake.threadId) {
         const receiptId = await terminal.queuedReceipt(wake.threadId, wake.id);

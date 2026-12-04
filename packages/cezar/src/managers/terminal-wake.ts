@@ -24,8 +24,8 @@ export function interruptClientDelivery(store: ManagerStore, id: string, message
   publish({ ...message, terminalDelivery: { ...delivery, status: 'uncertain' } });
 }
 
-export function obsoleteCredentialWake(state: ManagerState): boolean {
-  return state.terminalWake?.ledgers.some(ledger => ledger.startsWith('credential:')
+export function obsoletePlanWake(state: ManagerState): boolean {
+  return state.terminalWake?.ledgers.some(ledger => (ledger.startsWith('credential:') || ledger.startsWith('connection:'))
     && !state.followups.some(entry => entry.ledger === ledger)) ?? false;
 }
 

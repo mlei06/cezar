@@ -33,6 +33,7 @@ const record = z.object({ id, managerId: id, revision, history });
 export const managerPlanSchema = record.extend(planFields.shape).extend({
   status: z.enum(['active', 'blocked', 'done', 'withdrawn']),
   blocker: title.optional(),
+  connectionRetry: z.object({ id: z.uuid(), at: z.iso.datetime(), attempt: z.int().positive() }).optional(),
   credentialWait: z.object({ name: secretNameSchema, id: z.uuid(), previousWrite: z.string().nullable() }).optional(),
   completionEvidence: description.optional(),
   finishInFlight: z.literal(true).optional(),
@@ -61,6 +62,7 @@ export const managerRecordCommandSchema = z.discriminatedUnion('action', [
     action: z.literal('withdraw-plan'), id, revision, instruction: description,
     finishInFlight: z.boolean({ error: 'Set finishInFlight to true when the client lets running workers finish, or false to stop them.' }),
   }),
+  z.object({ action: z.literal('retry-connection'), id, revision }),
   z.object({ action: z.literal('wait-for-credential'), id, revision, name: secretNameSchema }),
   z.object({ action: z.literal('complete-plan'), id, revision, evidence: description }),
   noteFields.extend({ action: z.literal('create-note') }),

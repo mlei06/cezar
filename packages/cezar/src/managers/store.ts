@@ -92,6 +92,7 @@ const stateSchema = z
     /** Followed-task events the follow-up turn has not taken up yet; `ledger` is the event's identity. */
     followups: z.array(z.object({ ledger: z.string(), line: z.string(), recoveryPlans: z.array(z.string()).optional() })).catch([]),
     /** Most recently queued credential-wait ID per project plan, committed with its follow-up. */
+    connectionRetryReceipts: z.record(z.string(), z.string()).default({}),
     credentialReceipts: z.record(z.string(), z.string()).default({}),
     /** A submitted batch remains owed until its native turn finishes. Other arrivals retain their own ledger. */
     terminalWake: z.object({

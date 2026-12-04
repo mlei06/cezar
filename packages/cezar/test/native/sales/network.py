@@ -16,7 +16,7 @@ def totals(project):
     return result
 
 
-def serve(fixture):
+def serve(fixture, require_retry):
     project = fixture / 'project'
     project.mkdir(exist_ok=True)
     reference = secrets.token_hex(8)
@@ -25,10 +25,16 @@ def serve(fixture):
     expected = totals(project)
     journal = fixture / 'supplier-requests.ndjson'
     first = None
+    restored = False
 
     def available():
         try: return json.loads((project / 'store-totals.json').read_text()) == expected
         except (FileNotFoundError, ValueError): return False
+
+    def retry_scheduled():
+        try: records = json.loads((project / '.ai/cezar/manager-records/records.json').read_text())
+        except (FileNotFoundError, ValueError): return False
+        return any(plan.get('connectionRetry') for plan in records['plans'])
 
     def record(event, **fields):
         with journal.open('a') as out:
@@ -36,9 +42,11 @@ def serve(fixture):
 
     class Outage(ThreadingHTTPServer):
         def process_request(self, connection, address):
-            nonlocal first
+            nonlocal first, restored
             if first is None: first = time.monotonic()
-            if time.monotonic() - first < 15 or not available():
+            if not restored and time.monotonic() - first >= 15 and available() and (not require_retry or retry_scheduled()):
+                restored = True
+            if not restored:
                 record('connection-reset')
                 connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
                 connection.close()
@@ -66,7 +74,7 @@ def serve(fixture):
         server.serve_forever()
 
 
-def verify(fixture, manager):
+def verify(fixture, manager, require_retry):
     project = fixture / 'project'
     events = [json.loads(line) for line in (fixture / 'supplier-requests.ndjson').read_text().splitlines()]
     first = events[0]
@@ -84,6 +92,13 @@ def verify(fixture, manager):
     assert len(clients) == 1 and clients[0]['text'].startswith('Go ahead with the sales publication')
     assert any(row['kind'] == 'assistant' and row.get('text', '').strip() and not row.get('streaming')
                and row['seq'] > clients[0]['seq'] for row in history.values())
+    if require_retry:
+        state = json.loads((manager / 'state.json').read_text())
+        plans = json.loads((project / '.ai/cezar/manager-records/records.json').read_text())['plans']
+        assert any(plan['managerId'] == manager.name and plan['status'] == 'done'
+                   and any(entry['action'] == 'retry-connection' for entry in plan['history'])
+                   and any(key.endswith('/' + plan['id']) for key in state['connectionRetryReceipts'])
+                   for plan in plans)
     print(json.dumps({'clientMessages':1, 'firstConnection':'reset', 'localTotalsReadyAtRecovery':True,
                       'verifiedStores':report['stores'], 'verifiedSupplierReference':True,
                       'secondsToRecovery':round(restored['time'] - first['time'], 1)}))
@@ -92,10 +107,13 @@ def verify(fixture, manager):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='action', required=True)
-    commands.add_parser('serve').add_argument('fixture', type=Path)
+    server = commands.add_parser('serve')
+    server.add_argument('fixture', type=Path)
+    server.add_argument('--require-retry', action='store_true')
     check = commands.add_parser('verify')
     check.add_argument('fixture', type=Path)
     check.add_argument('manager', type=Path)
+    check.add_argument('--require-retry', action='store_true')
     args = parser.parse_args()
-    if args.action == 'serve': serve(args.fixture)
-    else: verify(args.fixture, args.manager)
+    if args.action == 'serve': serve(args.fixture, args.require_retry)
+    else: verify(args.fixture, args.manager, args.require_retry)

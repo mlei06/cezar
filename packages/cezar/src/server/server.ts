@@ -8293,7 +8293,7 @@ export function createAppParts(deps: ServerDeps) {
       if (failed) return c.json({ error: failed.error }, failed.status);
       if (capabilities().managers) {
         // The value is already committed. A busy manager retries from vault metadata on its next check.
-        await managerEngine.reconcileCredentialWaits(project).catch(() => undefined);
+        await managerEngine.reconcilePlanWaits(project).catch(() => undefined);
       }
       return c.body(null, 204);
     })

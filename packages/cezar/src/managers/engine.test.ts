@@ -324,10 +324,10 @@ describe('ManagerEngine', () => {
     await secrets.set(scope, 'OTHER_TOKEN', 'other-fixture');
     await secrets.set({ kind: 'workspace' }, name, 'workspace-fixture');
     await secrets.set({ ...scope, projectId: 'beta' }, name, 'other-project-fixture');
-    await engine.reconcileCredentialWaits(project);
+    await engine.reconcilePlanWaits(project);
     expect(store.state(id).followups).toEqual([]);
     await secrets.set(scope, name, 'checks-only-fixture', ['checks']);
-    await engine.reconcileCredentialWaits(project);
+    await engine.reconcilePlanWaits(project);
     expect(store.state(id).followups).toEqual([]);
 
     await engine.shutdown();
@@ -335,7 +335,7 @@ describe('ManagerEngine', () => {
     engine = makeEngine(deps);
     engine.start();
     await vi.waitFor(() => expect(store.state(id).followups).toHaveLength(1));
-    await engine.reconcileCredentialWaits(project);
+    await engine.reconcilePlanWaits(project);
     expect(store.state(id).followups[0]?.line).toContain(planId);
     expect(store.state(other).followups).toEqual([]);
     expect(JSON.stringify(store.state(id))).not.toContain('replacement-fixture');
@@ -343,7 +343,7 @@ describe('ManagerEngine', () => {
     await settled(engine);
     expect(backend.specs[0]?.userPrompt).toContain(name);
     expect(backend.specs[0]?.userPrompt).not.toContain('replacement-fixture');
-    await engine.reconcileCredentialWaits(project);
+    await engine.reconcilePlanWaits(project);
     expect(store.state(id).followups).toEqual([]);
 
     expect(await arm(2)).toMatchObject({ record: { revision: 3 } });
@@ -354,11 +354,53 @@ describe('ManagerEngine', () => {
     expect(store.state(id).followups).toEqual([]);
     expect(await arm(4)).toMatchObject({ record: { revision: 5 } });
     await secrets.set(scope, name, 'third-replacement');
-    await engine.reconcileCredentialWaits(project);
+    await engine.reconcilePlanWaits(project);
     expect(store.state(id).followups).toHaveLength(1);
     await apply({ action: 'withdraw-plan', id: planId, revision: 5, instruction: 'Stop sales reporting', finishInFlight: true });
-    await engine.reconcileCredentialWaits(project);
+    await engine.reconcilePlanWaits(project);
     expect(store.state(id).followups).toEqual([]);
+  }, 15000);
+
+  it('resumes an overdue connection retry once after restart and cancels it when the client withdraws', async () => {
+    const project = { ...connected, dataDir: join(home, 'retry-records') };
+    let clock = Date.now();
+    const deps = { projects: async () => [project], now: () => clock };
+    let engine = makeEngine(deps);
+    const id = await create(engine, 0);
+    const apply = (command: unknown) => engine.changeRecord(id, project.id, managerRecordCommandSchema.parse(command));
+    const created = await apply({ action: 'create-plan', objective: 'Ship', acceptance: 'Published', nextAction: 'Verify publication',
+      steps: [{ id: 'publish', title: 'Publish' }] });
+    if ('error' in created) throw new Error(created.error);
+    const planId = created.record.id;
+    const command = { action: 'retry-connection', id: planId, revision: 1 };
+    const result = await apply(command);
+    if ('error' in result || !('connectionRetry' in result.record) || !result.record.connectionRetry) throw Error('Missing retry');
+    const retry = result.record.connectionRetry;
+    expect(await apply(command)).toEqual(result);
+    clock = Date.parse(retry.at) - 1;
+    await engine.reconcilePlanWaits(project);
+    expect(store.state(id).followups).toHaveLength(0);
+    await engine.shutdown();
+    clock += 1;
+    engine = makeEngine(deps);
+    engine.start();
+    await vi.waitFor(() => expect(store.state(id).followups).toHaveLength(1));
+    await engine.reconcilePlanWaits(project);
+    expect(store.state(id).followups.map(entry => entry.line)).toEqual([expect.stringContaining(planId)]);
+    expect(backend.specs).toHaveLength(0);
+    await vi.waitFor(() => expect(backend.specs).toHaveLength(1), { timeout: 8000 });
+    await settled(engine);
+    await engine.reconcilePlanWaits(project);
+    expect(store.state(id).followups).toHaveLength(0);
+    const reopened = await apply({ action: 'update-plan', id: planId, revision: 2, status: 'active' });
+    expect(reopened).toMatchObject({ record: { status: 'active', revision: 3 } });
+    await apply({ ...command, revision: 3 });
+    clock += 60_000;
+    await engine.reconcilePlanWaits(project);
+    expect(store.state(id).followups).toHaveLength(1);
+    await apply({ action: 'withdraw-plan', id: planId, revision: 4, instruction: 'Stop', finishInFlight: false });
+    await engine.reconcilePlanWaits(project);
+    expect(store.state(id).followups).toHaveLength(0);
   }, 15000);
 
   it('delivers manager-owned plan and note pointers on fresh and changed turns', async () => {

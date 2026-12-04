@@ -76,6 +76,8 @@ export class ProjectManagerRecords {
   async prepareRollback(): Promise<void> {
     await withLifecycleFileLock(`${this.path}.lock`, async () => {
       const data = this.read();
+      const retry = data.plans.find(plan => plan.connectionRetry);
+      if (retry) throw new ManagerRecordError(`Plan ${retry.id} has a scheduled connection retry. Finish or withdraw it before rollback.`, 409);
       const waiting = data.plans.find(plan => plan.status === 'blocked' && plan.credentialWait);
       if (waiting) throw new ManagerRecordError(
         `Plan ${waiting.id} is waiting for a project credential. Resolve or withdraw it before rolling back this project.`, 409);
@@ -130,10 +132,11 @@ export class ProjectManagerRecords {
     return owned;
   }
 
-  async withCurrentCredentialWait(planId: string, waitId: string, enqueue: () => void): Promise<void> {
+  async withCurrentPlanWait(planId: string, waitId: string, enqueue: () => void): Promise<void> {
     await withLifecycleFileLock(`${this.path}.lock`, async () => {
       const plan = this.read().plans.find(plan => plan.id === planId);
-      if (plan?.status === 'blocked' && plan.credentialWait?.id === waitId) enqueue();
+      if ((plan?.status === 'blocked' && plan.credentialWait?.id === waitId)
+        || (plan?.status === 'active' && plan.connectionRetry?.id === waitId)) enqueue();
     });
   }
 
@@ -247,8 +250,12 @@ function applyRecord(
     && Boolean(plan.finishInFlight) === command.finishInFlight) return plan;
   if (command.action === 'wait-for-credential' && plan.status === 'blocked' && plan.credentialWait?.name === command.name
     && plan.credentialWait.previousWrite === previousWrite) return plan;
+  if (command.action === 'retry-connection' && plan.connectionRetry && plan.status === 'active'
+    && ((plan.history.at(-1)?.action === command.action && command.revision === plan.revision - 1)
+      || (command.revision === plan.revision && Date.parse(plan.connectionRetry.at) > Date.parse(at)))) return plan;
   if (plan.revision !== command.revision || plan.status === 'done' || plan.status === 'withdrawn') throw new ManagerRecordError('Plan changed or is closed', 409);
   if (command.action === 'update-plan') {
+    if (command.objective !== undefined || command.acceptance !== undefined || command.status || command.blocker) delete plan.connectionRetry;
     if (command.objective !== undefined) plan.objective = command.objective;
     if (command.acceptance !== undefined) plan.acceptance = command.acceptance;
     if (command.nextAction !== undefined) plan.nextAction = command.nextAction;
@@ -268,7 +275,13 @@ function applyRecord(
     if (command.state !== undefined) step.state = command.state;
     if (command.taskIds !== undefined) step.taskIds = command.taskIds;
     if (command.evidence !== undefined) step.evidence = command.evidence;
+  } else if (command.action === 'retry-connection') {
+    if (plan.status !== 'active') throw new ManagerRecordError('Schedule a connection retry on an active plan.', 409);
+    const attempt = (plan.connectionRetry?.attempt ?? 0) + 1;
+    const delay = Math.min(30_000 * 2 ** (attempt - 1), 15 * 60_000);
+    plan.connectionRetry = { id: randomUUID(), at: new Date(Date.parse(at) + delay).toISOString(), attempt };
   } else if (command.action === 'wait-for-credential') {
+    delete plan.connectionRetry;
     plan.status = 'blocked';
     plan.blocker = `Waiting for a project vault update to ${command.name}`;
     plan.credentialWait = { name: command.name, id: randomUUID(), previousWrite };
@@ -282,7 +295,10 @@ function applyRecord(
     plan.completionEvidence = command.evidence;
     delete plan.blocker;
   }
-  if (plan.status === 'withdrawn' || plan.status === 'done') delete plan.credentialWait;
+  if (plan.status === 'withdrawn' || plan.status === 'done') {
+    delete plan.credentialWait;
+    delete plan.connectionRetry;
+  }
   validateSteps(plan);
   plan.history.push({
     ...entry,
@@ -312,6 +328,7 @@ export function managerRecordPointers(projectId: string, data: ManagerRecords): 
   const plans = data.plans.filter((plan) => plan.status === 'active' || plan.status === 'blocked').map((plan) => ({
     projectId, plan: plan.id, revision: plan.revision, objective: plan.objective.slice(0, 160), status: plan.status,
     nextAction: plan.nextAction?.slice(0, 200), blocker: plan.blocker?.slice(0, 160),
+    retryAt: plan.connectionRetry?.at,
     progress: `${plan.steps.filter((step) => step.state === 'done').length}/${plan.steps.length}`,
   }));
   const notes = data.notes.filter((note) => !note.resolved).map((note) => ({

@@ -723,9 +723,9 @@ export class ManagerEngine {
   private timer?: NodeJS.Timeout;
   private recoveryTimer?: NodeJS.Timeout;
   private terminalTimer?: NodeJS.Timeout;
-  private readonly credentialProjects = new Set<string>();
-  private checkingCredentials = false;
-  private discoverCredentialProjects = true;
+  private readonly projectsWithPlanWaits = new Set<string>();
+  private checkingPlanWaits = false;
+  private discoverPlanWaits = true;
   private readonly syncingTerminals = new Set<string>();
   private readonly terminalStates = new Map<string, 'busy' | 'unknown'>();
   private readonly terminalRetryAt = new Map<string, number>();
@@ -793,7 +793,7 @@ export class ManagerEngine {
     if (this.started || this.disposed) return;
     this.started = true;
     this.terminalTimer = setInterval(() => {
-      if (this.discoverCredentialProjects || this.credentialProjects.size) void this.checkCredentialProjects();
+      if (this.discoverPlanWaits || this.projectsWithPlanWaits.size) void this.checkPendingPlans();
       for (const manager of this.deps.store.list()) {
         const activity = this.terminalActivity(manager);
         if (activity !== (this.terminalStates.get(manager.id) ?? 'idle')) {
@@ -818,7 +818,7 @@ export class ManagerEngine {
       this.autoTimer.unref?.();
     }
     // Events that happened while cezar was down: their cards, then the turns still owed.
-    void this.checkCredentialProjects();
+    void this.checkPendingPlans();
     void this.reconcileFollows().catch((error) => console.warn(`[cezar] manager follows: ${error instanceof Error ? error.message : String(error)}`));
     for (const manager of this.deps.store.list()) {
       if (!manager.inactive && this.deps.store.state(manager.id).followups.length > 0) this.scheduleFollowup(manager.id);
@@ -4072,62 +4072,73 @@ export class ManagerEngine {
     return { manager, source };
   }
 
-  /** A CLI vault write can happen with the cockpit offline. Rebuild interest from the plans on boot,
-   * then check only projects with an outstanding wait. Vault values never enter this path. */
-  private async checkCredentialProjects(): Promise<void> {
-    if (this.checkingCredentials) return;
+  /** A retry can come due or a credential can be replaced while the cockpit is offline.
+   * Discover waits from approved plans on boot, then check only projects that still have one. */
+  private async checkPendingPlans(): Promise<void> {
+    if (this.checkingPlanWaits) return;
     const managers = this.deps.store.list();
-    if (!this.deps.secrets || !managers.length) {
-      this.discoverCredentialProjects = false;
+    if (!managers.length) {
+      this.discoverPlanWaits = false;
       return;
     }
-    this.checkingCredentials = true;
+    this.checkingPlanWaits = true;
     try {
       const sources = await this.deps.projects().catch(() => undefined);
       if (!sources) return;
       for (const source of sources) {
         if (this.disposed) return;
-        if (this.discoverCredentialProjects && managers.some(manager => connectedTo(manager, source.id))) this.credentialProjects.add(source.id);
-        if (!source.available || !this.credentialProjects.has(source.id)) continue;
-        try { await this.reconcileCredentialWaits(source); }
-        catch { this.credentialProjects.add(source.id); } // An unavailable vault can recover on the next check.
+        if (this.discoverPlanWaits && managers.some(manager => connectedTo(manager, source.id))) this.projectsWithPlanWaits.add(source.id);
+        if (!source.available || !this.projectsWithPlanWaits.has(source.id)) continue;
+        try { await this.reconcilePlanWaits(source); }
+        catch { this.projectsWithPlanWaits.add(source.id); } // An unavailable vault can recover on the next check.
       }
-      this.discoverCredentialProjects = false;
+      this.discoverPlanWaits = false;
     } finally {
-      this.checkingCredentials = false;
+      this.checkingPlanWaits = false;
     }
   }
 
-  async reconcileCredentialWaits(source: Pick<ManagerProjectSource, 'id' | 'root' | 'dataDir'>): Promise<void> {
+  async reconcilePlanWaits(source: Pick<ManagerProjectSource, 'id' | 'root' | 'dataDir'>): Promise<void> {
     const { store, secrets } = this.deps;
-    if (this.disposed || !secrets) return;
+    if (this.disposed) return;
     const records = this.projectRecords(source);
     const plans = records.list().plans;
-    this.credentialProjects.delete(source.id);
-    for (const manager of store.list()) {
-      const active = new Set(plans.flatMap(plan => plan.managerId === manager.id && plan.status === 'blocked' && plan.credentialWait
-        ? [`credential:${followKey(source.id, plan.id)}:${plan.credentialWait.id}`] : []));
-      this.pruneFollowups(manager.id, entry => entry.ledger.startsWith(`credential:${source.id}/`) && !active.has(entry.ledger));
-    }
-    for (const plan of plans) {
-      const wait = plan.credentialWait;
-      const manager = store.get(plan.managerId);
-      if (plan.status !== 'blocked' || !wait || !manager || !connectedTo(manager, source.id)) continue;
+    this.projectsWithPlanWaits.delete(source.id);
+    const waits = plans.flatMap(plan => {
       const key = followKey(source.id, plan.id);
-      if (store.state(manager.id).credentialReceipts[key] === wait.id) continue;
-      this.credentialProjects.add(source.id);
+      const wait = plan.status === 'blocked' ? plan.credentialWait : plan.status === 'active' ? plan.connectionRetry : undefined;
+      if (!wait) return [];
+      const credential = 'name' in wait;
+      const ledger = `${credential ? 'credential' : 'connection'}:${key}:${wait.id}`;
+      const receipts = credential ? 'credentialReceipts' as const : 'connectionRetryReceipts' as const;
+      return [{ plan, key, ledger, wait, receipts }];
+    });
+    for (const manager of store.list()) {
+      const active = new Set(waits.filter(wait => wait.plan.managerId === manager.id).map(wait => wait.ledger));
+      this.pruneFollowups(manager.id, entry => (entry.ledger.startsWith(`credential:${source.id}/`)
+        || entry.ledger.startsWith(`connection:${source.id}/`)) && !active.has(entry.ledger));
+    }
+    for (const { plan, key, ledger, receipts, wait } of waits) {
+      const { id } = wait;
+      const manager = store.get(plan.managerId);
+      if (!manager || !connectedTo(manager, source.id) || store.state(manager.id)[receipts][key] === id) continue;
+      this.projectsWithPlanWaits.add(source.id);
       if (manager.inactive || manager.followUp === false || managerAccessOf(manager, source.id) !== 'write') continue;
-      const written = await secrets.agentCredentialWrite({ projectId: source.id, root: source.root }, wait.name);
-      if (!written || written === wait.previousWrite || this.disposed) continue;
-      await records.withCurrentCredentialWait(plan.id, wait.id, () => {
+      if ('at' in wait && Date.parse(wait.at) > this.now()) continue;
+      if ('name' in wait) {
+        const written = await secrets?.agentCredentialWrite({ projectId: source.id, root: source.root }, wait.name);
+        if (!written || written === wait.previousWrite) continue;
+      }
+      await records.withCurrentPlanWait(plan.id, id, () => {
         const current = store.get(manager.id);
         if (this.disposed || !current || current.inactive || current.followUp === false
           || !connectedTo(current, source.id) || managerAccessOf(current, source.id) !== 'write') return;
-        if (store.state(manager.id).credentialReceipts[key] === wait.id) return;
-        const ledger = `credential:${key}:${wait.id}`;
-        const line = `The project vault has a new write for ${wait.name} in ${source.id}. Read plan ${plan.id}, verify access without printing the value, and continue the approved objective if access works.`;
+        if (store.state(manager.id)[receipts][key] === id) return;
+        const line = 'name' in wait
+          ? `The project vault has a new write for ${wait.name} in ${source.id}. Read plan ${plan.id}, verify access without printing the value, and continue the approved objective if access works.`
+          : `The connection retry for plan ${plan.id} in ${source.id} is due. Check the current brief and retry the outstanding service request. If the service is still unavailable, schedule the next retry.`;
         store.updateState(manager.id, state => ({
-          ...state, credentialReceipts: { ...state.credentialReceipts, [key]: wait.id },
+          ...state, [receipts]: { ...state[receipts], [key]: id },
           followups: [...state.followups, { ledger, line }],
         }));
         this.scheduleFollowup(manager.id);
@@ -4192,7 +4203,9 @@ export class ManagerEngine {
         if (!('status' in record)) return;
         const prefix = `credential:${followKey(projectId, record.id)}:`;
         this.pruneFollowups(id, entry => entry.ledger.startsWith(prefix) && entry.ledger !== prefix + record.credentialWait?.id);
-        if (record.credentialWait) this.credentialProjects.add(projectId);
+        const connection = `connection:${followKey(projectId, record.id)}:`;
+        this.pruneFollowups(id, entry => entry.ledger.startsWith(connection) && entry.ledger !== connection + record.connectionRetry?.id);
+        if (record.credentialWait || record.connectionRetry) this.projectsWithPlanWaits.add(projectId);
         if (record.status === 'active') return;
         const current = source.runs();
         this.pruneWithdrawnFollowups(id, projectId, records, current);

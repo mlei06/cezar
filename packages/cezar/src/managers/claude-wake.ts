@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { ManagerMessage } from '@open-mercato/cezar-contract';
 import type { ManagerStore } from './store.ts';
-import { finishTerminalWake, obsoleteCredentialWake, recordTerminalJobStart, terminalWakeEnabled } from './terminal-wake.ts';
+import { finishTerminalWake, obsoletePlanWake, recordTerminalJobStart, terminalWakeEnabled } from './terminal-wake.ts';
 
 /** One ticket can be presented to a foreground Claude session at a time. Only a read exposes the work. */
 export class ClaudeWakeInbox {
@@ -24,7 +24,7 @@ export class ClaudeWakeInbox {
     const state = store.state(this.id);
     const wake = state.terminalWake;
     if (!wake || !this.canOffer(store)) return;
-    if (!terminalWakeEnabled(store.get(this.id), wake) || obsoleteCredentialWake(state)) {
+    if (!terminalWakeEnabled(store.get(this.id), wake) || obsoletePlanWake(state)) {
       store.updateState(this.id, next => ({ ...next, terminalWake: undefined }));
       return;
     }
@@ -47,7 +47,7 @@ export class ClaudeWakeInbox {
       return { ready: true };
     }
     if (wake.status === 'queued') {
-      if (!mayStart || !terminalWakeEnabled(store.get(this.id), wake) || obsoleteCredentialWake(state)
+      if (!mayStart || !terminalWakeEnabled(store.get(this.id), wake) || obsoletePlanWake(state)
         || (state.resume && Date.parse(state.resume.at) > Date.now())) {
         // The hook can present a new ticket once the hold lifts.
         this.presented = undefined;
