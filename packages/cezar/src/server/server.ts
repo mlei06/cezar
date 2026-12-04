@@ -10670,7 +10670,8 @@ export function createAppParts(deps: ServerDeps) {
     if (runner === 'opencode') {
       if (manager.agentProfile && manager.agentProfile !== DEFAULT_AGENT_ACCOUNT_ID && !Object.keys(profile.env).length) throw new Error('OpenCode named accounts are unavailable for a managed terminal.');
       let pty: string | undefined;
-      const screen = await openCodeScreens.open(project, profile.env, () => { if (pty) terminalSessions.kill(pty); }, resume?.sessionId);
+      const screen = await openCodeScreens.open(project, profile.env, () => { if (pty) terminalSessions.kill(pty); },
+        resume?.sessionId, () => { if (pty) managerEngine.terminalChanged(id); });
       try {
         const result = await terminalSessions.create({ runId, cwd: root, label: 'Project manager · OpenCode',
           program: screen.terminal.program, env: screen.terminal.env });

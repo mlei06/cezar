@@ -1,7 +1,7 @@
 import { withTaskRequest } from './task-request.ts';
 import { readRunIndexDiagnostic } from '../runs/run-index.ts';
 import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, watch, writeFileSync, type FSWatcher } from 'node:fs';
 import { delimiter, dirname, join, resolve, sep } from 'node:path';
 import { tmpdir } from 'node:os';
 import { eligibleTerminalOwner, nativeNoteRequest, requestsNoteAcknowledgement, scopedTerminalOwner, syncTerminalDelivery } from './terminal-delivery.ts';
@@ -730,6 +730,8 @@ export class ManagerEngine {
   private checkingPlanWaits = false;
   private discoverPlanWaits = true;
   private readonly syncingTerminals = new Set<string>();
+  private readonly pendingTerminalChanges = new Set<string>();
+  private readonly codexTurnWatches = new Map<string, { generation: string; watcher: FSWatcher }>();
   private readonly terminalStates = new Map<string, 'busy' | 'unknown'>();
   private readonly terminalRetryAt = new Map<string, number>();
   /** Managers `recover` could not lease: swept by whichever lease this process takes first. */
@@ -1039,6 +1041,9 @@ export class ManagerEngine {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    for (const { watcher } of this.codexTurnWatches.values()) watcher.close();
+    this.codexTurnWatches.clear();
+    this.pendingTerminalChanges.clear();
     for (const off of this.offRestartGate.splice(0)) off();
     if (this.timer) clearTimeout(this.timer);
     if (this.recoveryTimer) clearTimeout(this.recoveryTimer);
@@ -1578,6 +1583,7 @@ export class ManagerEngine {
     const followup = this.followupTimers.get(id);
     if (followup) clearTimeout(followup);
     this.followupTimers.delete(id);
+    this.watchCodexOwner(id);
     this.interrupt(runtime);
     this.deps.store.mutate((managers) => managers.filter((manager) => manager.id !== id));
     this.unrecovered.delete(id);
@@ -1634,31 +1640,68 @@ export class ManagerEngine {
     if (openCode) return { ...openCode, runner: 'opencode' as const };
   }
 
+  /** A native turn changed. The regular sync still verifies the owner and projects durable messages. */
+  terminalChanged(id: string): void {
+    if (this.disposed) return;
+    if (this.syncingTerminals.has(id)) {
+      this.pendingTerminalChanges.add(id);
+      return;
+    }
+    const manager = this.deps.store.get(id);
+    if (manager) this.syncTerminal(manager);
+  }
+
+  private finishedTerminalSync(id: string, sync: Promise<unknown>) {
+    this.syncingTerminals.delete(id);
+    this.settling.delete(sync);
+    if (this.pendingTerminalChanges.delete(id)) this.terminalChanged(id);
+  }
+
+  private watchCodexOwner(id: string, generation?: string): void {
+    const previous = this.codexTurnWatches.get(id);
+    if (previous?.generation === generation) return;
+    previous?.watcher.close();
+    this.codexTurnWatches.delete(id);
+    if (!generation) return;
+    // The Codex foreground bridge atomically replaces its generation file on turn start and finish.
+    // Watch the directory so a rename keeps the subscription. Periodic sync covers a missed event.
+    try {
+      const watcher = watch(join(this.deps.store.dir(id), 'terminal'), { persistent: false }, (_event, name) => {
+        if (name === generation + '.json' || name === 'current.json') this.terminalChanged(id);
+      });
+      watcher.once('error', () => {
+        watcher.close();
+        if (this.codexTurnWatches.get(id)?.watcher === watcher) this.codexTurnWatches.delete(id);
+      });
+      this.codexTurnWatches.set(id, { generation, watcher });
+    } catch { /* The polling fallback also works on filesystems without watch support. */ }
+  }
+
   private syncTerminal(manager: Manager): void {
     const id = manager.id;
     if (this.disposed || this.syncingTerminals.has(id)) return;
     const claude = this.deps.claudeScreen?.(manager);
     if (claude) {
+      this.watchCodexOwner(id);
       this.syncingTerminals.add(id);
       const sync = claude.syncHistory(this.deps.store, message => this.publishTerminal(id, message), async () => {
         await this.agentSecretEnv(await this.sources(manager));
       });
       this.settling.add(sync);
       void sync.catch(() => { /* Reconcile new native rows on the next tick. */ }).finally(() => {
-        this.syncingTerminals.delete(id);
-        this.settling.delete(sync);
+        this.finishedTerminalSync(id, sync);
       });
       const state = this.deps.store.state(id);
       if (state.followups.length && !state.terminalWake) this.scheduleFollowup(id);
       return;
     }
     if (manager.inactive) {
+      this.watchCodexOwner(id);
       this.syncingTerminals.add(id);
       const retract = this.retractPausedInputs(id);
       this.settling.add(retract);
       void retract.catch(() => { /* Reconcile the receipt when the daemon is reachable. */ }).finally(() => {
-        this.syncingTerminals.delete(id);
-        this.settling.delete(retract);
+        this.finishedTerminalSync(id, retract);
       });
       return;
     }
@@ -1666,6 +1709,7 @@ export class ManagerEngine {
     const openCode = this.deps.openCodeScreens;
     const screen = openCode?.get(manager);
     if (openCode && screen) {
+      this.watchCodexOwner(id);
       this.terminalRetryAt.delete(id);
       this.syncingTerminals.add(id);
       const sync = (async () => {
@@ -1678,13 +1722,13 @@ export class ManagerEngine {
       })();
       this.settling.add(sync);
       void sync.catch(() => { /* The same input ID can be reconciled when the TUI returns. */ }).finally(() => {
-        this.syncingTerminals.delete(id);
-        this.settling.delete(sync);
+        this.finishedTerminalSync(id, sync);
       });
       return;
     }
     const dir = this.deps.store.dir(id);
     const live = eligibleTerminalOwner(manager, dir);
+    this.watchCodexOwner(id, live?.generation);
     const reopen = this.deps.reopenTerminal;
     if (!live && ((this.terminalRetryAt.get(id) ?? 0) > this.now() || !maySubmit())) return;
     this.syncingTerminals.add(id);
@@ -1724,8 +1768,7 @@ export class ManagerEngine {
     })();
     this.settling.add(sync);
     void sync.catch(() => { /* A disconnected daemon retains the durable input for reconciliation. */ }).finally(() => {
-      this.syncingTerminals.delete(id);
-      this.settling.delete(sync);
+      this.finishedTerminalSync(id, sync);
     });
   }
 

@@ -22,7 +22,8 @@ it('recovers activity after disconnect and ignores stale snapshots and ordinary 
   const first = new Promise(resolve => { resolveFirst = resolve; });
   const snapshot = vi.fn(async (): Promise<unknown> => ({ data: { ses_replacement: { type: 'running' } } }))
     .mockReturnValueOnce(first);
-  const monitor = observeOpenCodeActivity(origin, {}, () => owner, snapshot);
+  const onTurn = vi.fn();
+  const monitor = observeOpenCodeActivity(origin, {}, () => owner, snapshot, onTurn);
   try {
     await vi.waitFor(() => expect(snapshot).toHaveBeenCalledTimes(1));
     expect(monitor.activity()).toBe('unknown');
@@ -44,6 +45,7 @@ it('recovers activity after disconnect and ignores stale snapshots and ordinary 
     snapshot.mockResolvedValue({ data: { ses_other: { type: 'running' } } });
     monitor.refresh();
     await vi.waitFor(() => expect(monitor.activity()).toBe('idle'));
+    expect(onTurn).toHaveBeenCalledTimes(2);
   } finally {
     monitor.close();
     server.closeAllConnections();

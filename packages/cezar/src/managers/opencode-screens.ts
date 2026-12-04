@@ -98,7 +98,7 @@ export class OpenCodeScreens {
     await Promise.all([...this.screens.values()].map(screen => screen.close()));
   }
 
-  async open(project: NonNullable<Awaited<ReturnType<typeof terminalProject>>>, env: Record<string, string>, onLost: () => void, expectedSession?: string) {
+  async open(project: NonNullable<Awaited<ReturnType<typeof terminalProject>>>, env: Record<string, string>, onLost: () => void, expectedSession?: string, onTurn?: () => void) {
     const generation = randomUUID();
     const { root, manager } = project;
     const projectId = project.project.id;
@@ -141,7 +141,7 @@ export class OpenCodeScreens {
       const shim = await writeTerminalTool(project, generation);
       tool = shim;
       const save = (sessionId: string, history: RetiredSession[]) => atomicWriteJsonSync(file, { generation, projectId, root, profile, sessionId, retired: history });
-      terminal = await prepareOpenCodeTerminal({ cwd: root, role: terminalRole(project, shim), title: manager.name,
+      terminal = await prepareOpenCodeTerminal({ cwd: root, onTurn, role: terminalRole(project, shim), title: manager.name,
         reset: { stateDir: dir, role: async () => {
           if (closed || existsSync(terminalOptOutFile(root))) return;
           const current = await terminalProject(root);

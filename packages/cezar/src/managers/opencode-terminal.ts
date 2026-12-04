@@ -57,6 +57,7 @@ async function terminalSettings(env: NodeJS.ProcessEnv) {
 
 /** Prepare under the manager lease, then pass program and env to the owning PTY. */
 export async function prepareOpenCodeTerminal(options: {
+  onTurn?: () => void;
   reset?: { stateDir: string; role(): Promise<string | undefined>; commit(previous: string, next: string): void };
   cwd: string; role: string; title: string; model?: string; resume?: string; env?: Record<string, string>; bin?: string;
 }) {
@@ -156,7 +157,7 @@ export async function prepareOpenCodeTerminal(options: {
       throw error;
     }
   }
-  activity = observeOpenCodeActivity(origin, headers, () => sessionId, () => serviceRequest('/api/session/active', 'GET'));
+  activity = observeOpenCodeActivity(origin, headers, () => sessionId, () => serviceRequest('/api/session/active', 'GET'), options.onTurn);
   return {
     activity: activity.activity,
     activityRevision: activity.revision,

@@ -7,7 +7,7 @@ const active = z.object({ data: z.record(z.string(), z.unknown()) });
 
 /** Only OpenCode knows whether a keyboard turn is running. Its event stream is
  * volatile, so reconnect and ownership transfer each require a fresh snapshot. */
-export function observeOpenCodeActivity(origin: URL, headers: Record<string, string>, owner: () => string, snapshot: () => Promise<unknown>) {
+export function observeOpenCodeActivity(origin: URL, headers: Record<string, string>, owner: () => string, snapshot: () => Promise<unknown>, onTurn?: () => void) {
   const url = new URL('/api/event', origin);
   for (const type of [started, ...ended]) url.searchParams.append('types', type);
   let status: 'busy' | 'idle' | 'unknown' = 'unknown';
@@ -56,6 +56,7 @@ export function observeOpenCodeActivity(origin: URL, headers: Record<string, str
           } else if (event.data?.sessionID === owner() && (event.type === started || ended.includes(event.type))) {
             version++;
             status = event.type === started ? 'busy' : 'idle';
+            onTurn?.();
           }
         } catch { lost(); }
       },
