@@ -338,7 +338,15 @@ describe('the workspace terminal routes', () => {
         expect(await (await connect()).json()).toMatchObject({ kind: 'waiting' });
         expect(commands).toHaveLength(0);
       } finally { handoff.release(); }
-      const screens = await Promise.all([connect(), connect()]);
+      let startDaemon!: (path: string) => void;
+      const socket = new Promise<string>(resolve => { startDaemon = resolve; });
+      vi.mocked(codexDaemon.codexDaemonSocket).mockReturnValueOnce(socket);
+      const opening = Promise.all([connect(), connect()]);
+      try {
+        await vi.waitFor(() => expect(commands).toHaveLength(1));
+        expect(liveTerminalOwner(previous.dir(manager.id))).toBeUndefined();
+      } finally { startDaemon(join(repoRoot, 'daemon.sock')); }
+      const screens = await opening;
       const results = await Promise.all(screens.map(res => res.json() as Promise<{ created: boolean; session: { id: string } }>));
       expect(new Set(results.map(row => row.session.id)).size).toBe(1);
       expect(results.filter(row => row.created)).toHaveLength(1);
@@ -357,6 +365,39 @@ describe('the workspace terminal routes', () => {
         expect(await (await connect()).json()).toEqual({ kind: 'external', generation: lease.generation });
         expect(commands).toHaveLength(1);
       } finally { lease.close(); }
+    } finally { await engine.shutdown(); vi.unstubAllEnvs(); }
+  });
+
+  it.runIf(process.platform === 'linux').each(['daemon fails', 'editor exits'])('allows a fresh open when the %s during startup', async failure => {
+    const home = join(repoRoot, 'home');
+    vi.stubEnv('CEZ_HOME', home);
+    mkdirSync(home);
+    writeFileSync(join(home, 'config.json'), JSON.stringify({ projects: [{ id: 'sales', name: 'Sales', root: repoRoot }] }));
+    let engine!: ManagerEngine;
+    const app = makeApp({ onManagerEngine: created => { engine = created; } });
+    try {
+      const manager = await engine.create({ instructions: 'Lead', projects: ['sales'], autonomous: true, runner: 'codex', cronMinutes: 0 });
+      if ('error' in manager) throw Error(manager.error);
+      const route = '/api/v1/workspace/managers/' + manager.id;
+      let finish!: () => void;
+      vi.mocked(codexDaemon.codexDaemonSocket).mockReturnValueOnce(new Promise((resolve, reject) => {
+        finish = () => failure === 'daemon fails' ? reject(new Error('Fixture daemon could not start')) : resolve(join(repoRoot, 'daemon.sock'));
+      }));
+      const connect = () => apiRequest(app, route + '/connect-terminal', {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+      });
+      const opening = connect();
+      try {
+        await vi.waitFor(() => expect(commands).toHaveLength(1));
+        if (failure === 'editor exits') ptys[0]!.exit();
+      } finally { finish(); }
+      const refused = await opening;
+      expect(refused.status).toBe(409);
+      if (failure === 'daemon fails') expect(await refused.json()).toMatchObject({ error: 'Fixture daemon could not start' });
+      const state = await (await apiRequest(app, route + '/native-terminal')).json() as { sessions: Array<{ exitCode: number | null }> };
+      expect(state.sessions.filter(session => session.exitCode === null)).toEqual([]);
+      expect(await (await connect()).json()).toMatchObject({ kind: 'terminal', created: true });
+      ptys[1]!.exit();
     } finally { await engine.shutdown(); vi.unstubAllEnvs(); }
   });
 

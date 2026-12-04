@@ -39,7 +39,7 @@ const changedSettings = z.object({
 
 /** Observe thread selection on one terminal connection. The shared daemon can keep a cleared
  * conversation loaded for a while. Only this connection proves which conversation replaced it. */
-export async function openCodexTerminalConnection(daemonPath: string, projectRoot: string, bind: (id?: string, policy?: string) => void,
+export async function openCodexTerminalConnection(daemonPath: string | Promise<string>, projectRoot: string, bind: (id?: string, policy?: string) => void,
   observeTurn: (threadId: string, turnId: string, started: boolean) => void, previousThreads: readonly string[] = []) {
   const dir = await mkdtemp(join(tmpdir(), 'cez-manager-'));
   const path = join(dir, 'terminal.sock');
@@ -47,22 +47,24 @@ export async function openCodexTerminalConnection(daemonPath: string, projectRoo
   const clients = new WebSocketServer({ server });
   const knownThreads = new Set(previousThreads);
   let connected: WebSocket | undefined;
-  clients.on('connection', (client) => {
+  clients.on('connection', async (client) => {
     if (connected) { client.close(1008, 'Terminal already connected'); return; }
     connected = client;
-    const daemon = new WebSocket(`ws+unix://${daemonPath}:/`, { handshakeTimeout: 5000 });
+    client.pause();
+    client.on('error', () => client.terminate());
+    client.once('close', () => { if (connected === client) connected = undefined; });
+    let endpoint: string;
+    try { endpoint = await daemonPath; }
+    catch { client.close(1011, 'The selected Codex account is unavailable'); return; }
+    if (client.readyState !== WebSocket.OPEN) return;
+    const daemon = new WebSocket(`ws+unix://${endpoint}:/`, { handshakeTimeout: 5000 });
     let foreground: string | undefined;
     let terminalClient: boolean | undefined;
     const selecting = new Map<number | string, string>();
-    client.pause();
     daemon.on('open', () => client.resume());
     const terminate = () => { client.terminate(); daemon.terminate(); };
-    client.on('error', terminate);
     daemon.on('error', terminate);
-    client.on('close', () => {
-      if (connected === client) connected = undefined;
-      daemon.terminate();
-    });
+    client.once('close', () => daemon.terminate());
     daemon.on('close', () => client.close());
     client.on('message', (data, binary) => {
       try {

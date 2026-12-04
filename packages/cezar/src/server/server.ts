@@ -10702,7 +10702,9 @@ export function createAppParts(deps: ServerDeps) {
         env: { ...profile.env, CODEX_THREAD_ID: '', CLAUDECODE: '', CEZ_MANAGER_ID: '', CEZ_TASK_ID: '', CEZ_RUN_ID: '' } });
       if (!result.ok) throw new Error(result.reason);
       pty = result.session.id;
-      if (lost) {
+      try { await owner.ready; }
+      catch (error) { terminalSessions.kill(pty); throw error; }
+      if (lost || terminalSessions.get(pty)?.exitCode !== null) {
         terminalSessions.kill(pty);
         throw new Error('The project terminal closed during launch.');
       }

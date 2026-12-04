@@ -8,7 +8,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { WebSocketServer } from 'ws';
 import type { ManagerMessage } from '@open-mercato/cezar-contract';
 import { ManagerStore } from './store.ts';
-import { claimTerminalOwner, liveTerminalOwner, terminalRecoveryArgs } from './terminal-owner.ts';
+import { claimTerminalOwner, liveTerminalOwner, terminalOwner, terminalRecoveryArgs } from './terminal-owner.ts';
 import { rollbackTerminal } from './terminal-rollback.ts';
 import { nativeNoteRequest, syncTerminalDelivery } from './terminal-delivery.ts';
 
@@ -476,6 +476,28 @@ linux('loads redaction values only when new native text is ready to publish', as
   expect(prepare).toHaveBeenCalledTimes(1);
   expect(publish).toHaveBeenCalledTimes(1);
   expect(JSON.stringify(store.messages(id))).not.toContain('private-test-token');
+});
+
+linux('reserves a cold project without publishing an unverified socket or replacing its saved conversation', async () => {
+  const dir = store.dir(id);
+  const generation = owner.generation;
+  owner.close();
+  let fail!: (error: Error) => void;
+  const socket = new Promise<string>((_, reject) => { fail = reject; });
+  const lost = vi.fn();
+  const starting = claimTerminalOwner(dir, id, home, () => socket, lost);
+  try {
+    expect(terminalOwner(dir)?.generation).toBe(generation);
+    const otherAccount = vi.fn(async () => '/other');
+    expect(() => claimTerminalOwner(dir, id, home, otherAccount, vi.fn())).toThrow();
+    expect(otherAccount).not.toHaveBeenCalled();
+    fail(new Error('Selected account unavailable'));
+    await expect(starting.ready).rejects.toThrow('Selected account unavailable');
+    expect(lost).toHaveBeenCalledOnce();
+    expect(terminalOwner(dir)?.generation).toBe(generation);
+  } finally { starting.close(); }
+  owner = claimTerminalOwner(dir, id, home, '/recovered', vi.fn());
+  expect(liveTerminalOwner(dir)?.socket).toBe('/recovered');
 });
 
 it('saves only reproducible terminal settings for unattended recovery', () => {

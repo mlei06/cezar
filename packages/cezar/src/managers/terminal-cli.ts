@@ -1,7 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
-import { lstat, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { commandPrefix, hookCommand, hasTerminalHook, terminalOptOutFile } from './terminal-hook.ts';
@@ -133,7 +133,9 @@ export function terminalRole(project: NonNullable<Awaited<ReturnType<typeof term
 
 export async function writeTerminalTool(project: NonNullable<Awaited<ReturnType<typeof terminalProject>>>, generation: string) {
   const origin = await localCockpitOrigin(process.env);
-  const toolPath = join(project.dir, 'terminal', generation + '-cez-manager');
+  const directory = join(project.dir, 'terminal');
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const toolPath = join(directory, generation + '-cez-manager');
   const prefix = commandPrefix().map(shellQuote).join(' ');
   await writeFile(toolPath, `#!/bin/sh\nexport CEZ_HOME=${shellQuote(cezarHomeDir())}\n${origin ? `export CEZ_API_URL=${shellQuote(origin)}\n` : ''}exec ${prefix} manager terminal tool ${shellQuote(project.root)} ${shellQuote(generation)} "$@"\n`, { flag: 'wx', mode: 0o700 });
   return toolPath;
@@ -290,15 +292,17 @@ ${bare('claude')}`);
     if ((error as NodeJS.ErrnoException).code === 'ELOCKED') return recover || screen ? 0 : runHarness('codex', rest);
     throw error;
   }
-  try { return await runHarness('codex', owner.program.args, controller.signal, harnessEnv); }
+  try {
+    const [, exitCode] = await Promise.all([owner.ready, runHarness('codex', owner.program.args, controller.signal, harnessEnv)]);
+    return exitCode;
+  }
   finally { await owner.close(); }
 }
 
 export async function openCodexManager(project: NonNullable<Awaited<ReturnType<typeof terminalProject>>>,
   args: string[], prior: ReturnType<typeof terminalOwner>, env: NodeJS.ProcessEnv, onLost: () => void) {
-  const socket = await codexDaemonSocket('start', env);
   if (prior && (!prior.recovery || prior.root !== project.root || prior.projectId !== project.project.id
-    || !terminalRecoveryArgs(prior.recovery.args) || socket !== prior.socket)) throw new Error('The saved Codex manager or account has changed.');
+    || !terminalRecoveryArgs(prior.recovery.args))) throw new Error('The saved Codex manager or account has changed.');
   const supplied = prior?.recovery?.args ?? args;
   const options = terminalRecoveryArgs(supplied) ?? supplied;
   // A named native profile owns its model and effort. Explicit shell settings override manager defaults.
@@ -309,12 +313,17 @@ export async function openCodexManager(project: NonNullable<Awaited<ReturnType<t
   }
   const resume = prior?.threadId ?? prior?.recovery?.resume;
   const savedArgs = terminalRecoveryArgs(options);
-  const claim = claimTerminalOwner(project.dir, project.project.id, project.root, socket, onLost,
+  const resolveSocket = async () => {
+    const socket = await codexDaemonSocket('start', env);
+    if (prior && socket !== prior.socket) throw new Error('The saved Codex manager or account has changed.');
+    return socket;
+  };
+  const claim = claimTerminalOwner(project.dir, project.project.id, project.root, resolveSocket, onLost,
     savedArgs && { args: savedArgs, resume, policy: prior?.recovery?.policy }, prior?.generation);
   try {
     await writeTerminalTool(project, claim.generation);
     let verifyResume = !!resume;
-    const connection = await openCodexTerminalConnection(socket, project.root, (id, policy) => {
+    const connection = await openCodexTerminalConnection(claim.ready, project.root, (id, policy) => {
       if (verifyResume && (id !== resume || !policy || policy !== prior?.recovery?.policy)) {
         onLost();
         return;
@@ -326,7 +335,7 @@ export async function openCodexManager(project: NonNullable<Awaited<ReturnType<t
     const launchArgs = resume ? [...displayArgs, 'resume', resume] : options;
     const program = { file: resolveCodexExecutable(env.CEZ_CODEX_BIN),
       args: ['--remote', 'unix://' + connection.path, '-C', project.root, ...launchArgs] };
-    return { program, close: async () => { try { await connection.close(); } finally { claim.close(); } } };
+    return { program, ready: claim.ready, close: async () => { try { await connection.close(); } finally { claim.close(); } } };
   } catch (error) { claim.close(); throw error; }
 }
 

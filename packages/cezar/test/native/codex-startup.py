@@ -272,6 +272,12 @@ if (process.argv.slice(2, 5).join(' ') === 'manager terminal auto') {
                         run([*mux, 'send-keys', '-t', 'editor', 'Escape'])
                     time.sleep(.35)
                     continue
+                if warm and 'enter details · esc close' in pane and 'Lifecycle hooks from config' in pane:
+                    # Native review can return to the hook list after the fixture hook is active.
+                    verify_fixture_hook(name)
+                    run([*mux, 'send-keys', '-t', 'editor', 'Escape'])
+                    time.sleep(.35)
+                    continue
                 review = any(text in pane for text in ('Hooks need review', 'Trust all and continue', 'Try new model'))
                 trust = any(text in pane for text in ('Trust this folder?', 'Press enter to continue'))
                 if review or trust:

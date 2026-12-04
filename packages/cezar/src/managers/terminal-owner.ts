@@ -59,34 +59,46 @@ export function liveTerminalOwner(dir: string): TerminalOwner | undefined {
 
 export { terminalRecoveryArgs } from './terminal-options.ts';
 
-export function claimTerminalOwner(dir: string, projectId: string, root: string, socket: string, onLost: () => void,
+export function claimTerminalOwner(dir: string, projectId: string, root: string, socket: string | (() => Promise<string>), onLost: () => void,
   recovery?: TerminalOwner['recovery'], expectedGeneration?: string) {
   const birth = processBirth(process.pid);
   if (!birth) throw new Error('Cannot establish terminal process identity on this host');
   let valid = true;
 
-  const owner: TerminalOwner = {
-    generation: randomUUID(), projectId, root, socket, pid: process.pid, processBirth: birth,
+  let endpoint: string | undefined;
+  const owner: Omit<TerminalOwner, 'socket'> = {
+    generation: randomUUID(), projectId, root, pid: process.pid, processBirth: birth,
     startedAt: new Date().toISOString(), threads: [], recovery,
   };
-  const persist = () => atomicWriteJsonSync(generationFile(dir, owner.generation), owner);
+  // Keep the last confirmed owner available for recovery while a new daemon starts.
+  const persist = () => {
+    if (endpoint) atomicWriteJsonSync(generationFile(dir, owner.generation), { ...owner, socket: endpoint } satisfies TerminalOwner);
+  };
+  const publish = (path: string) => {
+    if (!valid) throw new Error('Terminal ownership expired');
+    endpoint = path;
+    persist();
+    atomicWriteJsonSync(join(dir, 'terminal', 'current.json'), owner.generation);
+    return path;
+  };
   const release = takeManagerLease(dir, () => {
     valid = false;
     owner.endedAt = new Date().toISOString();
     try { persist(); } finally { onLost(); }
   });
+  let ready: Promise<string>;
   try {
     if (expectedGeneration && terminalOwner(dir)?.generation !== expectedGeneration) {
       throw new Error('Another terminal has already taken ownership.');
     }
-    persist();
-    atomicWriteJsonSync(join(dir, 'terminal', 'current.json'), owner.generation);
+    ready = typeof socket === 'string' ? Promise.resolve(publish(socket)) : socket().then(publish);
+    void ready.catch(() => { if (valid) onLost(); });
   } catch (error) {
     release();
     throw error;
   }
   return {
-    generation: owner.generation,
+    generation: owner.generation, ready,
     /** Only the launcher that holds this connection writes this generation's file. */
     bind(threadId: string | undefined, policy?: string) {
       if (!valid) throw new Error('Terminal ownership expired');
