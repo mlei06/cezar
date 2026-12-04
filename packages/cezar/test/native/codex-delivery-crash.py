@@ -425,6 +425,17 @@ requires_openai_auth=false
                     def host_call(path, body=None): return call(path, body, base_url=host)
                     if boundary == 'simultaneous-open':
                         assert open_from_chat(host_call, route, runner, project, existing=True) == session_id
+                        join = ['env', '-u', 'CEZ_INSTANCE_ID', '-u', 'CEZ_API_URL', *CLI, 'manager', 'terminal', 'open']
+                        tmux('new-session', '-d', '-s', 'client', '-x', '140', '-y', '40', '-c', str(project), shlex.join(join))
+                        try:
+                            wait('unnamed shell joined the existing conversation',
+                                 lambda: 'T5 fixture complete' in tmux('capture-pane', '-p', '-t', 'client'))
+                            host_call(route + '/native-terminal/' + session_id + '/input', {'data': 'DraftForTheSameEditor'})
+                            wait('unnamed shell saw the private draft in the hosting cockpit',
+                                 lambda: 'DraftForTheSameEditor' in tmux('capture-pane', '-p', '-t', 'client'))
+                            assert not any(row.get('text') == 'DraftForTheSameEditor' for row in host_call(route + '/messages')['messages'])
+                        finally:
+                            subprocess.run(['tmux', '-S', str(root / 'mux'), 'kill-server'], env=env, capture_output=True)
                     else:
                         file_bytes = b'Consolidated ledger fixture'
                         shared = {'text': 'Central ledger status', 'idempotencyKey': str(uuid.uuid4()), 'images': [

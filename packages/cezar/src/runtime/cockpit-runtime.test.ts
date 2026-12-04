@@ -92,11 +92,16 @@ describe('cockpit runtime lease', () => {
   it('connects a manager to the named cockpit when two instances share its home', async () => {
     const ports = [4321, 4322];
     const ids = ports.map(() => randomUUID());
+    const manager = randomUUID();
+    const hosts = new Map<number, string>();
     const env = { CEZ_HOME: home };
     const leases = [];
     const fetcher = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
-      const port = Number(new URL(String(url)).port);
-      return Response.json(health(ids[ports.indexOf(port)]!));
+      const endpoint = new URL(String(url));
+      const port = Number(endpoint.port);
+      if (endpoint.pathname === '/api/v1/health') return Response.json(health(ids[ports.indexOf(port)]!));
+      expect(endpoint.pathname).toBe('/api/v1/workspace/managers/' + manager + '/native-terminal');
+      return Response.json({ runtimeId: hosts.get(port), projectSessionId: 'existing-terminal' });
     });
     try {
       for (const [index, port] of ports.entries()) {
@@ -110,6 +115,13 @@ describe('cockpit runtime lease', () => {
         expect(new URL(origin!).port).toBe(String(port));
       }
       expect(await localCockpitOrigin(env)).toBeUndefined();
+      expect(await localCockpitOrigin(env, manager)).toBeUndefined();
+      hosts.set(4322, ids[0]!);
+      expect(await localCockpitOrigin(env, manager)).toBeUndefined();
+      hosts.set(4322, ids[1]!);
+      expect(await localCockpitOrigin(env, manager)).toBe('http://127.0.0.1:4322');
+      hosts.set(4321, ids[0]!);
+      expect(await localCockpitOrigin(env, manager)).toBeUndefined();
       await releaseCockpitRuntime(leases.pop()!);
       expect(await localCockpitOrigin({ ...env, CEZ_INSTANCE_ID: '4322' })).toBeUndefined();
       expect(new URL((await localCockpitOrigin(env))!).port).toBe('4321');

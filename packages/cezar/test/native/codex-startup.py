@@ -45,7 +45,9 @@ class Provider(BaseHTTPRequestHandler):
             if self.server.cleared_prompt:
                 assert not any(item.get('role') == 'user' and any(part.get('text') == self.server.cleared_prompt
                                for part in item.get('content', [])) for item in items), 'The cleared user turn reached the new conversation'
-            self.server.contexts.append('Harbor Steward' in json.dumps([request.get('instructions'), items]))
+            context = json.dumps([request.get('instructions'), items])
+            self.server.contexts.append('Harbor Steward' in context and 'The user is your client.' in context
+                                        and 'resolve worker blockers yourself' in context)
         reply = {'type': 'message', 'id': 'msg_trial', 'role': 'assistant', 'status': 'completed',
                  'content': [{'type': 'output_text', 'text': self.server.reply}]}
         events = [
@@ -163,6 +165,8 @@ if (process.argv.slice(2, 5).join(' ') === 'manager terminal auto') {
         if not clear:
             return
         previous = thread_id('first-key')
+        pointer = cockpit_home / 'managers' / manager_ids['first-key'] / 'terminal/current.json'
+        generation = json.loads(pointer.read_text())
         session = api(route + '/native-terminal')['projectSessionId']
         assert previous and session
         run([*mux, 'send-keys', '-t', 'editor', '-l', '/clear'])
@@ -175,6 +179,7 @@ if (process.argv.slice(2, 5).join(' ') === 'manager terminal auto') {
             time.sleep(.1)
         else:
             raise RuntimeError('/clear did not select a new project conversation')
+        assert json.loads(pointer.read_text()) == generation
         assert api(route + '/native-terminal')['projectSessionId'] == session
         draft = 'PrivateCedarDraft' + str(time.monotonic_ns())
         run([*mux, 'send-keys', '-t', 'editor', '-l', draft])

@@ -23,10 +23,26 @@ export async function localCockpitRuntimes(env: NodeJS.ProcessEnv, selectedSlot?
   });
 }
 
-export async function localCockpitOrigin(env: NodeJS.ProcessEnv): Promise<string | undefined> {
+export async function findHostedManagerTerminal(id: string, peers: Awaited<ReturnType<typeof localCockpitRuntimes>>) {
+  const { z } = await import('zod');
+  const results = await Promise.all(peers.map(async peer => {
+    try {
+      const url = new URL(`/api/v1/workspace/managers/${encodeURIComponent(id)}/native-terminal`, peer.origin);
+      const response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(1500) });
+      if (!response.ok) return;
+      const state = z.object({ runtimeId: z.literal(peer.runtimeId), projectSessionId: z.string().min(1) }).safeParse(await response.json());
+      if (state.success) return { origin: peer.origin, sessionId: state.data.projectSessionId };
+    } catch { /* A cockpit that closed during discovery cannot host this viewer. */ }
+  }));
+  const hosts = results.filter(peer => peer !== undefined);
+  return hosts.length === 1 ? hosts[0] : undefined;
+}
+
+export async function localCockpitOrigin(env: NodeJS.ProcessEnv, managerToJoin?: string): Promise<string | undefined> {
   if (env.CEZ_API_URL) return localOrigin(env.CEZ_API_URL);
   const slot = env.CEZ_INSTANCE_ID && (await import('../runtime/cockpit-runtime.ts')).instanceCockpitSlot(env.CEZ_INSTANCE_ID);
   const runtimes = await localCockpitRuntimes(env, slot);
   const origins = new Set(runtimes.map(entry => entry.origin));
-  return origins.size === 1 ? [...origins][0] : undefined;
+  if (origins.size === 1) return [...origins][0];
+  if (origins.size > 1 && managerToJoin) return (await findHostedManagerTerminal(managerToJoin, runtimes))?.origin;
 }

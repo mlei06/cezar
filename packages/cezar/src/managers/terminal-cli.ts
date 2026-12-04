@@ -252,7 +252,7 @@ ${bare('claude')}`);
     if (command !== 'open') return 1;
     if (rest.length) throw new Error('Codex launch options apply only to a Codex project manager.');
     if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error('Open the project manager from an interactive terminal.');
-    const origin = await localCockpitOrigin(process.env);
+    const origin = await localCockpitOrigin(process.env, project.manager.id);
     const result = origin && await attachProjectTerminal(origin, project.manager.id, runner === 'claude' ? { shellRunner: runner } : undefined, true);
     if (typeof result === 'number') return result;
     throw new Error(`Open Manager terminal in the local cockpit to see the available options for this ${runner} manager.`);
@@ -262,7 +262,7 @@ ${bare('claude')}`);
   if ((command === 'auto' || command === 'open') && process.stdin.isTTY && process.stdout.isTTY && terminalRecoveryArgs(rest)) {
     if (command === 'auto' && liveTerminalOwner(project.dir)) return runHarness('codex', rest);
     if (command === 'open') await configureTerminalHook(project.root, 'install');
-    const origin = await localCockpitOrigin(process.env);
+    const origin = await localCockpitOrigin(process.env, command === 'open' ? project.manager.id : undefined);
     if (origin) {
       const result = await attachProjectTerminal(origin, project.manager.id, { codexArgs: rest }, command === 'open');
       if (result === 'ordinary') return runHarness('codex', rest);

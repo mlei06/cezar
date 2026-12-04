@@ -329,8 +329,17 @@ def exercise(root, model, shell=False, crash=None, enrollment=False, previous=No
                     assert not peer_api('/native-terminal')['sessions']
                     session_id = screen['session']['id']
                     assert [row['id'] for row in api(path+'/native-terminal')['sessions']] == [session_id]
-                    # Let Claude flush its transcript before this fixture removes the disposable account.
                     terminal = path + '/native-terminal/' + session_id
+                    try:
+                        api(terminal + '/input', {'data': 'UnsentCedarMarker'})
+                        viewer('new-session', '-d', '-s', 'client', '-x', '120', '-y', '36', '-e', 'CEZ_INSTANCE_ID=', '-e', 'CEZ_API_URL=',
+                               shlex.join(command[:4] + ['manager', 'terminal', 'open']))
+                        until('unnamed shell saw the original draft', lambda: 'UnsentCedarMarker' in viewer('capture-pane', '-p', '-t', 'client'))
+                        viewer('send-keys', '-t', 'client', 'C-u')
+                        until('cleared unnamed shell draft', lambda: 'UnsentCedarMarker' not in viewer('capture-pane', '-p', '-t', 'client'))
+                    finally:
+                        subprocess.run([*mux, 'kill-server'], capture_output=True)
+                    # Let Claude flush its transcript before this fixture removes the disposable account.
                     api(terminal + '/input', {'data': '/exit'})
                     until('exit command in the native editor', lambda: '/exit' in api(terminal + '/output')['data'])
                     api(terminal + '/input', {'data': '\r'})

@@ -517,7 +517,7 @@ import { fetchGithub, fetchGithubChecks, fetchGithubComments, fetchGithubPrDiff,
 import { ensureLaunchKey } from './launch-key.ts';
 import { resolveClaudeExecutable } from '../core/claude-cli-runner.ts';
 import { resolveCodexExecutable } from '../core/codex-app-server-transport.ts';
-import { localCockpitOrigin, localCockpitRuntimes } from '../workspace/local-cockpit.ts';
+import { findHostedManagerTerminal, localCockpitOrigin, localCockpitRuntimes } from '../workspace/local-cockpit.ts';
 import { prepareWorkspaceOperator } from '../workspace/operator.ts';
 import { openInTerminal } from './open-in-terminal.ts';
 import { AGENT_SETUP_OWNER, agentSetupRoutes, withoutHostPaths } from './agent-setup-routes.ts';
@@ -10714,17 +10714,8 @@ export function createAppParts(deps: ServerDeps) {
   }
   async function peerManagerTerminal(id: string) {
     const peers = (await localCockpitRuntimes(process.env)).filter(peer => peer.runtimeId !== runtimeId);
-    const results = await Promise.all(peers.map(async peer => {
-      try {
-        const url = new URL(`/api/v1/workspace/managers/${encodeURIComponent(id)}/native-terminal`, peer.origin);
-        const response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(1500) });
-        if (!response.ok) return;
-        const state = z.object({ runtimeId: z.literal(peer.runtimeId), projectSessionId: z.string().min(1) }).safeParse(await response.json());
-        if (state.success) return { origin: peer.origin, sessionId: state.data.projectSessionId };
-      } catch { /* A cockpit that closed during discovery cannot host this viewer. */ }
-    }));
-    const hosts = results.filter(peer => peer !== undefined);
-    if (hosts.length === 1) return { kind: 'external' as const, peer: hosts[0]! };
+    const peer = await findHostedManagerTerminal(id, peers);
+    if (peer) return { kind: 'external' as const, peer };
     const owner = eligibleTerminalOwner(managerStore.get(id), managerStore.dir(id));
     if (owner && peers.some(peer => peer.pid === owner.pid)) {
       return { kind: 'waiting' as const, reason: 'Your project terminal is opening in another local cockpit.' };
