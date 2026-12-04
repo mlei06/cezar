@@ -21,7 +21,7 @@ let threadId: string;
 const id = 'sales';
 const queued: Array<{ id: string; clientUserMessageId: string }> = [];
 const startedReceipts: string[] = [];
-const turns: Array<{ id: string; status: string; items: unknown[] }> = [];
+const turns: Array<{ id: string; status: string; completedAt?: number; itemsView?: string; error?: unknown; items: unknown[] }> = [];
 let dropReceipt = false;
 let turnsListReady = true;
 let beforeQueueDelete: (() => void) | undefined;
@@ -133,6 +133,54 @@ linux('elects one manager and keeps its generation across native resets', () => 
   expect(liveTerminalOwner(store.dir(id))).toMatchObject({ generation: owner.generation, threadId: nextThread, threads: [threadId, nextThread] });
   owner.close();
   expect(liveTerminalOwner(store.dir(id))).toBeUndefined();
+});
+
+linux('retains the delivery receipt and shows a failed turn once across a reconnect', async () => {
+  const clientId = chat('Check the report.');
+  await sync();
+  turns.push({ id: 'failed-turn', status: 'failed', error: { codexErrorInfo: 'usageLimitExceeded', message: 'private provider diagnostic' },
+    items: [{ type: 'userMessage', id: 'native-user', clientId, content: [{ type: 'text', text: 'Check the report.' }] }] });
+  await sync();
+  store = new ManagerStore();
+  await sync();
+  expect(store.message(id, clientId)).toMatchObject({ terminalDelivery: { status: 'delivered' } });
+  const notices = store.messages(id).filter(message => message.kind === 'notice');
+  expect(notices).toHaveLength(1);
+  expect(notices[0]?.text).toContain('account usage limit');
+  expect(JSON.stringify(store.messages(id))).not.toContain('private provider diagnostic');
+  expect(queued.map(receipt => receipt.clientUserMessageId)).toEqual([clientId]);
+});
+
+linux.each([
+  { itemsView: 'full', acted: false, retries: true },
+  { itemsView: 'full', acted: true, retries: false },
+  { itemsView: 'summary', acted: false, retries: false },
+  { itemsView: undefined, acted: false, retries: false },
+])('retries a quota-rejected wake only with complete evidence (view $itemsView, tool activity $acted)', async ({ itemsView, acted, retries }) => {
+  const wakeId = randomUUID();
+  const ledger = 'sales/report:done';
+  const failedAt = Date.UTC(2026, 10, 25, 9);
+  let clock = failedAt + 5_000;
+  const poll = () => syncTerminalDelivery(store, id, message => store.persistMessage(id, message), undefined, () => true, () => clock);
+  store.updateState(id, state => ({ ...state, followups: [{ ledger, line: 'Check the report.' }], terminalWake: {
+    id: wakeId, ledgers: [ledger], text: 'Check the report.', generation: owner.generation, status: 'queued',
+  } }));
+  await poll();
+  turns.push({ id: 'worker-turn', status: 'failed', itemsView, completedAt: failedAt / 1000,
+    error: { codexErrorInfo: 'usageLimitExceeded', message: "You've hit your usage limit. Try again in 60 minutes." },
+    items: [{ type: 'userMessage', id: 'native-user', clientId: wakeId, content: [{ type: 'text', text: 'Check the report.' }] },
+      ...(acted ? [{ type: 'commandExecution', id: 'tool' }] : [])] });
+  await poll();
+  store = new ManagerStore();
+  await poll();
+  expect(queued.map(receipt => receipt.clientUserMessageId)).toEqual([wakeId]);
+  expect(store.state(id).terminalWake?.retryAt).toBe(retries ? failedAt + 3_600_000 : undefined);
+  clock = failedAt + 3_600_001;
+  await poll();
+  await poll();
+  expect(queued).toHaveLength(retries ? 2 : 1);
+  expect(store.state(id).followups.map(entry => entry.ledger)).toEqual([ledger]);
+  if (retries) expect(queued[1]?.clientUserMessageId).not.toBe(wakeId);
 });
 
 linux('reconciles a lost receipt after restart and projects a single reply, excluding tool output', async () => {

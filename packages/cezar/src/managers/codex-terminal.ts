@@ -4,6 +4,7 @@ import { isAbsolute } from 'node:path';
 import { promisify } from 'node:util';
 import WebSocket from 'ws';
 import { z } from 'zod';
+import { parseUsageLimit } from '../core/usage-limit.ts';
 import { CodexAppServerRpc, resolveCodexExecutable } from '../core/codex-app-server-transport.ts';
 
 const execute = promisify(execFile);
@@ -23,8 +24,11 @@ const assistantMessage = z.object({
 const queuedPage = z.object({
   data: z.array(z.object({ id: z.string(), clientUserMessageId: z.string() })), nextCursor: z.string().nullable(),
 });
+const quotaError = z.object({ codexErrorInfo: z.literal('usageLimitExceeded'), message: z.string().optional() });
 const turnPage = z.object({
-  data: z.array(z.object({ id: z.string(), status: z.string(), items: z.array(z.unknown()) })),
+  data: z.array(z.object({ id: z.string(), status: z.string(), items: z.array(z.unknown()),
+    itemsView: z.unknown().optional(), error: z.unknown().optional(),
+    completedAt: z.number().int().positive().optional().catch(undefined) })),
   nextCursor: z.string().nullable(),
 });
 
@@ -165,6 +169,16 @@ export class CodexTerminal {
       messages, nextCursor: page.nextCursor, latestStatus: page.data[0]?.status,
       activeTurns: page.data.filter(turn => turn.status === 'inProgress').map(turn => turn.id),
       completedTurns: page.data.filter(turn => turn.status === 'completed').map(turn => turn.id),
+      failedTurns: page.data.filter(turn => turn.status === 'failed').map(turn => {
+        const quota = quotaError.safeParse(turn.error);
+        const input = turn.itemsView === 'full' && turn.items.length === 1 ? userMessage.safeParse(turn.items[0]) : undefined;
+        const failedAt = turn.completedAt === undefined ? undefined : turn.completedAt * 1000;
+        const reset = failedAt && quota.success ? parseUsageLimit(quota.data.message, failedAt)?.resetAt.getTime() : undefined;
+        // Only a turn with a single identified user input can prove there was no assistant or tool activity.
+        const retry = input?.success && input.data.clientId && reset && failedAt && reset > failedAt
+          ? { clientId: input.data.clientId, at: reset } : undefined;
+        return { id: turn.id, usageLimited: quota.success, retry };
+      }),
       turnIds: page.data.map(turn => turn.id),
     };
   }

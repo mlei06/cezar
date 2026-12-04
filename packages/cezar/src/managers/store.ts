@@ -99,7 +99,7 @@ const stateSchema = z
       id: z.string().uuid(), ledgers: z.array(z.string()), text: z.string(), generation: z.string(),
       job: z.object({ id: z.string(), name: z.string(), runAt: z.string() }).optional(),
       status: z.enum(['queued', 'submitting', 'accepted', 'uncertain']), threadId: z.string().optional(),
-      receiptId: z.string().optional(), turnId: z.string().optional(),
+      receiptId: z.string().optional(), turnId: z.string().optional(), retryAt: z.number().finite().positive().optional(),
     }).optional(),
     /** The MCP servers the last Claude session reported (spec 2026-11-12-manager-connectors). */
     connectors: z

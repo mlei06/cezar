@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { nativeMessageUnchanged } from './native-reply.ts';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -131,6 +132,23 @@ export async function syncTerminalDelivery(
       for (const page of pages.reverse()) {
         for (const turn of [...page.turnIds].reverse()) {
           for (const item of page.messages) if (item.turnId === turn) await project(sourceThread, item);
+          const failure = page.failedTurns.find(item => item.id === turn);
+          if (failure) {
+            const wake = store.state(id).terminalWake;
+            const retry = failure.retry;
+            if (retry && wake?.id === retry.clientId && wake.threadId === sourceThread && wake.turnId === turn && wake.retryAt === undefined) {
+              verifyOwner();
+              store.updateState(id, state => state.terminalWake?.id === wake.id
+                ? { ...state, terminalWake: { ...state.terminalWake, retryAt: retry.at } } : state);
+            }
+            const key = 'terminal-failure:' + sourceThread + ':' + turn;
+            if (!store.message(id, key)) {
+              verifyOwner();
+              const text = failure.usageLimited ? 'Codex reached its account usage limit before finishing this turn.'
+                : 'Codex stopped before finishing this turn. The terminal has the error details.';
+              publish({ kind: 'notice', id: key, at: new Date(now()).toISOString(), seq: store.nextSeq(id), text });
+            }
+          }
         }
       }
       const observed = store.state(id).terminalWake;
@@ -224,6 +242,15 @@ export async function syncTerminalDelivery(
       if (pending.terminalWake?.id !== wake.id) return;
       const obsolete = obsoletePlanWake(pending);
       const clearWake = () => store.updateState(id, state => state.terminalWake?.id === wake.id ? { ...state, terminalWake: undefined } : state);
+      if (wake.retryAt !== undefined && wake.turnId) {
+        if (paused) return;
+        if (obsolete || !terminalWakeEnabled(store.get(id), wake)) { clearWake(); return; }
+        if (now() < wake.retryAt || !maySubmit()) return;
+        // The native turn rejected this wake before doing work. A new receipt belongs to the new attempt.
+        updateWake({ id: randomUUID(), generation: owner.generation, status: 'queued', retryAt: undefined,
+          receiptId: undefined, turnId: undefined, threadId: undefined });
+        return;
+      }
       if ((paused || obsolete) && wake.status !== 'queued' && !wake.turnId && wake.threadId) {
         const receiptId = await terminal.queuedReceipt(wake.threadId, wake.id);
         verifyOwner();

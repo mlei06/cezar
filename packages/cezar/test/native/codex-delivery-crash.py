@@ -1,6 +1,8 @@
 """Linux T5. Run this file with --run using Node, tsx, ip, tmux and the local Codex CLI.
 Add --opencode for the managed OpenCode PTY. Pass submitting to test loss of evidence before the native RPC.
+Pass --opencode model-reset to exercise model selection across a native /new.
 Pass visibility to send a first cockpit message and measure subsequent terminal submissions in Chromium.
+Pass quota for an installed Codex turn rejected by a loopback usage limit while processing a worker report.
 Real cockpit, PTYs and local provider daemon. The isolated loopback Responses fixture starts a worker
 through Codex's shell tool. Each invocation appends the actual attachment bytes once.
 The queued Codex trial also replays 21 offline task completions and a followed CI check across restarts.
@@ -70,6 +72,17 @@ class Responses(BaseHTTPRequestHandler):
         contents = request['input']
         last = max((i for i, item in enumerate(contents) if item.get('role') == 'user'), default=-1)
         user = '\n'.join(v.get('text', '') for v in contents[last].get('content', [])) if last >= 0 else ''
+        if self.server.quota_trial and 'ORDER-CHECK-772' in user and request.get('text', {}).get('format', {}).get('type') != 'json_schema':
+            self.server.worker_attempts.append(time.time())
+            if len(self.server.worker_attempts) == 1 or time.time() < self.server.reset_at:
+                if not self.server.reset_at:
+                    self.server.reset_at = int(time.time()) + 45
+                self.send_response(429)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(json.dumps({'error': {'type':'usage_limit_reached', 'message':'Fixture usage limit',
+                                                       'resets_at':self.server.reset_at}}).encode())
+                return
         output = any(item.get('type') == 'function_call_output' for item in contents[last+1:])
         n = uuid.uuid4().hex
         command = order_command(self.server, user) if not output else None
@@ -97,6 +110,8 @@ class OpenCodeChat(BaseHTTPRequestHandler):
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         last = request['messages'][-1]
+        if last.get('role') == 'user' and isinstance(last.get('content'), str):
+            self.server.user_models.append((last['content'], request.get('model')))
         chunks = [({'role': 'assistant', 'content': 'T5 fixture complete'}, None), ({}, 'stop')]
         command = order_command(self.server, last['content']) if last['role'] == 'user' and isinstance(last['content'], str) else None
         if command:
@@ -140,7 +155,7 @@ else:
     return polls, passing
 
 
-def verify_visibility(call, route, runner, project, origin, manager):
+def open_from_chat(call, route, runner, project):
     prompt = 'What is the status of the ledger?'
     assert not call(route + '/native-terminal')['sessions']
     call(route + '/messages', {'text': prompt})
@@ -167,7 +182,7 @@ def verify_visibility(call, route, runner, project, origin, manager):
         assert len(replies) <= 1
         return user.get('terminalDelivery', {}).get('status') == 'delivered' and replies
     wait('first chat answered by the same terminal', answered, 90)
-    subprocess.run(['node', str(HERE / 'terminal-visibility.mjs'), origin, manager, session['id']], check=True, timeout=250)
+    return session['id']
 
 
 def trial(root, boundary, model, runner):
@@ -184,7 +199,7 @@ def trial(root, boundary, model, runner):
     run('git', 'init', '-q')
     (home / 'config.json').write_text(json.dumps({'projects': [{'id': 'sales', 'name': 'Sales', 'root': str(project)}]}))
     if runner == 'codex':
-        sandbox = 'sandbox_mode="read-only"\n' if boundary == 'visibility' else ''
+        sandbox = 'sandbox_mode="read-only"\n' if boundary in ('visibility', 'quota') else ''
         (codex / 'config.toml').write_text(f'''{sandbox}model_provider="fixture"
 check_for_update_on_startup=false
 model="gpt-6.2-sol"
@@ -213,6 +228,8 @@ requires_openai_auth=false
         provider = {'name': 'Loopback fixture', 'package': '@ai-sdk/openai-compatible',
                     'settings': {'baseURL': f'http://127.0.0.1:{model.server_port}/v1', 'apiKey': 'fixture'},
                     'models': {'fixture': {'name': 'Fixture', 'limit': {'context': 32000, 'output': 1000}}}}
+        if boundary == 'model-reset':
+            provider['models']['manager-choice'] = dict(provider['models']['fixture'], name='Chosen for manager')
         (config / 'opencode.json').write_text(json.dumps({'model': 'fixture/fixture', 'update': 'disable', 'providers': {'fixture': provider}}))
     starts = project / 'starts.jsonl'
     effects = project / 'effects.jsonl'
@@ -224,6 +241,10 @@ requires_openai_auth=false
     model.root = root
     model.request_count = 0
     model.turn_selections = set()
+    model.user_models = []
+    model.quota_trial = boundary == 'quota'
+    model.worker_attempts = []
+    model.reset_at = 0
     with socket.socket() as s:
         s.bind(('127.0.0.1', 0))
         port = s.getsockname()[1]
@@ -269,8 +290,10 @@ requires_openai_auth=false
         return {**saved, 'threadId': saved['sessionId']}
     try:
         if runner == 'codex': run('codex', 'app-server', 'daemon', 'start')
-        start(boundary != 'visibility')
+        start(boundary not in ('visibility', 'quota', 'model-reset'))
         selection = {'model': 'gpt-6.2-astra', 'effort': 'medium'} if runner == 'codex' and boundary == 'visibility' else {}
+        if boundary == 'model-reset':
+            selection = {'model': 'fixture/manager-choice'}
         manager = call(base, {**selection, 'instructions': 'Use the fixture worker for each order.', 'projects': ['sales'],
                               'autonomous': True, 'runner': runner, 'cronMinutes': 0})
         mid = manager['id']
@@ -278,9 +301,63 @@ requires_openai_auth=false
         model.history = manager_dir / 'chat.ndjson'
         route = base + '/' + mid
         if boundary == 'visibility':
-            verify_visibility(call, route, runner, project, origin, mid)
+            session = open_from_chat(call, route, runner, project)
+            subprocess.run(['node', str(HERE / 'terminal-visibility.mjs'), origin, mid, session], check=True, timeout=250)
             if selection:
                 assert model.turn_selections == {(selection['model'], selection['effort'])}, model.turn_selections
+            return
+        if boundary == 'model-reset':
+            session = open_from_chat(call, route, runner, project)
+            record = manager_dir / 'terminal/opencode-managed.json'
+            original = json.loads(record.read_text())
+            input_path = route + '/native-terminal/' + session + '/input'
+            call(input_path, {'data': '/new'})
+            time.sleep(.8)
+            call(input_path, {'data': '\r'})
+            time.sleep(1)
+            second = 'What dates are in the January report?'
+            call(input_path, {'data': second})
+            time.sleep(.4)
+            call(input_path, {'data': '\r'})
+            wait('role transferred to a fresh native session', lambda: json.loads(record.read_text())['sessionId'] != original['sessionId'])
+            wait('model request after reset', lambda: any(text == second for text, _ in model.user_models))
+            current = json.loads(record.read_text())
+            assert current['generation'] == original['generation']
+            assert any(old['id'] == original['sessionId'] for old in current['retired'])
+            for prompt in ('What is the status of the ledger?', second):
+                assert [name for text, name in model.user_models if text == prompt] == ['manager-choice']
+            print('Both conversations used the requested model. OpenCode kept one manager generation across /new.', flush=True)
+            return
+        if boundary == 'quota':
+            open_from_chat(call, route, runner, project)
+            cockpit.terminate()
+            cockpit.wait(timeout=15)
+            saved = manager_dir / 'state.json'
+            seed = """import { ManagerStore } from MODULE;
+                const store = new ManagerStore();
+                store.updateState(process.argv[1], state => ({ ...state, followups: [
+                  { ledger: 'sales/order-check:done', line: 'The worker checked ORDER-CHECK-772.' }
+                ] }));""".replace('MODULE', json.dumps((CHECKOUT / 'packages/cezar/src/managers/store.ts').as_uri()))
+            run(*CLI[:3], '--input-type=module', '-e', seed, mid)
+            start()
+            def held():
+                wake = json.loads(saved.read_text()).get('terminalWake', {})
+                return wake if wake.get('retryAt') else None
+            pending = wait('usage limit and original worker receipt', held, 100)
+            assert len(model.worker_attempts) == 1
+            cockpit.terminate()
+            cockpit.wait(timeout=15)
+            start()
+            assert held()['id'] == pending['id']
+            def resumed():
+                state = json.loads(saved.read_text())
+                return len(model.worker_attempts) >= 2 and not state.get('terminalWake') and not state['followups']
+            wait('worker report handled after the account reset', resumed, 165)
+            assert len(model.worker_attempts) == 2
+            assert model.worker_attempts[1] >= model.reset_at and model.worker_attempts[1] >= pending['retryAt'] / 1000
+            notices = [m for m in call(route + '/messages')['messages'] if m['kind'] == 'notice' and 'account usage limit' in m.get('text', '')]
+            assert len(notices) == 1
+            print(json.dumps({'workerReports':1, 'attemptsBeforeReset':1, 'attemptsAfterReset':1, 'notices':1, 'restart':True}), flush=True)
             return
         if runner == 'codex':
             tmux('new-session', '-d', '-s', 'owner', '-x', '140', '-y', '40',
@@ -463,7 +540,7 @@ if __name__ == '__main__':
     subprocess.run(['ip','link','set','lo','up'], check=True)
     runner = 'opencode' if '--opencode' in sys.argv else 'codex'
     for cut in [arg for arg in sys.argv[2:] if arg != '--opencode'] or ['queued','accepted']:
-        assert cut in ('queued','submitting','accepted','visibility')
+        assert cut in ('queued','submitting','accepted','visibility') or (cut == 'quota' and runner == 'codex') or (cut == 'model-reset' and runner == 'opencode')
         with tempfile.TemporaryDirectory(prefix='cez-t5-') as directory, ThreadingHTTPServer(('127.0.0.1',0), OpenCodeChat if runner == 'opencode' else Responses) as model:
             threading.Thread(target=model.serve_forever,daemon=True).start()
             trial(Path(directory), cut, model, runner)
