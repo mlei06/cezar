@@ -1393,9 +1393,12 @@ export class ManagerEngine {
   async update(id: string, input: UpdateManagerInput, ctx: ManagerTelemetryContext = {}): Promise<ManagerSummary | ManagerRefusal> {
     const current = this.deps.store.get(id);
     if (!current) return { error: 'manager not found', status: 404 };
-    if (this.hasNativeChat(id)) return { error: 'Exit the manager terminal before changing settings.', status: 409 };
+    const activityOnly = Object.keys(input).every(key => key === 'active' || key === 'catchUp');
+    if (this.nativeChats.has(id) || (!activityOnly && this.hasNativeChat(id))) {
+      return { error: 'Exit the manager terminal before changing settings.', status: 409 };
+    }
     // A toggle alone writes nothing else, and one already in that state is a no-op.
-    if (Object.keys(input).every((key) => key === 'active' || key === 'catchUp')) {
+    if (activityOnly) {
       if (input.active !== undefined) this.applyActivity(id, input.active, input.catchUp === true);
       if (input.active === false) await this.retractPausedInputs(id);
       const generation = this.nextChange(id);

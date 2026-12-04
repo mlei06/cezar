@@ -3,6 +3,7 @@
 Linux with unprivileged user/network namespaces, ip, tmux, Git and OpenCode.
 The real TUI and its background service use a fresh home and a network namespace
 with loopback only. A local model fixture reports markers received in the request.
+For pause, restart and replay, use --run --rollback PATH_TO_PREVIOUS_DIST_INDEX_JS.
 """
 import base64
 import json
@@ -78,7 +79,7 @@ class Model(BaseHTTPRequestHandler):
         self.wfile.write(b'data: [DONE]\n\n')
 
 
-def probe(root, model, mode=None):
+def probe(root, model, mode=None, previous=None):
     project = root / 'project'
     project.mkdir()
     env = {'PATH': os.environ['PATH'], 'TERM': 'xterm-256color', 'SHELL': '/bin/sh',
@@ -147,9 +148,10 @@ def probe(root, model, mode=None):
 
     print(run('opencode', '--version'), flush=True)
     try:
-        if mode in ('--cockpit', '--built-cockpit'):
+        if mode in ('--cockpit', '--built-cockpit', '--rollback'):
             sessions()  # Start the native service before Cezar installs its project hook.
-            runpy.run_path(str(Path(__file__).with_name('opencode-cockpit.py')))['cockpit_probe'](root, project, env, model, built=mode == '--built-cockpit')
+            cockpit_probe = runpy.run_path(str(Path(__file__).with_name('opencode-cockpit.py')))['cockpit_probe']
+            cockpit_probe(root, project, env, model, built=mode == '--built-cockpit', previous=previous)
             return
         if mode == '--reset':
             reset_probe = runpy.run_path(str(Path(__file__).with_name('opencode-reset.py')))['reset_probe']
@@ -374,12 +376,19 @@ def probe(root, model, mode=None):
 
 
 if __name__ == '__main__':
-    if sys.argv[1:] in (['--run'], ['--run', '--reset'], ['--run', '--cockpit'], ['--run', '--built-cockpit']):
-        os.execvp('unshare', ['unshare', '-Urn', sys.executable, str(Path(__file__).resolve()), '--isolated', *sys.argv[2:]])
-    if sys.argv[1:] not in (['--isolated'], ['--isolated', '--reset'], ['--isolated', '--cockpit'], ['--isolated', '--built-cockpit']) or [name for _, name in socket.if_nameindex()] != ['lo']:
+    options = sys.argv[2:]
+    mode = options[0] if options else None
+    previous = None
+    if mode == '--rollback' and len(options) == 2 and Path(options[1]).is_file():
+        previous = Path(options[1]).resolve()
+    elif options not in ([], ['--reset'], ['--cockpit'], ['--built-cockpit']):
+        sys.exit(__doc__)
+    if sys.argv[1:2] == ['--run']:
+        os.execvp('unshare', ['unshare', '-Urn', sys.executable, str(Path(__file__).resolve()), '--isolated', *options])
+    if sys.argv[1:2] != ['--isolated'] or [name for _, name in socket.if_nameindex()] != ['lo']:
         sys.exit(__doc__)
     subprocess.run(['ip', 'link', 'set', 'lo', 'up'], check=True)
     with tempfile.TemporaryDirectory(prefix='cezar-opencode-') as tmp, ThreadingHTTPServer(('127.0.0.1', 0), Model) as model:
         threading.Thread(target=model.serve_forever, daemon=True).start()
         model.requests = []
-        probe(Path(tmp), model, next(iter(sys.argv[2:]), None))
+        probe(Path(tmp), model, mode, previous)

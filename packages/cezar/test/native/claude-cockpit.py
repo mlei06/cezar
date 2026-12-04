@@ -84,7 +84,7 @@ def enroll_shell(root, project, env, cli, path, api, until, seen, removal=False)
     return owner
 
 
-def exercise(root, model, shell=False, crash=None, enrollment=False):
+def exercise(root, model, shell=False, crash=None, enrollment=False, previous=None):
     project, home, config = (root / name for name in ['project', 'cezar', 'account'])
     for directory in [project, home, config]: directory.mkdir(mode=0o700)
     subprocess.run(['git', 'init', '-q', str(project)], check=True)
@@ -300,6 +300,11 @@ def exercise(root, model, shell=False, crash=None, enrollment=False):
                 original, = [m for m in rows() if m.get('text') == marker]
                 cut = original['terminalDelivery']
                 assert cut['status'] == ('queued' if crash == 'queued' else 'accepted'), cut
+                if previous:
+                    from rollback_trial import rollback_trial
+                    rollback_trial(base, manager['id'], project, home, env, command[:4], previous, server,
+                                   command, log, original, order_value.encode(), until)
+                    return
                 server.kill(); server.wait(timeout=10)
                 try: os.kill(foreground['pid'], signal.SIGKILL)
                 except ProcessLookupError: pass
@@ -459,10 +464,12 @@ def exercise(root, model, shell=False, crash=None, enrollment=False):
 
 if __name__ == '__main__':
     crash = sys.argv[3] if len(sys.argv) == 4 and sys.argv[1:3] == ['--run', '--crash'] else None
+    previous = Path(sys.argv[3]).resolve(strict=True) if len(sys.argv) == 4 and sys.argv[1:3] == ['--run', '--rollback'] else None
+    if previous: crash = 'queued'
     if crash not in ('queued', 'read', 'effect') and sys.argv[1:] not in (['--run'], ['--run', '--shell'], ['--run', '--enrollment']):
-        sys.exit('Run with --run [--shell|--enrollment] or --run --crash queued|read|effect.')
+        sys.exit('Run with --run [--shell|--enrollment], --run --crash queued|read|effect, or --run --rollback PATH_TO_PREVIOUS_DIST_INDEX_JS.')
     with tempfile.TemporaryDirectory(prefix='cez-claude-cockpit-') as directory:
         with ThreadingHTTPServer(('127.0.0.1',0),raw.Messages) as model:
             threading.Thread(target=model.serve_forever,daemon=True).start()
-            try: exercise(Path(directory), model, '--shell' in sys.argv, crash, '--enrollment' in sys.argv)
+            try: exercise(Path(directory), model, '--shell' in sys.argv, crash, '--enrollment' in sys.argv, previous)
             finally: model.shutdown()

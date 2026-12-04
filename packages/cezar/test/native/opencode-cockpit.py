@@ -17,7 +17,7 @@ sys.dont_write_bytecode = True
 from worker_reports import finish_workers, verify_reports
 
 
-def cockpit_probe(root, project, env, model, built=False):
+def cockpit_probe(root, project, env, model, built=False, previous=None):
     checkout = Path(__file__).resolve().parents[4]
     home = root / 'cezar'
     home.mkdir()
@@ -156,9 +156,19 @@ export default { id: 'fixture.order-stamp', async setup(ctx) {
             except urllib.error.HTTPError as e:
                 assert e.code == 409
             pending = 'Cezar message while the native route is away'
-            call(path + '/messages', {'text': pending})
+            payload = {'text': pending}
+            if previous:
+                import base64
+                payload['images'] = [{'name':'sales.txt','mediaType':'text/plain','data':base64.b64encode(b'Pine 30').decode()}]
+            call(path + '/messages', payload)
             until('pending input', lambda: any(m.get('text') == pending and
                   m.get('terminalDelivery', {}).get('status') == 'queued' for m in rows()))
+            if previous:
+                from rollback_trial import rollback_trial
+                original, = [m for m in rows() if m.get('text') == pending]
+                rollback_trial(base, manager['id'], project, home, env, cli, previous, cockpit, command, log,
+                               original, b'Pine 30', until)
+                return
             draft = 'First native text after project reset'
             model.primary_requests = []
             type_text(draft)
