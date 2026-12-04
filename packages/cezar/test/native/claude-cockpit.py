@@ -276,7 +276,17 @@ def exercise(root, model, shell=False, crash=None, enrollment=False, previous=No
             if chat_first:
                 first = 'First enrolled sales request'
                 assert not api(path + '/native-terminal')['sessions'] and not seen
+                if peer_cockpit:
+                    peer_url = peer_base + '/api/v1/workspace/managers' + path
+                    def peer_api(route, body=None):
+                        req = urllib.request.Request(peer_url + route,
+                            data=None if body is None else json.dumps(body).encode(), headers={'Content-Type': 'application/json'})
+                        with urllib.request.urlopen(req, timeout=8) as res: return json.load(res)
+                    until('second named cockpit', lambda: isinstance(peer_api('/native-terminal'), dict))
+                    message = {'text':'OAK-634', 'idempotencyKey':'f2fc7960-f33e-42d0-bcc3-9e12eb0c4f13'}
                 api(path + '/messages', {'text': first})
+                if peer_cockpit:
+                    peer_api('/messages', message)
                 sessions = api(path + '/native-terminal')['sessions']
                 assert len(sessions) == 1
                 screen = api(path + '/connect-terminal', {})
@@ -294,14 +304,7 @@ def exercise(root, model, shell=False, crash=None, enrollment=False, previous=No
                     subprocess.run([node, str(here / 'terminal-visibility.mjs'), base, manager['id'], screen['session']['id']], check=True, timeout=300)
                     assert visible_before_reply.is_set()
                 if peer_cockpit:
-                    peer_url = peer_base + '/api/v1/workspace/managers' + path
-                    def peer_api(route, body=None):
-                        req = urllib.request.Request(peer_url + route,
-                            data=None if body is None else json.dumps(body).encode(), headers={'Content-Type': 'application/json'})
-                        with urllib.request.urlopen(req, timeout=8) as res: return json.load(res)
-                    until('second named cockpit', lambda: isinstance(peer_api('/native-terminal'), dict))
                     assert peer_api('/connect-terminal', {})['peer'] == {'origin': base, 'sessionId': screen['session']['id']}
-                    message = {'text':'OAK-634', 'idempotencyKey':'f2fc7960-f33e-42d0-bcc3-9e12eb0c4f13'}
                     peer_api('/messages', message)
                     peer_api('/messages', message)
                     until('reply to the peer cockpit', lambda: any(row.get('text') == 'Completed the order check.' for row in api(path+'/messages')['messages']))
@@ -324,7 +327,14 @@ def exercise(root, model, shell=False, crash=None, enrollment=False, previous=No
                     finally:
                         subprocess.run([*mux,'kill-server'],capture_output=True)
                     assert not peer_api('/native-terminal')['sessions']
-                    assert [row['id'] for row in api(path+'/native-terminal')['sessions']] == [screen['session']['id']]
+                    session_id = screen['session']['id']
+                    assert [row['id'] for row in api(path+'/native-terminal')['sessions']] == [session_id]
+                    # Let Claude flush its transcript before this fixture removes the disposable account.
+                    terminal = path + '/native-terminal/' + session_id
+                    api(terminal + '/input', {'data': '/exit'})
+                    until('exit command in the native editor', lambda: '/exit' in api(terminal + '/output')['data'])
+                    api(terminal + '/input', {'data': '\r'})
+                    until('native editor exited', lambda: api(terminal + '/output')['exitCode'] is not None)
                     print('Two cockpits, Chromium and the shell shared one Claude terminal, one peer reply and a private draft.',flush=True)
                 print('The first local chat opened one Claude terminal and its reply reached the desktop.', flush=True)
                 return

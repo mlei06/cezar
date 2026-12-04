@@ -346,6 +346,17 @@ export class TerminalSessions {
     return this.read(id, cursor);
   }
 
+  /** Run once when the PTY exits or is removed, including an exit during creation. */
+  onClose(id: string, close: () => void): void {
+    const check = () => {
+      if (this.get(id)?.exitCode === null) return;
+      unsubscribe();
+      close();
+    };
+    const unsubscribe = this.subscribe(id, check);
+    check();
+  }
+
   /** Fires whenever output arrives or the shell exits, and once more when the session is
    *  forgotten (`get` is null by then). The returned release is idempotent. */
   subscribe(id: string, listener: () => void): () => void {

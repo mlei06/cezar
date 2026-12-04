@@ -400,6 +400,15 @@ function workerAncestry(run: RunRecord, getRun: (id: string) => RunRecord | unde
 
 const followKey = (projectId: string, runId: string): string => `${projectId}/${runId}`;
 
+/** The first cockpit can persist a terminal-bound message before the child has its native thread ID. */
+function pendingTerminalLaunch(messages: ManagerMessage[]): string | undefined {
+  for (const message of messages) {
+    if (message.kind !== 'user') continue;
+    const delivery = message.terminalDelivery;
+    if (delivery?.status === 'queued' && !delivery.threadId) return delivery.generation;
+  }
+}
+
 function withCreated(created: ManagerState['created'], key: string, at: string): ManagerState['created'] {
   const kept = Object.entries(created).filter(([other]) => other !== key)
     .sort(([, a], [, b]) => msOf(a) - msOf(b)).slice(-(CREATED_LIMIT - 1));
@@ -1139,6 +1148,18 @@ export class ManagerEngine {
       () => !this.disposed && !this.deps.releaseHoldActive?.() && !this.deps.restartGate?.holding, prepare);
   }
 
+  /** A competing cockpit can reserve the terminal before its harness writes the shared registration. */
+  async waitForOpeningTerminal(id: string): Promise<boolean> {
+    const until = Date.now() + 5_000;
+    do {
+      const manager = this.deps.store.get(id);
+      if (!manager || manager.inactive) return false;
+      if (this.supervisionOwner(manager) || pendingTerminalLaunch(this.deps.store.messages(id))) return true;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    } while (Date.now() < until);
+    return false;
+  }
+
   canOpenProjectTerminal(id: string): boolean {
     const runtime = this.runtimes.get(id);
     return !runtime?.active && !runtime?.queue.length && !this.nativeChats.has(id) && !this.deps.store.state(id).resume;
@@ -1824,7 +1845,7 @@ export class ManagerEngine {
     const manager = this.deps.store.get(id)!;
     const terminal = !native && eligibleTerminalOwner(manager, this.deps.store.dir(id), 'registered');
     const launching = manager.autonomous && !manager.inactive && manager.projects !== 'all' && manager.projects.length === 1
-      && managerAccessOf(manager, manager.projects[0]!) === 'write' ? openingTerminal : undefined;
+      && managerAccessOf(manager, manager.projects[0]!) === 'write' ? openingTerminal ?? pendingTerminalLaunch(messages) : undefined;
     const claude = this.deps.claudeScreen?.(manager);
     const screens = this.deps.openCodeScreens;
     const preferCodex = !screens?.get(manager) && (openingTerminal || eligibleTerminalOwner(manager, this.deps.store.dir(id)));

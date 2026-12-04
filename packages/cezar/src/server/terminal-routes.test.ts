@@ -44,6 +44,7 @@ describe('the workspace terminal routes', () => {
   let worktree: string;
   let store: RunStore;
   let sessions: TerminalSessions;
+  let createSessions: () => TerminalSessions;
   let ptys: FakePty[];
   let spawned: PtySpawnOptions[];
   let commands: Array<{ file: string; args: string[] }>;
@@ -74,7 +75,8 @@ describe('the workspace terminal routes', () => {
         },
       },
     });
-    sessions = new TerminalSessions(binding);
+    createSessions = () => new TerminalSessions(binding);
+    sessions = createSessions();
   });
 
   afterEach(() => {
@@ -227,6 +229,49 @@ describe('the workspace terminal routes', () => {
       expect(await screen.json()).toMatchObject({ kind: 'terminal', created: false });
       expect(commands).toHaveLength(1);
     } finally { ptys[0]?.exit(); await engine.shutdown(); vi.unstubAllEnvs(); }
+  });
+
+  it.runIf(process.platform === 'linux')('reserves one Codex terminal across two cockpits before the child registers', async () => {
+    const home = join(repoRoot, 'home');
+    vi.stubEnv('CEZ_HOME', home);
+    mkdirSync(home);
+    writeFileSync(join(home, 'config.json'), JSON.stringify({ projects: [{ id: 'sales', name: 'Sales', root: repoRoot }] }));
+    const peerSessions = createSessions();
+    const engines: ManagerEngine[] = [];
+    const apps = [sessions, peerSessions].map(terminalSessions =>
+      makeApp({ terminalSessions, onManagerEngine: engine => engines.push(engine) }));
+    try {
+      const manager = await engines[0]!.create({ instructions: 'Lead', projects: ['sales'], autonomous: true, runner: 'codex', cronMinutes: 0 });
+      if ('error' in manager) throw Error(manager.error);
+      const connect = async (app: typeof apps[number]) => {
+        const response = await apiRequest(app, '/api/v1/workspace/managers/' + manager.id + '/connect-terminal',
+          { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+        expect(response.status).toBe(200);
+        return response.json() as Promise<{ kind: string; created?: boolean }>;
+      };
+      const results = await Promise.all(apps.map(connect));
+      expect(results.map(row => row.kind).sort()).toEqual(['terminal', 'waiting']);
+      expect(commands).toHaveLength(1);
+      const first = apps[results.findIndex(row => row.kind === 'terminal')]!;
+      const second = apps[results.findIndex(row => row.kind === 'waiting')]!;
+      const send = (app: typeof first, text: string) => apiRequest(app, '/api/v1/workspace/managers/' + manager.id + '/messages',
+        { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text }) });
+      expect((await send(first, 'East ledger')).status).toBe(200);
+      expect((await send(second, 'West ledger')).status).toBe(200);
+      const pending = new ManagerStore().messages(manager.id).filter(message => message.kind === 'user');
+      expect(pending.map(message => [message.text, message.terminalDelivery?.status])).toEqual([
+        ['East ledger', 'queued'], ['West ledger', 'queued'],
+      ]);
+      expect(pending[1]?.terminalDelivery?.generation).toBe(pending[0]?.terminalDelivery?.generation);
+      ptys[0]!.exit();
+      expect(await connect(second)).toMatchObject({ kind: 'terminal', created: true });
+      expect(commands).toHaveLength(2);
+    } finally {
+      peerSessions.dispose();
+      sessions.dispose();
+      await Promise.all(engines.map(engine => engine.shutdown()));
+      vi.unstubAllEnvs();
+    }
   });
 
   it.runIf(process.platform === 'linux')('opens one project owner for two screens and queues the first chat during launch', async () => {

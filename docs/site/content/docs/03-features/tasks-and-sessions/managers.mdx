@@ -79,7 +79,7 @@ In OpenCode 2.3.2, use `/new` to start a fresh conversation in the same manager 
 
 Run `cezar manager terminal open` in the registered project root with the local cockpit running. This joins the same terminal that you see on the manager screen. It works for a project with one active, autonomous manager that has write access. The command starts or joins the configured Codex, OpenCode or experimental Claude session.
 
-If two local cockpits share your projects, **Open terminal in its cockpit** takes you to the one running the manager. Either cockpit can send chat messages. Running `cezar manager terminal open` from the project folder joins the existing terminal directly, including when your shell points at the second cockpit.
+If two local cockpits share your projects, **Open terminal in its cockpit** takes you to the one running the manager. If both screens open a new Codex manager at once, one starts the terminal and the other links to it. You can send the first chat messages from either cockpit while the terminal opens. Running `cezar manager terminal open` from the project folder joins the existing terminal directly, including when your shell points at the second cockpit.
 
 Codex uses your native terminal and permission settings. Review the project hook when Codex prompts. The hook restores the manager's role after `/clear`. With the local cockpit running, a message you send from manager chat reaches this terminal, and both surfaces show the reply.
 

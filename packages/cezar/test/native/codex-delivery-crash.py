@@ -2,6 +2,7 @@
 Add --opencode for the managed OpenCode PTY. Pass submitting to test loss of evidence before the native RPC.
 Pass shell-options to launch Codex from an enrolled shell with native model and effort arguments.
 Pass settings-effort to save a Codex effort in Chromium and verify what the first native turn uses.
+Pass simultaneous-open, simultaneous-chat or consecutive-chat for two cockpits opening or messaging one fresh manager.
 Pass offline-account to open a named-account manager with the cockpit stopped and a different shell account.
 Pass --opencode model-reset to exercise model selection across a native /new.
 Pass visibility to send a first cockpit message and measure subsequent terminal submissions in Chromium.
@@ -11,6 +12,7 @@ Real cockpit, PTYs and local provider daemon. The isolated loopback Responses fi
 through Codex's shell tool. Each invocation appends the actual attachment bytes once.
 The queued Codex trial also replays 21 offline task completions and a followed CI check across restarts.
 """
+from concurrent.futures import ThreadPoolExecutor
 import base64
 import hashlib
 import http.client
@@ -122,7 +124,16 @@ class OpenCodeChat(BaseHTTPRequestHandler):
         last = request['messages'][-1]
         if last.get('role') == 'user' and isinstance(last.get('content'), str):
             self.server.user_models.append((last['content'], request.get('model')))
-        chunks = [({'role': 'assistant', 'content': 'T5 fixture complete'}, None), ({}, 'stop')]
+        reply = 'T5 fixture complete'
+        if self.server.ledger_trial:
+            # OpenCode can put consecutive client inputs in one model turn. Name each request the provider actually saw.
+            messages = request['messages']
+            previous = max((i for i, row in enumerate(messages) if row['role'] == 'assistant'), default=-1)
+            users = json.dumps([row['content'] for row in messages[previous+1:] if row['role'] == 'user'])
+            received = [name for name in ('East', 'West', 'Central') if name + ' ledger status' in users]
+            if received:
+                reply = ' '.join('Checked ' + name + '.' for name in received)
+        chunks = [({'role': 'assistant', 'content': reply}, None), ({}, 'stop')]
         command = order_command(self.server, last['content']) if last['role'] == 'user' and isinstance(last['content'], str) else None
         if command:
             shell = next(t['function']['name'] for t in request['tools'] if t['function']['name'] in ('shell', 'bash'))
@@ -169,6 +180,19 @@ else:
     return polls, passing
 
 
+def review_codex_hook(call, terminal, project):
+    output = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', call(terminal + '/output')['data'])
+    if 'Trustallandcontinue' in ''.join(output.split()):
+        group, = json.loads((project / '.codex/hooks.json').read_text())['hooks']['SessionStart']
+        hook, = group['hooks']
+        assert shlex.split(hook['command'])[-4:] == [CLI[-1], 'manager', 'terminal', 'context']
+        call(terminal + '/input', {'data': '2'})
+        time.sleep(.25)
+        call(terminal + '/input', {'data': '\r'})
+        return True
+    return False
+
+
 def open_from_chat(call, route, runner, project, *, existing=False):
     prompt = 'What is the status of the ledger?'
     assert bool(call(route + '/native-terminal')['sessions']) is existing
@@ -181,15 +205,7 @@ def open_from_chat(call, route, runner, project, *, existing=False):
     def answered():
         nonlocal reviewed_hook
         if runner == 'codex' and not reviewed_hook:
-            output = re.sub(r'\x1b\[[0-?]*[ -/]*[@-~]', '', call(terminal + '/output')['data'])
-            if 'Trustallandcontinue' in ''.join(output.split()):
-                group, = json.loads((project / '.codex/hooks.json').read_text())['hooks']['SessionStart']
-                hook, = group['hooks']
-                assert shlex.split(hook['command'])[-4:] == [CLI[-1], 'manager', 'terminal', 'context']
-                call(terminal + '/input', {'data': '2'})
-                time.sleep(.25)
-                call(terminal + '/input', {'data': '\r'})
-                reviewed_hook = True
+            reviewed_hook = review_codex_hook(call, terminal, project)
         history = call(route + '/messages')['messages']
         user, = [row for row in history if row['kind'] == 'user' and row.get('text') == prompt]
         replies = [row for row in history if row['kind'] == 'assistant' and row.get('text') == 'T5 fixture complete']
@@ -213,7 +229,7 @@ def trial(root, boundary, model, runner):
     run('git', 'init', '-q')
     (home / 'config.json').write_text(json.dumps({'projects': [{'id': 'sales', 'name': 'Sales', 'root': str(project)}]}))
     if runner == 'codex':
-        sandbox = 'sandbox_mode="read-only"\n' if boundary in ('visibility', 'quota', 'service-outage', 'shell-options', 'settings-effort', 'offline-account') else ''
+        sandbox = 'sandbox_mode="read-only"\n' if boundary in ('visibility', 'quota', 'service-outage', 'shell-options', 'settings-effort', 'offline-account', 'simultaneous-open', 'simultaneous-chat', 'consecutive-chat') else ''
         provider_options = 'request_max_retries=0\nstream_max_retries=0\n' if boundary == 'service-outage' else ''
         (codex / 'config.toml').write_text(f'''{sandbox}model_provider="fixture"
 check_for_update_on_startup=false
@@ -257,6 +273,7 @@ requires_openai_auth=false
     model.request_count = 0
     model.turn_selections = set()
     model.user_models = []
+    model.ledger_trial = boundary in ('simultaneous-chat', 'consecutive-chat')
     model.priced = boundary == 'model-reset'
     model.followup_failure = boundary if boundary in ('quota', 'service-outage') else None
     model.worker_attempts = []
@@ -267,8 +284,8 @@ requires_openai_auth=false
     origin = f'http://127.0.0.1:{port}'
     env['CEZ_API_URL'] = origin
     base = '/api/v1/workspace/managers'
-    def call(path, body=None):
-        req = urllib.request.Request(origin + path, data=json.dumps(body).encode() if body is not None else None,
+    def call(path, body=None, *, base_url=origin):
+        req = urllib.request.Request(base_url + path, data=json.dumps(body).encode() if body is not None else None,
                                      headers={'Content-Type': 'application/json'})
         with urllib.request.urlopen(req, timeout=12) as r:
             data = r.read()
@@ -307,7 +324,7 @@ requires_openai_auth=false
         return {**saved, 'threadId': saved['sessionId']}
     try:
         if runner == 'codex': run('codex', 'app-server', 'daemon', 'start')
-        start(boundary not in ('visibility', 'quota', 'service-outage', 'model-reset', 'shell-options', 'settings-effort', 'offline-account'))
+        start(boundary not in ('visibility', 'quota', 'service-outage', 'model-reset', 'shell-options', 'settings-effort', 'offline-account', 'simultaneous-open', 'simultaneous-chat', 'consecutive-chat'))
         selection = {'model': 'gpt-6.2-astra', 'effort': 'medium'} if runner == 'codex' and boundary in ('visibility', 'shell-options', 'settings-effort') else {}
         if boundary == 'offline-account':
             named = root / 'work-account'
@@ -357,6 +374,87 @@ requires_openai_auth=false
             assert gone.returncode and 'account selected for this manager is unavailable' in gone.stderr
             assert json.loads(run('codex', 'app-server', 'daemon', 'version'))['socketPath'] == ambient
             print('The offline shell used the selected account for its keyboard turn. Removing that account left the other daemon untouched.', flush=True)
+            return
+        if boundary in ('simultaneous-open', 'simultaneous-chat', 'consecutive-chat'):
+            with socket.socket() as sock:
+                sock.bind(('127.0.0.1', 0))
+                peer_port = sock.getsockname()[1]
+            peer_origin = f'http://127.0.0.1:{peer_port}'
+            with subprocess.Popen([*CLI, '--repo', str(project), '--port', str(peer_port), '--no-open'], cwd=project,
+                    env=dict(env, CEZ_INSTANCE_ID='peer', CEZ_API_URL=peer_origin), stdout=log, stderr=log) as peer:
+                try:
+                    def peer_ready():
+                        try: return call(route + '/native-terminal', base_url=peer_origin)
+                        except urllib.error.URLError: return None
+                    wait('second cockpit startup', peer_ready)
+                    urls = [origin, peer_origin]
+                    barrier = threading.Barrier(2)
+                    prompts = ['East ledger status', 'West ledger status']
+                    bodies = [{'text': text, 'idempotencyKey': str(uuid.uuid4())} for text in prompts]
+                    def connect(index):
+                        barrier.wait(timeout=10)
+                        if boundary == 'simultaneous-chat':
+                            return call(route + '/messages', bodies[index], base_url=urls[index])
+                        return call(route + '/connect-terminal', {}, base_url=urls[index])
+                    if boundary == 'consecutive-chat':
+                        results = [call(route + '/messages', bodies[i], base_url=urls[i]) for i in range(2)]
+                    else:
+                        with ThreadPoolExecutor(max_workers=2) as pool:
+                            results = list(pool.map(connect, range(2)))
+                    states = [call(route + '/native-terminal', base_url=url)['sessions'] for url in urls]
+                    winner, = [i for i, sessions in enumerate(states) if sessions]
+                    host, viewer = urls[winner], urls[1-winner]
+                    session, = states[winner]
+                    session_id = session['id']
+                    if boundary == 'simultaneous-open':
+                        assert [i for i, row in enumerate(results) if row.get('created')] == [winner]
+                    else:
+                        assert all(row.get('ok') for row in results), results
+                    def attached():
+                        response = call(route + '/connect-terminal', {}, base_url=viewer)
+                        return response.get('peer') == {'origin': host, 'sessionId': session_id}
+                    wait('second cockpit joins the winning terminal', attached)
+                    def host_call(path, body=None): return call(path, body, base_url=host)
+                    if boundary == 'simultaneous-open':
+                        assert open_from_chat(host_call, route, runner, project, existing=True) == session_id
+                    else:
+                        file_bytes = b'Consolidated ledger fixture'
+                        shared = {'text': 'Central ledger status', 'idempotencyKey': str(uuid.uuid4()), 'images': [
+                            {'mediaType': 'text/plain', 'name': 'central.txt', 'data': base64.b64encode(file_bytes).decode()}]}
+                        def resend(url):
+                            barrier.wait(timeout=10)
+                            return call(route + '/messages', shared, base_url=url)
+                        with ThreadPoolExecutor(max_workers=2) as pool:
+                            assert all(row == {'ok': True, 'attachments': 1} for row in list(pool.map(resend, urls)))
+                        expected_prompts = sorted([*prompts, shared['text']])
+                        # Retry both original messages through the opposite cockpit.
+                        for i, body in enumerate(bodies):
+                            assert call(route + '/messages', body, base_url=urls[1-i])['ok']
+                        reviewed = False
+                        def answered():
+                            nonlocal reviewed
+                            if runner == 'codex' and not reviewed:
+                                reviewed = review_codex_hook(host_call, route + '/native-terminal/' + session_id, project)
+                            rows = host_call(route + '/messages')['messages']
+                            sent = [row for row in rows if row['kind'] == 'user']
+                            replies = [row['text'] for row in rows if row['kind'] == 'assistant']
+                            if runner == 'opencode':
+                                counts = [sum(text.count('Checked ' + name + '.') for text in replies)
+                                          for name in ('East', 'West', 'Central')]
+                                assert max(counts) <= 1
+                                all_answered = counts == [1, 1, 1]
+                            else:
+                                assert replies.count('T5 fixture complete') <= 3
+                                all_answered = replies.count('T5 fixture complete') == 3
+                            assert len(sent) <= 3
+                            return (sorted(row['text'] for row in sent) == expected_prompts and all_answered and
+                                    all(row.get('terminalDelivery', {}).get('status') == 'delivered' for row in sent))
+                        wait('both first messages and the repeated attachment answered once', answered, 90)
+                        saved, = (manager_dir / 'attachments').iterdir()
+                        assert saved.read_bytes() == file_bytes
+                    print(boundary, 'passed with one', runner, 'terminal and confirmed replies', flush=True)
+                finally:
+                    peer.terminate()
             return
         if boundary == 'settings-effort':
             subprocess.run(['node', str(HERE / 'codex-manager-effort.mjs'), origin, mid], check=True, timeout=90)
@@ -637,7 +735,7 @@ if __name__ == '__main__':
     subprocess.run(['ip','link','set','lo','up'], check=True)
     runner = 'opencode' if '--opencode' in sys.argv else 'codex'
     for cut in [arg for arg in sys.argv[2:] if arg != '--opencode'] or ['queued','accepted']:
-        assert cut in ('queued','submitting','accepted','visibility') or (cut in ('quota', 'service-outage', 'shell-options', 'settings-effort', 'offline-account') and runner == 'codex') or (cut == 'model-reset' and runner == 'opencode')
+        assert cut in ('queued','submitting','accepted','visibility', 'simultaneous-open', 'simultaneous-chat', 'consecutive-chat') or (cut in ('quota', 'service-outage', 'shell-options', 'settings-effort', 'offline-account') and runner == 'codex') or (cut == 'model-reset' and runner == 'opencode')
         with tempfile.TemporaryDirectory(prefix='cez-t5-') as directory, ThreadingHTTPServer(('127.0.0.1',0), OpenCodeChat if runner == 'opencode' else Responses) as model:
             threading.Thread(target=model.serve_forever,daemon=True).start()
             trial(Path(directory), cut, model, runner)

@@ -72,7 +72,8 @@ import {
 } from '@open-mercato/cezar-contract';
 import { describeAction, ensureManagerShim, ManagerEngine, MANAGER_INACTIVE, type ManagedScreenResume, type ManagerEngineDeps } from '../managers/engine.ts';
 import { ManagerRecordError, ProjectManagerRecords } from '../managers/records.ts';
-import { terminalRecoveryArgs } from '../managers/terminal-owner.ts';
+import { withLifecycleFileLock } from '../worktree-lifecycle/store.ts';
+import { takeManagerLease, terminalRecoveryArgs } from '../managers/terminal-owner.ts';
 import { terminalRecoveryProgram, terminalScreenProgram } from '../managers/terminal-hook.ts';
 import { pendingClaude, registeredClaude } from '../managers/claude-registration.ts';
 import { ClaudeScreen, claudeBridgeRequest } from '../managers/claude-screen.ts';
@@ -10661,14 +10662,10 @@ export function createAppParts(deps: ServerDeps) {
         if (!result.ok) throw new Error(result.reason);
         pty = result.session.id;
         claudeScreens.set(id, screen);
-        const handleExit = () => {
-          if (terminalSessions.get(result.session.id)?.exitCode === null) return;
-          unsubscribe();
+        terminalSessions.onClose(pty, () => {
           if (claudeScreens.get(id) === screen) claudeScreens.delete(id);
           void screen.close();
-        };
-        const unsubscribe = terminalSessions.subscribe(pty, handleExit);
-        handleExit();
+        });
         screenTerminals.set(id, pty);
         registerTerminalTopic(pty);
         return { kind: 'terminal' as const, session: withTopic(result.session), created: true };
@@ -10684,13 +10681,7 @@ export function createAppParts(deps: ServerDeps) {
           program: screen.terminal.program, env: screen.terminal.env });
         if (!result.ok) throw new Error(result.reason);
         pty = result.session.id;
-        const handleExit = () => {
-          if (terminalSessions.get(result.session.id)?.exitCode === null) return;
-          unsubscribe();
-          void screen.close();
-        };
-        const unsubscribe = terminalSessions.subscribe(pty, handleExit);
-        handleExit();
+        terminalSessions.onClose(pty, () => { void screen.close(); });
         screenTerminals.set(id, pty);
         registerTerminalTopic(pty);
         return { kind: 'terminal' as const, session: withTopic(result.session), created: true };
@@ -10699,13 +10690,32 @@ export function createAppParts(deps: ServerDeps) {
     const prior = eligibleTerminalOwner(manager, managerStore.dir(id), 'recoverable');
     if (recoverCodex && (prior?.generation !== recoverCodex || prior.root !== root)) return { kind: 'ordinary' as const };
     if (!await configureTerminalHook(root, 'auto')) return { kind: 'ordinary' as const };
+    // The Codex child claims the manager after spawn. Reserve the hosted PTY before either cockpit can report it.
+    let pty: string | undefined;
+    let lost = false;
+    const release = takeManagerLease(join(project.dir, 'terminal', 'screen'), () => {
+      lost = true;
+      if (pty) terminalSessions.kill(pty);
+    });
     const result = await terminalSessions.create({
       runId, cwd: root, label: 'Project manager · Codex', program: prior ? terminalRecoveryProgram(prior.generation) : terminalScreenProgram(id, shell?.runner === 'codex' ? shell.args : undefined),
       env: { ...profile.env, CODEX_THREAD_ID: '', CLAUDECODE: '', CEZ_MANAGER_ID: '', CEZ_TASK_ID: '', CEZ_RUN_ID: '' },
+    }).catch((error: unknown) => {
+      if (!lost) release();
+      throw error;
     });
-    if (!result.ok) throw new Error(result.reason);
-    screenTerminals.set(id, result.session.id);
-    registerTerminalTopic(result.session.id);
+    if (!result.ok) {
+      if (!lost) release();
+      throw new Error(result.reason);
+    }
+    pty = result.session.id;
+    if (lost) {
+      terminalSessions.kill(pty);
+      throw new Error('The project terminal closed during launch.');
+    }
+    terminalSessions.onClose(pty, () => { if (!lost) release(); });
+    screenTerminals.set(id, pty);
+    registerTerminalTopic(pty);
     return { kind: 'terminal' as const, session: withTopic(result.session), created: true };
   }
   async function peerManagerTerminal(id: string) {
@@ -10939,21 +10949,31 @@ export function createAppParts(deps: ServerDeps) {
               return c.json({ error: target.reason }, 409);
             }
           } catch (error) {
-            return c.json({ error: error instanceof Error ? error.message : 'The manager terminal could not open.' }, 409);
+            if (!(error instanceof Error && 'code' in error && error.code === 'ELOCKED')) {
+              return c.json({ error: error instanceof Error ? error.message : 'The manager terminal could not open.' }, 409);
+            }
+            if (!await managerEngine.waitForOpeningTerminal(id)) {
+              return c.json({ error: 'The other manager session has not finished opening. Retry this message.' }, 409);
+            }
           }
         }
-        const current = managerStore.get(id);
-        if (!current) return c.json(MANAGER_NOT_FOUND, 404);
-        if (current.inactive) return c.json({ error: MANAGER_INACTIVE }, 409);
-        // A different client may have closed this card while the terminal was connecting.
-        if (askId !== undefined) {
-          const refusal = questionRefusal(id, askId);
-          if (refusal) return c.json({ error: refusal.error }, refusal.status);
-        }
-        const pty = screenTerminals.get(id);
-        const opening = pty && terminalSessions.get(pty)?.exitCode === null ? pty : undefined;
-        if (!managerEngine.send(id, text, attachments, askId, opening, messageId)) return c.json(MANAGER_NOT_FOUND, 404);
-        return c.json((answered = { ok: true as const, attachments: attachments.length }));
+        return await withLifecycleFileLock(join(managerStore.dir(id), 'chat-send.lock'), async () => {
+          // The other cockpit may have saved this send while this one was waiting for the terminal.
+          const previous = messageId && managerStore.message(id, messageId);
+          if (previous && previous.kind === 'user') return c.json((answered = { ok: true as const, attachments: previous.attachments?.length ?? 0 }));
+          const current = managerStore.get(id);
+          if (!current) return c.json(MANAGER_NOT_FOUND, 404);
+          if (current.inactive) return c.json({ error: MANAGER_INACTIVE }, 409);
+          // A different client may have closed this card while the terminal was connecting.
+          if (askId !== undefined) {
+            const refusal = questionRefusal(id, askId);
+            if (refusal) return c.json({ error: refusal.error }, refusal.status);
+          }
+          const pty = screenTerminals.get(id);
+          const opening = pty && terminalSessions.get(pty)?.exitCode === null ? pty : undefined;
+          if (!managerEngine.send(id, text, attachments, askId, opening, messageId)) return c.json(MANAGER_NOT_FOUND, 404);
+          return c.json((answered = { ok: true as const, attachments: attachments.length }));
+        });
       } finally {
         if (receipt) receipt.settle(answered);
       }
