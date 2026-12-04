@@ -145,16 +145,17 @@ export class ClaudeScreen {
 
   private async foreground(session: string) {
     const pid = this.pid();
-    if (!pid) return false;
-    const { stdout } = await promisify(execFile)(resolveClaudeExecutable(), ['agents', '--json'], {
+    if (!pid) return undefined;
+    const inventory = await promisify(execFile)(resolveClaudeExecutable(), ['agents', '--json'], {
       cwd: this.project.root, env: { ...process.env, ...this.profileEnv }, timeout: 5000, maxBuffer: 2 * 1024 * 1024,
-    });
+    }).catch(() => undefined);
+    if (!inventory) return undefined;
     const registered = await terminalProject(this.project.root);
     if (registered?.manager.id !== this.project.manager.id || registered.project.id !== this.project.project.id) return false;
     if ((registered.manager.runner ?? (await loadConfig(this.project.root)).defaultRunner) !== 'claude') return false;
     // Claude also lists background agents that have no terminal PID.
     const identity = z.object({ kind: z.literal('interactive'), pid: z.literal(pid) });
-    const rows = z.array(z.unknown()).parse(JSON.parse(stdout)).filter(row => identity.safeParse(row).success);
+    const rows = z.array(z.unknown()).parse(JSON.parse(inventory.stdout)).filter(row => identity.safeParse(row).success);
     const owner = rows.length === 1 && activeAgent.safeParse(rows[0]);
     return !this.stopped && this.pid() === pid && !!owner && owner.success
       && owner.data.sessionId === session && owner.data.cwd === this.project.root;
@@ -203,7 +204,11 @@ export class ClaudeScreen {
       if ((!head && !this.wake.canOffer(store)) || !mayStart() || this.wake.active(store) || this.awaitingReply || this.session !== input.session || (head?.generation === this.deliveryGeneration && head.threadId === input.session
         && head.receiptId && this.announced === head.receiptId)) return { ready: false };
     }
-    if (!await this.foreground(input.session) || !current()) return;
+    const foreground = await this.foreground(input.session);
+    if (!current()) return;
+    // A busy CLI can time out before it lists the new PTY. No role has been issued yet.
+    if (foreground === undefined && input.action === 'register') return { ready: false };
+    if (!foreground) return;
     if (input.action === 'register') {
       if (this.session && this.session !== input.session) {
         // The replacement's verified SessionStart seals the previous transcript before releasing it.

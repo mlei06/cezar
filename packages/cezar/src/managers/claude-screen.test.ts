@@ -48,6 +48,12 @@ it('requires the current Claude account, foreground session, launch capability a
   const call = (input: ClaudeBridgeRequest, capability = token) => screen.handle(input, capability, store, m => { store.persistMessage(id, m); });
   const original = { session, generation };
   expect(await call({ action: 'register', ...original }, 'unrelated')).toBeUndefined();
+  await rm(endpoint);
+  expect(await call({ action: 'register', ...original })).toEqual({ ready: false });
+  expect(await call({ action: 'tool', ...original })).toBeUndefined();
+  await foreground(session, 42);
+  expect(await call({ action: 'register', ...original })).toBeUndefined();
+  await foreground(session);
   expect(await call({ action: 'register', ...original })).toHaveProperty('text', expect.stringContaining('Check sales'));
   const sessionDir = join(temp, 'sessions');
   await mkdir(sessionDir, { recursive: true });

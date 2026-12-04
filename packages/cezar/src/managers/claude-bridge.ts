@@ -40,8 +40,15 @@ export async function runClaudeBridge(args: string[]): Promise<number> {
   const event = hook.parse(JSON.parse(Buffer.concat(chunks).toString('utf8')));
   const base = { generation, session: event.session_id };
   if (action === 'register') {
-    const result = await call({ action, ...base, transcript: event.transcript_path });
-    if (result?.text) console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: result.text } }));
+    for (const wait of [0, 250, 750]) {
+      if (wait) await delay(wait);
+      const result = await call({ action, ...base, transcript: event.transcript_path });
+      if (result?.ready === false) continue;
+      if (result?.text) console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: result.text } }));
+      return 0;
+    }
+    console.error('Cezar could not verify the foreground Claude session.');
+    return 1;
   } else if (action === 'stop') {
     await call({ action, ...base, text: event.last_assistant_message ?? '' });
   } else if (action === 'wait') {

@@ -247,10 +247,18 @@ def exercise(root, model, shell=False, crash=None, enrollment=False):
             path = '/' + manager['id']
             assert api(path+'/connect-terminal', {}) == {'kind': 'ordinary', 'experimentalClaude': True}
             probe_bin.unlink()
-            probe_bin.symlink_to(claude)
+            if enrollment:
+                missed = root / 'inventory-unavailable-once'
+                probe_bin.write_text('#!/bin/sh\nif [ "$1" = agents ] && mkdir ' + shlex.quote(str(missed))
+                                     + ' 2>/dev/null; then exit 1; fi\nexec ' + shlex.quote(claude) + ' "$@"\n')
+                probe_bin.chmod(0o700)
+            else:
+                probe_bin.symlink_to(claude)
             if shell or enrollment:
                 screen = enroll_shell(root, project, env, command[:4], path, api, until, seen, enrollment)
-                if enrollment: return
+                if enrollment:
+                    assert missed.is_dir(), 'The manager never checked the foreground Claude process'
+                    return
             else:
                 with ThreadPoolExecutor(max_workers=2) as pool:
                     screens = list(pool.map(lambda _: api(path + '/connect-terminal', {}), range(2)))
