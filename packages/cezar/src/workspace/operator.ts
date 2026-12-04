@@ -15,7 +15,7 @@ import { loadWorkspaceConfig } from './config.ts';
 type OperatorOptions = WorkspaceOperatorOpenInput;
 const HELP = 'Usage: cezar operator [--runner codex|claude|opencode] [--profile <id>] [--full-access|--harness-permissions] [--resume <session-id>]';
 
-function localOrigin(value: string | undefined): string | undefined {
+export function localOrigin(value: string | undefined): string | undefined {
   try {
     const url = new URL(value ?? '');
     if (!['http:', 'https:'].includes(url.protocol) || !isLoopbackHostHeader(url.host)
@@ -26,18 +26,20 @@ function localOrigin(value: string | undefined): string | undefined {
   }
 }
 
+export async function localCockpitRuntimes(env: NodeJS.ProcessEnv, selectedSlot?: string) {
+  const slots = selectedSlot ? [selectedSlot] : await readdir(cockpitRuntimeRoot(env)).catch(() => []);
+  const probes = await Promise.all(slots.map(slot => inspectCockpitRuntime(slot, { env }).catch(() => undefined)));
+  return probes.flatMap(probe => {
+    if (probe?.kind !== 'verified') return [];
+    const origin = localOrigin(probe.runtime.origin);
+    return origin ? [{ origin, runtimeId: probe.runtime.runtimeId }] : [];
+  });
+}
+
 export async function localCockpitOrigin(env: NodeJS.ProcessEnv): Promise<string | undefined> {
   if (env.CEZ_API_URL) return localOrigin(env.CEZ_API_URL);
-  const slots = env.CEZ_INSTANCE_ID
-    ? [instanceCockpitSlot(env.CEZ_INSTANCE_ID)]
-    : await readdir(cockpitRuntimeRoot(env)).catch(() => []);
-  const origins = new Set<string>();
-  for (const slot of slots) {
-    const probe = await inspectCockpitRuntime(slot, { env }).catch(() => undefined);
-    if (probe?.kind !== 'verified') continue;
-    const origin = localOrigin(probe.runtime.origin);
-    if (origin) origins.add(origin);
-  }
+  const runtimes = await localCockpitRuntimes(env, env.CEZ_INSTANCE_ID ? instanceCockpitSlot(env.CEZ_INSTANCE_ID) : undefined);
+  const origins = new Set(runtimes.map(entry => entry.origin));
   return origins.size === 1 ? [...origins][0] : undefined;
 }
 

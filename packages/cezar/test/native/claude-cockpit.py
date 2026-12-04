@@ -84,7 +84,7 @@ def enroll_shell(root, project, env, cli, path, api, until, seen, removal=False)
     return owner
 
 
-def exercise(root, model, shell=False, crash=None, enrollment=False, previous=None, chat_first=False, visibility=False):
+def exercise(root, model, shell=False, crash=None, enrollment=False, previous=None, chat_first=False, visibility=False, peer_cockpit=False):
     project, home, config = (root / name for name in ['project', 'cezar', 'account'])
     for directory in [project, home, config]: directory.mkdir(mode=0o700)
     subprocess.run(['git', 'init', '-q', str(project)], check=True)
@@ -246,6 +246,15 @@ def exercise(root, model, shell=False, crash=None, enrollment=False, previous=No
     command = [node, '--import', str(repo / 'node_modules/tsx/dist/loader.mjs'), str(repo / 'packages/cezar/src/index.ts'),
                '--repo', str(project), '--port', str(port), '--no-open']
     with (root / 'cockpit.log').open('w') as log:
+        peer = None
+        if peer_cockpit:
+            env.pop('CEZ_API_URL')
+            env['CEZ_INSTANCE_ID'] = 'sales-owner'
+            with socket.socket() as sock:
+                sock.bind(('127.0.0.1', 0))
+                peer_base = f'http://127.0.0.1:{sock.getsockname()[1]}'
+                peer_command = [*command[:-2], str(sock.getsockname()[1]), '--no-open']
+            peer = subprocess.Popen(peer_command, env=dict(env, CEZ_INSTANCE_ID='sales-peer'), cwd=project, stdout=log, stderr=log)
         server = subprocess.Popen(command, env=env, cwd=project, stdout=log, stderr=log)
         stopped_child = None
         try:
@@ -284,6 +293,39 @@ def exercise(root, model, shell=False, crash=None, enrollment=False, previous=No
                 if visibility:
                     subprocess.run([node, str(here / 'terminal-visibility.mjs'), base, manager['id'], screen['session']['id']], check=True, timeout=300)
                     assert visible_before_reply.is_set()
+                if peer_cockpit:
+                    peer_url = peer_base + '/api/v1/workspace/managers' + path
+                    def peer_api(route, body=None):
+                        req = urllib.request.Request(peer_url + route,
+                            data=None if body is None else json.dumps(body).encode(), headers={'Content-Type': 'application/json'})
+                        with urllib.request.urlopen(req, timeout=8) as res: return json.load(res)
+                    until('second named cockpit', lambda: isinstance(peer_api('/native-terminal'), dict))
+                    assert peer_api('/connect-terminal', {})['peer'] == {'origin': base, 'sessionId': screen['session']['id']}
+                    message = {'text':'OAK-634', 'idempotencyKey':'f2fc7960-f33e-42d0-bcc3-9e12eb0c4f13'}
+                    peer_api('/messages', message)
+                    peer_api('/messages', message)
+                    until('reply to the peer cockpit', lambda: any(row.get('text') == 'Completed the order check.' for row in api(path+'/messages')['messages']))
+                    for rows in (api(path+'/messages')['messages'], peer_api('/messages')['messages']):
+                        sent, = [row for row in rows if row.get('text') == 'OAK-634']
+                        assert sent['terminalDelivery']['status'] == 'delivered'
+                        assert len([row for row in rows if row.get('text') == 'Completed the order check.']) == 1
+                    subprocess.run([node, str(here/'peer-manager-terminal.mjs'), peer_base, base, manager['id'], screen['session']['id']], check=True, timeout=50)
+                    mux = ['tmux', '-S', str(root/'viewer.sock')]
+                    def viewer(*args):
+                        return subprocess.check_output([*mux,*args], env=dict(env,CEZ_INSTANCE_ID='sales-peer'), cwd=project, text=True)
+                    try:
+                        viewer('new-session','-d','-s','client','-x','120','-y','36',shlex.join(command[:4]+['manager','terminal','open']))
+                        until('existing Claude editor in a second shell',lambda: 'Claude' in viewer('capture-pane','-p','-t','client'))
+                        viewer('send-keys','-t','client','-l','JUNIPER-423')
+                        until('private draft in joined editor',lambda: 'JUNIPER-423' in viewer('capture-pane','-p','-t','client'))
+                        assert not any(row.get('text') == 'JUNIPER-423' for row in api(path+'/messages')['messages'])
+                        viewer('send-keys','-t','client','Enter')
+                        until('reply to the joined shell',lambda: any(row.get('text') == 'The supplier brief is ready.' for row in api(path+'/messages')['messages']))
+                    finally:
+                        subprocess.run([*mux,'kill-server'],capture_output=True)
+                    assert not peer_api('/native-terminal')['sessions']
+                    assert [row['id'] for row in api(path+'/native-terminal')['sessions']] == [screen['session']['id']]
+                    print('Two cockpits, Chromium and the shell shared one Claude terminal, one peer reply and a private draft.',flush=True)
                 print('The first local chat opened one Claude terminal and its reply reached the desktop.', flush=True)
                 return
             if shell or enrollment:
@@ -483,6 +525,10 @@ def exercise(root, model, shell=False, crash=None, enrollment=False, previous=No
               'session':initial, 'reset':snapshot()['session'], 'cockpitMessage':confirmed['id'],'draftKeptPrivate':True,'keyboardTurnInChat':True, 'attachmentWorkerStarts':len(effects.read_text().splitlines()),
               'ownerFenced':True,'reopenedWithoutClientInput':True,'scheduledJob':True,'workerBatchSizes':sorted(map(len, worker_batches.values()), reverse=True),'readWithoutAckRetained':True,'provider':'loopback'},indent=2))
         finally:
+            if peer is not None:
+                peer.terminate()
+                try: peer.wait(timeout=8)
+                except subprocess.TimeoutExpired: peer.kill(); peer.wait()
             if stopped_child is not None:
                 try: signal.pidfd_send_signal(stopped_child, signal.SIGCONT)
                 except ProcessLookupError: pass
@@ -498,10 +544,10 @@ if __name__ == '__main__':
     crash = sys.argv[3] if len(sys.argv) == 4 and sys.argv[1:3] == ['--run', '--crash'] else None
     previous = Path(sys.argv[3]).resolve(strict=True) if len(sys.argv) == 4 and sys.argv[1:3] == ['--run', '--rollback'] else None
     if previous: crash = 'queued'
-    if crash not in ('queued', 'read', 'effect') and sys.argv[1:] not in (['--run'], ['--run', '--shell'], ['--run', '--enrollment'], ['--run', '--chat-first'], ['--run', '--visibility']):
-        sys.exit('Run with --run [--shell|--enrollment|--chat-first|--visibility], --run --crash queued|read|effect, or --run --rollback PATH_TO_PREVIOUS_DIST_INDEX_JS.')
+    if crash not in ('queued', 'read', 'effect') and sys.argv[1:] not in (['--run'], ['--run', '--shell'], ['--run', '--enrollment'], ['--run', '--chat-first'], ['--run', '--peer-cockpit'], ['--run', '--visibility']):
+        sys.exit('Run with --run [--shell|--enrollment|--chat-first|--peer-cockpit|--visibility], --run --crash queued|read|effect, or --run --rollback PATH_TO_PREVIOUS_DIST_INDEX_JS.')
     with tempfile.TemporaryDirectory(prefix='cez-claude-cockpit-') as directory:
         with ThreadingHTTPServer(('127.0.0.1',0),raw.Messages) as model:
             threading.Thread(target=model.serve_forever,daemon=True).start()
-            try: exercise(Path(directory), model, '--shell' in sys.argv, crash, '--enrollment' in sys.argv, previous, '--chat-first' in sys.argv or '--visibility' in sys.argv, '--visibility' in sys.argv)
+            try: exercise(Path(directory), model, '--shell' in sys.argv, crash, '--enrollment' in sys.argv, previous, any(flag in sys.argv for flag in ('--chat-first', '--visibility', '--peer-cockpit')), '--visibility' in sys.argv, '--peer-cockpit' in sys.argv)
             finally: model.shutdown()

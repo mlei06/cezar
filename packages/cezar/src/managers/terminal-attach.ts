@@ -5,12 +5,12 @@ import { z } from 'zod';
 const connection = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('terminal'), created: z.boolean(), session: terminalSessionSchema }),
   z.object({ kind: z.literal('waiting'), reason: z.string() }),
-  z.object({ kind: z.literal('external') }), z.object({ kind: z.literal('ordinary') }),
+  z.object({ kind: z.literal('external'), peer: z.object({ origin: z.string(), sessionId: z.string().min(1) }).optional() }), z.object({ kind: z.literal('ordinary') }),
 ]);
 
 /** Attach the host shell to the cockpit's PTY. Closing this viewer keeps the owner alive. */
 export async function attachProjectTerminal(origin: string, managerId: string, launch: { codexArgs: string[] } | { shellRunner: 'opencode' | 'claude' } | undefined, joinExisting: boolean): Promise<number | 'ordinary' | undefined> {
-  const base = new URL('/api/v1/workspace/managers/' + encodeURIComponent(managerId) + '/', origin);
+  let base = new URL('/api/v1/workspace/managers/' + encodeURIComponent(managerId) + '/', origin);
   const request = () => fetch(new URL('connect-terminal', base), {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(launch ?? {}),
     redirect: 'error', signal: AbortSignal.timeout(15000),
@@ -33,12 +33,21 @@ export async function attachProjectTerminal(origin: string, managerId: string, l
       target = connection.parse(await next.json());
     }
   }
+  let sessionId: string;
   if (target.kind === 'external' && joinExisting) {
-    process.stderr.write('This manager is open in another physical terminal. Use that terminal or its cockpit conversation.\n');
-    return 0;
+    if (!target.peer) {
+      process.stderr.write('This manager is open in another physical terminal. Use that terminal or its cockpit conversation.\n');
+      return 0;
+    }
+    const { localOrigin } = await import('../workspace/operator.ts');
+    if (localOrigin(target.peer.origin) !== target.peer.origin) throw new Error('The owning cockpit must have a local address.');
+    base = new URL(base.pathname, target.peer.origin);
+    sessionId = target.peer.sessionId;
+  } else {
+    if (target.kind !== 'terminal' || (!target.created && !joinExisting)) return 'ordinary';
+    sessionId = target.session.id;
   }
-  if (target.kind !== 'terminal' || (!target.created && !joinExisting)) return 'ordinary';
-  const path = 'native-terminal/' + encodeURIComponent(target.session.id) + '/';
+  const path = 'native-terminal/' + encodeURIComponent(sessionId) + '/';
   const viewer = new AbortController();
   const stdin = process.stdin;
   const stdout = process.stdout;

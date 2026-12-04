@@ -517,7 +517,7 @@ import { fetchGithub, fetchGithubChecks, fetchGithubComments, fetchGithubPrDiff,
 import { ensureLaunchKey } from './launch-key.ts';
 import { resolveClaudeExecutable } from '../core/claude-cli-runner.ts';
 import { resolveCodexExecutable } from '../core/codex-app-server-transport.ts';
-import { localCockpitOrigin, prepareWorkspaceOperator } from '../workspace/operator.ts';
+import { localCockpitOrigin, localCockpitRuntimes, prepareWorkspaceOperator } from '../workspace/operator.ts';
 import { openInTerminal } from './open-in-terminal.ts';
 import { AGENT_SETUP_OWNER, agentSetupRoutes, withoutHostPaths } from './agent-setup-routes.ts';
 import { countActiveRuns } from './agent-active-runs.ts';
@@ -10708,6 +10708,20 @@ export function createAppParts(deps: ServerDeps) {
     registerTerminalTopic(result.session.id);
     return { kind: 'terminal' as const, session: withTopic(result.session), created: true };
   }
+  async function peerManagerTerminal(id: string) {
+    const peers = (await localCockpitRuntimes(process.env)).filter(peer => peer.runtimeId !== runtimeId);
+    const results = await Promise.all(peers.map(async peer => {
+      try {
+        const url = new URL(`/api/v1/workspace/managers/${encodeURIComponent(id)}/native-terminal`, peer.origin);
+        const response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(1500) });
+        if (!response.ok) return;
+        const state = z.object({ runtimeId: z.literal(peer.runtimeId), projectSessionId: z.string().min(1) }).safeParse(await response.json());
+        if (state.success) return { origin: peer.origin, sessionId: state.data.projectSessionId };
+      } catch { /* A cockpit that closed during discovery cannot host this viewer. */ }
+    }));
+    const hosts = results.filter(peer => peer !== undefined);
+    return hosts.length === 1 ? hosts[0] : undefined;
+  }
   const connectingScreens = new Map<string, { request: ScreenRequest; ready: ReturnType<typeof connectManagerScreen> }>();
   async function joinManagerScreen(id: string, request: ScreenRequest): ReturnType<typeof connectManagerScreen> {
     const existing = connectingScreens.get(id);
@@ -10752,19 +10766,30 @@ export function createAppParts(deps: ServerDeps) {
       const { codexArgs, shellRunner, experimentalClaude } = c.req.valid('json');
       if (codexArgs && (shellRunner || !terminalRecoveryArgs(codexArgs))) return c.json({ error: 'Unsupported terminal launch options.' }, 400);
       const shell: ScreenRequest['shell'] = codexArgs ? { runner: 'codex', args: codexArgs } : shellRunner && { runner: shellRunner };
-      try { return c.json(await joinManagerScreen(id, { shell, experimentalClaude })); }
-      catch (error) {
-        if (error instanceof Error && 'code' in error && error.code === 'ELOCKED') {
-          return c.json({ kind: 'waiting' as const, reason: 'The previous manager terminal still holds its lease. The terminal will reconnect automatically.' });
+      let result;
+      try {
+        result = await joinManagerScreen(id, { shell, experimentalClaude });
+        if (result.kind !== 'external') return c.json(result);
+      } catch (error) {
+        if (!(error instanceof Error && 'code' in error && error.code === 'ELOCKED')) {
+          return c.json({ error: error instanceof Error ? error.message : 'Could not open the manager terminal.' }, 409);
         }
-        return c.json({ error: error instanceof Error ? error.message : 'Could not open the manager terminal.' }, 409);
+        result = { kind: 'waiting' as const, reason: 'The previous manager terminal still holds its lease. The terminal will reconnect automatically.' };
       }
+      const peer = isLoopbackHostHeader(c.req.header('host')) && await peerManagerTerminal(id);
+      return peer ? c.json({ kind: 'external' as const, peer }) : c.json(result);
     })
     .get('/workspace/managers/:id/native-terminal', paramZodValidator(managerIdParamSchema), async (c) => {
       c.header('Cache-Control', 'no-store');
       const refusal = operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
       if (refusal) return c.json(terminalStateSchema.parse({ available: false, reason: refusal, sessions: [] }));
-      return c.json(await terminalStateFor(managerTerminalOwner(c.req.valid('param').id)));
+      const { id } = c.req.valid('param');
+      const state = await terminalStateFor(managerTerminalOwner(id));
+      const projectSessionId = screenTerminals.get(id);
+      if (state.available && projectSessionId && state.sessions.some(session => session.id === projectSessionId && session.exitCode === null)) {
+        return c.json({ ...state, runtimeId, projectSessionId });
+      }
+      return c.json(state);
     })
     .post('/workspace/managers/:id/native-terminal', paramZodValidator(managerIdParamSchema),
       queryZodValidator(z.object({ fullAccess: z.literal('1').optional() })), async (c) => {
