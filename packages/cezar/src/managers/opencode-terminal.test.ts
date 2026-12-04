@@ -139,6 +139,21 @@ if (op === 'session.create' || op === 'session.get') {
     } finally { await terminal.close(); }
   });
 
+  it('reads costs for tool-only responses while keeping tool output out of chat', async () => {
+    const terminal = await prepareOpenCodeTerminal(await fixture([
+      { type: 'user', id: 'order', text: 'Read the report' },
+      { type: 'assistant', id: 'tool', finish: 'tool-calls', cost: 0.01, content: [{ type: 'tool', text: 'private tool output' }] },
+      { type: 'assistant', id: 'answer', finish: 'stop', cost: 'unknown', content: [{ type: 'text', text: 'Read it' }] },
+      { type: 'idle', id: 'idle', outcome: 'succeeded' },
+    ]));
+    try {
+      const rows = await terminal.messages();
+      expect(rows.find(row => row.id === 'tool')).toMatchObject({ text: '', costUsd: 0.01, replyTo: 'order' });
+      expect(rows.find(row => row.id === 'answer')?.costUsd).toBeUndefined();
+      expect(JSON.stringify(rows)).not.toContain('private tool output');
+    } finally { await terminal.close(); }
+  });
+
   it('identifies the current client request only when the native turn has one input', async () => {
     const first = { type: 'user', id: 'first', text: 'Mark note sales as read' };
     const second = { type: 'user', id: 'second', text: '' };

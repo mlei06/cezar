@@ -1222,7 +1222,7 @@ export class ManagerEngine {
       pendingQuestions: messages.filter((message) => openAsk(message) && !superseded.has(message.id) && !isOlder(message.at, this.now(), olderDays)).length,
       ...(state.lastCheckAt ? { lastCheckAt: state.lastCheckAt } : {}),
       ...(manager.cronMinutes > 0 && !manager.inactive ? { nextCheckAt: new Date(Math.max(dueAt, this.now())).toISOString() } : {}),
-      costUsd: this.deps.costVisible() ? state.costUsd : 0,
+      costUsd: this.deps.costVisible() ? state.costUsd + this.deps.store.terminalCostUsd(manager.id) : 0,
       followedTasks: followedTasks(state),
       ...denialsOf(manager, state.bashDenials),
       ...await this.activeAgentOf(manager, state).then((activeAgent) => (activeAgent ? { activeAgent } : {}), () => ({})),

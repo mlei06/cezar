@@ -153,7 +153,7 @@ if (process.argv.slice(2, 5).join(' ') === 'manager terminal auto') {
                 time.sleep(.25)
                 run([*mux, 'send-keys', '-t', 'editor', 'Enter'])
                 for _ in range(60):
-                    if not run([*mux, 'list-sessions', '-F', '#{session_name}'], check=False).strip():
+                    if 'editor' not in run([*mux, 'list-sessions', '-F', '#{session_name}'], check=False).splitlines():
                         break
                     time.sleep(.05)
             run([*mux, 'kill-session', '-t', 'editor'], check=False)
@@ -164,6 +164,8 @@ if (process.argv.slice(2, 5).join(' ') === 'manager terminal auto') {
             server = subprocess.Popen([*cli, '--repo', str(root / 'setup'), '--port', str(port), '--no-open'],
                                       env=env, cwd=CHECKOUT, stdout=log, stderr=log)
             try:
+                # Keep this fixture's tmux server alive between alternating editors.
+                run([*mux, 'new-session', '-d', '-s', 'fixture'])
                 for _ in range(150):
                     try:
                         api('/workspace/managers')

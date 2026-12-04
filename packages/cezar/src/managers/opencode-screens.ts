@@ -202,6 +202,7 @@ export class OpenCodeScreens {
     const wakes = new Map<string, { jobName?: string }>();
     const wakeFile = (nativeId: string) => join(store.dir(id), 'terminal', 'wakes', nativeId + '.json');
     const priorInputs = retired && new Set(messages.filter(row => row.kind === 'user' && row.at !== undefined && row.at <= retired.at).map(row => row.id));
+    const costs = new Map<string, number>();
     for (const row of messages) {
       if (row.kind === 'user' && /^msg_cezar_[a-f0-9]{64}$/.test(row.id) && existsSync(wakeFile(row.id))) {
         const saved = z.object({ threadId: z.string(), jobName: z.string().optional() }).parse(JSON.parse(readFileSync(wakeFile(row.id), 'utf8')));
@@ -212,6 +213,8 @@ export class OpenCodeScreens {
       }
       if (retired && (!row.at || row.at > retired.at) && !sent.has(row.id)
         && !(row.replyTo && (priorInputs?.has(row.replyTo) || sent.has(row.replyTo) || wakes.has(row.replyTo)))) continue;
+      if (row.kind === 'assistant' && row.costUsd !== undefined) costs.set(row.id, row.costUsd);
+      if (!row.text) continue;
       const original = row.kind === 'user' && sent.get(row.id);
       if (original && original.kind === 'user' && original.terminalDelivery) {
         if (original.terminalDelivery.status !== 'delivered') publish({ ...original, terminalDelivery: {
@@ -227,6 +230,7 @@ export class OpenCodeScreens {
       publish(row.kind === 'user' ? { ...base, kind: 'user' } :
         { ...base, kind: 'assistant', turn: jobName ? 'job' : 'chat', ...(jobName ? { jobName } : {}), streaming: false, commands: [] });
     }
+    if (costs.size && current()) store.observeTerminalCosts(id, sessionId, costs);
     for (const m of store.messages(id)) {
       if (m.kind !== 'user' || m.terminalDelivery?.threadId !== sessionId) continue;
       if (m.terminalDelivery.status !== 'queued' && m.terminalDelivery.status !== 'submitting') continue;

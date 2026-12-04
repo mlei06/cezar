@@ -127,6 +127,10 @@ class OpenCodeChat(BaseHTTPRequestHandler):
             chunk = {'id': 'chatcmpl-fixture', 'object': 'chat.completion.chunk', 'created': 1, 'model': 'fixture',
                      'choices': [{'index': 0, 'delta': delta, 'finish_reason': finish}]}
             self.wfile.write(('data: ' + json.dumps(chunk) + '\n\n').encode())
+        if self.server.priced:
+            chunk['choices'] = []
+            chunk['usage'] = {'prompt_tokens': 12, 'completion_tokens': 6, 'total_tokens': 18}
+            self.wfile.write(('data: ' + json.dumps(chunk) + '\n\n').encode())
         self.wfile.write(b'data: [DONE]\n\n')
 
 
@@ -230,7 +234,7 @@ requires_openai_auth=false
                     'settings': {'baseURL': f'http://127.0.0.1:{model.server_port}/v1', 'apiKey': 'fixture'},
                     'models': {'fixture': {'name': 'Fixture', 'limit': {'context': 32000, 'output': 1000}}}}
         if boundary == 'model-reset':
-            provider['models']['manager-choice'] = dict(provider['models']['fixture'], name='Chosen for manager')
+            provider['models']['manager-choice'] = dict(provider['models']['fixture'], name='Chosen for manager', cost={'input': 2, 'output': 4})
         (config / 'opencode.json').write_text(json.dumps({'model': 'fixture/fixture', 'update': 'disable', 'providers': {'fixture': provider}}))
     starts = project / 'starts.jsonl'
     effects = project / 'effects.jsonl'
@@ -243,6 +247,7 @@ requires_openai_auth=false
     model.request_count = 0
     model.turn_selections = set()
     model.user_models = []
+    model.priced = boundary == 'model-reset'
     model.quota_trial = boundary == 'quota'
     model.worker_attempts = []
     model.reset_at = 0
@@ -337,7 +342,23 @@ requires_openai_auth=false
             assert any(old['id'] == original['sessionId'] for old in current['retired'])
             for prompt in ('What is the status of the ledger?', second):
                 assert [name for text, name in model.user_models if text == prompt] == ['manager-choice']
-            print('Both conversations used the requested model. OpenCode kept one manager generation across /new.', flush=True)
+            expected = 2 * (12 * 2 + 6 * 4) / 1_000_000
+            wait('OpenCode reported both priced replies', lambda: abs(call(route)['costUsd'] - expected) < 1e-12, 15)
+            prior_requests = list(model.user_models)
+            cockpit.terminate()
+            cockpit.wait(timeout=15)
+            env['CEZ_HIDE_COST'] = '1'
+            start()
+            assert call(route)['costUsd'] == 0
+            del env['CEZ_HIDE_COST']
+            cockpit.terminate()
+            cockpit.wait(timeout=15)
+            start()
+            for _ in range(3):
+                assert abs(call(route)['costUsd'] - expected) < 1e-12
+            assert model.user_models == prior_requests
+            print(json.dumps({'turns': 2, 'model': 'manager-choice', 'sameManagerAfterReset': True,
+                              'reportedUsd': expected, 'extraModelRequests': 0, 'hiddenCostChecked': True}), flush=True)
             return
         if boundary == 'quota':
             open_from_chat(call, route, runner, project)

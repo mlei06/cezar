@@ -21,6 +21,7 @@ const promptReceipt = z.object({ sessionID: z.string(), id: z.string() });
 const nativeMessage = z.object({
   type: z.string(), id: z.string(), text: z.string().optional(), outcome: z.string().optional(), finish: z.string().optional(),
   time: z.object({ created: z.number() }).optional(),
+  cost: z.number().finite().positive().optional().catch(undefined),
   content: z.array(z.object({ type: z.string(), text: z.string().optional() })).optional(),
 });
 const page = z.object({ data: z.array(nativeMessage), cursor: z.object({ next: z.string().nullish() }) });
@@ -37,6 +38,7 @@ export interface OpenCodeTerminalMessage {
   text: string;
   at?: number;
   replyTo?: string;
+  costUsd?: number;
   completed?: boolean;
   ended?: boolean;
   current?: boolean;
@@ -207,8 +209,9 @@ export async function prepareOpenCodeTerminal(options: {
             input = { kind: 'user', id: row.id, text: text ?? '', at: row.time?.created };
             turn.push(input);
             if (text) result.push(input);
-          } else if (text) {
-            result.push({ kind: 'assistant', id: row.id, text, at: row.time?.created,
+          } else if (text || row.cost) {
+            const costUsd = row.finish && row.finish !== 'error' ? row.cost : undefined;
+            result.push({ kind: 'assistant', id: row.id, text: text ?? '', at: row.time?.created, costUsd,
               ...(input && !overlapping ? { replyTo: input.id } : {}) });
           }
         }

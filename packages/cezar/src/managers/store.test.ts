@@ -24,6 +24,17 @@ describe('ManagerStore', () => {
     rmSync(home, { recursive: true, force: true });
   });
 
+  it('counts each priced native request once through restarts, corrections and separate sessions', () => {
+    const store = new ManagerStore();
+    store.observeTerminalCosts('sales', 'first', new Map([['a', 1], ['b', 2]]));
+    const restarted = new ManagerStore();
+    restarted.observeTerminalCosts('sales', 'first', new Map([['a', 1], ['b', 3]]));
+    restarted.observeTerminalCosts('sales', 'second', new Map([['a', 1]]));
+    restarted.observeTerminalCosts('sales', 'first', new Map([['b', 2]]));
+    expect(store.terminalCostUsd('sales')).toBe(5);
+    expect(store.terminalCostUsd('other')).toBe(0);
+  });
+
   it('degrades a corrupt definitions file to empty with one warning and keeps it aside', () => {
     writeFileSync(managersPath(), '{ not json');
     const warn = vi.fn();

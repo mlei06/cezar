@@ -412,6 +412,39 @@ export class ManagerStore {
     return clean;
   }
 
+  // A legacy cockpit may rewrite state.json during rollback. Keep the native receipts independently.
+  private terminalCosts(id: string): Record<string, number> | undefined {
+    const path = join(this.dir(id), 'terminal', 'costs.json');
+    if (!existsSync(path)) return {};
+    try {
+      return z.record(z.string(), z.number().finite().positive()).parse(JSON.parse(readFileSync(path, 'utf8')));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {};
+      this.warnOnce(`[cezar] Could not read terminal costs for manager ${id}.`);
+    }
+  }
+
+  terminalCostUsd(id: string): number {
+    return Object.values(this.terminalCosts(id) ?? {}).reduce((total, usd) => total + usd, 0);
+  }
+
+  /** Only the live screen holding the manager lease may record a provider's cumulative message costs. */
+  observeTerminalCosts(id: string, session: string, costs: ReadonlyMap<string, number>): void {
+    const receipts = this.terminalCosts(id);
+    if (!receipts) return;
+    let changed = false;
+    for (const [message, usd] of costs) {
+      const key = JSON.stringify([session, message]);
+      if (usd <= (receipts[key] ?? 0)) continue;
+      receipts[key] = usd;
+      changed = true;
+    }
+    if (changed) {
+      try { atomicWriteJsonSync(join(this.dir(id), 'terminal', 'costs.json'), receipts); }
+      catch { this.warnOnce(`[cezar] Could not save terminal costs for manager ${id}.`); }
+    }
+  }
+
   state(id: string): ManagerState {
     const path = join(this.dir(id), 'state.json');
     if (!existsSync(path)) return EMPTY_STATE();
