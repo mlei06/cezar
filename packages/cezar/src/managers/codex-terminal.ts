@@ -40,9 +40,9 @@ export interface CodexTerminalMessage {
   clientId?: string;
 }
 
-export async function codexDaemonSocket(): Promise<string> {
-  const version = await execute(resolveCodexExecutable(), ['app-server', 'daemon', 'version'], { timeout: 5000 });
-  const path = z.object({ socketPath: z.string() }).parse(JSON.parse(version.stdout)).socketPath;
+export async function codexDaemonSocket(command: 'version' | 'start' = 'version', env?: NodeJS.ProcessEnv): Promise<string> {
+  const result = await execute(resolveCodexExecutable(), ['app-server', 'daemon', command], { timeout: command === 'start' ? 15000 : 5000, env });
+  const path = z.object({ socketPath: z.string() }).parse(JSON.parse(result.stdout)).socketPath;
   if (!isAbsolute(path)) throw new Error('Codex daemon did not report a local socket');
   return path;
 }

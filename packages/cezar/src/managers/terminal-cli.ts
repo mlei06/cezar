@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { commandPrefix, hookCommand, hasTerminalHook, terminalOptOutFile } from './terminal-hook.ts';
 import { z } from 'zod';
-import { managerAccessOf } from '@open-mercato/cezar-contract';
+import { DEFAULT_AGENT_ACCOUNT_ID, managerAccessOf } from '@open-mercato/cezar-contract';
 import { agentModelsLocked } from '../core/agent-model-policy.ts';
 import { resolveCodexExecutable } from '../core/codex-app-server-transport.ts';
 import { shellQuote } from '../core/shell-env.ts';
@@ -153,9 +153,9 @@ const terminalExecutables = {
   opencode: () => 'opencode',
 };
 
-async function runHarness(runner: keyof typeof terminalExecutables, args: string[], signal?: AbortSignal) {
+async function runHarness(runner: keyof typeof terminalExecutables, args: string[], signal?: AbortSignal, env?: NodeJS.ProcessEnv) {
   const executable = await terminalExecutables[runner]();
-  const child = spawn(executable, args, { stdio: 'inherit', signal });
+  const child = spawn(executable, args, { stdio: 'inherit', signal, env });
   const [code, exitSignal] = await once(child, 'exit') as [number | null, NodeJS.Signals | null];
   return code ?? (exitSignal === 'SIGINT' ? 130 : 1);
 }
@@ -263,10 +263,19 @@ ${bare('claude')}`);
       if (result !== undefined) return result;
     }
   }
-  const socket = await codexDaemonSocket();
+  let harnessEnv: NodeJS.ProcessEnv | undefined;
+  const accountId = project.manager.agentProfile;
+  if (accountId && accountId !== DEFAULT_AGENT_ACCOUNT_ID) {
+    const { resolveProfileEnvForRoot } = await import('../workspace/agent-profiles.ts');
+    const account = await resolveProfileEnvForRoot(undefined, 'codex', accountId);
+    if (account.profile.id !== accountId) throw new Error('The Codex account selected for this manager is unavailable.');
+    harnessEnv = { ...process.env, ...account.env };
+  }
   const prior = recover ? terminalOwner(project.dir) : undefined;
   if (recover && (!prior?.recovery || prior.generation !== rest[0] || prior.root !== project.root
-    || prior.projectId !== project.project.id || socket !== prior.socket || !terminalRecoveryArgs(prior.recovery.args))) return 1;
+    || prior.projectId !== project.project.id || !terminalRecoveryArgs(prior.recovery.args))) return 1;
+  const socket = await codexDaemonSocket('start', harnessEnv);
+  if (recover && socket !== prior?.socket) return 1;
   const supplied = screen ? rest.slice(1) : prior?.recovery?.args ?? rest;
   const options = terminalRecoveryArgs(supplied) ?? supplied;
   // A named native profile owns its model and effort. Explicit shell settings override manager defaults.
@@ -299,7 +308,7 @@ ${bare('claude')}`);
       verifyResume = false;
       claim.bind(id, policy);
     }, claim.observeTurn);
-    return await runHarness('codex', ['--remote', 'unix://' + connection.path, '-C', project.root, ...(resume ? ['resume', resume] : options)], controller.signal);
+    return await runHarness('codex', ['--remote', 'unix://' + connection.path, '-C', project.root, ...(resume ? ['resume', resume] : options)], controller.signal, harnessEnv);
   } finally {
     try { await connection?.close(); } finally { claim.close(); }
   }
