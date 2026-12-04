@@ -2,6 +2,8 @@
 
 Build the server and web app, then run: python3 packages/cezar/test/native/codex-startup.py --run
 An optional positive pair count defaults to six. Both launches share the daemon, trust state and model.
+Reports first visible keystroke and time until the project thread is also registered.
+Add --first-turn to submit a first keyboard request in a fresh manager after timing finishes.
 Add --idle to count responses while the draft is untouched. --entry accepts another built Cezar CLI.
 """
 import argparse
@@ -28,14 +30,36 @@ CHECKOUT = Path(__file__).resolve().parents[4]
 class Provider(BaseHTTPRequestHandler):
     def do_POST(self):
         self.server.model_calls += 1
-        self.send_error(503, 'Startup must not call the model')
+        if not self.server.prompt:
+            self.send_error(503, 'Startup must not call the model')
+            return
+        request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        items = request.get('input', [])
+        received = any(item.get('role') == 'user' and
+                       any(part.get('text') == self.server.prompt for part in item.get('content', [])) for item in items)
+        if received:
+            self.server.contexts.append('Harbor Steward' in json.dumps([request.get('instructions'), items]))
+        reply = {'type': 'message', 'id': 'msg_trial', 'role': 'assistant', 'status': 'completed',
+                 'content': [{'type': 'output_text', 'text': 'Keyboard trial received.'}]}
+        events = [
+            {'type': 'response.created', 'response': {'id': 'resp_trial', 'status': 'in_progress'}},
+            {'type': 'response.output_item.done', 'output_index': 0, 'item': reply},
+            {'type': 'response.completed', 'response': {'id': 'resp_trial', 'status': 'completed', 'output': [reply],
+                                                      'usage': {'input_tokens': 10, 'output_tokens': 5, 'total_tokens': 15}}},
+        ]
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream')
+        self.end_headers()
+        self.wfile.write(''.join('data: ' + json.dumps(event) + '\n\n' for event in events).encode())
 
     def log_message(self, *args):
         pass
 
 
-def trial(root, model, count, entry, idle):
+def trial(root, model, count, entry, idle, first_turn):
     project_names = ['setup'] + [f'{mode}-{index}' for index in range(count) for mode in ('plain', 'managed')]
+    if first_turn:
+        project_names.append('first-key')
     home, cockpit_home, profile, runtime = (root / part for part in ('home', 'cezar', 'codex', 'runtime'))
     for directory in (home, cockpit_home, profile, runtime):
         directory.mkdir(mode=0o700)
@@ -89,6 +113,44 @@ if (process.argv.slice(2, 5).join(' ') === 'manager terminal auto') {
                       + ''.join(f'[projects.{json.dumps(str(root / n))}]\ntrust_level="trusted"\n' for n in project_names))
     manager_ids = {}
 
+    def owns_thread(name):
+        directory = cockpit_home / 'managers' / manager_ids[name] / 'terminal'
+        try:
+            generation = json.loads((directory / 'current.json').read_text())
+            owner = json.loads((directory / (generation + '.json')).read_text())
+        except FileNotFoundError:
+            return False
+        return owner.get('projectId') == name and owner.get('threadId') and not owner.get('endedAt')
+
+    def verify_fixture_hook(name):
+        hooks = json.loads((root / name / '.codex/hooks.json').read_text())['hooks']
+        assert set(hooks) == {'SessionStart'}
+        group, = hooks['SessionStart']
+        hook, = group['hooks']
+        expected = [*cli, 'manager', 'terminal', 'context']
+        assert shlex.split(hook['command']) in (expected, ['CEZ_HOME=' + str(cockpit_home), *expected])
+
+    def verify_first_turn(token, registered_at_typing):
+        assert not model.model_calls
+        model.prompt = token
+        run([*mux, 'send-keys', '-t', 'editor', 'Enter'])
+        route = '/workspace/managers/' + manager_ids['first-key']
+        for _ in range(200):
+            pane = run([*mux, 'capture-pane', '-p', '-t', 'editor'])
+            if 'Keyboard trial received.' in pane:
+                rows = api(route + '/messages')['messages']
+                users = sum(row['kind'] == 'user' and row.get('text') == token for row in rows)
+                replies = sum(row['kind'] == 'assistant' and row.get('text') == 'Keyboard trial received.' for row in rows)
+                assert users <= 1 and replies <= 1
+                if users == replies == 1:
+                    break
+            time.sleep(.1)
+        else:
+            raise RuntimeError('First terminal turn did not reach both the terminal and cockpit')
+        assert model.contexts == [True], 'First keyboard turn must carry the manager instructions once'
+        print(json.dumps({'registeredAtTyping': registered_at_typing, 'firstTurnWithRole': True,
+                          'userMessages': users, 'assistantReplies': replies}), flush=True)
+
     def measure(name, managed, warm=False):
         options = ['--sandbox', 'read-only', '--ask-for-approval', 'never']
         command = [*cli, 'manager', 'terminal', 'auto'] if managed else [codex]
@@ -98,11 +160,22 @@ if (process.argv.slice(2, 5).join(' ') === 'manager terminal auto') {
         started = time.monotonic()
         run([*mux, 'new-session', '-d', '-s', 'editor', '-x', '120', '-y', '34', '-c', root / name, shlex.join(command + options)])
         typed = False
+        first_key_ms = None
+        hook_reviewed = False
+        registered_at_typing = None
         try:
             while time.monotonic() - started < 45:
                 pane = run([*mux, 'capture-pane', '-p', '-t', 'editor'])
                 if typed and token in pane:
                     elapsed = round((time.monotonic() - started) * 1000)
+                    if first_key_ms is None:
+                        first_key_ms = elapsed
+                    if name == 'first-key':
+                        verify_first_turn(token, registered_at_typing)
+                        return
+                    if managed and not owns_thread(name):
+                        time.sleep(.035)
+                        continue
                     if idle and managed and not warm:
                         time.sleep(1)
                         begin = time.time_ns() // 1_000_000
@@ -117,13 +190,27 @@ if (process.argv.slice(2, 5).join(' ') === 'manager terminal auto') {
                         else:
                             raise RuntimeError('The original draft did not accept input after the idle window')
                         print(json.dumps({'idleMillis': end - begin, 'outputResponses': responses, 'stillEditable': True}), flush=True)
-                    return elapsed
+                    return first_key_ms, elapsed
+                if 't trust all' in pane and 'esc close' in pane:
+                    if not warm:
+                        raise RuntimeError('Unexpected native hook review in a measured launch')
+                    verify_fixture_hook(name)
+                    # Codex keeps the review open after approving the only pending hook.
+                    if not hook_reviewed:
+                        run([*mux, 'send-keys', '-t', 'editor', 't'])
+                        hook_reviewed = True
+                    else:
+                        run([*mux, 'send-keys', '-t', 'editor', 'Escape'])
+                    time.sleep(.35)
+                    continue
                 review = any(text in pane for text in ('Hooks need review', 'Trust all and continue', 'Try new model'))
                 trust = any(text in pane for text in ('Trust this folder?', 'Press enter to continue'))
                 if review or trust:
                     if not warm:
                         raise RuntimeError('Unexpected native setup prompt in a measured launch')
                     if review:
+                        if 'Trust all and continue' in pane:
+                            verify_fixture_hook(name)
                         run([*mux, 'send-keys', '-t', 'editor', '2'])
                         time.sleep(.2)
                     run([*mux, 'send-keys', '-t', 'editor', 'Enter'])
@@ -131,17 +218,8 @@ if (process.argv.slice(2, 5).join(' ') === 'manager terminal auto') {
                     continue
                 editable = any(line.strip().startswith('› ') for line in pane.splitlines()) and ('shortcuts' in pane or 'for agents' in pane)
                 if editable and not typed:
-                    if managed:
-                        directory = cockpit_home / 'managers' / manager_ids[name] / 'terminal'
-                        try:
-                            generation = json.loads((directory / 'current.json').read_text())
-                            owner = json.loads((directory / (generation + '.json')).read_text())
-                        except FileNotFoundError:
-                            time.sleep(.035)
-                            continue
-                        if owner.get('projectId') != name or not owner.get('threadId'):
-                            time.sleep(.035)
-                            continue
+                    if name == 'first-key':
+                        registered_at_typing = bool(owns_thread(name))
                     run([*mux, 'send-keys', '-t', 'editor', '-l', token])
                     typed = True
                 time.sleep(.035)
@@ -179,7 +257,7 @@ if (process.argv.slice(2, 5).join(' ') === 'manager terminal auto') {
                 for name in project_names:
                     if name.startswith('plain-'):
                         continue
-                    manager_ids[name] = api('/workspace/managers', {'name': name, 'instructions': 'Manage this project.',
+                    manager_ids[name] = api('/workspace/managers', {'name': name, 'instructions': 'Your project is Harbor Steward.' if name == 'first-key' else 'Manage this project.',
                         'projects': [name], 'runner': 'codex', 'autonomous': True, 'cronMinutes': 0})['id']
                     run([*cli, 'manager', 'terminal', 'install'], cwd=root / name)
                 # Review the fixture hook once. Copy only this exact command's native trust hash to the measured roots.
@@ -190,7 +268,7 @@ if (process.argv.slice(2, 5).join(' ') === 'manager terminal auto') {
                     if str(root / 'setup') in key and 'trusted_hash' in value:
                         with config.open('a') as output:
                             for name in project_names:
-                                if name.startswith('managed-'):
+                                if name.startswith('managed-') or name == 'first-key':
                                     equivalent = key.replace(str(root / 'setup'), str(root / name))
                                     output.write(f'\n[hooks.state.{json.dumps(equivalent)}]\ntrusted_hash={json.dumps(value["trusted_hash"])}\n')
                 pairs = []
@@ -198,10 +276,14 @@ if (process.argv.slice(2, 5).join(' ') === 'manager terminal auto') {
                     order = ('plain', 'managed') if index % 2 == 0 else ('managed', 'plain')
                     pair = {mode: measure(f'{mode}-{index}', mode == 'managed') for mode in order}
                     pairs.append(pair)
-                    print(json.dumps({'pair': index + 1, 'milliseconds': pair}), flush=True)
+                    print(json.dumps({'pair': index + 1, 'firstKeyMs': {k: v[0] for k, v in pair.items()},
+                                      'milliseconds': {k: v[1] for k, v in pair.items()}}), flush=True)
                 assert model.model_calls == 0, f'Startup made {model.model_calls} provider requests'
                 print(json.dumps({'version': run([codex, '--version']).strip(), 'pairs': count, 'modelRequests': model.model_calls,
-                      'medianAddedMs': statistics.median(row['managed'] - row['plain'] for row in pairs)}))
+                      'medianFirstKeyAddedMs': statistics.median(row['managed'][0] - row['plain'][0] for row in pairs),
+                      'medianAddedMs': statistics.median(row['managed'][1] - row['plain'][1] for row in pairs)}))
+                if first_turn:
+                    measure('first-key', True)
             finally:
                 run([*mux, 'kill-server'], check=False)
                 server.terminate()
@@ -221,6 +303,7 @@ if __name__ == '__main__':
         sys.exit(__doc__)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('pairs', nargs='?', type=int, default=6)
+    parser.add_argument('--first-turn', action='store_true')
     parser.add_argument('--idle', action='store_true')
     parser.add_argument('--entry', type=Path, default=CHECKOUT / 'packages/cezar/dist/index.js')
     options = parser.parse_args(sys.argv[2:])
@@ -229,5 +312,7 @@ if __name__ == '__main__':
     subprocess.run(['ip', 'link', 'set', 'lo', 'up'], check=True)
     with tempfile.TemporaryDirectory(prefix='cez-codex-startup-') as directory, ThreadingHTTPServer(('127.0.0.1', 0), Provider) as model:
         model.model_calls = 0
+        model.prompt = None
+        model.contexts = []
         threading.Thread(target=model.serve_forever, daemon=True).start()
-        trial(Path(directory), model, options.pairs, options.entry.resolve(strict=True), options.idle)
+        trial(Path(directory), model, options.pairs, options.entry.resolve(strict=True), options.idle, options.first_turn)
