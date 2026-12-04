@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import { commandPrefix, hookCommand, hasTerminalHook, terminalOptOutFile } from './terminal-hook.ts';
 import { z } from 'zod';
 import { managerAccessOf } from '@open-mercato/cezar-contract';
+import { agentModelsLocked } from '../core/agent-model-policy.ts';
 import { resolveCodexExecutable } from '../core/codex-app-server-transport.ts';
 import { shellQuote } from '../core/shell-env.ts';
 import { cezarHomeDir } from '../paths.ts';
@@ -266,7 +267,13 @@ ${bare('claude')}`);
   const prior = recover ? terminalOwner(project.dir) : undefined;
   if (recover && (!prior?.recovery || prior.generation !== rest[0] || prior.root !== project.root
     || prior.projectId !== project.project.id || socket !== prior.socket || !terminalRecoveryArgs(prior.recovery.args))) return 1;
-  const options = screen ? rest.slice(1) : prior?.recovery?.args ?? rest;
+  const options = screen ? rest.slice(1) : [...(prior?.recovery?.args ?? rest)];
+  // A named native profile owns its model and effort. Explicit shell settings override manager defaults.
+  if (!prior && (project.manager.model || project.manager.effort) && terminalRecoveryArgs(options)
+    && !options.includes('--profile') && !options.includes('-p') && !agentModelsLocked(project.root)) {
+    if (project.manager.model && !options.includes('-m') && !options.includes('--model')) options.push('--model', project.manager.model);
+    if (project.manager.effort && !options.includes('-c')) options.push('-c', 'model_reasoning_effort="' + project.manager.effort + '"');
+  }
   const resume = prior?.threadId ?? prior?.recovery?.resume;
   const savedArgs = terminalRecoveryArgs(options);
   const controller = new AbortController();

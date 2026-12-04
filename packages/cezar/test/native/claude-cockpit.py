@@ -84,7 +84,7 @@ def enroll_shell(root, project, env, cli, path, api, until, seen, removal=False)
     return owner
 
 
-def exercise(root, model, shell=False, crash=None, enrollment=False, previous=None, chat_first=False):
+def exercise(root, model, shell=False, crash=None, enrollment=False, previous=None, chat_first=False, visibility=False):
     project, home, config = (root / name for name in ['project', 'cezar', 'account'])
     for directory in [project, home, config]: directory.mkdir(mode=0o700)
     subprocess.run(['git', 'init', '-q', str(project)], check=True)
@@ -156,6 +156,7 @@ def exercise(root, model, shell=False, crash=None, enrollment=False, previous=No
     note_prompt = None
     note_started, note_release = threading.Event(), threading.Event()
     worker_batches = {}
+    visible_before_reply = threading.Event()
     def respond(body):
         text = json.dumps(body)
         seen.append(text)
@@ -163,6 +164,13 @@ def exercise(root, model, shell=False, crash=None, enrollment=False, previous=No
         shim = next((s for s in reversed(shims) if Path(s).exists()), None)
         tickets = re.findall(r'Cezar cockpit inbox ticket ([a-f0-9-]{36})', text)
         latest_user = next((m['content'] for m in reversed(body['messages']) if m['role'] == 'user'), [])
+        if visibility and re.search(r'Sales ledger item [0-9]{2}', json.dumps(latest_user)):
+            if 'Sales ledger item 01' in json.dumps(latest_user) and not visible_before_reply.is_set():
+                until('native client row before the provider responds', lambda: any(
+                    row['kind'] == 'user' and row.get('text') == 'Sales ledger item 01'
+                    for row in api(path + '/messages')['messages']), 8)
+                visible_before_reply.set()
+            return 'T5 fixture complete', None
         if note_prompt and note_prompt in json.dumps(latest_user):
             note_started.set()
             note_release.wait(40)
@@ -242,7 +250,8 @@ def exercise(root, model, shell=False, crash=None, enrollment=False, previous=No
         stopped_child = None
         try:
             until('cockpit', lambda: isinstance(api(''), (list, dict)))
-            manager = api('', {'name':'Native Claude', 'instructions':'Qualification role CLAUDE-ROLE-MARKER.',
+            selection = {'model': 'sonnet', 'effort': 'high'} if chat_first else {}
+            manager = api('', {**selection, 'name':'Native Claude', 'instructions':'Qualification role CLAUDE-ROLE-MARKER.',
                                'projects':['sales'], 'runner':'claude', 'autonomous':True, 'cronMinutes':0})
             path = '/' + manager['id']
             if not chat_first:
@@ -270,7 +279,11 @@ def exercise(root, model, shell=False, crash=None, enrollment=False, previous=No
                     return (len(client) == len(answers) == 1 and
                             client[0].get('terminalDelivery', {}).get('status') == 'delivered')
                 until('first chat reached the same terminal that the desktop joined', first_reply, 100)
-                assert any('CLAUDE-ROLE-MARKER' in request and first in request for request in seen)
+                matching = [json.loads(request) for request in seen if 'CLAUDE-ROLE-MARKER' in request and first in request]
+                assert any('sonnet' in request['model'] and request.get('output_config', {}).get('effort') == 'high' for request in matching)
+                if visibility:
+                    subprocess.run([node, str(here / 'terminal-visibility.mjs'), base, manager['id'], screen['session']['id']], check=True, timeout=300)
+                    assert visible_before_reply.is_set()
                 print('The first local chat opened one Claude terminal and its reply reached the desktop.', flush=True)
                 return
             if shell or enrollment:
@@ -485,10 +498,10 @@ if __name__ == '__main__':
     crash = sys.argv[3] if len(sys.argv) == 4 and sys.argv[1:3] == ['--run', '--crash'] else None
     previous = Path(sys.argv[3]).resolve(strict=True) if len(sys.argv) == 4 and sys.argv[1:3] == ['--run', '--rollback'] else None
     if previous: crash = 'queued'
-    if crash not in ('queued', 'read', 'effect') and sys.argv[1:] not in (['--run'], ['--run', '--shell'], ['--run', '--enrollment'], ['--run', '--chat-first']):
-        sys.exit('Run with --run [--shell|--enrollment|--chat-first], --run --crash queued|read|effect, or --run --rollback PATH_TO_PREVIOUS_DIST_INDEX_JS.')
+    if crash not in ('queued', 'read', 'effect') and sys.argv[1:] not in (['--run'], ['--run', '--shell'], ['--run', '--enrollment'], ['--run', '--chat-first'], ['--run', '--visibility']):
+        sys.exit('Run with --run [--shell|--enrollment|--chat-first|--visibility], --run --crash queued|read|effect, or --run --rollback PATH_TO_PREVIOUS_DIST_INDEX_JS.')
     with tempfile.TemporaryDirectory(prefix='cez-claude-cockpit-') as directory:
         with ThreadingHTTPServer(('127.0.0.1',0),raw.Messages) as model:
             threading.Thread(target=model.serve_forever,daemon=True).start()
-            try: exercise(Path(directory), model, '--shell' in sys.argv, crash, '--enrollment' in sys.argv, previous, '--chat-first' in sys.argv)
+            try: exercise(Path(directory), model, '--shell' in sys.argv, crash, '--enrollment' in sys.argv, previous, '--chat-first' in sys.argv or '--visibility' in sys.argv, '--visibility' in sys.argv)
             finally: model.shutdown()

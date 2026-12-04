@@ -21,7 +21,7 @@ it('replays submitted human turns once and keeps hook, tool, and other project c
   const directory = join(account, 'projects', 'sales');
   await mkdir(directory, { recursive: true });
   const file = join(directory, session + '.jsonl');
-  const history = () => new ClaudeTranscript(session, root, account, file);
+  const history = (onChange?: () => void) => new ClaudeTranscript(session, root, account, file, onChange);
   const project = (reader: ClaudeTranscript) => reader.sync(store, id, m => { store.persistMessage(id, m); }, async () => true, () => true);
   const make = (type: string, content: unknown, parentUuid: string | null, extra: Record<string, unknown> = {}) => ({
     type, uuid: randomUUID(), timestamp: new Date().toISOString(), sessionId: session, cwd: root, isSidechain: false,
@@ -39,11 +39,13 @@ it('replays submitted human turns once and keeps hook, tool, and other project c
   const bytes = Buffer.from(JSON.stringify(answer) + '\n');
   const split = bytes.indexOf(Buffer.from('é')) + 1;
   await writeFile(file, Buffer.concat([Buffer.from(prefix), bytes.subarray(0, split)]));
-  const reader = history();
+  const changed = vi.fn();
+  const reader = history(changed);
   await project(reader);
   const texts = () => store.messages(id).map((m: ManagerMessage) => 'text' in m && m.text);
   expect(texts()).toEqual(['What changed?']);
   await appendFile(file, bytes.subarray(split));
+  await vi.waitFor(() => expect(changed).toHaveBeenCalled());
   await project(reader);
   await project(history());
   expect(texts()).toEqual(['What changed?', 'Café opened.']);
@@ -96,4 +98,5 @@ it('replays submitted human turns once and keeps hook, tool, and other project c
   await symlink(foreign, file);
   await project(reader);
   expect(texts().slice(-2)).toEqual(['/supplier-brief Read the sales brief', 'Please supply the region.']);
+  reader.close();
 });

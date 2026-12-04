@@ -448,7 +448,7 @@ describe('the managers routes', () => {
     expect(response.status).toBe(403);
   });
 
-  it('refuses a second answer to a card that is already closed (Questions inbox)', async () => {
+  it('only delivers a card answer to an open question on that manager', async () => {
     const { id } = await createManager();
     const log = await import('../managers/store.ts').then(({ ManagerStore }) => new ManagerStore(() => undefined));
     const ask = { questions: [{ header: 'Base', question: 'Which base?', options: [{ label: 'main' }, { label: 'next' }] }] };
@@ -457,6 +457,46 @@ describe('the managers routes', () => {
     const refused = await send('closed');
     expect(refused.status).toBe(409);
     expect(await refused.json()).toEqual({ error: 'question already closed' });
+    const elsewhere = await createManager();
+    log.persistMessage(elsewhere.id, { id: 'other-question', seq: 0, at: 't', kind: 'assistant', turn: 'chat', text: '', streaming: false, commands: [], ask } as ManagerMessage);
+    for (const askId of ['unknown-question', 'other-question']) {
+      const missing = await send(askId);
+      expect(missing.status).toBe(404);
+      expect(await missing.json()).toEqual({ error: 'question not found' });
+    }
+    expect(log.messages(id).filter(message => message.kind === 'user')).toEqual([]);
+
+    log.persistMessage(id, { id: 'open', seq: 1, at: 't', kind: 'assistant', turn: 'chat', text: '', streaming: false, commands: [], ask } as ManagerMessage);
+    const answer = (text: string, idempotencyKey: string) => request(BASE + '/' + id + '/messages', {
+      method: 'POST', body: { text, askId: 'open', idempotencyKey },
+    });
+    const choices = ['main', 'next'].map(text => ({ text, key: crypto.randomUUID() }));
+    const responses = await Promise.all(choices.map(choice => answer(choice.text, choice.key)));
+    expect(responses.map(response => response.status).sort()).toEqual([200, 409]);
+    const winner = choices[responses.findIndex(response => response.status === 200)]!;
+    expect((await answer(winner.text, winner.key)).status).toBe(200);
+    expect(log.message(id, 'open')).toMatchObject({ askAnswer: winner.text });
+    expect(log.messages(id).filter(message => message.kind === 'user').map(message => message.id)).toEqual(['client:' + winner.key]);
+  });
+
+  it('rechecks the named question after reactivation before delivering its answer', async () => {
+    const { id } = await createManager();
+    const log = managerStore();
+    const card: ManagerMessage = { id: 'choice', seq: 0, at: 't', kind: 'assistant', turn: 'chat', text: '', streaming: false, commands: [],
+      ask: { questions: [{ header: 'Timing', question: 'Which day?', options: [{ label: 'Monday' }, { label: 'Friday' }] }] } };
+    log.persistMessage(id, card);
+    await request(BASE + '/' + id, { method: 'PATCH', body: { active: false } });
+    const reply = (askId: string) => request(BASE + '/' + id + '/messages', { method: 'POST', body: { text: 'Monday', askId, reactivate: true } });
+    expect((await reply('missing')).status).toBe(404);
+    expect(log.get(id)?.inactive).toBeDefined();
+    const update = engine.update.bind(engine);
+    vi.spyOn(engine, 'update').mockImplementationOnce(async (...args) => {
+      const result = await update(...args);
+      engine.dismissAsk(id, card.id);
+      return result;
+    });
+    expect((await reply(card.id)).status).toBe(409);
+    expect(log.messages(id).some(message => message.kind === 'user')).toBe(false);
   });
 
   it('an inactive manager refuses chat, Check now and a connector probe until reactivated (spec 2026-11-19-manager-deactivate)', async () => {

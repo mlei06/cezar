@@ -3144,7 +3144,7 @@ describe('ManagerEngine', () => {
       engine.send(id, 'again');
       await settled(engine);
       expect(backend.specs.at(-1)?.allowedTools?.some((tool) => tool.startsWith('mcp__'))).toBe(false);
-      expect(backend.specs.at(-1)?.systemPrompt).toContain('none granted');
+      expect(backend.specs.at(-1)?.systemPrompt).toContain('no connector access');
     });
 
     it('gives a non-Claude manager no rules and answers its list unavailable', async () => {

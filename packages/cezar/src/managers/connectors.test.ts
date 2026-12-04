@@ -106,7 +106,7 @@ describe('connectorPromptSection', () => {
   });
 
   it('says how to grant one when none is, and nothing when none was ever seen', () => {
-    expect(connectorPromptSection(undefined, observed)).toContain('none granted');
+    expect(connectorPromptSection(undefined, observed)).toContain('no connector access');
     expect(connectorPromptSection(undefined, undefined)).toBe('');
   });
 });

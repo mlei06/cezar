@@ -40,4 +40,4 @@ export function placeholderIn(text: string | undefined): string | undefined {
 export const placeholderRefusal = (marker: string): string =>
   `refused: the text holds a placeholder (${JSON.stringify(marker)}) where real content belongs, so the task would never see it. `
   + 'Forward the user\'s message with --attach-last-user-message (or --from-message <id>), pass a file with --file, or write the real text. '
-  + 'If the marker is meant literally, add --allow-placeholder. Tell the user what happened in your reply.';
+  + 'If the marker is meant literally, add --allow-placeholder. Retry the corrected task request.';

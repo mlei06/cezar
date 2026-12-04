@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { z } from 'zod';
 import { managerAccessOf, type Manager, type ManagerMessage } from '@open-mercato/cezar-contract';
+import { agentModelsLocked } from '../core/agent-model-policy.ts';
 import { loadConfig } from '../config.ts';
 import { resolveClaudeExecutable } from '../core/claude-cli-runner.ts';
 import { shellQuote } from '../core/shell-env.ts';
@@ -63,7 +64,7 @@ export class ClaudeScreen {
   private resumable = false;
   private stopped = false;
   private release?: () => void;
-  private constructor(private project: Project, private profileEnv: Record<string, string>, private pid: () => number | undefined) {
+  private constructor(private project: Project, private profileEnv: Record<string, string>, private pid: () => number | undefined, private onChange?: () => void) {
     this.account = profileEnv.CLAUDE_CONFIG_DIR || process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude');
     this.binding = 'claude:' + createHash('sha256').update(JSON.stringify([
       project.project.id, project.root, project.manager.agentProfile ?? '',
@@ -77,8 +78,8 @@ export class ClaudeScreen {
   private get tokenFile() { return join(this.project.dir, 'terminal', this.generation + '-claude-token'); }
   private get settings() { return join(this.project.dir, 'terminal', this.generation + '-claude-settings.json'); }
 
-  static async open(project: Project, profileEnv: Record<string, string>, origin: string, pid: () => number | undefined, lost: () => void, expectedSession?: string) {
-    const screen = new ClaudeScreen(project, profileEnv, pid);
+  static async open(project: Project, profileEnv: Record<string, string>, origin: string, pid: () => number | undefined, lost: () => void, expectedSession?: string, onChange?: () => void) {
+    const screen = new ClaudeScreen(project, profileEnv, pid, onChange);
     screen.release = takeManagerLease(project.dir, () => { lost(); void screen.close(); });
     try {
       await mkdir(join(project.dir, 'terminal'), { mode: 0o700, recursive: true });
@@ -102,7 +103,13 @@ export class ClaudeScreen {
         }
       } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
       if (expectedSession && expectedSession !== resume) throw new Error('The saved Claude manager session or account changed before recovery.');
-      const program = { file: resolveClaudeExecutable(), args: ['--settings', screen.settings, ...(resume ? ['--resume', resume] : [])] };
+      const args = ['--settings', screen.settings];
+      if (!agentModelsLocked(project.root)) {
+        if (project.manager.model) args.push('--model', project.manager.model);
+        if (project.manager.effort) args.push('--effort', project.manager.effort);
+      }
+      if (resume) args.push('--resume', resume);
+      const program = { file: resolveClaudeExecutable(), args };
       return { screen, program };
     } catch (error) { await screen.close(); throw error; }
   }
@@ -121,6 +128,7 @@ export class ClaudeScreen {
   async close() {
     if (this.stopped) return;
     this.stopped = true;
+    this.transcript?.close();
     try { await Promise.all([this.shim, this.settings, this.tokenFile].map(p => unlink(p).catch(() => undefined))); }
     finally { try { this.release?.(); } catch { /* The compromised lease has a new owner. */ } }
   }
@@ -219,6 +227,7 @@ export class ClaudeScreen {
             .catch(() => { /* A missing old transcript must not prevent a new manager charter. */ });
           if (!current()) return;
         }
+        previous?.close();
         this.transcript = undefined;
         this.wake.reset(store);
         this.retired.add(this.session);
@@ -226,7 +235,7 @@ export class ClaudeScreen {
         this.resumable = false;
       }
       this.session = input.session;
-      if (input.transcript && !this.transcript) this.transcript = new ClaudeTranscript(input.session, this.project.root, this.account, input.transcript);
+      if (input.transcript && !this.transcript) this.transcript = new ClaudeTranscript(input.session, this.project.root, this.account, input.transcript, this.onChange);
       for (const message of store.messages(id)) {
         if (!ours(message) || message.terminalDelivery?.status !== 'accepted') continue;
         const delivery = message.terminalDelivery;

@@ -1,4 +1,4 @@
-import { constants } from 'node:fs';
+import { constants, watch, type FSWatcher } from 'node:fs';
 import { open, realpath } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { z } from 'zod';
@@ -34,7 +34,28 @@ export class ClaudeTranscript {
   private humanTurns = new Map<string, { rows: Set<string>; promptId?: string }>();
   private reading?: Promise<boolean | undefined>;
 
-  constructor(readonly session: string, private root: string, private account: string, private path: string) {}
+  private watcher?: FSWatcher;
+
+  constructor(readonly session: string, private root: string, private account: string, private path: string, private onChange?: () => void) {}
+
+  close() {
+    this.watcher?.close();
+    this.watcher = undefined;
+  }
+
+  private watchFile(descriptor: string) {
+    const changed = this.onChange;
+    if (!changed) return;
+    this.close();
+    try {
+      // Subscribe to the inode we actually validated. A replacement is discovered by the next sync.
+      const watcher = watch(descriptor, { persistent: false }, changed);
+      this.watcher = watcher;
+      watcher.once('error', () => {
+        if (this.watcher === watcher) this.close();
+      });
+    } catch { /* Periodic reconciliation also covers hosts without file notifications. */ }
+  }
 
   sync(store: ManagerStore, id: string, publish: Publish, authorize: () => Promise<boolean>, current: () => boolean) {
     this.reading ??= this.read(row => this.projectLine(row, store, id, publish), authorize, current).finally(() => { this.reading = undefined; });
@@ -84,9 +105,11 @@ export class ClaudeTranscript {
       if (!stat.isFile() || !stat.size) return;
       if (stat.ino === this.inode && stat.size === this.offset) return true;
       // Use the descriptor we opened, even if a pathname changed while awaiting the read.
-      const location = await realpath('/proc/self/fd/' + file.fd);
+      const descriptor = '/proc/self/fd/' + file.fd;
+      const location = await realpath(descriptor);
       if (basename(location) !== this.session + '.jsonl' || dirname(dirname(location)) !== await realpath(join(this.account, 'projects'))) return;
       if (!await authorize() || !current()) return;
+      if (!this.watcher || stat.ino !== this.inode) this.watchFile(descriptor);
       if (stat.ino !== this.inode || stat.size < this.offset) {
         this.offset = 0;
         this.humanTurns.clear();

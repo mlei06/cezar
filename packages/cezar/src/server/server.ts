@@ -10590,6 +10590,12 @@ export function createAppParts(deps: ServerDeps) {
   };
   const MANAGER_NOT_FOUND = { error: 'manager not found' } as const;
 
+  function questionRefusal(managerId: string, askId: string) {
+    const card = managerStore.message(managerId, askId);
+    if (!card || card.kind !== 'assistant' || !card.ask) return { error: 'question not found', status: 404 as const };
+    if (!openAsk(card)) return { error: 'question already closed', status: 409 as const };
+  }
+
   function managerTerminalOwner(id: string) { return `manager-native:${id}`; }
   const managerTerminalParams = managerIdParamSchema.extend({ sessionId: projectTerminalSessionParamsSchema.shape.sessionId });
   const managerTerminalFor = (id: string, sessionId: string) =>
@@ -10647,7 +10653,8 @@ export function createAppParts(deps: ServerDeps) {
       if (!origin) throw new Error('Cannot locate this local cockpit for the Claude inbox.');
       let pty: string | undefined;
       const { screen, program } = await ClaudeScreen.open(project, profile.env, origin,
-        () => pty ? terminalSessions.livePid(pty) : undefined, () => { if (pty) terminalSessions.kill(pty); }, resume?.sessionId ?? previousClaude);
+        () => pty ? terminalSessions.livePid(pty) : undefined, () => { if (pty) terminalSessions.kill(pty); }, resume?.sessionId ?? previousClaude,
+        () => { if (pty) managerEngine.terminalChanged(id); });
       try {
         const result = await terminalSessions.create({ runId, cwd: root, label: 'Project manager · Claude (experimental)', program,
           env: { ...profile.env, CLAUDECODE: '', CLAUDE_CODE_SESSION_ID: '', CEZ_MANAGER_ID: '', CEZ_TASK_ID: '', CEZ_RUN_ID: '' } });
@@ -10887,12 +10894,11 @@ export function createAppParts(deps: ServerDeps) {
         if (manager.inactive && reactivate !== true) return c.json({ error: MANAGER_INACTIVE }, 409);
         const attachments = readAttachments(images ?? []);
         if (typeof attachments === 'string') return c.json({ error: attachments }, 400);
-        // A card answered, dismissed or closed elsewhere (another tab, the Questions page) takes no second answer.
-        if (askId !== undefined && managerStore.get(id)) {
-          const card = managerStore.message(id, askId);
-          if (card && !openAsk(card)) return c.json({ error: 'question already closed' }, 409);
+        if (reactivate === true && manager.inactive) {
+          const refusal = askId === undefined ? undefined : questionRefusal(id, askId);
+          if (refusal) return c.json({ error: refusal.error }, refusal.status);
+          await managerEngine.update(id, { active: true });
         }
-        if (reactivate === true && managerStore.get(id)?.inactive) await managerEngine.update(id, { active: true });
         if (deps.semaphore?.releaseHold?.current()) return c.json({ error: 'Wait for the harness release before sending a manager message.' }, 409);
         let connection = connectingScreens.get(id)?.ready;
         if (!connection && !askId && manager.autonomous && manager.projects !== 'all' && manager.projects.length === 1
@@ -10914,6 +10920,11 @@ export function createAppParts(deps: ServerDeps) {
         const current = managerStore.get(id);
         if (!current) return c.json(MANAGER_NOT_FOUND, 404);
         if (current.inactive) return c.json({ error: MANAGER_INACTIVE }, 409);
+        // A different client may have closed this card while the terminal was connecting.
+        if (askId !== undefined) {
+          const refusal = questionRefusal(id, askId);
+          if (refusal) return c.json({ error: refusal.error }, refusal.status);
+        }
         const pty = screenTerminals.get(id);
         const opening = pty && terminalSessions.get(pty)?.exitCode === null ? pty : undefined;
         if (!managerEngine.send(id, text, attachments, askId, opening, messageId)) return c.json(MANAGER_NOT_FOUND, 404);

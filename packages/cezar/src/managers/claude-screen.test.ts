@@ -37,12 +37,13 @@ it('requires the current Claude account, foreground session, launch capability a
   const store = new ManagerStore();
   const id = randomUUID();
   const now = new Date().toISOString();
-  store.mutate(() => [{ id, name: 'Sales', instructions: 'Check sales', avatar: 0, projects: ['sales'], runner: 'claude',
+  store.mutate(() => [{ id, name: 'Sales', instructions: 'Check sales', avatar: 0, projects: ['sales'], runner: 'claude', model: 'sonnet', effort: 'high',
     autonomous: true, cronMinutes: 0, jobs: [], createdAt: now, updatedAt: now }]);
   const project = await terminalProject(root);
   if (!project) throw new Error('Fixture project was not registered');
-  const { screen } = await ClaudeScreen.open(project, { CLAUDE_CONFIG_DIR: temp }, 'http://127.0.0.1:1', () => 19, () => {});
+  const { screen, program } = await ClaudeScreen.open(project, { CLAUDE_CONFIG_DIR: temp }, 'http://127.0.0.1:1', () => 19, () => {});
   active = screen;
+  expect(program.args.slice(-4)).toEqual(['--model', 'sonnet', '--effort', 'high']);
   const generation = screen.generation;
   const token = await readFile(join(project.dir, 'terminal', generation + '-claude-token'), 'utf8');
   const call = (input: ClaudeBridgeRequest, capability = token) => screen.handle(input, capability, store, m => { store.persistMessage(id, m); });
@@ -115,8 +116,11 @@ it('requires the current Claude account, foreground session, launch capability a
   const lastTicket = (await ring(fresh))!.ticket!;
   expect(await call({ action: 'read', session: fresh, generation, ticket: lastTicket })).toHaveProperty('text');
   await screen.close();
+  vi.stubEnv('CEZ_AGENT_MODELS_LOCKED', '1');
   const reopened = await ClaudeScreen.open(project, { CLAUDE_CONFIG_DIR: temp }, 'http://127.0.0.1:1', () => 19, () => {});
   active = reopened.screen;
+  expect(reopened.program.args).not.toContain('--model');
+  expect(reopened.program.args).not.toContain('--effort');
   const nextGeneration = active.generation;
   const nextToken = await readFile(join(project.dir, 'terminal', nextGeneration + '-claude-token'), 'utf8');
   const resumed = (input: ClaudeBridgeRequest) => reopened.screen.handle(input, nextToken, store, m => { store.persistMessage(id, m); });

@@ -600,7 +600,7 @@ const CONNECTOR_CALL_LIMIT_MS = 5 * 60_000;
 type ConnectorCall = Extract<ManagerActionRequest, { type: 'connector-call' }>;
 
 const MEMORY_DURING_WATCH = 'Memory cannot change while a background check runs (it is read-only). Try again in a moment.';
-const WATCH_REFUSAL = 'A watch check is read-only: it may ask the user to act, it may not act. Say what you would do and let the user ask for it.';
+const WATCH_REFUSAL = 'A watch check is read-only. Report the finding and the action the project manager should take.';
 
 const shellQuote = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
 
