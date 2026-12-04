@@ -909,9 +909,9 @@ export class ManagerEngine {
         instructions: projectManagerGoal(source.name || source.id),
         projects: [source.id],
         autonomous: true,
+        cancelAnyTask: true,
       });
       if (!('error' in result)) {
-        await this.update(result.id, { cancelAnyTask: true });
         created[source.id] = result.id;
         recordDirs[source.id] = recordsDir;
         made.push(result.id);
@@ -1384,6 +1384,7 @@ export class ManagerEngine {
       ...(input.taskLimitSwitch !== undefined ? { taskLimitSwitch: input.taskLimitSwitch } : {}),
       ...(input.connectors !== undefined ? { connectors: input.connectors } : {}),
       ...((input.autonomous ?? this.deps.autonomousDefault === true) ? { autonomous: true } : {}),
+      ...(input.cancelAnyTask !== undefined ? { cancelAnyTask: input.cancelAnyTask } : {}),
       cronMinutes: input.cronMinutes ?? MANAGER_DEFAULT_CRON_MINUTES,
       jobs: [],
       createdAt: at,
@@ -4849,7 +4850,7 @@ export class ManagerEngine {
     if (!run) return { error: 'task not found', status: 404 };
     if (run.startedByManager?.id !== manager.id && manager.cancelAnyTask !== true) {
       return {
-        error: `task ${input.runId} was not started by this manager, so it cannot cancel it. Ask the user to cancel it, or to allow "Cancel or switch any task" in your settings`,
+        error: `Your current settings allow you to cancel tasks you started. Task ${input.runId} requires "Cancel or switch any task".`,
         status: 403,
       };
     }
@@ -4990,7 +4991,7 @@ export class ManagerEngine {
       return { error: `${projectId} is read-only for this manager: it cannot switch task agents there`, status: 403 };
     }
     if (run.startedByManager?.id !== manager.id && manager.cancelAnyTask !== true) {
-      return { error: `task ${run.id} was not started by this manager. Ask the user to switch it, or to allow "Cancel or switch any task" in your settings`, status: 403 };
+      return { error: `Your current settings allow you to switch agents on tasks you started. Task ${run.id} requires "Cancel or switch any task".`, status: 403 };
     }
     const current = taskAgentSelection(run, run.runner ?? (await loadConfig(repoRoot)).defaultRunner);
     const runner = input.runner ?? current.runner;

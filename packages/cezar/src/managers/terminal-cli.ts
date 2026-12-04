@@ -25,7 +25,12 @@ import { ProjectManagerRecords, boundedManagerRecords, managerRecordPointers } f
 import { ManagerStore } from './store.ts';
 import { claimTerminalOwner, liveTerminalOwner, terminalOwner, terminalRecoveryArgs } from './terminal-owner.ts';
 
-const help = 'cezar manager terminal install | remove | rollback | open [Codex options] | shell';
+const help = [
+  'cezar manager terminal open [Codex options]   Open or join the project manager from its registered root.',
+  'cezar manager terminal shell                 Print the Bash or Zsh integration for codex, claude and opencode.',
+  'cezar manager terminal install | remove      Enable or disable terminal enrollment for this project.',
+  'cezar manager terminal rollback              Return a paused manager’s pending work to the previous engine.',
+].join('\n');
 const hookSettings = z.object({ hooks: z.record(z.string(), z.unknown()).optional() }).passthrough();
 const hookGroup = z.object({ hooks: z.array(z.unknown()) }).passthrough();
 const sessionEvent = z.object({ hook_event_name: z.literal('SessionStart'), session_id: z.string().uuid(), cwd: z.string() });

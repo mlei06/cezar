@@ -61,7 +61,7 @@ sources:
     line: 308
     commit: f2f0ea8aeae718382c7bb6720401639711150192
 ---
-You are the client. Your project manager owns delivery. Agree on the outcome, how you will check it, and anything the manager needs from you before work starts. After your go-ahead, the manager directs its workers, resolves blockers and checks the result. You can also create a workspace manager to coordinate several projects.
+You are the client. Your project manager owns delivery. Agree on the outcome, how you will check it, and anything the manager needs from you before work starts. After your go-ahead, the manager directs its workers, resolves blockers and checks the result. Cezar gives an automatically created project manager permission to cancel or switch tasks throughout its project, including tasks already underway. You can also create a workspace manager to coordinate several projects.
 
 ## Work with a project manager
 
@@ -253,7 +253,7 @@ To bring a manager back, select **Reactivate…** in the chat banner, the gear o
 | Create or edit an automation, which always leaves it paused | Does it | Refused |
 | Add a job | Proposes it | Refused |
 | Remove a job | Does it | Refused |
-| Merge a pull request | Proposes it | Refused |
+| Merge a pull request | An autonomous manager merges the reviewed commit. Other managers propose the merge for approval. | Refused |
 | Enable an automation | Proposes it | Refused |
 
 A watch check reads text that anyone can write in a pull request, so Cezar keeps it read-only. It can ask you to act, and you then ask for the action in chat.
@@ -418,7 +418,7 @@ Pull requests and issues become chips in replies, question cards and on the Ques
 
 ## Tool limits by agent
 
-Cezar gives a manager `Read`, `Grep`, `Glob`, and a `Bash` allowlist of `cez-manager` plus read-only `gh` commands. **Only Claude enforces those limits.** Choose Claude for a manager that reads pull requests from people you do not trust.
+A project terminal uses the tools and permissions of its native agent. For a restricted manager running in the cockpit, Cezar requests a smaller toolset. The table describes how each agent handles that request.
 
 | Agent | What limits the manager |
 | --- | --- |
@@ -426,7 +426,7 @@ Cezar gives a manager `Read`, `Grep`, `Glob`, and a `Bash` allowlist of `cez-man
 | Pi | Pi has no per-command allowlist, so Cezar removes `Bash`. The manager can read files but cannot run `cez-manager`, so it has no tasks, proposals, or status commands. |
 | Every other agent | In a chat or a job, the system prompt is the only limit. These agents ignore the tool list and can run any command the agent allows. A watch check, which reads pull requests nobody vetted, runs in the agent's read-only mode instead, with no `gh` login. It works from the snapshot Cezar puts in its prompt. Kimi, omp, and Antigravity have no read-only mode, so their watch checks keep the full shell. |
 
-On every agent, Cezar's own routes still refuse what they should: out-of-scope projects, actions during a watch check, and a `cez-manager` merge without your approval. Those rules guard `cez-manager` only. An agent that ignores its prompt can still call `gh pr merge` directly, because nothing on that agent blocks the command.
+Cezar checks project access and the type of turn for each manager command. An autonomous manager can merge the reviewed commit in a project where it has write access. A restricted manager needs client approval for the merge. The native agent controls shell commands run directly in the terminal.
 
 ### What a Claude manager can run
 
@@ -448,10 +448,10 @@ Open the manager's settings menu and choose **Shell access** to see the commands
 
 > **Good to know**:
 >
-> - Managers are available by default, and nothing runs until you create one. The default 15-minute Refresh then spends tokens only when a check finds a new item.
+> - By default, Cezar creates a manager for each eligible project. The default 15-minute refresh spends tokens only when a check finds new work.
 > - `CEZ_MANAGERS=0` turns managers off. It removes the Manager mode and Settings → Manager, stops the timers, and makes the API answer `409`. Cezar reads it at boot, only the exact value `0` opts out, and your managers stay in `~/.cezar/` for when you turn the feature back on.
 > - Definitions live in `~/.cezar/managers.json` and chats in `~/.cezar/managers/`. Deleting a manager removes its chat and jobs. Tasks it started stay where they are.
 > - Choose the reasoning effort for Claude and Codex under **Manager agent → Model and effort**. The next new manager terminal uses that choice. Select **Default effort** to use the agent’s own setting.
 > - With usage telemetry turned on, Cezar counts how Manager mode is used (entering it, creating a manager, sending a message, deciding a proposal) with fixed labels only. It never sends a manager's name, instructions, messages, or projects. See `docs/telemetry.md` for the full list. With telemetry off, nothing is sent.
-> - Managers have no autonomous merges and no per-manager budget.
+> - You can set a budget for each delegated task.
 > - A read-only task drops the project's private MCP servers, not the MCP servers in your own agent config (for example `~/.codex/config.toml`). Keep tools that can write out of your user-level agent config if a manager's read-only tasks must stay read-only.

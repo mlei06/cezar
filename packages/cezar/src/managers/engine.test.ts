@@ -3313,6 +3313,20 @@ describe('ManagerEngine', () => {
       expect(store.get(off.id)?.autonomous).toBeUndefined();
     });
 
+    it('retains project task authority if the cockpit stops just after announcing a new project manager', async () => {
+      const first = makeEngine({ autoProjectManagers: true, emit: event => {
+        if (event === 'manager-change') throw new Error('fixture stopped after the first announcement');
+      } });
+      await expect(first.ensureProjectManagers()).rejects.toThrow('fixture stopped');
+      const [before] = store.list();
+      expect(before).toBeDefined();
+      store = new ManagerStore();
+      const restarted = makeEngine({ autoProjectManagers: true });
+      await restarted.ensureProjectManagers();
+      expect(store.list()).toHaveLength(1);
+      expect(store.get(before!.id)).toMatchObject({ projects: ['alpha'], autonomous: true, cancelAnyTask: true });
+    });
+
     it('gives each project without a manager one, once: a deleted one is not recreated', async () => {
       const engine = makeEngine({ autoProjectManagers: true });
       const made = await engine.ensureProjectManagers();

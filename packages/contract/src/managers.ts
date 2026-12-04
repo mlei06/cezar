@@ -374,6 +374,7 @@ export const createManagerInputSchema = z.object({
   mascot: managerMascotSchema.optional(),
   connectors: managerConnectorsSchema.optional(),
   autonomous: z.boolean().optional(),
+  cancelAnyTask: z.boolean().optional(),
 });
 export type CreateManagerInput = z.infer<typeof createManagerInputSchema>;
 
