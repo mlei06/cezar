@@ -12,6 +12,7 @@ import {
   closeSync,
   existsSync,
   fstatSync,
+  fsyncSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -2540,7 +2541,7 @@ export class RunStore extends EventEmitter {
     try {
       this.flush({ throwOnError: true });
       if (this.runs.get(run.id) !== run) {
-        throw new Error('Could not persist automation run provenance; the launch was not confirmed.');
+        throw new Error('Could not persist the task record; the launch was not confirmed.');
       }
     } catch (error) {
       if (this.runs.get(run.id) === run) {
@@ -2829,13 +2830,22 @@ export class RunStore extends EventEmitter {
         if (run) this.checkpointActiveWork(run);
       }
       const merged = this.mergeWithIndexOnDisk(indexPath);
-      writeFileSync(tmpPath, JSON.stringify(merged, null, pretty ? 2 : undefined), 'utf8');
+      const fd = openSync(tmpPath, 'wx');
+      try {
+        writeFileSync(fd, JSON.stringify(merged, null, pretty ? 2 : undefined), 'utf8');
+        fsyncSync(fd);
+      } finally { closeSync(fd); }
       renameSyncWithRetry(tmpPath, indexPath);
+      // On Linux a flushed temp file still needs its directory entry committed after rename.
+      if (throwOnError && process.platform === 'linux') {
+        const dir = openSync(this.dataDir, 'r');
+        try { fsyncSync(dir); } finally { closeSync(dir); }
+      }
       // Do not reconcile/adopt foreign state into live manager-owned records. Remember our
       // local snapshot so future unchanged fields still defer to the latest persisted value.
       for (const [id, run] of this.runs) this.persisted.set(id, JSON.stringify(run));
     } catch (err) {
-      if (throwOnError) throw new Error('Could not persist automation run provenance; the launch was not confirmed.');
+      if (throwOnError) throw new Error('Could not persist the task record; the launch was not confirmed.');
       const message = err instanceof Error ? err.message : String(err);
       console.error(`[cez] failed to save runs.json: ${message}`);
     } finally {

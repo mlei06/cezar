@@ -2726,10 +2726,9 @@ export class RunManager {
         ...(input.scheduledLaunch ? { automationTrigger: input.scheduledLaunch.provenance } : {}),
         deferredBinding: binding,
       });
-      // Children need the same durable guard before naming or queue admission, but retain
-      // their own fresh id and never masquerade as the scheduler's idempotent launch.
-      this.store.flushCreatedRun(run);
     }
+    // The scheduler and the project manager both retain this task ID for recovery.
+    if (binding || input.startedByManager) this.store.flushCreatedRun(run);
     // Fire-and-forget LLM naming (task auto-naming spec): the heuristic title
     // above shows instantly; the namer's short title replaces it when (and if)
     // the model answers. Never awaited here, never fails the run. The same call

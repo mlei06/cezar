@@ -146,3 +146,10 @@ it('an unrelated launched tree and a launched fork sibling cannot release a queu
   vi.stubEnv('CLAUDE_CONFIG_DIR', join(root, 'changed'));
   await expect(runtime().agentEnvForStep(sibling.id, 'claude')).rejects.toThrow('Scheduled account binding changed');
 });
+
+it('commits a manager-created worker before returning its ID to the manager', () => {
+  const owner = { id: 'sales-manager', name: 'Sales' };
+  const run = manager.startRun(workflow, { task: 'Prepare the report', runner: 'claude', startedByManager: owner });
+  const reopened = RunStore.open(join(root, 'state'), { keepLive: true });
+  expect(reopened.getRun(run.id)).toMatchObject({ id: run.id, startedByManager: owner });
+});

@@ -1,3 +1,4 @@
+import { readRunIndexDiagnostic } from '../runs/run-index.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, writeFileSync } from 'node:fs';
 import { delimiter, dirname, join, resolve, sep } from 'node:path';
@@ -2740,7 +2741,46 @@ export class ManagerEngine {
     if (prefixes.size === 0) return;
     for (const source of await this.deps.projects()) {
       if (this.disposed) return;
-      if (source.available && prefixes.has(source.id)) this.reconcileProject(source.id, source.dataDir ?? join(source.root, '.ai', 'cezar'), source.runs());
+      if (!source.available || !prefixes.has(source.id)) continue;
+      const runs = source.runs();
+      const dir = source.dataDir ?? join(source.root, '.ai', 'cezar');
+      this.reconcileProject(source.id, dir, runs);
+      if (runs.length === 0 && readRunIndexDiagnostic(dir, source.root).state === 'unavailable') {
+        this.recoverMissingWorkers(source.id, dir);
+      }
+    }
+  }
+
+  /** Older releases could acknowledge a task before its index survived a power loss. */
+  private recoverMissingWorkers(projectId: string, dir: string): void {
+    const { store } = this.deps;
+    const records = new ProjectManagerRecords(dir);
+    const prefix = projectId + '/';
+    for (const manager of store.list()) {
+      if (!manager.autonomous || manager.inactive || manager.followUp === false || !connectedTo(manager, projectId) || managerAccessOf(manager, projectId) !== 'write') continue;
+      const plans = records.list(manager.id).plans;
+      const active = plans.filter(plan => plan.status === 'active');
+      if (!active.length) continue;
+      const missing = Object.entries(store.state(manager.id).follows).flatMap(([key, follow]) => {
+        if (!key.startsWith(prefix) || !follow.created || follow.unreadableIndexReported) return [];
+        const taskId = key.slice(prefix.length);
+        const linked = plans.filter(plan => plan.steps.some(step => step.taskIds.includes(taskId)));
+        const candidates = linked.length ? linked.filter(plan => plan.status === 'active')
+          : active.filter(plan => plan.history.some(entry => entry.action === 'create-plan' && msOf(entry.at) <= msOf(follow.at)));
+        return candidates.length ? [{ key, follow, plans: candidates.map(plan => plan.id) }] : [];
+      });
+      if (!missing.length) continue;
+      store.updateState(manager.id, state => {
+        const follows = { ...state.follows };
+        const followups = [...state.followups];
+        for (const worker of missing) {
+          follows[worker.key] = { ...worker.follow, unreadableIndexReported: true };
+          followups.push({ ledger: worker.key + ':unreadable-index', recoveryPlans: worker.plans,
+            line: `After restart Cezar could not read the task index for [[task:${worker.key}]]. Inspect the current project brief, worker checkout and delivery history to verify which effects occurred. Continue only the work the client still wants. Preserve the damaged index before repairing it.` });
+        }
+        return { ...state, follows, followups };
+      });
+      this.scheduleFollowup(manager.id);
     }
   }
 
@@ -2836,6 +2876,11 @@ export class ManagerEngine {
   private pruneWithdrawnFollowups(id: string, projectId: string, records: ProjectManagerRecords, runs: RunRecord[]): void {
     const { store } = this.deps;
     if (!store.state(id).followups.length) return;
+    if (store.state(id).followups.some(entry => entry.recoveryPlans && entry.ledger.startsWith(projectId + '/'))) {
+      const active = new Set(records.list(id).plans.filter(plan => plan.status === 'active').map(plan => plan.id));
+      this.pruneFollowups(id, entry => !!entry.recoveryPlans && entry.ledger.startsWith(projectId + '/')
+        && !entry.recoveryPlans.some(plan => active.has(plan)));
+    }
     const withdrawn = records.withdrawnTasks(id, runs);
     if (!withdrawn.size) return;
     const keys = [...withdrawn].map(taskId => followKey(projectId, taskId) + ':');
@@ -4148,9 +4193,10 @@ export class ManagerEngine {
         const prefix = `credential:${followKey(projectId, record.id)}:`;
         this.pruneFollowups(id, entry => entry.ledger.startsWith(prefix) && entry.ledger !== prefix + record.credentialWait?.id);
         if (record.credentialWait) this.credentialProjects.add(projectId);
-        if (command.action !== 'withdraw-plan') return;
+        if (record.status === 'active') return;
         const current = source.runs();
         this.pruneWithdrawnFollowups(id, projectId, records, current);
+        if (command.action !== 'withdraw-plan') return;
         // Hold the record lock through cancellation so a second plan cannot acquire the worker midway.
         const owned = records.withdrawnWorkers(current, record.id);
         for (const run of current) {

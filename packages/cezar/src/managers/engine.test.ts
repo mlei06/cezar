@@ -5587,6 +5587,59 @@ describe('ManagerEngine', () => {
       expect(raised).toEqual([]);
     });
 
+    it('recovers a missing worker from a damaged task index once while its project plan is active', async () => {
+      const engine = followedEngine();
+      const id = await create(engine, 0);
+      await engine.update(id, { autonomous: true, projects: ['alpha'] });
+      const plan = await engine.changeRecord(id, 'alpha', managerRecordCommandSchema.parse({
+        action: 'create-plan', objective: 'Publish sales', acceptance: 'Two totals and the original update time', nextAction: 'Verify',
+        steps: [{ id: 'prepare', title: 'Prepare sales' }],
+      }));
+      if ('error' in plan) throw new Error(plan.error);
+      expect(await engine.createTask(id, { projectId: 'alpha', task: 'Prepare the sales report' })).toMatchObject({ runId: 'new-run' });
+      writeFileSync(join(dataDir(), 'runs.json'), '');
+      runs = [];
+      engine.start();
+      await vi.waitFor(() => expect(store.state(id).followups.map(row => row.ledger)).toContain('alpha/new-run:unreadable-index'));
+      const [owed] = store.state(id).followups;
+      expect(owed).toMatchObject({ recoveryPlans: [plan.record.id] });
+      expect(owed?.line).toContain('verify');
+      engine.dispose();
+      // Consumption removes the owed work before the next startup.
+      store.updateState(id, state => ({ ...state, followups: [] }));
+      const next = followedEngine();
+      const reconcile = vi.spyOn(next, 'reconcileProject');
+      next.start();
+      await vi.waitFor(() => expect(reconcile).toHaveBeenCalled());
+      expect(store.state(id).followups).toEqual([]);
+    });
+
+    it.each(['withdrawn', 'withdrawn after boot', 'healthy empty index'])('keeps a missing worker quiet for %s', async reason => {
+      const engine = followedEngine();
+      const id = await create(engine, 0);
+      await engine.update(id, { autonomous: true, projects: ['alpha'] });
+      const plan = await engine.changeRecord(id, 'alpha', managerRecordCommandSchema.parse({
+        action: 'create-plan', objective: 'Publish sales', acceptance: 'Verified totals', nextAction: 'Prepare the file',
+        steps: [{ id: 'report', title: 'Prepare report' }],
+      }));
+      if ('error' in plan) throw new Error(plan.error);
+      await engine.createTask(id, { projectId: 'alpha', task: 'Prepare sales' });
+      if (reason === 'withdrawn') await engine.changeRecord(id, 'alpha', managerRecordCommandSchema.parse({
+        action: 'withdraw-plan', id: plan.record.id, revision: 1, instruction: 'End this work', finishInFlight: false,
+      }));
+      writeFileSync(join(dataDir(), 'runs.json'), reason === 'healthy empty index' ? '[]' : '');
+      const reconcile = vi.spyOn(engine, 'reconcileProject');
+      engine.start();
+      await vi.waitFor(() => expect(reconcile).toHaveBeenCalled());
+      if (reason === 'withdrawn after boot') {
+        expect(store.state(id).followups).toHaveLength(1);
+        await engine.changeRecord(id, 'alpha', managerRecordCommandSchema.parse({
+          action: 'withdraw-plan', id: plan.record.id, revision: 1, instruction: 'End this work', finishInFlight: false,
+        }));
+      }
+      expect(store.state(id).followups).toEqual([]);
+    });
+
     it('cancels only exclusively owned workers unless the client allows the in-flight process to finish', async () => {
       const engine = followedEngine();
       const id = await started(engine);
