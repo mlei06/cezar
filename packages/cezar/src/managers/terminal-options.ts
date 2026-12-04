@@ -10,6 +10,11 @@ export function terminalRecoveryArgs(args: readonly string[]): string[] | undefi
   const options: string[] = [];
   for (let i = 0; i < args.length; i++) {
     const argument = args[i]!;
+    if (argument === '--no-alt-screen') {
+      // Keep the display preference available when resuming with the thread's saved settings.
+      if (options[0] !== argument) options.unshift(argument);
+      continue;
+    }
     const equals = argument.startsWith('--') ? argument.indexOf('=') : -1;
     const flag = equals < 0 ? argument : argument.slice(0, equals);
     const value = equals < 0 ? args[++i] : argument.slice(equals + 1);

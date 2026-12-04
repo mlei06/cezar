@@ -1,6 +1,6 @@
 """Linux T5. Run this file with --run using Node, tsx, ip, tmux and the local Codex CLI.
 Add --opencode for the managed OpenCode PTY. Pass submitting to test loss of evidence before the native RPC.
-Pass shell-options to launch Codex from an enrolled shell with native model and effort arguments.
+Pass shell-options to launch Codex from an enrolled shell with native scrollback, model and effort arguments.
 Pass settings-effort to save a Codex effort in Chromium and verify what the first native turn uses.
 Pass simultaneous-open, simultaneous-chat or consecutive-chat for two cockpits opening or messaging one fresh manager.
 Pass hosted-account or offline-account to open a named-account manager from a shell using a different account.
@@ -491,12 +491,15 @@ requires_openai_auth=false
         if boundary == 'shell-options':
             script = root / 'open-manager.sh'
             script.write_text(run(*CLI, 'manager', 'terminal', 'shell') +
-                '\ncodex --model=gpt-6.2-sol --config=model_reasoning_effort=high\n')
+                '\ncodex --no-alt-screen --model=gpt-6.2-sol --config=model_reasoning_effort=high\n')
             tmux('new-session', '-d', '-s', 'owner', '-x', '140', '-y', '40', '-c', str(project), shlex.join(['bash', str(script)]))
             wait('bare shell opened a managed terminal', lambda: call(route + '/native-terminal')['sessions'])
             open_from_chat(call, route, runner, project, existing=True)
             assert model.turn_selections == {('gpt-6.2-sol', 'high')}, model.turn_selections
-            print('The enrolled shell opened one manager and its native model and effort overrode the manager defaults.', flush=True)
+            wait('cockpit reply visible in the shell', lambda: 'T5 fixture complete' in tmux('capture-pane', '-p', '-t', 'owner'))
+            assert tmux('display-message', '-p', '-t', 'owner', '#{alternate_on}').strip() == '0'
+            assert '--no-alt-screen' in owner()['recovery']['args']
+            print('The cockpit joined the same inline terminal. Its reply used the native model and effort from the shell.', flush=True)
             return
         if boundary == 'visibility':
             session = open_from_chat(call, route, runner, project)
@@ -578,8 +581,9 @@ requires_openai_auth=false
                               'notices':len(notices), 'restart':True}), flush=True)
             return
         if runner == 'codex':
+            display = ['--no-alt-screen'] if boundary == 'queued' else []
             tmux('new-session', '-d', '-s', 'owner', '-x', '140', '-y', '40',
-                 shlex.join([*CLI, 'manager', 'terminal', 'screen', mid, '--sandbox', 'danger-full-access', '--ask-for-approval', 'never']))
+                 shlex.join([*CLI, 'manager', 'terminal', 'screen', mid, *display, '--sandbox', 'danger-full-access', '--ask-for-approval', 'never']))
             def registered():
                 live = owner()
                 if live: return live
@@ -660,6 +664,8 @@ requires_openai_auth=false
                     row, = [m for m in call(route + '/messages')['messages'] if m.get('text') == followup]
                     return row.get('terminalDelivery', {}).get('status') == 'delivered'
                 wait('follow-up on the shared replacement', followup_delivered)
+                replay = call(route + '/native-terminal/' + screen['session']['id'] + '/output?cursor=0')
+                assert replay['data'] and not replay['truncated'] and '\x1b[?1049h' not in replay['data'], 'Recovery changed the native display mode'
                 active = [s['id'] for s in call(route + '/native-terminal')['sessions'] if s['exitCode'] is None]
                 assert active == [screen['session']['id']], active
                 assert len(starts.read_text().splitlines()) == len(effects.read_text().splitlines()) == 1

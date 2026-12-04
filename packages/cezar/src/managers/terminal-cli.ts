@@ -189,7 +189,7 @@ export async function runTerminalCommand(args: string[]): Promise<number> {
     console.log(`codex() {
   if [ -t 0 ] && [ -t 1 ]; then
     case "\${1-}" in
-      ''|-s|--sandbox|--sandbox=*|-a|--ask-for-approval|--ask-for-approval=*|-m|--model|--model=*|-p|--profile|--profile=*|-c|--config|--config=*)
+      ''|--no-alt-screen|-s|--sandbox|--sandbox=*|-a|--ask-for-approval|--ask-for-approval=*|-m|--model|--model=*|-p|--profile|--profile=*|-c|--config|--config=*)
         ${launcher} manager terminal auto "$@"
         return "$?"
         ;;
@@ -322,8 +322,10 @@ export async function openCodexManager(project: NonNullable<Awaited<ReturnType<t
       verifyResume = false;
       claim.bind(id, policy);
     }, claim.observeTurn, resume ? [...(prior?.threads ?? []), resume] : prior?.threads);
+    const displayArgs = options[0] === '--no-alt-screen' ? ['--no-alt-screen'] : [];
+    const launchArgs = resume ? [...displayArgs, 'resume', resume] : options;
     const program = { file: resolveCodexExecutable(env.CEZ_CODEX_BIN),
-      args: ['--remote', 'unix://' + connection.path, '-C', project.root, ...(resume ? ['resume', resume] : options)] };
+      args: ['--remote', 'unix://' + connection.path, '-C', project.root, ...launchArgs] };
     return { program, close: async () => { try { await connection.close(); } finally { claim.close(); } } };
   } catch (error) { claim.close(); throw error; }
 }

@@ -85,7 +85,7 @@ Codex uses your native terminal and permission settings. Review the project hook
 
 Add `eval "$(cezar manager terminal shell)"` to your Bash or Zsh startup file. In the registered project root, start the configured agent by typing `codex`, `opencode` or `claude`. The first eligible launch becomes the project manager. A second ordinary launch opens an independent session. Use `cezar manager terminal open` when you want to join the first session.
 
-Codex prompts you to review its project hook and supports native model, profile, sandbox and approval options. OpenCode and Claude enroll when launched with no arguments and the local cockpit is running. Run `cezar manager terminal remove` in the root to opt that project out. Use `cezar manager terminal install` there to opt back in.
+Codex prompts you to review its project hook and supports native model, profile, sandbox and approval options. Run `codex --no-alt-screen` to keep the conversation in your shell’s scrollback. The cockpit joins that same manager. OpenCode and Claude enroll when launched with no arguments and the local cockpit is running. Run `cezar manager terminal remove` in the root to opt that project out. Use `cezar manager terminal install` there to opt back in.
 
 ### Use manager chat from a shell
 
