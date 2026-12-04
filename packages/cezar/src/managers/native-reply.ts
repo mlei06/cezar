@@ -59,7 +59,10 @@ export function nativeReply(store: ManagerStore, id: string, input: Assistant) {
   const text = store.redactText(input.text);
   const nativeReplyHash = replyHash(text);
   const previous = store.message(id, input.id);
-  if (previous?.kind === 'assistant' && previous.nativeReplyHash === nativeReplyHash) return;
+  if (previous?.kind === 'assistant' && previous.nativeReplyHash === nativeReplyHash) {
+    if (input.turn !== 'job' || (previous.turn === 'job' && previous.jobName === input.jobName)) return;
+    return { message: { ...previous, turn: input.turn, jobName: input.jobName }, judgement: judged(text), firstAttention: false };
+  }
   const judgement = judged(text);
   const message: Assistant = {
     ...(previous?.kind === 'assistant' ? previous : {}), ...input, nativeReplyHash,

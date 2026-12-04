@@ -64,6 +64,7 @@ export function observeOpenCodeActivity(origin: URL, headers: Record<string, str
   connect();
   return {
     activity: () => status,
+    revision: () => version,
     refresh,
     close() { closed = true; clearTimeout(retry); reconnect(); },
   };

@@ -29,7 +29,9 @@ it('requires the current Claude account, foreground session, launch capability a
   vi.stubEnv('CEZ_CLAUDE_BIN', bin);
   const session = randomUUID();
   const replacement = randomUUID();
-  const foreground = (sessionId: string, pid = 19) => writeFile(endpoint, JSON.stringify([{ kind: 'interactive', sessionId, pid, cwd: root }]));
+  const foreground = (sessionId: string, pid = 19) => writeFile(endpoint, JSON.stringify([
+    { kind: 'background', sessionId: randomUUID(), cwd: root }, { kind: 'interactive', sessionId, pid, cwd: root },
+  ]));
   await foreground(session);
   await writeFile(join(home, 'config.json'), JSON.stringify({ projects: [{ id: 'sales', name: 'Sales', root }] }));
   const store = new ManagerStore();

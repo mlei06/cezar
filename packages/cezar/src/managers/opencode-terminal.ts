@@ -39,6 +39,7 @@ export interface OpenCodeTerminalMessage {
   replyTo?: string;
   completed?: boolean;
   ended?: boolean;
+  current?: boolean;
 }
 
 async function terminalSettings(env: NodeJS.ProcessEnv) {
@@ -158,6 +159,7 @@ export async function prepareOpenCodeTerminal(options: {
   activity = observeOpenCodeActivity(origin, headers, () => sessionId, () => serviceRequest('/api/session/active', 'GET'));
   return {
     activity: activity.activity,
+    activityRevision: activity.revision,
     get sessionId() { return sessionId; },
     program: { file: bin, args: ['--session', sessionId] },
     env: { ...options.env, OPENCODE_CLI_CONFIG_CONTENT: JSON.stringify({ ...settings, plugins: [...settings.plugins ?? [], plugin] }) },
@@ -211,6 +213,9 @@ export async function prepareOpenCodeTerminal(options: {
         }
         cursor = next.cursor.next;
       } while (cursor);
+      // A native command can issue multiple inputs before idle. Only a single outstanding
+      // user row can identify the client instruction that authorized a records operation.
+      if (input && !overlapping) input.current = true;
       return result;
     },
     async close() {

@@ -43,7 +43,7 @@ export class ClaudeScreen {
         cwd, env: { ...process.env, ...profileEnv }, timeout: 5000,
       });
       // The native cockpit fixture covers this release's foreground identity, hooks and transcript.
-      return stdout.trim() === '2.1.333 (Claude Code)';
+      return ['2.1.333 (Claude Code)', '2.1.336 (Claude Code)'].includes(stdout.trim());
     } catch { return false; }
   }
 
@@ -150,8 +150,25 @@ export class ClaudeScreen {
     const registered = await terminalProject(this.project.root);
     if (registered?.manager.id !== this.project.manager.id || registered.project.id !== this.project.project.id) return false;
     if ((registered.manager.runner ?? (await loadConfig(this.project.root)).defaultRunner) !== 'claude') return false;
-    const rows = z.array(activeAgent).parse(JSON.parse(stdout)).filter(row => row.pid === pid && row.kind === 'interactive');
-    return !this.stopped && this.pid() === pid && rows.length === 1 && rows[0]?.sessionId === session && rows[0].cwd === this.project.root;
+    // Claude also lists background agents that have no terminal PID.
+    const identity = z.object({ kind: z.literal('interactive'), pid: z.literal(pid) });
+    const rows = z.array(z.unknown()).parse(JSON.parse(stdout)).filter(row => identity.safeParse(row).success);
+    const owner = rows.length === 1 && activeAgent.safeParse(rows[0]);
+    return !this.stopped && this.pid() === pid && !!owner && owner.success
+      && owner.data.sessionId === session && owner.data.cwd === this.project.root;
+  }
+
+  async currentClientInput(store: ManagerStore) {
+    const history = this.transcript;
+    if (!history || this.activity() !== 'busy' || !await this.foreground(history.session)) return;
+    const current = () => this.transcript === history && this.session === history.session && !this.stopped;
+    const input = await history.currentClientInput(current);
+    if (!input || !current() || !this.matches(store.get(this.project.manager.id)) || this.activity() !== 'busy') return;
+    if ('id' in input) return input;
+    const original = store.messages(this.project.manager.id).find(m => m.kind === 'user'
+      && m.terminalDelivery?.generation === this.deliveryGeneration && m.terminalDelivery.threadId === history.session
+      && m.terminalDelivery.receiptId === input.ticket && ['accepted', 'delivered'].includes(m.terminalDelivery.status));
+    if (original?.kind === 'user') return { id: original.id, text: original.text };
   }
 
   async syncHistory(store: ManagerStore, publish: Publish, prepare: () => Promise<void>) {
@@ -219,17 +236,19 @@ export class ClaudeScreen {
     if (input.action === 'tool') return { ready: true };
     if (input.action === 'stop') {
       const same = () => current() && this.session === input.session;
-      await this.transcript?.flush(store, id, publish, async () => { await prepareHistory(); return same(); }, same)
+      const complete = await this.transcript?.flush(store, id, publish, async () => { await prepareHistory(); return same(); }, same)
         .catch(() => { /* The periodic reader will retry. */ });
       if (!same()) return;
-      this.wake.finish(store, input.session, input.text, publish);
+      const answerId = complete && this.transcript?.projectedAnswer(input.text);
+      const projected = answerId ? store.message(id, answerId) : undefined;
+      this.wake.finish(store, input.session, input.text, publish, projected?.kind === 'assistant' ? projected : undefined);
       if (!this.resumable) {
         this.resumable = true;
         this.saveSession(input.session);
       }
       const last = this.awaitingReply && store.message(id, this.awaitingReply);
       this.awaitingReply = undefined;
-      if (last && input.text.trim() && !store.message(id, 'claude-answer:' + last.id)) {
+      if (!projected && last && input.text.trim() && !store.message(id, 'claude-answer:' + last.id)) {
         publish({ kind: 'assistant', id: 'claude-answer:' + last.id, text: input.text, at: new Date().toISOString(),
           seq: store.nextSeq(id), turn: 'chat', commands: [], streaming: false });
       }

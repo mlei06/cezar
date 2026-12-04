@@ -1,3 +1,4 @@
+import type { ManagerMessage } from '@open-mercato/cezar-contract';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -44,6 +45,20 @@ it('keeps a held worker report private and requires a completed, acknowledged tu
   inbox.finish(store, session, 'Verified it.', publish);
   inbox.finish(store, session, 'Repeated stop', publish);
   expect(publish).toHaveBeenCalledTimes(1);
+  expect(store.state(id).followups.map(row => row.ledger)).toEqual(['second']);
+});
+
+it('retires a worker wake handled in a keyboard turn without repeating the client answer', () => {
+  const { id, session, store, inbox } = project();
+  const ticket = inbox.offer(store, session)!;
+  inbox.consume(store, session, ticket, 'read', true);
+  inbox.consume(store, session, ticket, 'ack', true);
+  const text = 'Your report is ready.';
+  const reply: Extract<ManagerMessage, { kind: 'assistant' }> = { kind: 'assistant', turn: 'chat', streaming: false, commands: [], id: 'terminal:' + session + ':' + randomUUID(),
+    text, at: new Date().toISOString(), seq: store.nextSeq(id) };
+  store.persistMessage(id, reply);
+  inbox.finish(store, session, text, item => { store.persistMessage(id, item); }, reply);
+  expect(store.messages(id)).toEqual([reply]);
   expect(store.state(id).followups.map(row => row.ledger)).toEqual(['second']);
 });
 

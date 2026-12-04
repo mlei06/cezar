@@ -139,6 +139,17 @@ if (op === 'session.create' || op === 'session.get') {
     } finally { await terminal.close(); }
   });
 
+  it('identifies the current client request only when the native turn has one input', async () => {
+    const first = { type: 'user', id: 'first', text: 'Mark note sales as read' };
+    const second = { type: 'user', id: 'second', text: '' };
+    for (const [rows, expected] of [[ [first], 'first' ], [ [first, second], undefined ],
+      [ [first, { type: 'idle', id: 'idle', outcome: 'succeeded' }], undefined ]] as const) {
+      const terminal = await prepareOpenCodeTerminal(await fixture([...rows]));
+      try { expect((await terminal.messages()).find(row => row.current)?.id).toBe(expected); }
+      finally { await terminal.close(); }
+    }
+  });
+
   it('refuses an unrelated session returned on resume', async () => {
     await expect(prepareOpenCodeTerminal({ ...await fixture(), resume: 'ses_previous' })).rejects.toThrow('different saved session');
   });

@@ -190,6 +190,24 @@ export default { id: 'fixture.order-stamp', async setup(ctx) {
                 m.get('text') == draft and replacement in m['id'] for m in rows()))
             assert sum(json.loads(r)[-1].get('content') == pending for r in model.primary_requests) == 1
             until('idle manager releases restart while OpenCode stays open', lambda: call(path)['status'] == 'idle' and not restart_blocked())
+            from client_note import verify_client_notes, verify_saved_notes
+            def handle_note_prompt(surface, prompt, check):
+                model.hold_prompt, model.finish_turn = prompt, threading.Event()
+                if surface == 'cockpit':
+                    call(path + '/messages', {'text': prompt})
+                else:
+                    type_text(prompt)
+                    until('client request in composer', lambda: prompt in output())
+                    type_text('\r')
+                try:
+                    until('client request reaches the provider', lambda: any(
+                        json.loads(r)[-1].get('content') == prompt for r in model.primary_requests))
+                    until('client request is working', lambda: call(path)['status'] == 'working')
+                    check()
+                finally:
+                    model.finish_turn.set()
+                until('client request complete', lambda: call(path)['status'] == 'idle')
+            note_receipts = verify_client_notes(lambda suffix, body: call(path + suffix, body), handle_note_prompt, rows, until)
             type_text('\x03\x03')
             until('terminal exit', lambda: any(s.get('id') == screen['session']['id'] and
                   s['exitCode'] is not None for s in call(path + '/native-terminal')['sessions']))
@@ -349,13 +367,40 @@ export default { id: 'fixture.order-stamp', async setup(ctx) {
                 env=env, cwd=orders, check=True, capture_output=True)
             saved_session = json.loads(checkpoint.read_text())['sessionId']
             assert saved_session == saved_order_session
+            model.hold_prompt, model.finish_turn = 'queued-at-reset', threading.Event()
             cockpit = subprocess.Popen(command, cwd=project, env=env, stdout=log, stderr=log)
             until('cockpit restart', lambda: call(route))
+            verify_saved_notes(call(path + '/records?projectId=sales'), note_receipts)
+            try:
+                until('restored client turn reaches the provider', lambda: any(
+                    json.loads(r)[-1].get('content') == 'queued-at-reset' for r in model.primary_requests))
+                until('worker batch is owed behind the client turn', lambda: json.loads(state_file.read_text()).get('terminalWake'))
+                # Let the two-second delivery poll run while the real model is still handling the client.
+                for _ in range(12):
+                    current = json.loads(state_file.read_text())
+                    assert current['terminalWake']['status'] == 'queued', 'Manager submitted its worker report during the held client turn'
+                    time.sleep(.25)
+            finally:
+                model.finish_turn.set()
             def settled():
                 current = json.loads(state_file.read_text())
                 jobs = call(route + '/' + other['id'] + '/messages')['messages']
                 return not current.get('terminalWake') and not current['followups'] and any(m.get('jobName') == 'Order check' for m in jobs)
-            until('off-screen worker and scheduled job', settled, timeout=90)
+            try:
+                until('off-screen worker and scheduled job', settled, timeout=90)
+            except RuntimeError:
+                current = json.loads(state_file.read_text())
+                summary = call(route + '/' + other['id'])
+                trace = json.loads(subprocess.check_output(['opencode', 'api', 'session.message.list', '--param',
+                    'sessionID=' + saved_session], env=env, cwd=orders, text=True))['data']
+                wake = current.get('terminalWake') or {}
+                expected = native_id(wake.get('id', ''))
+                print('Native recovery trace:', [(m['type'], 'wake' if m['id'] == expected else m['id'][-8:],
+                    m.get('outcome'), m.get('finish'), (m.get('text') or '')[:22]) for m in trace[-30:]], flush=True)
+                print('Pending reports:', len(current['followups']), 'wake:', (current.get('terminalWake') or {}).get('status'),
+                      'manager:', summary['status'], 'job results:', sum(m.get('jobName') == 'Order check' for m in
+                      call(route + '/' + other['id'] + '/messages')['messages']), flush=True)
+                raise
             native = json.loads(subprocess.check_output(['opencode', 'api', 'session.message.list', '--param',
                                 'sessionID=' + saved_session], env=env, cwd=orders, text=True))['data']
             inputs = [m.get('text', '') for m in native if m['type'] == 'user']

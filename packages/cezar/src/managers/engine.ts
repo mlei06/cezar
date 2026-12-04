@@ -4121,8 +4121,16 @@ export class ManagerEngine {
         && message.text.split('\n').some(line => requestsNoteAcknowledgement(line, noteId)));
       let intent = chat?.id;
       if (!intent) {
-        try { intent = await nativeNoteRequest(this.deps.store, id, noteId); }
-        catch { return { error: 'Could not confirm the current terminal request. Try again when the terminal is connected.', status: 503 } as const; }
+        try {
+          const openCode = this.deps.openCodeScreens;
+          const claude = this.deps.claudeScreen?.(scope.manager);
+          if (claude || openCode?.get(scope.manager)) {
+            const client = claude ? await claude.currentClientInput(this.deps.store) : await openCode?.currentClientInput(scope.manager);
+            if (client && requestsNoteAcknowledgement(client.text, noteId)) intent = client.id;
+          } else {
+            intent = await nativeNoteRequest(this.deps.store, id, noteId);
+          }
+        } catch { return { error: 'Could not confirm the current terminal request. Try again when the terminal is connected.', status: 503 } as const; }
       }
       if (!intent || (requested && intent !== requested)) {
         return { error: 'Marking a note read requires the client’s current message: /ack-note <id> or Mark note <id> as read.', status: 403 } as const;

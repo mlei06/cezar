@@ -9,9 +9,20 @@ const block = z.object({ type: z.string(), text: z.string().optional() });
 const rowSchema = z.object({
   uuid: z.uuid(), parentUuid: z.uuid().nullish(), sessionId: z.uuid(), cwd: z.string(), type: z.string(), subtype: z.string().optional(),
   timestamp: z.iso.datetime({ offset: true }), isSidechain: z.boolean(), isMeta: z.boolean().optional(),
+  promptId: z.string().optional(), turnCompanion: z.boolean().optional(), rowSource: z.string().optional(),
   origin: z.object({ kind: z.string() }).optional(), madeBy: z.string().optional(),
   message: z.object({ content: z.union([z.string(), z.array(block)]).optional() }).optional(),
 });
+
+type Row = z.infer<typeof rowSchema>;
+function textOf(content: NonNullable<Row['message']>['content']) {
+  return typeof content === 'string' ? content : content?.filter(block => block.type === 'text').map(block => block.text).join('\n');
+}
+
+function displayInput(text: string) {
+  const command = /^<command-message>([\w.:-]+)<\/command-message>\s*<command-name>\/\1<\/command-name>(?:\s*<command-args>([\s\S]*)<\/command-args>)?$/u.exec(text);
+  return command ? '/' + command[1] + (command[2] ? ' ' + command[2] : '') : text;
+}
 
 type Publish = (message: ManagerMessage) => void;
 
@@ -19,23 +30,50 @@ type Publish = (message: ManagerMessage) => void;
 export class ClaudeTranscript {
   private offset = 0;
   private inode?: number;
-  private humanTurns = new Map<string, Set<string>>();
-  private reading?: Promise<void>;
+  private lastAnswer?: { id: string; text: string };
+  private humanTurns = new Map<string, { rows: Set<string>; promptId?: string }>();
+  private reading?: Promise<boolean | undefined>;
 
   constructor(readonly session: string, private root: string, private account: string, private path: string) {}
 
   sync(store: ManagerStore, id: string, publish: Publish, authorize: () => Promise<boolean>, current: () => boolean) {
-    this.reading ??= this.read(store, id, publish, authorize, current).finally(() => { this.reading = undefined; });
+    this.reading ??= this.read(row => this.projectLine(row, store, id, publish), authorize, current).finally(() => { this.reading = undefined; });
     return this.reading;
   }
 
   async flush(store: ManagerStore, id: string, publish: Publish, authorize: () => Promise<boolean>, current: () => boolean) {
     // A poll already reading an earlier file length might end before the native Stop row.
     await this.reading?.catch(() => {});
-    await this.sync(store, id, publish, authorize, current);
+    return this.sync(store, id, publish, authorize, current);
   }
 
-  private async read(store: ManagerStore, id: string, publish: Publish, authorize: () => Promise<boolean>, current: () => boolean) {
+  projectedAnswer(text: string) {
+    if (this.lastAnswer?.text === text) return this.lastAnswer.id;
+  }
+
+  async currentClientInput(current: () => boolean) {
+    // Explicit acknowledgement is infrequent. Read the current native file independently
+    // of the cockpit projection, including any Stop or hook input the poll has not seen yet.
+    const reader = new ClaudeTranscript(this.session, this.root, this.account, this.path);
+    let client: { id: string; text: string } | { ticket: string } | undefined;
+    const complete = await reader.read(row => {
+      if (row.type === 'system' && ['stop_hook_summary', 'turn_duration', 'compact_boundary'].includes(row.subtype ?? '')) client = undefined;
+      if (row.type !== 'user') return;
+      const content = row.message?.content;
+      if (Array.isArray(content) && content.some(block => block.type === 'tool_result')) return;
+      client = undefined;
+      const text = textOf(content);
+      if (!text || row.isMeta) return;
+      if (row.origin?.kind === 'human') client = { id: `terminal:${this.session}:${row.uuid}`, text };
+      if (row.origin?.kind === 'task-notification') {
+        const ticket = /Cezar cockpit inbox ticket ([a-f0-9-]{36})\. Read and acknowledge this ticket/.exec(text)?.[1];
+        if (ticket) client = { ticket };
+      }
+    }, async () => current(), current);
+    if (complete && current()) return client;
+  }
+
+  private async read(emit: (row: Row) => void, authorize: () => Promise<boolean>, current: () => boolean) {
     if (basename(this.path) !== this.session + '.jsonl') return;
     const file = await open(this.path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(error => {
       if (error.code !== 'ENOENT' && error.code !== 'ELOOP') throw error;
@@ -43,7 +81,8 @@ export class ClaudeTranscript {
     if (!file) return;
     try {
       const stat = await file.stat();
-      if (!stat.isFile() || !stat.size || (stat.ino === this.inode && stat.size === this.offset)) return;
+      if (!stat.isFile() || !stat.size) return;
+      if (stat.ino === this.inode && stat.size === this.offset) return true;
       // Use the descriptor we opened, even if a pathname changed while awaiting the read.
       const location = await realpath('/proc/self/fd/' + file.fd);
       if (basename(location) !== this.session + '.jsonl' || dirname(dirname(location)) !== await realpath(join(this.account, 'projects'))) return;
@@ -51,6 +90,7 @@ export class ClaudeTranscript {
       if (stat.ino !== this.inode || stat.size < this.offset) {
         this.offset = 0;
         this.humanTurns.clear();
+        this.lastAnswer = undefined;
         this.inode = stat.ino;
       }
       let position = this.offset;
@@ -65,7 +105,8 @@ export class ClaudeTranscript {
         for (let end = chunk.indexOf(10); end >= 0; end = chunk.indexOf(10, start)) {
           const part = chunk.subarray(start, end);
           const line = parts.length ? Buffer.concat([...parts, part]) : part;
-          this.projectLine(line, store, id, publish);
+          const row = this.parseRow(line);
+          if (row) emit(row);
           this.offset += line.length + 1;
           parts = [];
           start = end + 1;
@@ -73,34 +114,45 @@ export class ClaudeTranscript {
         if (start < chunk.length) parts.push(chunk.subarray(start));
       }
       // An incomplete last row stays at offset and is read again after its newline arrives.
+      return this.offset === stat.size && stat.size === (await file.stat()).size;
     } finally { await file.close(); }
   }
 
-  private projectLine(line: Buffer, store: ManagerStore, id: string, publish: Publish) {
+  private parseRow(line: Buffer) {
     let parsed: unknown;
     try { parsed = JSON.parse(line.toString('utf8')); } catch { return; }
     const result = rowSchema.safeParse(parsed);
     if (!result.success) return;
     const row = result.data;
     if (row.sessionId !== this.session || row.cwd !== this.root || row.isSidechain) return;
+    return row;
+  }
+
+  private projectLine(row: Row, store: ManagerStore, id: string, publish: Publish) {
     const content = row.message?.content;
     const human = row.type === 'user' && row.origin?.kind === 'human' && !row.isMeta;
     const toolResult = row.type === 'user' && Array.isArray(content) && content.some(b => b.type === 'tool_result');
-    if (row.type === 'user' && !human && !toolResult) return;
-    const turn = human ? new Set<string>() : row.parentUuid && this.humanTurns.get(row.parentUuid);
+    if ((row.type === 'user' && !toolResult) || row.type === 'assistant') this.lastAnswer = undefined;
+    const turn = human ? { rows: new Set<string>(), promptId: row.promptId } : row.parentUuid && this.humanTurns.get(row.parentUuid);
     if (!turn) return;
+    if (row.type === 'user' && !human && !toolResult) {
+      if (!row.isMeta || !row.turnCompanion || row.rowSource !== 'local' || !row.promptId || row.promptId !== turn.promptId) return;
+    }
     if (row.type === 'system' && (row.subtype === 'stop_hook_summary' || row.subtype === 'turn_duration')) {
-      for (const uuid of turn) this.humanTurns.delete(uuid);
+      for (const uuid of turn.rows) this.humanTurns.delete(uuid);
       return;
     }
-    turn.add(row.uuid);
+    turn.rows.add(row.uuid);
     this.humanTurns.set(row.uuid, turn);
     if (!human && (row.type !== 'assistant' || row.madeBy !== 'model')) return;
-    const text = typeof content === 'string' ? content : content?.filter(b => b.type === 'text').map(b => b.text).join('\n');
+    const text = textOf(content);
     if (!text?.trim()) return;
     const key = 'terminal:' + this.session + ':' + row.uuid;
-    if (store.message(id, key)) return;
-    const base = { id: key, text, at: row.timestamp, seq: store.nextSeq(id) };
+    if (!human) this.lastAnswer = { id: key, text };
+    const displayed = human ? displayInput(text) : text;
+    const saved = store.message(id, key);
+    if (saved && !(saved.kind === 'user' && human && displayed !== text && saved.text === store.redactText(text))) return;
+    const base = { id: key, text: displayed, at: row.timestamp, seq: saved?.seq ?? store.nextSeq(id) };
     publish(human ? { ...base, kind: 'user' } : { ...base, kind: 'assistant', turn: 'chat', streaming: false, commands: [] });
   }
 }

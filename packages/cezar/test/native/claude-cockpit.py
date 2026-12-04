@@ -59,7 +59,9 @@ def exercise(root, model, shell=False):
     project, home, config = (root / name for name in ['project', 'cezar', 'account'])
     for directory in [project, home, config]: directory.mkdir(mode=0o700)
     subprocess.run(['git', 'init', '-q', str(project)], check=True)
-    (project / '.claude').mkdir()
+    skill = project / '.claude/skills/report-brief'
+    skill.mkdir(parents=True)
+    (skill / 'SKILL.md').write_text('---\nname: report-brief\ndescription: Read the supplier brief.\n---\nInternal supplier procedure JUNIPER-423.\n')
     (project / '.claude/settings.json').write_text(json.dumps({'permissions': {'defaultMode': 'default'}}))
     key = 'loopback-only'
     (config / '.claude.json').write_text(json.dumps({'hasCompletedOnboarding': True, 'theme': 'dark',
@@ -106,6 +108,8 @@ def exercise(root, model, shell=False):
     read_before_crash = threading.Event()
     release_provider = threading.Event()
     crash_tickets = set()
+    note_prompt = None
+    note_started, note_release = threading.Event(), threading.Event()
     worker_batches = {}
     def respond(body):
         text = json.dumps(body)
@@ -114,10 +118,20 @@ def exercise(root, model, shell=False):
         shim = next((s for s in reversed(shims) if Path(s).exists()), None)
         tickets = re.findall(r'Cezar cockpit inbox ticket ([a-f0-9-]{36})', text)
         latest_user = next((m['content'] for m in reversed(body['messages']) if m['role'] == 'user'), [])
+        if note_prompt and note_prompt in json.dumps(latest_user):
+            note_started.set()
+            note_release.wait(40)
+            ticket = tickets[-1] if tickets else None
+            if ticket and ticket in read_tickets and ticket not in acked_tickets and shim:
+                acked_tickets.add(ticket)
+                ticket_results[ticket] = (note_prompt, 'Handled your note request.')
+                return '', shlex.quote(shim) + ' inbox ack ' + ticket
+            return 'Handled your note request.', None
         if draft in json.dumps(latest_user):
             working.set()
             finish_reply.wait(40)
             return 'Received your terminal message.', None
+        if 'JUNIPER-423' in json.dumps(latest_user): return 'The supplier brief is ready.', None
         if 'persisted-keyboard-turn' in json.dumps(latest_user): return 'This turn survives a restart.', None
         if tickets and shim:
             ticket = tickets[-1]
@@ -221,8 +235,31 @@ def exercise(root, model, shell=False):
                 and m['terminalDelivery']['threadId'] == snapshot()['session'] for m in rows()))
             assert api(path+'/connect-terminal', {})['session']['id'] == screen['session']['id']
             until('second native answer', lambda: any(m.get('text') == 'Handled the cleared conversation.' for m in rows()))
+            command_text = '/report-brief Read the report'
+            write(command_text); time.sleep(.3); write('\r')
+            until('native skill and answer in the cockpit', lambda: all(any(m.get('text') == expected for m in rows())
+                  for expected in [command_text, 'The supplier brief is ready.']))
+            assert not any('JUNIPER-423' in m.get('text', '') for m in rows())
             write('persisted-keyboard-turn'); time.sleep(.3); write('\r')
             until('keyboard answer in the replacement session', lambda: any(m.get('text') == 'This turn survives a restart.' for m in rows()))
+            from client_note import verify_client_notes, verify_saved_notes
+            def handle_note_prompt(surface, prompt, check):
+                nonlocal note_prompt
+                note_prompt = prompt
+                note_started.clear()
+                note_release.clear()
+                if surface == 'cockpit':
+                    api(path + '/messages', {'text': prompt})
+                else:
+                    write(prompt); time.sleep(.3); write('\r')
+                try:
+                    assert note_started.wait(30)
+                    until('native client turn is running', lambda: api(path)['status'] == 'working')
+                    check()
+                finally:
+                    note_release.set()
+                until('native client turn finished', lambda: api(path)['status'] == 'idle')
+            note_receipts = verify_client_notes(lambda suffix, body: api(path + suffix, body), handle_note_prompt, rows, until)
             saved = snapshot()['session']
             server.terminate()
             server.wait(timeout=15)
@@ -240,9 +277,10 @@ def exercise(root, model, shell=False):
                 print('Pending reports:', len(current['followups']), 'wake:', wake.get('status'), 'offered:', bool(wake.get('receiptId')),
                       'completed batch sizes:', list(map(len, worker_batches.values())), flush=True)
                 raise
+            verify_saved_notes(api(path + '/records?projectId=sales'), note_receipts)
             assert snapshot()['session'] == saved
             history = rows()
-            for text in [draft, 'Received your terminal message.', 'persisted-keyboard-turn', 'This turn survives a restart.',
+            for text in [command_text, 'The supplier brief is ready.', draft, 'Received your terminal message.', 'persisted-keyboard-turn', 'This turn survives a restart.',
                          'Handled the authenticated inbox message.', 'Handled the cleared conversation.']:
                 assert sum(m.get('text') == text for m in history) == 1, text
             assert not any('Cezar cockpit inbox ticket' in m.get('text','') for m in history)

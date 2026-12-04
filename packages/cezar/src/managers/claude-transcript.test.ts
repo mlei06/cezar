@@ -48,6 +48,45 @@ it('replays submitted human turns once and keeps hook, tool, and other project c
   await project(history());
   expect(texts()).toEqual(['What changed?', 'Café opened.']);
 
+  const explicit = make('user', 'Mark note sales as read', answer.uuid, { origin: { kind: 'human' } });
+  const input = () => reader.currentClientInput(() => true);
+  await appendFile(file, JSON.stringify(explicit) + '\n');
+  expect(await input()).toEqual({ id: `terminal:${session}:${explicit.uuid}`, text: explicit.message.content });
+  const partial = JSON.stringify(make('user', 'Internal task', explicit.uuid, { origin: { kind: 'task-notification' } }));
+  await appendFile(file, partial);
+  expect(await input()).toBeUndefined();
+  await appendFile(file, '\n');
+  expect(await input()).toBeUndefined();
+  const ticket = randomUUID();
+  const notice = make('user', 'Cezar cockpit inbox ticket ' + ticket + '. Read and acknowledge this ticket',
+    explicit.uuid, { origin: { kind: 'task-notification' } });
+  await appendFile(file, [notice, receipt].map(row => JSON.stringify(row) + '\n').join(''));
+  expect(await input()).toEqual({ ticket });
+  await appendFile(file, JSON.stringify(make('system', '', notice.uuid, { subtype: 'stop_hook_summary' })) + '\n');
+  expect(await input()).toBeUndefined();
+
+  const command = '<command-message>supplier-brief</command-message>\n<command-name>/supplier-brief</command-name>\n<command-args>Read the sales brief</command-args>';
+  const promptId = randomUUID();
+  const skill = make('user', command, null, { origin: { kind: 'human' }, promptId });
+  const companion = make('user', 'Private skill instructions', skill.uuid, { isMeta: true, turnCompanion: true, rowSource: 'local', promptId });
+  const foreignPrompt = { ...companion, uuid: randomUUID(), promptId: randomUUID() };
+  const attachment = make('attachment', '', companion.uuid);
+  const skillAnswer = make('assistant', 'Please supply the region.', attachment.uuid, { madeBy: 'model' });
+  const unrelatedAnswer = { ...skillAnswer, uuid: randomUUID(), parentUuid: foreignPrompt.uuid };
+  await project(history());
+  const old = store.persistMessage(id, { id: `terminal:${session}:${skill.uuid}`, seq: store.nextSeq(id), at: skill.timestamp, kind: 'user', text: command });
+  await appendFile(file, [skill, companion, foreignPrompt, attachment, skillAnswer, unrelatedAnswer].map(row => JSON.stringify(row) + '\n').join(''));
+  await project(history());
+  await project(history());
+  expect(store.message(id, old.id)).toMatchObject({ seq: old.seq, text: '/supplier-brief Read the sales brief' });
+  expect(texts().slice(-2)).toEqual(['/supplier-brief Read the sales brief', 'Please supply the region.']);
+  await appendFile(file, JSON.stringify(skillAnswer) + '\n');
+  await project(reader);
+  expect(reader.projectedAnswer('Please supply the region.')).toBe(`terminal:${session}:${skillAnswer.uuid}`);
+  await appendFile(file, JSON.stringify(notification) + '\n');
+  await project(reader);
+  expect(reader.projectedAnswer('Please supply the region.')).toBeUndefined();
+
   const foreignDir = join(temp, 'foreign', 'projects', 'sales');
   await mkdir(foreignDir, { recursive: true });
   const foreign = join(foreignDir, session + '.jsonl');
@@ -56,5 +95,5 @@ it('replays submitted human turns once and keeps hook, tool, and other project c
   await rm(file);
   await symlink(foreign, file);
   await project(reader);
-  expect(texts()).toEqual(['What changed?', 'Café opened.']);
+  expect(texts().slice(-2)).toEqual(['/supplier-brief Read the sales brief', 'Please supply the region.']);
 });

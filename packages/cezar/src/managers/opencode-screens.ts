@@ -51,6 +51,25 @@ export class OpenCodeScreens {
       && manager.agentProfile === screen.profile && !existsSync(terminalOptOutFile(screen.root))) return screen;
   }
 
+  async currentClientInput(manager: Manager) {
+    const screen = this.get(manager);
+    if (!screen || screen.terminal.activity() !== 'busy') return;
+    const { terminal } = screen;
+    const revision = terminal.activityRevision();
+    const session = terminal.sessionId;
+    const row = (await terminal.messages(session)).find(message => message.current);
+    if (!row || !await terminal.foreground(session) || terminal.activity() !== 'busy' || terminal.sessionId !== session
+      || terminal.activityRevision() !== revision || this.get(this.store.get(manager.id)) !== screen) return;
+    if (row.id.startsWith('msg_cezar_')) {
+      // Background jobs and worker reports use the same native delivery channel.
+      const original = this.store.messages(manager.id).find(message => message.kind === 'user'
+        && message.terminalDelivery?.threadId === session && openCodeInputId(message.id) === row.id);
+      if (original?.kind === 'user') return { id: original.id, text: original.text };
+      return;
+    }
+    return { id: `terminal:${session}:${row.id}`, text: row.text };
+  }
+
   registered(manager: Manager, dir: string, includeInactive = false) {
     const live = this.get(manager);
     if (live) return { generation: live.generation, sessionId: live.terminal.sessionId };
@@ -218,6 +237,8 @@ export class OpenCodeScreens {
         publish({ ...m, terminalDelivery: { ...m.terminalDelivery, status: 'uncertain' } });
         continue;
       }
+      const activeWake = store.state(id).terminalWake;
+      if (activeWake?.threadId === sessionId && (activeWake.status === 'submitting' || activeWake.status === 'accepted')) continue;
       if (!await terminal.foreground(sessionId) || !current() || !maySubmit()) return;
       const paths = m.attachments?.map(a => join(store.attachmentsDir(id), a.file)) ?? [];
       const text = [m.text, ...(paths.length ? ['Attached files:', ...paths] : [])].filter(Boolean).join('\n');
@@ -252,8 +273,11 @@ export class OpenCodeScreens {
       ? { ...next, terminalWake: { ...next.terminalWake, status, generation, ...(status === 'accepted' ? { receiptId: nativeId } : {}) } } : next);
     if (seen?.completed) {
       finishTerminalWake(store, id, wake);
+    } else if (seen?.ended) {
+      // An interrupted or combined native turn cannot confirm this specific job or worker report.
+      if (wake.status !== 'uncertain') update('uncertain');
     } else if (seen) {
-      if (wake.status !== 'accepted') update('accepted');
+      if (wake.status !== 'accepted' && wake.status !== 'uncertain') update('accepted');
     } else if (wake.status === 'submitting') {
       update('uncertain');
     } else if (wake.status === 'queued') {
@@ -261,9 +285,14 @@ export class OpenCodeScreens {
         store.updateState(id, next => next.terminalWake?.id === wake.id ? { ...next, terminalWake: undefined } : next);
         return;
       }
+      // OpenCode can combine multiple prompts into one execution. Give the wake its own
+      // completion, including when a restored client message was just submitted above.
+      if (terminal.activity() !== 'idle' || messages.some(row => row.kind === 'user' && !row.ended && sent.has(row.id))
+        || store.messages(id).some(m => m.kind === 'user' && m.terminalDelivery?.threadId === sessionId
+          && ['queued', 'submitting', 'accepted'].includes(m.terminalDelivery.status))) return;
       if (!maySubmit() || (state.resume && Date.parse(state.resume.at) > now) || !await terminal.foreground(sessionId)) return;
       const latest = store.state(id);
-      if (!current() || !maySubmit() || latest.terminalWake?.id !== wake.id || obsoleteCredentialWake(latest)
+      if (!current() || !maySubmit() || terminal.activity() !== 'idle' || latest.terminalWake?.id !== wake.id || obsoleteCredentialWake(latest)
         || !terminalWakeEnabled(store.get(id), wake) || (latest.resume && Date.parse(latest.resume.at) > now)) return;
       recordTerminalJobStart(store, id, wake, now);
       atomicWriteJsonSync(wakeFile(nativeId), { threadId: sessionId, jobName: wake.job?.name });

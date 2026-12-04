@@ -59,7 +59,7 @@ export class ClaudeWakeInbox {
     return { text: JSON.stringify({ id: wake.id, kind: wake.job ? 'scheduled-job' : 'worker-follow-up', text: wake.text }) };
   }
 
-  finish(store: ManagerStore, session: string, text: string, publish: (message: ManagerMessage) => void) {
+  finish(store: ManagerStore, session: string, text: string, publish: (message: ManagerMessage) => void, projected?: Extract<ManagerMessage, { kind: 'assistant' }>) {
     const shown = this.presented;
     const wake = store.state(this.id).terminalWake;
     if (!shown || !wake || wake.id !== shown.id || wake.threadId !== session || wake.status !== 'accepted') return;
@@ -69,7 +69,9 @@ export class ClaudeWakeInbox {
       return;
     }
     const id = 'claude-wake:' + wake.id;
-    if (!store.message(this.id, id)) publish({ kind: 'assistant', id, text, seq: store.nextSeq(this.id), at: new Date().toISOString(),
+    // Claude can handle an inbox notice during a keyboard turn. Its final answer is already in chat.
+    if (projected && wake.job) publish({ ...projected, text, turn: 'job', jobName: wake.job.name });
+    if (!projected && !store.message(this.id, id)) publish({ kind: 'assistant', id, text, seq: store.nextSeq(this.id), at: new Date().toISOString(),
       turn: wake.job ? 'job' : 'chat', jobName: wake.job?.name, commands: [], streaming: false });
     finishTerminalWake(store, this.id, wake);
   }
