@@ -852,7 +852,14 @@ export class ManagerEngine {
    * `auto-projects.json` — so a manager the user deleted is never recreated. Returns new ids.
    */
   ensureProjectManagers(): Promise<string[]> {
-    this.ensuring ??= this.ensureProjectManagersNow().finally(() => {
+    if (this.disposed) return Promise.resolve([]);
+    // Every cockpit shares the registry and may discover the same project on startup.
+    this.ensuring ??= withLifecycleFileLock(join(managersDir(), 'auto-projects.lock'),
+      () => this.ensureProjectManagersNow(), { wait: false },
+    ).catch((error: unknown) => {
+      if (error instanceof LifecycleConflictError) return [];
+      throw error;
+    }).finally(() => {
       this.ensuring = undefined;
     });
     return this.ensuring;
@@ -901,9 +908,12 @@ export class ManagerEngine {
       if (known.has(source.id)) continue;
       // A throwaway project (a test sandbox under the temp folder, a task worktree) gets no manager.
       if (isScratchRoot(source.root)) continue;
-      known.add(source.id);
-      changed = true;
-      if (named.has(source.id) || !source.available) continue;
+      if (named.has(source.id)) {
+        known.add(source.id);
+        changed = true;
+        continue;
+      }
+      if (!source.available) continue;
       const result = await this.create({
         name: source.name.slice(0, 80) || source.id,
         instructions: projectManagerGoal(source.name || source.id),
@@ -912,6 +922,8 @@ export class ManagerEngine {
         cancelAnyTask: true,
       });
       if (!('error' in result)) {
+        known.add(source.id);
+        changed = true;
         created[source.id] = result.id;
         recordDirs[source.id] = recordsDir;
         made.push(result.id);

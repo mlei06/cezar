@@ -3313,6 +3313,25 @@ describe('ManagerEngine', () => {
       expect(store.get(off.id)?.autonomous).toBeUndefined();
     });
 
+    it('registers one automatic project manager when two cockpits discover the same root together', async () => {
+      const first = makeEngine();
+      const second = makeEngine({ store: new ManagerStore() });
+      const made = (await Promise.all([first.ensureProjectManagers(), second.ensureProjectManagers()])).flat();
+      expect(made).toHaveLength(1);
+      expect(new ManagerStore().list().map(manager => manager.id)).toEqual(made);
+    });
+
+    it('gives a registered project its manager when its directory first becomes available', async () => {
+      let available = false;
+      const engine = makeEngine({ projects: async () => [{ ...connected, available }] });
+      expect(await engine.ensureProjectManagers()).toEqual([]);
+      available = true;
+      const made = await engine.ensureProjectManagers();
+      expect(made).toHaveLength(1);
+      expect(store.get(made[0]!)).toMatchObject({ projects: ['alpha'], autonomous: true, cancelAnyTask: true });
+      expect(await engine.ensureProjectManagers()).toEqual([]);
+    });
+
     it('retains project task authority if the cockpit stops just after announcing a new project manager', async () => {
       const first = makeEngine({ autoProjectManagers: true, emit: event => {
         if (event === 'manager-change') throw new Error('fixture stopped after the first announcement');

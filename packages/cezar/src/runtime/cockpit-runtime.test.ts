@@ -1,7 +1,9 @@
+import { randomUUID } from 'node:crypto';
 import { mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { localCockpitOrigin } from '../workspace/operator.ts';
 import {
   claimCockpitSlot,
   cockpitRuntimeDirectory,
@@ -85,6 +87,36 @@ describe('cockpit runtime lease', () => {
     const next = await claimCockpitSlot('interactive');
     expect(next.kind).toBe('primary');
     if (next.kind === 'primary') await releaseCockpitRuntime(next.lease);
+  });
+
+  it('connects a manager to the named cockpit when two instances share its home', async () => {
+    const ports = [4321, 4322];
+    const ids = ports.map(() => randomUUID());
+    const env = { CEZ_HOME: home };
+    const leases = [];
+    const fetcher = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
+      const port = Number(new URL(String(url)).port);
+      return Response.json(health(ids[ports.indexOf(port)]!));
+    });
+    try {
+      for (const [index, port] of ports.entries()) {
+        const claim = await claimCockpitSlot(instanceCockpitSlot(String(port)));
+        if (claim.kind !== 'primary') throw new Error('Fixture cockpit could not acquire its slot');
+        leases.push(claim.lease);
+        await publishCockpitRuntime(claim.lease, { runtimeId: ids[index]!, port, version: '0.0.0-test' });
+      }
+      for (const port of ports) {
+        const origin = await localCockpitOrigin({ ...env, CEZ_INSTANCE_ID: String(port) });
+        expect(new URL(origin!).port).toBe(String(port));
+      }
+      expect(await localCockpitOrigin(env)).toBeUndefined();
+      await releaseCockpitRuntime(leases.pop()!);
+      expect(await localCockpitOrigin({ ...env, CEZ_INSTANCE_ID: '4322' })).toBeUndefined();
+      expect(new URL((await localCockpitOrigin(env))!).port).toBe('4321');
+    } finally {
+      fetcher.mockRestore();
+      for (const lease of leases) await releaseCockpitRuntime(lease);
+    }
   });
 
   it('trusts only a live owner whose health echoes the recorded runtime identity', async () => {

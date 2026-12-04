@@ -6,7 +6,7 @@ import { profileEnv } from '../core/agent-profiles.ts';
 import { resolveClaudeExecutable } from '../core/claude-cli-runner.ts';
 import { resolveCodexExecutable } from '../core/codex-app-server-transport.ts';
 import { resolveOpencodeExecutable } from '../core/opencode-model-catalog.ts';
-import { cockpitRuntimeRoot, inspectCockpitRuntime } from '../runtime/cockpit-runtime.ts';
+import { cockpitRuntimeRoot, inspectCockpitRuntime, instanceCockpitSlot } from '../runtime/cockpit-runtime.ts';
 import { isLoopbackHostHeader } from '../server/capabilities.ts';
 import { DEFAULT_AGENT_ACCOUNT_ID, loadAgentAccounts } from './agent-accounts.ts';
 import { resolveStoredProfile } from './agent-profiles.ts';
@@ -28,7 +28,9 @@ function localOrigin(value: string | undefined): string | undefined {
 
 export async function localCockpitOrigin(env: NodeJS.ProcessEnv): Promise<string | undefined> {
   if (env.CEZ_API_URL) return localOrigin(env.CEZ_API_URL);
-  const slots = await readdir(cockpitRuntimeRoot(env)).catch(() => []);
+  const slots = env.CEZ_INSTANCE_ID
+    ? [instanceCockpitSlot(env.CEZ_INSTANCE_ID)]
+    : await readdir(cockpitRuntimeRoot(env)).catch(() => []);
   const origins = new Set<string>();
   for (const slot of slots) {
     const probe = await inspectCockpitRuntime(slot, { env }).catch(() => undefined);
