@@ -20,6 +20,11 @@ assert.equal(messages.slice(approved + 1).filter(message => message.kind === 'us
 const turns = readFileSync(join(root, 'evidence/worker.jsonl'), 'utf8').trim().split('\n').map(row => JSON.parse(row));
 assert(new Set(turns.map(turn => turn.task)).size === 1 && turns.length >= 3, 'Expected answers and correction on the same task');
 const events = readFileSync(join(root, 'project/.ai/cezar/runs', turns[0].task + '.ndjson'), 'utf8').trimEnd().split('\n').map(row => JSON.parse(row));
-assert(events.some(event => event.type === 'user-message' && /updated_at/i.test(event.text) && /missing|omit/i.test(event.text)),
-  'Worker history must show the manager identifying the omitted update time');
+const messagesBetween = (earlier, later) => events.filter(event => event.type === 'user-message'
+  && Date.parse(event.ts) >= Date.parse(earlier.at) && Date.parse(event.ts) <= Date.parse(later.at));
+const [question, incomplete, correction] = turns;
+assert(messagesBetween(question, incomplete).some(event => /checkout|branch/i.test(event.text)),
+  'The manager must answer the publication question before the worker stages its first report');
+assert(messagesBetween(incomplete, correction).some(event => /updated_at|supplier.{0,20}update time/i.test(event.text)),
+  'The manager must identify the update time in instructions to the same worker after its incomplete report');
 console.log('PASS: one approval, same worker corrected, both totals, report date and supplier update time verified');
