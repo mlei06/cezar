@@ -12,6 +12,7 @@ import os
 import re
 import shlex
 import signal
+import shutil
 import socket
 import subprocess
 import sys
@@ -43,6 +44,17 @@ def wait(label, read, timeout=45):
     raise RuntimeError('Timed out waiting for ' + label)
 
 
+def order_command(model, text):
+    interrupted = re.search(r'Client message ((?:client:)?[a-f0-9-]{36}) has unconfirmed delivery', text)
+    if interrupted:
+        return shlex.join([sys.executable, str(model.root / 'inspect_order.py'), interrupted[1], str(model.history),
+                           str(model.root / 'project/effects.jsonl'), str(model.root / 'inspections.jsonl')])
+    if ORDER in text:
+        attachment = re.search(r'Attached files:\s*(/[^\n]+)', text)
+        assert attachment, text
+        return shlex.join([sys.executable, str(model.root / 'worker.py'), attachment[1].strip()])
+
+
 class Responses(BaseHTTPRequestHandler):
     def log_message(self, *args): pass
 
@@ -57,10 +69,8 @@ class Responses(BaseHTTPRequestHandler):
         user = '\n'.join(v.get('text', '') for v in contents[last].get('content', [])) if last >= 0 else ''
         output = any(item.get('type') == 'function_call_output' for item in contents[last+1:])
         n = uuid.uuid4().hex
-        if ORDER in user and not output:
-            match = re.search(r'Attached files:\s*(/[^\n]+)', user)
-            assert match, user[-500:]
-            command = shlex.join([sys.executable, str(self.server.root / 'worker.py'), match[1].strip()])
+        command = order_command(self.server, user) if not output else None
+        if command:
             item = {'type': 'function_call', 'name': 'exec_command', 'arguments': json.dumps({'cmd': command, 'login': False}),
                     'call_id': 'call_' + n}
         else:
@@ -85,11 +95,9 @@ class OpenCodeChat(BaseHTTPRequestHandler):
         request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         last = request['messages'][-1]
         chunks = [({'role': 'assistant', 'content': 'T5 fixture complete'}, None), ({}, 'stop')]
-        if last['role'] == 'user' and ORDER in str(last['content']):
-            match = re.search(r'Attached files:\s*(/[^\n]+)', last['content'])
-            assert match, last
+        command = order_command(self.server, last['content']) if last['role'] == 'user' and isinstance(last['content'], str) else None
+        if command:
             shell = next(t['function']['name'] for t in request['tools'] if t['function']['name'] in ('shell', 'bash'))
-            command = shlex.join([sys.executable, str(self.server.root / 'worker.py'), match[1].strip()])
             call = {'index': 0, 'id': 'call_' + uuid.uuid4().hex, 'type': 'function',
                     'function': {'name': shell, 'arguments': json.dumps({'command': command, 'description': 'Process one fixture order'})}}
             chunks = [({'role': 'assistant', 'tool_calls': [call]}, None), ({}, 'tool_calls')]
@@ -178,6 +186,7 @@ requires_openai_auth=false
         'with Path(' + repr(str(starts)) + ').open("a") as out: out.write(str(os.getpid())+"\\n")\n'
         'attachment = Path(sys.argv[1])\nwith Path(' + repr(str(effects)) + ').open("a") as out:\n'
         '    out.write(json.dumps({"worker":os.getpid(),"path":str(attachment),"body":attachment.read_text()})+"\\n")\n')
+    shutil.copyfile(HERE / 'inspect_interrupted.py', root / 'inspect_order.py')
     model.root = root
     model.request_count = 0
     with socket.socket() as s:
@@ -230,6 +239,7 @@ requires_openai_auth=false
                               'autonomous': True, 'runner': runner, 'cronMinutes': 0})
         mid = manager['id']
         manager_dir = home / 'managers' / mid
+        model.history = manager_dir / 'chat.ndjson'
         route = base + '/' + mid
         if runner == 'codex':
             tmux('new-session', '-d', '-s', 'owner', '-x', '140', '-y', '40',
@@ -264,9 +274,15 @@ requires_openai_auth=false
                 message, = [m for m in call(route + '/messages')['messages'] if m.get('text') == ORDER]
                 return message.get('terminalDelivery', {}).get('status') == 'uncertain'
             wait('visible unconfirmed input', unconfirmed, 95)
-            time.sleep(4.5)  # Allow two more reconciliation ticks to observe the unconfirmed row.
+            journal = root / 'inspections.jsonl'
+            def reviewed():
+                state = json.loads((manager_dir / 'state.json').read_text())
+                return journal.exists() and not state['followups'] and not state.get('terminalWake')
+            wait('the manager checks the original order and finishes the review', reviewed, 95)
+            inspection, = map(json.loads, journal.read_text().splitlines())
+            assert inspection == {'id': cut['id'], 'file': cut['attachments'][0]['file'], 'count': 0}, inspection
             assert unconfirmed() and not effects.exists()
-            print(json.dumps({'runner': runner, 'cut': boundary, 'state': 'uncertain', 'workerStarts': 0, 'effects': 0}), flush=True)
+            print(json.dumps({'runner': runner, 'cut': boundary, 'state': 'uncertain', 'managerInspections': 1, 'workerStarts': 0, 'effects': 0}), flush=True)
             return
         def completed():
             rows = call(route + '/messages')['messages']

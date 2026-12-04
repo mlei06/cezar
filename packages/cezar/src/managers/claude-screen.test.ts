@@ -97,7 +97,28 @@ it('requires the current Claude account, foreground session, launch capability a
   await foreground(fresh);
   await call({ action: 'register', session: fresh, generation });
   expect(store.message(id, interrupted)).toMatchObject({ terminalDelivery: { status: 'uncertain' } });
+  await call({ action: 'register', session: fresh, generation });
+  expect(store.state(id).followups).toEqual([{ ledger: 'client-recovery:' + interrupted, line: `Client message ${interrupted} has unconfirmed delivery.` }]);
   expect(await ring(fresh)).toEqual({ ready: false });
   expect(await call({ action: 'ack', session: fresh, generation, ticket: beforeReset })).toBeUndefined();
+
+  await call({ action: 'stop', session: fresh, generation, text: '' });
+  const lastId = randomUUID();
+  store.persistMessage(id, { id: lastId, seq: store.nextSeq(id), kind: 'user', text: 'Publish the order', at: now,
+    terminalDelivery: { status: 'queued', generation: screen.deliveryGeneration } });
+  const lastTicket = (await ring(fresh))!.ticket!;
+  expect(await call({ action: 'read', session: fresh, generation, ticket: lastTicket })).toHaveProperty('text');
+  await screen.close();
+  const reopened = await ClaudeScreen.open(project, { CLAUDE_CONFIG_DIR: temp }, 'http://127.0.0.1:1', () => 19, () => {});
+  active = reopened.screen;
+  const nextGeneration = active.generation;
+  const nextToken = await readFile(join(project.dir, 'terminal', nextGeneration + '-claude-token'), 'utf8');
+  const resumed = (input: ClaudeBridgeRequest) => reopened.screen.handle(input, nextToken, store, m => { store.persistMessage(id, m); });
+  // Claude's SessionStart watcher may poll before its registration hook finishes.
+  expect(await resumed({ action: 'wait', generation: nextGeneration, session: fresh, watcher: randomUUID(), start: true }))
+    .toEqual({ ready: false });
+  expect(store.message(id, lastId)).toMatchObject({ terminalDelivery: { status: 'accepted', receiptId: lastTicket } });
+  expect(await resumed({ action: 'register', session: fresh, generation: nextGeneration })).toHaveProperty('text');
+  expect(store.message(id, lastId)).toMatchObject({ terminalDelivery: { status: 'uncertain', receiptId: lastTicket } });
 
 });

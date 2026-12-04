@@ -5280,10 +5280,15 @@ describe('ManagerEngine', () => {
     });
 
     it('ends a turn that never finishes, as an error rather than a stop nobody pressed', async () => {
-      const engine = makeEngine({ turnLimitMs: 50 });
+      const engine = makeEngine();
       const id = await create(engine);
       backend.scripts.push({ hold: true, play: (emit) => emit({ type: 'text', text: 'partial' }) });
-      engine.send(id, 'hi');
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        engine.send(id, 'hi');
+        await vi.waitFor(() => expect(backend.open).toHaveLength(1));
+        await vi.advanceTimersByTimeAsync(30 * 60_000);
+      } finally { vi.useRealTimers(); }
       await settled(engine);
       expect(backend.open[0]?.interrupted).toBe(true);
       const reply = assistants(id)[0];

@@ -251,10 +251,16 @@ export default { id: 'fixture.order-stamp', async setup(ctx) {
             shared = call(other_path, {})
             assert shared['kind'] == 'terminal' and shared['created'] is False
             assert shared['session']['label'] == 'Project manager · OpenCode'
-            terminal('send-keys', '-t', 'first', '-l', 'First shell-owned order')
-            until('first shell input', lambda: 'First shell-owned order' in terminal('capture-pane', '-p', '-t', 'first'))
-            terminal('send-keys', '-t', 'first', 'Enter')
-            first_request = until('first managed request', lambda: next((r for r in model.requests if 'First shell-owned order' in r), None))
+            first_text = 'First shell-owned order'
+            order_chat = route + '/' + other['id'] + '/messages'
+            call(order_chat, {'text': first_text})
+            def received_first_order():
+                history = call(order_chat)['messages']
+                sent = [m for m in history if m.get('text') == first_text]
+                replies = [m for m in history if m.get('text') == 'Fixture reply with role']
+                return len(sent) == len(replies) == 1 and sent[0].get('terminalDelivery', {}).get('status') == 'delivered'
+            until('first cockpit request and reply in the untouched project shell', received_first_order)
+            first_request, = [r for r in model.primary_requests if json.loads(r)[-1].get('content') == first_text]
             assert 'Role marker ORIOLE' in first_request
             open_shell('second')
             terminal('send-keys', '-t', 'second', '-l', 'independent-editor')
@@ -281,13 +287,18 @@ export default { id: 'fixture.order-stamp', async setup(ctx) {
                 terminal('send-keys', '-t', 'first', 'Enter')
             enter_command('/new', 'New session')
             until('new order composer', lambda: 'Ask anything' in view())
-            enter_command('/skills', 'Skills')
-            until('order skill available', lambda: 'order-lookup' in view())
-            terminal('send-keys', '-t', 'first', '-l', 'order-lookup')
-            until('order skill selected', lambda: 'OpenCode itself' not in view())
-            terminal('send-keys', '-t', 'first', 'Enter')
-            until('selected skill in native composer', lambda: '@order-lookup' in view())
-            terminal('send-keys', '-t', 'first', 'Enter')
+            def submit_skill(pane):
+                def contents(): return terminal('capture-pane', '-p', '-t', pane)
+                terminal('send-keys', '-t', pane, '-l', '/skills')
+                until('native skills command', lambda: re.search(r'/skills\s+Skills', contents()))
+                terminal('send-keys', '-t', pane, 'Enter')
+                until('order skill available', lambda: 'order-lookup' in contents())
+                terminal('send-keys', '-t', pane, '-l', 'order-lookup')
+                until('order skill selected', lambda: 'OpenCode itself' not in contents())
+                terminal('send-keys', '-t', pane, 'Enter')
+                until('selected skill in native composer', lambda: '@order-lookup' in contents())
+                terminal('send-keys', '-t', pane, 'Enter')
+            submit_skill('first')
             until('first native skill after reset includes project charter', lambda: any(
                 'TANAGER' in r and 'Role marker ORIOLE' in r for r in model.primary_requests))
             saved_order_session = json.loads(checkpoint.read_text())['sessionId']
@@ -429,6 +440,15 @@ export default { id: 'fixture.order-stamp', async setup(ctx) {
             assert not any(m['id'] in {native_id('unconfirmed-at-reset'), native_id('landed-at-reset')} for m in native)
             subprocess.run([*cli, 'manager', 'terminal', 'remove'], env=env, cwd=orders, check=True)
             assert not (orders / hook).is_symlink()
+            open_shell('after-removal')
+            fresh_command('after-removal', 'stamp-order', 'Stamp a fixture order', 'AFTER-REMOVAL')
+            until('personal plugin runs after removal', lambda: any(json.loads(line)['text'] == 'AFTER-REMOVAL'
+                  for line in stamped.read_text().splitlines()))
+            before = len(model.primary_requests)
+            submit_skill('after-removal')
+            actual = until('native skill runs after removal', lambda: next((r for r in model.primary_requests[before:] if 'TANAGER' in r), None))
+            assert 'Role marker ORIOLE' not in actual
+            print('The untouched shell handled the first cockpit request. After removal the personal plugin and skill both ran in an ordinary terminal.', flush=True)
             print('After restart, the replacement received only the unsent input. The retired conversation kept its late and uncertain receipts.', flush=True)
             print('Off-screen recovery delivered 21 worker reports in two batches and one due job on the replacement OpenCode session.', flush=True)
             print('The non-boot project selected its own default OpenCode runner during a concurrent bare Codex launch.', flush=True)

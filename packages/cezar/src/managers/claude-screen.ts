@@ -16,6 +16,7 @@ import { takeManagerLease } from './terminal-owner.ts';
 import { terminalOptOutFile, terminalRole, terminalProject } from './terminal-cli.ts';
 import { claudeCheckpoint } from './claude-registration.ts';
 import { ClaudeTranscript } from './claude-transcript.ts';
+import { interruptClientDelivery } from './terminal-wake.ts';
 import { ClaudeWakeInbox } from './claude-wake.ts';
 import type { ManagerStore } from './store.ts';
 
@@ -51,6 +52,7 @@ export class ClaudeScreen {
   readonly binding: string;
   private readonly token = randomBytes(32).toString('hex');
   private session?: string;
+  private registeredSession?: string;
   private transcript?: ClaudeTranscript;
   private account: string;
   private retired = new Set<string>();
@@ -197,6 +199,7 @@ export class ClaudeScreen {
       }
       if (this.watcher?.id !== input.watcher || this.watcher.session !== input.session) return { finished: true };
       const head = pending()?.terminalDelivery;
+      if (this.registeredSession !== input.session || head?.status === 'accepted') return { ready: false };
       if ((!head && !this.wake.canOffer(store)) || !mayStart() || this.wake.active(store) || this.awaitingReply || this.session !== input.session || (head?.generation === this.deliveryGeneration && head.threadId === input.session
         && head.receiptId && this.announced === head.receiptId)) return { ready: false };
     }
@@ -223,11 +226,12 @@ export class ClaudeScreen {
         if (!ours(message) || message.terminalDelivery?.status !== 'accepted') continue;
         const delivery = message.terminalDelivery;
         if (delivery.generation !== this.deliveryGeneration || delivery.threadId !== input.session) {
-          publish({ ...message, terminalDelivery: { ...delivery, status: 'uncertain' } });
+          interruptClientDelivery(store, id, message, publish);
         }
       }
       this.wake.recover(store, this.binding);
       this.saveSession(input.session);
+      this.registeredSession = input.session;
       return { text: terminalRole(this.project, this.shim) + '\nWhen notified of a cockpit inbox ticket, read it with ' + shellQuote(this.shim)
         + ' inbox read <ticket>. Carry out the request or follow-up, acknowledge the ticket after handling it with ' + shellQuote(this.shim)
         + ' inbox ack <ticket>, then give the client your answer in the terminal.' };
@@ -264,7 +268,8 @@ export class ClaudeScreen {
     const message = pending();
     if (input.action === 'wait') {
       if (this.watcher?.id !== input.watcher || this.watcher.session !== input.session) return { finished: true };
-      if (!mayStart() || this.wake.active(store) || this.awaitingReply) return { ready: false };
+      if (this.registeredSession !== input.session || message?.terminalDelivery?.status === 'accepted'
+        || !mayStart() || this.wake.active(store) || this.awaitingReply) return { ready: false };
     }
     if (!message) {
       if (input.action !== 'wait') return;

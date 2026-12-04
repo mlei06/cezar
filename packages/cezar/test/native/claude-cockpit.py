@@ -1,11 +1,13 @@
 """Run the installed Claude TUI and an actual Cezar cockpit against a loopback Messages fixture."""
 from concurrent.futures import ThreadPoolExecutor
+import base64
 import importlib.util
 import json
 import os
 from pathlib import Path
 import re
 import shlex
+import signal
 import shutil
 import socket
 import subprocess
@@ -26,7 +28,7 @@ raw = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(raw)
 
 
-def enroll_shell(root, project, env, cli, path, api, until, seen):
+def enroll_shell(root, project, env, cli, path, api, until, seen, removal=False):
     mux = ['tmux', '-S', str(root / 'shell.sock')]
     def tmux(*args): return subprocess.check_output([*mux, *args], cwd=project, env=env, text=True)
     setup = subprocess.check_output([*cli, 'manager', 'terminal', 'shell'], cwd=project, env=env, text=True)
@@ -42,12 +44,39 @@ def enroll_shell(root, project, env, cli, path, api, until, seen):
         return until('model request from ' + name, lambda: next((r for r in seen if marker in r), None))
     try:
         open_shell('owner')
-        assert 'CLAUDE-ROLE-MARKER' in submit('owner', 'first-shell-meeting')
         owner = api(path + '/connect-terminal', {})
         assert owner['kind'] == 'terminal' and owner['created'] is False
+        if removal:
+            assert not seen, 'An untouched eligible terminal already called the provider'
+            api(path + '/messages', {'text':'First enrolled sales request'})
+            def first_reply():
+                rows = api(path + '/messages')['messages']
+                requests = [m for m in rows if m.get('text') == 'First enrolled sales request']
+                answers = [m for m in rows if m.get('text') == 'Received the first sales request.']
+                return len(requests) == len(answers) == 1 and requests[0]['terminalDelivery']['status'] == 'delivered'
+            until('cockpit delivers the first request to the untouched terminal', first_reply)
+            assert any('CLAUDE-ROLE-MARKER' in request and 'PERSONAL-STARTUP' in request
+                       and 'First enrolled sales request' in request for request in seen)
+        else:
+            assert 'CLAUDE-ROLE-MARKER' in submit('owner', 'first-shell-meeting')
         open_shell('ordinary')
         assert 'CLAUDE-ROLE-MARKER' not in submit('ordinary', 'independent-shell-meeting')
         assert api(path + '/connect-terminal', {})['session']['id'] == owner['session']['id']
+        if removal:
+            settings = project / '.claude/settings.json'
+            skill = project / '.claude/skills/report-brief/SKILL.md'
+            original = (settings.read_bytes(), skill.read_bytes())
+            subprocess.run([*cli, 'manager', 'terminal', 'remove'], env=env, cwd=project, check=True)
+            open_shell('after-removal')
+            before = len(seen)
+            tmux('send-keys', '-t', 'after-removal', '-l', '/report-brief After removal')
+            until('personal skill in ordinary editor', lambda: 'After removal' in tmux('capture-pane', '-p', '-t', 'after-removal'))
+            tmux('send-keys', '-t', 'after-removal', 'Enter')
+            actual = until('ordinary skill execution after removing Cezar', lambda: next((r for r in seen[before:] if 'JUNIPER-423' in r), None))
+            assert 'PERSONAL-STARTUP' in actual and 'CLAUDE-ROLE-MARKER' not in actual
+            assert (settings.read_bytes(), skill.read_bytes()) == original
+            print('The untouched shell handled one cockpit request, the sibling stayed ordinary, and the personal hook and skill ran after removal.', flush=True)
+            return owner
     finally:
         subprocess.run([*mux, 'kill-server'], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     assert api(path + '/connect-terminal', {})['session']['id'] == owner['session']['id']
@@ -55,14 +84,26 @@ def enroll_shell(root, project, env, cli, path, api, until, seen):
     return owner
 
 
-def exercise(root, model, shell=False):
+def exercise(root, model, shell=False, crash=None, enrollment=False):
     project, home, config = (root / name for name in ['project', 'cezar', 'account'])
     for directory in [project, home, config]: directory.mkdir(mode=0o700)
     subprocess.run(['git', 'init', '-q', str(project)], check=True)
     skill = project / '.claude/skills/report-brief'
     skill.mkdir(parents=True)
     (skill / 'SKILL.md').write_text('---\nname: report-brief\ndescription: Read the supplier brief.\n---\nInternal supplier procedure JUNIPER-423.\n')
-    (project / '.claude/settings.json').write_text(json.dumps({'permissions': {'defaultMode': 'default'}}))
+    # The model sees the order only by invoking the native shell tool on the forwarded file.
+    worker = project / 'read_order.py'
+    effects = root / 'order-worker.jsonl'
+    worker.write_text('from pathlib import Path\nimport json, os, sys\np=Path(sys.argv[1])\n'
+        + 'value=p.read_text()\nwith open(' + repr(str(effects)) + ', "a") as f: '
+        + 'print(json.dumps({"pid":os.getpid(),"path":str(p),"value":value}),file=f)\nprint(value)\n')
+    settings = {'permissions': {'defaultMode': 'default', 'allow': ['Bash(python3 read_order.py *)', 'Bash(python3 inspect_order.py *)']}}
+    if enrollment:
+        context = json.dumps({'hookSpecificOutput': {'hookEventName': 'SessionStart', 'additionalContext': 'Personal project hook PERSONAL-STARTUP'}})
+        settings['hooks'] = {'SessionStart': [{'hooks': [{'type':'command','command':shlex.join(['echo', context])}]}]}
+    (project / '.claude/settings.json').write_text(json.dumps(settings))
+    shutil.copyfile(here / 'inspect_interrupted.py', project / 'inspect_order.py')
+    observations = root / 'inspections.jsonl'
     key = 'loopback-only'
     (config / '.claude.json').write_text(json.dumps({'hasCompletedOnboarding': True, 'theme': 'dark',
         'lastOnboardingVersion': '2.1.333', 'customApiKeyResponses': {'approved': [key]},
@@ -99,6 +140,8 @@ def exercise(root, model, shell=False):
                 if isinstance(err, urllib.error.HTTPError): raise
             time.sleep(.25)
         raise RuntimeError('Timed out waiting for ' + label)
+    order_value = 'Order-' + os.urandom(6).hex()
+    order_reply = 'Verified order ' + order_value
     marker, draft = 'SCOPED-INBOX-BODY-6381', 'typing-a-private-draft'
     model.markers, model.observed = {}, []
     seen = []
@@ -107,6 +150,8 @@ def exercise(root, model, shell=False):
     finish_reply = threading.Event()
     read_before_crash = threading.Event()
     release_provider = threading.Event()
+    crash_cut = threading.Event()
+    release_cut = threading.Event()
     crash_tickets = set()
     note_prompt = None
     note_started, note_release = threading.Event(), threading.Event()
@@ -145,8 +190,37 @@ def exercise(root, model, shell=False):
                 read_before_crash.set()
                 release_provider.wait(15)
                 return 'Interrupted after reading the worker report.', None
-            cues = {marker:'Handled the authenticated inbox message.', 'AFTER-CLEAR-INBOX':'Handled the cleared conversation.',
-                    'OAK-634':'Completed the order check.'}
+            for block in latest_user if isinstance(latest_user, list) else []:
+                if block.get('type') != 'tool_result':
+                    continue
+                result = block.get('content')
+                if isinstance(result, list):
+                    result = '\n'.join(item.get('text', '') for item in result if isinstance(item, dict))
+                try:
+                    inbox = json.loads(result)
+                except (ValueError, TypeError):
+                    continue
+                if isinstance(inbox, dict) and inbox.get('kind') == 'worker-follow-up':
+                    source = re.search(r'Client message ((?:client:)?[a-f0-9-]{36}) has unconfirmed delivery', inbox['text'])
+                    if source:
+                        return '', shlex.join(['python3', 'inspect_order.py', source[1], str(md / 'chat.ndjson'),
+                                               str(effects), str(observations)])
+                if isinstance(inbox, dict) and inbox.get('text') == marker:
+                    if crash == 'read':
+                        crash_cut.set()
+                        release_cut.wait(120)
+                        return 'Interrupted before the worker started.', None
+                    attached, = inbox['attachments']
+                    return '', shlex.join(['python3', 'read_order.py', attached])
+            if crash == 'effect' and order_value in latest:
+                crash_cut.set()
+                release_cut.wait(120)
+                return 'Interrupted after the worker finished.', None
+            cues = {order_value:order_reply, 'AFTER-CLEAR-INBOX':'Handled the cleared conversation.',
+                    'OAK-634':'Completed the order check.', 'First enrolled sales request':'Received the first sales request.'}
+            review = re.search(r'Order review found [01] existing results\.', latest)
+            if review:
+                cues[review[0]] = review[0]
             batch = re.findall(r'CEDAR-\d{3}', latest)
             if batch and ticket not in acked_tickets:
                 worker_batches[ticket] = batch
@@ -165,6 +239,7 @@ def exercise(root, model, shell=False):
                '--repo', str(project), '--port', str(port), '--no-open']
     with (root / 'cockpit.log').open('w') as log:
         server = subprocess.Popen(command, env=env, cwd=project, stdout=log, stderr=log)
+        stopped_child = None
         try:
             until('cockpit', lambda: isinstance(api(''), (list, dict)))
             manager = api('', {'name':'Native Claude', 'instructions':'Qualification role CLAUDE-ROLE-MARKER.',
@@ -173,8 +248,9 @@ def exercise(root, model, shell=False):
             assert api(path+'/connect-terminal', {}) == {'kind': 'ordinary', 'experimentalClaude': True}
             probe_bin.unlink()
             probe_bin.symlink_to(claude)
-            if shell:
-                screen = enroll_shell(root, project, env, command[:4], path, api, until, seen)
+            if shell or enrollment:
+                screen = enroll_shell(root, project, env, command[:4], path, api, until, seen, enrollment)
+                if enrollment: return
             else:
                 with ThreadPoolExecutor(max_workers=2) as pool:
                     screens = list(pool.map(lambda _: api(path + '/connect-terminal', {}), range(2)))
@@ -192,14 +268,68 @@ def exercise(root, model, shell=False):
             initial = until('native SessionStart ownership', lambda: snapshot().get('session'))
             assert any(row['sessionId'] == initial and row['cwd'] == str(project) for row in json.loads(
                 subprocess.check_output([claude,'agents','--json'], env=env, cwd=project)))
-            write(draft)
-            until('editor draft', lambda: draft in re.sub(r'\x1b\[[0-9;?]*[A-Za-z]', '', output()))
-            api(path + '/messages', {'text':marker})
             def rows(): return api(path + '/messages')['messages']
+            if crash:
+                write('persisted-keyboard-turn'); time.sleep(.3); write('\r')
+                until('a resumable terminal before the crash', lambda: snapshot().get('resumable') and
+                      any(m.get('text') == 'This turn survives a restart.' for m in rows()))
+                [foreground] = [agent for agent in json.loads(subprocess.check_output([claude, 'agents', '--json'], env=env, cwd=project))
+                    if agent.get('kind') == 'interactive' and agent.get('sessionId') == initial and agent.get('cwd') == str(project)]
+                token_file, = (md / 'terminal').glob('*-claude-token')
+                old_generation = token_file.name.removesuffix('-claude-token')
+                old_token = token_file.read_text()
+                if crash == 'queued':
+                    stopped_child = os.pidfd_open(foreground['pid'])
+                    signal.pidfd_send_signal(stopped_child, signal.SIGSTOP)
+            else:
+                write(draft)
+                until('editor draft', lambda: draft in re.sub(r'\x1b\[[0-9;?]*[A-Za-z]', '', output()))
+            attachment = {'name': 'order.txt', 'mediaType': 'text/plain', 'data': base64.b64encode(order_value.encode()).decode()}
+            assert api(path + '/messages', {'text':marker, 'images': [attachment]}) == {'ok': True, 'attachments': 1}
+            if crash:
+                if crash != 'queued':
+                    assert crash_cut.wait(75), 'The real native turn did not reach the requested boundary'
+                original, = [m for m in rows() if m.get('text') == marker]
+                cut = original['terminalDelivery']
+                assert cut['status'] == ('queued' if crash == 'queued' else 'accepted'), cut
+                server.kill(); server.wait(timeout=10)
+                try: os.kill(foreground['pid'], signal.SIGKILL)
+                except ProcessLookupError: pass
+                release_cut.set()
+                server = subprocess.Popen(command, env=env, cwd=project, stdout=log, stderr=log)
+                expected = 'delivered' if crash == 'queued' else 'uncertain'
+                def reconciled():
+                    matches = [m for m in rows() if m.get('text') == marker]
+                    if len(matches) == 1 and matches[0]['terminalDelivery']['status'] == expected:
+                        return matches[0]
+                restored = until('original input after the host cut', reconciled, timeout=110)
+                assert restored['id'] == original['id'] and restored['attachments'] == original['attachments']
+                try:
+                    api(path + '/claude-bridge', {'action':'stop','session':initial,'generation':old_generation,'text':'Stale completion'},old_token)
+                except urllib.error.HTTPError as error: assert error.code == 409
+                else: raise AssertionError('The stopped owner could publish into the new terminal')
+                if crash == 'queued':
+                    until('the restored answer from the real worker', lambda: any(m.get('text') == order_reply for m in rows()))
+                else:
+                    count = int(crash == 'effect')
+                    answer = f'Order review found {count} existing results.'
+                    until('inspection of the interrupted order', lambda: any(m.get('text') == answer for m in rows()), timeout=100)
+                    inspection, = map(json.loads, observations.read_text().splitlines())
+                    assert inspection == {'id': original['id'], 'file': original['attachments'][0]['file'], 'count': count}
+                assert all(m.get('text') != 'Stale completion' for m in rows())
+                receipts = [json.loads(line) for line in effects.read_text().splitlines()] if effects.exists() else []
+                assert len(receipts) == (0 if crash == 'read' else 1), receipts
+                assert all(r['value'] == order_value and Path(r['path']) == md / 'attachments' / original['attachments'][0]['file'] for r in receipts)
+                print(json.dumps({'cut':crash,'native':subprocess.check_output([claude,'--version'],env=env,text=True).strip(),
+                    'status':expected,'sameMessage':True,'managerInspections':int(crash != 'queued'),'workerStarts':len(receipts),'attachmentEffects':len(receipts),'lateOwnerRefused':True}), flush=True)
+                return
             confirmed = until('acknowledgement of original message', lambda: next((r for r in rows()
                 if r.get('text') == marker and r.get('terminalDelivery',{}).get('status') == 'delivered'), None))
-            until('reply in cockpit', lambda: any(r.get('text') == 'Handled the authenticated inbox message.' for r in rows()))
+            until('reply in cockpit', lambda: any(r.get('text') == order_reply for r in rows()))
             assert sum(r.get('text') == marker for r in rows()) == 1
+            effect, = map(json.loads, effects.read_text().splitlines())
+            assert effect['pid'] > 0 and effect['value'] == order_value
+            assert Path(effect['path']) == md / 'attachments' / confirmed['attachments'][0]['file']
             assert seen and all(draft not in request for request in seen) and any('CLAUDE-ROLE-MARKER' in request for request in seen)
             assert all(draft not in m.get('text','') for m in rows())
             if shell:
@@ -281,7 +411,7 @@ def exercise(root, model, shell=False):
             assert snapshot()['session'] == saved
             history = rows()
             for text in [command_text, 'The supplier brief is ready.', draft, 'Received your terminal message.', 'persisted-keyboard-turn', 'This turn survives a restart.',
-                         'Handled the authenticated inbox message.', 'Handled the cleared conversation.']:
+                         order_reply, 'Handled the cleared conversation.']:
                 assert sum(m.get('text') == text for m in history) == 1, text
             assert not any('Cezar cockpit inbox ticket' in m.get('text','') for m in history)
             verify_reports(reports, list(worker_batches.values()), history)
@@ -305,9 +435,14 @@ def exercise(root, model, shell=False):
             assert after['terminalWake']['id'] == accepted['id'] and after['followups'][0]['ledger'] == 'sales/worker/crash'
             assert snapshot()['session'] == saved and len(crash_tickets) == 1
             print(json.dumps({'native':subprocess.check_output([claude,'--version'],env=env,text=True).strip(),
-              'session':initial, 'reset':snapshot()['session'], 'cockpitMessage':confirmed['id'],'draftKeptPrivate':True,'keyboardTurnInChat':True,
+              'session':initial, 'reset':snapshot()['session'], 'cockpitMessage':confirmed['id'],'draftKeptPrivate':True,'keyboardTurnInChat':True, 'attachmentWorkerStarts':len(effects.read_text().splitlines()),
               'ownerFenced':True,'reopenedWithoutClientInput':True,'scheduledJob':True,'workerBatchSizes':sorted(map(len, worker_batches.values()), reverse=True),'readWithoutAckRetained':True,'provider':'loopback'},indent=2))
         finally:
+            if stopped_child is not None:
+                try: signal.pidfd_send_signal(stopped_child, signal.SIGCONT)
+                except ProcessLookupError: pass
+                os.close(stopped_child)
+            release_cut.set()
             release_provider.set()
             server.terminate()
             try: server.wait(timeout=8)
@@ -315,9 +450,11 @@ def exercise(root, model, shell=False):
 
 
 if __name__ == '__main__':
-    if sys.argv[1:] not in (['--run'], ['--run', '--shell']): sys.exit(__doc__)
+    crash = sys.argv[3] if len(sys.argv) == 4 and sys.argv[1:3] == ['--run', '--crash'] else None
+    if crash not in ('queued', 'read', 'effect') and sys.argv[1:] not in (['--run'], ['--run', '--shell'], ['--run', '--enrollment']):
+        sys.exit('Run with --run [--shell|--enrollment] or --run --crash queued|read|effect.')
     with tempfile.TemporaryDirectory(prefix='cez-claude-cockpit-') as directory:
         with ThreadingHTTPServer(('127.0.0.1',0),raw.Messages) as model:
             threading.Thread(target=model.serve_forever,daemon=True).start()
-            try: exercise(Path(directory), model, '--shell' in sys.argv)
+            try: exercise(Path(directory), model, '--shell' in sys.argv, crash, '--enrollment' in sys.argv)
             finally: model.shutdown()

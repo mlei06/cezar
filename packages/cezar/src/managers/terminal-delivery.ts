@@ -8,7 +8,7 @@ import { atomicWriteJsonSync } from '../workspace/config.ts';
 import { withCodexTerminal, type CodexTerminal, type CodexTerminalMessage } from './codex-terminal.ts';
 import { hasTerminalHook } from './terminal-hook.ts';
 import { liveTerminalOwner, terminalOwner, type TerminalOwner } from './terminal-owner.ts';
-import { finishTerminalWake, obsoleteCredentialWake, recordTerminalJobStart, terminalWakeEnabled } from './terminal-wake.ts';
+import { finishTerminalWake, interruptClientDelivery, obsoleteCredentialWake, recordTerminalJobStart, terminalWakeEnabled } from './terminal-wake.ts';
 import type { ManagerStore } from './store.ts';
 
 type User = Extract<ManagerMessage, { kind: 'user' }>;
@@ -183,7 +183,10 @@ export async function syncTerminalDelivery(
           if (!delivery.threadId) continue;
           const receiptId = await terminal.queuedReceipt(delivery.threadId, message.id);
           if (receiptId) sent(message, { status: 'accepted', receiptId });
-          else if (delivery.status !== 'uncertain') sent(message, { status: 'uncertain' });
+          else if (delivery.status !== 'uncertain') {
+            verifyOwner();
+            interruptClientDelivery(store, id, message, publish);
+          }
           continue;
         }
         const live = current();

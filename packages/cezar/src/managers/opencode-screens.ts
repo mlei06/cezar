@@ -12,7 +12,7 @@ import { atomicWriteJsonSync } from '../workspace/config.ts';
 import { OpenCodeForegroundError, openCodeInputId, prepareOpenCodeTerminal, type OpenCodeTerminal } from './opencode-terminal.ts';
 import { terminalOptOutFile, terminalRole, writeTerminalTool, terminalProject } from './terminal-cli.ts';
 import { takeManagerLease } from './terminal-owner.ts';
-import { finishTerminalWake, obsoleteCredentialWake, recordTerminalJobStart, terminalWakeEnabled } from './terminal-wake.ts';
+import { finishTerminalWake, interruptClientDelivery, obsoleteCredentialWake, recordTerminalJobStart, terminalWakeEnabled } from './terminal-wake.ts';
 import type { ManagerStore } from './store.ts';
 
 // Only queued work is known never to have reached the old conversation.
@@ -234,7 +234,7 @@ export class OpenCodeScreens {
       if (!current() || !maySubmit()) return;
       if (m.terminalDelivery.status === 'submitting') {
         // An interrupted RPC can still land. A later native row resolves this same input ID.
-        publish({ ...m, terminalDelivery: { ...m.terminalDelivery, status: 'uncertain' } });
+        interruptClientDelivery(store, id, m, publish);
         continue;
       }
       const activeWake = store.state(id).terminalWake;
