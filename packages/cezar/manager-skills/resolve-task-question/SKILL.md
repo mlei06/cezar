@@ -1,12 +1,12 @@
 ---
 name: resolve-task-question
-description: Use when a worker asks for a decision or only the client can supply an answer.
+description: Use when a worker needs a decision or the client needs an open question in Cezar.
 user-invocable: false
 ---
 
 Read the exact request and the approved scope. Make routine implementation choices yourself. Answer through cez-manager task answer with the request ID and verify the worker resumed. If only the client can supply a missing prerequisite, ask once for the smallest action and keep responsibility for the follow-up.
 
-For a decision only the client can make, put the recommendation first and use the native question tool when available. For a task relay or a runner without that tool, finish with one structured line. Use a stable ID, a header of at most 12 characters, and at least two distinct options per question. The app supplies its own alternate-answer options.
+When the client wants a question they can answer later in Cezar, finish your reply with the structured line below. Cezar saves it in the manager conversation and keeps it open across restarts. Use the same format to relay a task question. For a decision the client wants to answer in the terminal now, use the native question tool when available. Put your recommendation first when you have one. Use a stable ID, a header of at most 12 characters, and at least two distinct options per question. The app supplies its own alternate-answer options.
 
 ```text
 CEZ:ASK {"id":"release-window","questions":[{"header":"Release","question":"Which release window should we use?","multiSelect":false,"options":[{"label":"Tonight (recommended)","description":"Use the staffed maintenance window."},{"label":"Tomorrow","description":"Defer until the next window."}]}]}

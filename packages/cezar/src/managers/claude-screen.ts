@@ -234,7 +234,7 @@ export class ClaudeScreen {
       this.registeredSession = input.session;
       return { text: terminalRole(this.project, this.shim) + '\nWhen notified of a cockpit inbox ticket, read it with ' + shellQuote(this.shim)
         + ' inbox read <ticket>. Carry out the request or follow-up, acknowledge the ticket after handling it with ' + shellQuote(this.shim)
-        + ' inbox ack <ticket>, then give the client your answer in the terminal.' };
+        + ' inbox ack <ticket> silently. In your terminal reply, tell the client the outcome and what it means for them.' };
     }
     if (this.session !== input.session) return;
     if (input.action === 'tool') return { ready: true };
