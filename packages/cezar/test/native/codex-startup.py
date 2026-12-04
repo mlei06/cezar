@@ -5,6 +5,7 @@ An optional positive pair count defaults to six. Both launches share the daemon,
 Reports first visible keystroke and time until the project thread is also registered.
 Add --discover to let the interactive shell find the running cockpit from its registered instance.
 Add --first-turn to submit a first keyboard request in a fresh manager after timing finishes.
+Add --clear to test the first cockpit request and a private keyboard draft after native /clear.
 Add --idle to count responses while the draft is untouched. --entry accepts another built Cezar CLI.
 """
 import argparse
@@ -36,12 +37,17 @@ class Provider(BaseHTTPRequestHandler):
             return
         request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         items = request.get('input', [])
+        if self.server.private_draft and self.server.private_draft in json.dumps(request):
+            self.server.draft_leaked = True
         received = any(item.get('role') == 'user' and
                        any(part.get('text') == self.server.prompt for part in item.get('content', [])) for item in items)
         if received:
+            if self.server.cleared_prompt:
+                assert not any(item.get('role') == 'user' and any(part.get('text') == self.server.cleared_prompt
+                               for part in item.get('content', [])) for item in items), 'The cleared user turn reached the new conversation'
             self.server.contexts.append('Harbor Steward' in json.dumps([request.get('instructions'), items]))
         reply = {'type': 'message', 'id': 'msg_trial', 'role': 'assistant', 'status': 'completed',
-                 'content': [{'type': 'output_text', 'text': 'Keyboard trial received.'}]}
+                 'content': [{'type': 'output_text', 'text': self.server.reply}]}
         events = [
             {'type': 'response.created', 'response': {'id': 'resp_trial', 'status': 'in_progress'}},
             {'type': 'response.output_item.done', 'output_index': 0, 'item': reply},
@@ -57,7 +63,7 @@ class Provider(BaseHTTPRequestHandler):
         pass
 
 
-def trial(root, model, count, entry, idle, first_turn, discover):
+def trial(root, model, count, entry, idle, first_turn, discover, clear):
     project_names = ['setup'] + [f'{mode}-{index}' for index in range(count) for mode in ('plain', 'managed')]
     if first_turn:
         project_names.append('first-key')
@@ -114,14 +120,15 @@ if (process.argv.slice(2, 5).join(' ') === 'manager terminal auto') {
                       + ''.join(f'[projects.{json.dumps(str(root / n))}]\ntrust_level="trusted"\n' for n in project_names))
     manager_ids = {}
 
-    def owns_thread(name):
+    def thread_id(name):
         directory = cockpit_home / 'managers' / manager_ids[name] / 'terminal'
         try:
             generation = json.loads((directory / 'current.json').read_text())
             owner = json.loads((directory / (generation + '.json')).read_text())
         except FileNotFoundError:
-            return False
-        return owner.get('projectId') == name and owner.get('threadId') and not owner.get('endedAt')
+            return None
+        if owner.get('projectId') == name and not owner.get('endedAt'):
+            return owner.get('threadId')
 
     def verify_fixture_hook(name):
         hooks = json.loads((root / name / '.codex/hooks.json').read_text())['hooks']
@@ -136,21 +143,63 @@ if (process.argv.slice(2, 5).join(' ') === 'manager terminal auto') {
         model.prompt = token
         run([*mux, 'send-keys', '-t', 'editor', 'Enter'])
         route = '/workspace/managers/' + manager_ids['first-key']
-        for _ in range(200):
-            pane = run([*mux, 'capture-pane', '-p', '-t', 'editor'])
-            if 'Keyboard trial received.' in pane:
-                rows = api(route + '/messages')['messages']
-                users = sum(row['kind'] == 'user' and row.get('text') == token for row in rows)
-                replies = sum(row['kind'] == 'assistant' and row.get('text') == 'Keyboard trial received.' for row in rows)
-                assert users <= 1 and replies <= 1
-                if users == replies == 1:
-                    break
-            time.sleep(.1)
-        else:
-            raise RuntimeError('First terminal turn did not reach both the terminal and cockpit')
+        def verify_exchange():
+            for _ in range(200):
+                pane = run([*mux, 'capture-pane', '-p', '-t', 'editor'])
+                if model.reply in pane:
+                    rows = api(route + '/messages')['messages']
+                    users = sum(row['kind'] == 'user' and row.get('text') == model.prompt for row in rows)
+                    replies = sum(row['kind'] == 'assistant' and row.get('text') == model.reply for row in rows)
+                    assert users <= 1 and replies <= 1
+                    if users == replies == 1:
+                        return rows
+                time.sleep(.1)
+            raise RuntimeError('Turn did not reach both the terminal and cockpit: ' + model.prompt)
+
+        verify_exchange()
         assert model.contexts == [True], 'First keyboard turn must carry the manager instructions once'
         print(json.dumps({'registeredAtTyping': registered_at_typing, 'firstTurnWithRole': True,
-                          'userMessages': users, 'assistantReplies': replies}), flush=True)
+                          'userMessages': 1, 'assistantReplies': 1}), flush=True)
+        if not clear:
+            return
+        previous = thread_id('first-key')
+        session = api(route + '/native-terminal')['projectSessionId']
+        assert previous and session
+        run([*mux, 'send-keys', '-t', 'editor', '-l', '/clear'])
+        time.sleep(.2)
+        run([*mux, 'send-keys', '-t', 'editor', 'Enter'])
+        for _ in range(200):
+            current = thread_id('first-key')
+            if current and current != previous:
+                break
+            time.sleep(.1)
+        else:
+            raise RuntimeError('/clear did not select a new project conversation')
+        assert api(route + '/native-terminal')['projectSessionId'] == session
+        draft = 'PrivateCedarDraft' + str(time.monotonic_ns())
+        run([*mux, 'send-keys', '-t', 'editor', '-l', draft])
+        for _ in range(100):
+            if draft in run([*mux, 'capture-pane', '-p', '-t', 'editor']):
+                break
+            time.sleep(.1)
+        else:
+            raise RuntimeError('The new conversation did not accept a draft')
+        model.private_draft = draft
+        model.cleared_prompt = token
+        model.prompt, model.reply = 'Check the new ledger', 'New conversation received.'
+        api(route + '/messages', {'text': model.prompt})
+        rows = verify_exchange()
+        assert not any(row.get('text') == draft for row in rows)
+        assert draft in run([*mux, 'capture-pane', '-p', '-t', 'editor'])
+        assert not model.draft_leaked, 'Cockpit request included the unsent terminal draft'
+        model.private_draft = None
+        model.prompt, model.reply = draft, 'Private draft received.'
+        run([*mux, 'send-keys', '-t', 'editor', 'Enter'])
+        rows = verify_exchange()
+        assert sum(row['kind'] == 'user' and row.get('text') == token for row in rows) == 1
+        assert model.contexts == [True, True, True]
+        print(json.dumps({'clearSelectedNewThread': True, 'sameTerminal': True, 'firstCockpitTurnWithRole': True,
+                          'draftPrivateUntilSubmitted': True}), flush=True)
 
     def measure(name, managed, warm=False):
         options = ['--sandbox', 'read-only', '--ask-for-approval', 'never']
@@ -176,7 +225,7 @@ if (process.argv.slice(2, 5).join(' ') === 'manager terminal auto') {
                     if name == 'first-key':
                         verify_first_turn(token, registered_at_typing)
                         return
-                    if managed and not owns_thread(name):
+                    if managed and not thread_id(name):
                         time.sleep(.035)
                         continue
                     if idle and managed and not warm:
@@ -222,7 +271,7 @@ if (process.argv.slice(2, 5).join(' ') === 'manager terminal auto') {
                 editable = any(line.strip().startswith('› ') for line in pane.splitlines()) and ('shortcuts' in pane or 'for agents' in pane)
                 if editable and not typed:
                     if name == 'first-key':
-                        registered_at_typing = bool(owns_thread(name))
+                        registered_at_typing = bool(thread_id(name))
                     run([*mux, 'send-keys', '-t', 'editor', '-l', token])
                     typed = True
                 time.sleep(.035)
@@ -308,6 +357,7 @@ if __name__ == '__main__':
     parser.add_argument('pairs', nargs='?', type=int, default=6)
     parser.add_argument('--discover', action='store_true')
     parser.add_argument('--first-turn', action='store_true')
+    parser.add_argument('--clear', action='store_true')
     parser.add_argument('--idle', action='store_true')
     parser.add_argument('--entry', type=Path, default=CHECKOUT / 'packages/cezar/dist/index.js')
     options = parser.parse_args(sys.argv[2:])
@@ -317,6 +367,10 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='cez-codex-startup-') as directory, ThreadingHTTPServer(('127.0.0.1', 0), Provider) as model:
         model.model_calls = 0
         model.prompt = None
+        model.reply = 'Keyboard trial received.'
+        model.cleared_prompt = None
+        model.private_draft = None
+        model.draft_leaked = False
         model.contexts = []
         threading.Thread(target=model.serve_forever, daemon=True).start()
-        trial(Path(directory), model, options.pairs, options.entry.resolve(strict=True), options.idle, options.first_turn, options.discover)
+        trial(Path(directory), model, options.pairs, options.entry.resolve(strict=True), options.idle, options.first_turn or options.clear, options.discover, options.clear)
