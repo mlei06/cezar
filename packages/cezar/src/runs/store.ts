@@ -402,7 +402,7 @@ export const runRecordSchema = z.object({
    */
   idleClosedAt: z.string().datetime().optional().catch(undefined),
   /** The manager whose `task create` started this run (spec 2026-10-31-managers). */
-  startedByManager: z.object({ id: z.string(), name: z.string() }).optional().catch(undefined),
+  startedByManager: z.object({ id: z.string(), name: z.string(), requestId: z.string().min(1).max(200).optional() }).optional().catch(undefined),
   /** Why a `cancelled` run was stopped and who stopped it, when the canceller said (`POST /runs/:id/cancel`). */
   cancelReason: z.string().optional(),
   cancelledBy: z.string().optional(),

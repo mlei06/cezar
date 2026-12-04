@@ -4350,6 +4350,53 @@ describe('ManagerEngine', () => {
     expect(prompt).toContain('Use a short plain header');
   });
 
+  describe('retried task creation', () => {
+    const input = { projectId: 'alpha', requestId: 'monthly-summary', task: 'Count the stores' };
+
+    it('returns one dispatch across a race and a restart, and refuses a changed brief under the same ID', async () => {
+      const engine = makeEngine();
+      const manager = await engine.create({ instructions: 'Lead', projects: ['alpha'], cronMinutes: 0 });
+      if ('error' in manager) throw manager;
+      const [first, second] = await Promise.all([engine.createTask(manager.id, input), engine.createTask(manager.id, input)]);
+      expect(first).toMatchObject({ runId: 'new-run' });
+      expect(second).toEqual(first);
+      store = new ManagerStore(() => undefined);
+      const restarted = makeEngine();
+      expect(await restarted.createTask(manager.id, input)).toEqual(first);
+      expect(await restarted.createTask(manager.id, { ...input, task: 'Change the stores' })).toMatchObject({ status: 409 });
+      expect(requests.filter(r => r.method === 'POST' && r.path.endsWith('/runs'))).toHaveLength(1);
+    });
+
+    it('recovers the admitted worker when its reply was lost and leaves an unconfirmed request pending', async () => {
+      const runs: RunRecord[] = [];
+      let admissions = 0;
+      const deps: Partial<ManagerEngineDeps> = {
+        projects: async () => [{ ...connected, runs: () => runs }],
+        request: async (path, init) => {
+          if (path.endsWith('/runs') && init?.method === 'POST') {
+            admissions++;
+            const { startedByManager } = JSON.parse(String(init.body));
+            runs.push({ id: 'accepted-worker', startedByManager, status: 'running', createdAt: new Date().toISOString(), steps: [] } as unknown as RunRecord);
+            return Response.json({ error: 'Response lost after admission' }, { status: 502 });
+          }
+          return Response.json({});
+        },
+      };
+      const engine = makeEngine(deps);
+      const manager = await engine.create({ instructions: 'Lead', projects: ['alpha'], cronMinutes: 0 });
+      if ('error' in manager) throw manager;
+      expect(await engine.createTask(manager.id, input)).toMatchObject({ status: 502 });
+      const admitted = runs.pop()!;
+      store = new ManagerStore(() => undefined);
+      const restarted = makeEngine(deps);
+      expect(await restarted.createTask(manager.id, input)).toMatchObject({ status: 409 });
+      runs.push(admitted);
+      expect(await restarted.createTask(manager.id, input)).toEqual({ projectId: 'alpha', runId: admitted.id });
+      expect(admissions).toBe(1);
+      expect(Object.values(store.state(manager.id).follows)).toContainEqual(expect.objectContaining({ created: true }));
+    });
+  });
+
   describe('task agent selection', () => {
     it('uses the project default at the threshold and the configured high model above it', async () => {
       const root = join(home, 'fixture-project');

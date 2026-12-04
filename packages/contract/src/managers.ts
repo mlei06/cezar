@@ -863,6 +863,7 @@ export type ManagerTaskEffort = z.infer<typeof managerTaskEffortSchema>;
 
 export const managerCreateTaskInputSchema = z.object({
   projectId: boundedId,
+  requestId: boundedId.optional(),
   /** Optional only when `fromMessage` carries the content. */
   task: z.string().trim().max(100_000).optional(),
   title: z.string().trim().min(1).max(200).optional(),

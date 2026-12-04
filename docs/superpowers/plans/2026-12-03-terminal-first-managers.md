@@ -483,6 +483,11 @@ A separate OpenCode trial lost power after the manager received a worker ID. The
 
 The manager’s worker ID is now written to the task index before queue admission. On Linux, the strict creation path flushes the file before rename and its parent directory afterwards. Boot recovery for an older damaged index reuses the manager’s saved task reference, checks for an active plan and posts one internal follow-up. Withdrawing that plan clears a queued recovery. A valid empty index, a paused project or a withdrawn plan does not start this recovery. [Worker admission](../../../packages/cezar/src/workflows/run.ts) · [Run index](../../../packages/cezar/src/runs/store.ts) · [Manager recovery](../../../packages/cezar/src/managers/engine.ts)
 
+A manager can identify one planned worker with `cez-manager task create --request-id <plan-id>.<step-id>`. Keep that ID when retrying the same brief. The request is recorded under the manager and project before the worker is started. A retry returns the existing worker. If the cockpit lost its reply, the manager repairs the link using the admitted run. When the run cannot be confirmed, the request remains pending for inspection. A different brief with the same ID is refused. Firstmate’s outcome backstop makes the same distinction between work that finished and a missing delivery record. [Firstmate outcome recovery fixture](https://github.com/kunchenguid/firstmate/blob/23e5584714e6765cc223a1740d385d0e85f8ad8e/tests/fm-wake-drain-outcome-backstop.test.sh)
+
+Run `python3 packages/cezar/test/native/task-dispatch.py --run` on Linux. The fixture kills the cockpit after the worker has been admitted and before its reply is saved. After restart, two simultaneous CLI retries returned the original ID, the project had one worker, and a changed brief under the same ID was refused. The worker uses Cezar's local dry-run provider.
+
+
 ### Run the existing regression suites locally
 
 From the candidate checkout with its dependencies installed, run these as regression checks before the live trials. Use an isolated Cezar home for the running service and fixture projects. The commands exercise the existing suites. Add the new failure cases described in each phase to the owning suites.

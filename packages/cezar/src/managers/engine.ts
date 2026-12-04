@@ -1,3 +1,4 @@
+import { withTaskRequest } from './task-request.ts';
 import { readRunIndexDiagnostic } from '../runs/run-index.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, writeFileSync } from 'node:fs';
@@ -204,6 +205,8 @@ import type { RestartGate } from '../workspace/restart-gate.ts';
  * The manager turn engine (spec 2026-10-31-managers § Turns, § Watching, § Safety). One turn per
  * manager at a time, each a single resumed agent session, so a manager costs nothing while idle.
  */
+
+type RetriedTaskAgent = { runner?: string; agentProfile?: string; allowed: boolean };
 
 export type ManagerRefusal = { error: string; status: 400 | 403 | 404 | 409 | 502 };
 
@@ -4349,9 +4352,25 @@ export class ManagerEngine {
   }
 
   /** `retry`: the task being retried — its pair ranks first while still allowed, and its model and effort stay only on its runner. */
-  async createTask(id: string, input: ManagerCreateTaskInput, retry?: { runner?: string; agentProfile?: string; allowed: boolean }): Promise<ManagerCreateTaskResponse | ManagerRefusal> {
+  async createTask(id: string, input: ManagerCreateTaskInput, retry?: RetriedTaskAgent): Promise<ManagerCreateTaskResponse | ManagerRefusal> {
     const scope = await this.toolScope(id, input.projectId, true);
     if ('error' in scope) return scope;
+    if (!input.requestId) return this.startManagerTask(id, input, scope, retry);
+    return withTaskRequest(this.deps.store.dir(id), input.requestId, input, () => {
+      const run = scope.source?.runs().find(candidate => candidate.startedByManager?.id === id
+        && candidate.startedByManager.requestId === input.requestId);
+      if (!run) return undefined;
+      // Authorship survives an explicit unfollow. Repair only a dispatch whose bookkeeping never finished.
+      if (!Object.hasOwn(this.deps.store.state(id).created, followKey(input.projectId, run.id))) {
+        this.recordFollow(id, input.projectId, run.id, run.createdAt, true);
+      }
+      this.rememberTaskSource(id, input.projectId, run.id);
+      return { projectId: input.projectId, runId: run.id };
+    }, reserve => this.startManagerTask(id, input, scope, retry, reserve));
+  }
+
+  private async startManagerTask(id: string, input: ManagerCreateTaskInput, scope: { manager: Manager; source?: ManagerProjectSource },
+    retry?: RetriedTaskAgent, reserve?: () => Promise<void>): Promise<ManagerCreateTaskResponse | ManagerRefusal> {
     const readOnly = managerAccessOf(scope.manager, input.projectId) === 'read';
     if (readOnly) {
       if (input.dispatch || (input.workflow && input.workflow !== 'quick-task')) {
@@ -4545,6 +4564,7 @@ export class ManagerEngine {
     const dispatch = input.dispatch === true && !dispatchIgnored;
     // Before the request: anything the run does after it starts is news to this manager.
     const followedAt = this.iso();
+    if (reserve) await reserve();
     const response = await this.forward(`${prefix}/runs`, {
       method: 'POST',
       body: {
@@ -4560,7 +4580,7 @@ export class ManagerEngine {
         ...(dispatch ? { dispatch: {} } : {}),
         ...(input.secrets !== undefined ? { secrets: input.secrets } : {}),
         ...(input.budget !== undefined ? { budget: input.budget } : {}),
-        startedByManager: { id: scope.manager.id, name: scope.manager.name },
+        startedByManager: { id: scope.manager.id, name: scope.manager.name, ...(input.requestId ? { requestId: input.requestId } : {}) },
         managerAgent: {
           note: agentNote.slice(0, 500),
           ...(fallback ? { fallback: fallback.slice(0, 10) } : {}),

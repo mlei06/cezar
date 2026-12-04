@@ -136,6 +136,7 @@ Starts a task.
   --project <id>     the project (required unless only one is connected)
   --title <t>        its title
   --workflow <w>     a workflow name (default quick-task); see cez manager workflows
+  --request-id <id>  reuse this ID for retries of the same planned task
   --artifact <id>    stage a published project file (repeatable)
   --secrets <names>  comma-separated agent secret names; pass an empty string for none
   --budget-usd <n>   record a positive USD budget
@@ -660,7 +661,7 @@ export async function runManagerCommand(
         const [sub, ...taskArgs] = rest;
         if (sub === 'create') {
           const { values, positionals } = parse('task create', taskArgs, {
-            project: { type: 'string' }, title: { type: 'string' }, workflow: { type: 'string' },
+            project: { type: 'string' }, title: { type: 'string' }, workflow: { type: 'string' }, 'request-id': { type: 'string' },
             runner: { type: 'string' }, account: { type: 'string' }, model: { type: 'string' }, effort: { type: 'string' }, dispatch: { type: 'boolean' },
             artifact: { type: 'string', multiple: true }, skill: { type: 'string' }, secrets: { type: 'string' },
             'budget-usd': { type: 'string' }, 'budget-tokens': { type: 'string' }, 'budget-minutes': { type: 'string' },
@@ -688,6 +689,7 @@ export async function runManagerCommand(
               projectId: project.projectId,
               ...(task ? { task } : {}),
               ...content,
+              ...(values['request-id'] !== undefined ? { requestId: values['request-id'] } : {}),
               ...(values.artifact?.length ? { artifactIds: values.artifact } : {}),
               ...(values.title ? { title: values.title } : {}),
               ...(values.workflow ? { workflow: values.workflow } : {}),
