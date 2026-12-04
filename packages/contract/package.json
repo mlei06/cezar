@@ -6,6 +6,8 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./health": "./src/health.ts",
+    "./terminal": "./src/terminal.ts",
     "./package.json": "./package.json"
   },
   "files": [

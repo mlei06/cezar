@@ -8,7 +8,7 @@
  * This package is the exception, because it is PUBLISHED. `workspace/migrations.ts` imports
  * `workspaceUiStateSchema` — a zod value, not a type — so the installed CLI resolves the contract
  * at runtime, and a tarball naming a package npm has never seen would fail on install. So the
- * build folds it in: esbuild compiles the contract's source to one ESM file under `dist/contract/`,
+ * build folds it in. esbuild places its shared ESM modules under `dist/contract/`,
  * `tsc` emits its declarations beside it, and the emitted references are repointed at both.
  *
  * Nothing is copied at the SOURCE level — the package graph still states the dependency, and this
@@ -34,9 +34,9 @@ import { build } from 'esbuild';
 const here = dirname(fileURLToPath(import.meta.url));
 const dist = join(here, '..', 'dist');
 const contractRoot = join(here, '..', '..', 'contract');
-const entry = join(contractRoot, 'src', 'index.ts');
+const modules = ['index', 'health', 'terminal'];
 const outdir = join(dist, 'contract');
-const SPEC = /(['"])@open-mercato\/cezar-contract\1/g;
+const SPEC = /(['"])@open-mercato\/cezar-contract(?:\/(health|terminal))?\1/g;
 
 /** Emitted files that name the package — the copy happens only if it is really used. */
 const referrers = [];
@@ -62,8 +62,9 @@ if (referrers.length === 0) {
 // `zod` stays external: it is a real dependency of this package, so npm resolves it normally and
 // the tarball does not carry a second copy.
 await build({
-  entryPoints: [entry],
-  outfile: join(outdir, 'index.js'),
+  entryPoints: modules.map(name => join(contractRoot, 'src', name + '.ts')),
+  splitting: true,
+  outdir,
   bundle: true,
   format: 'esm',
   platform: 'neutral',
@@ -81,8 +82,7 @@ const tscBin = join(dirname(tsManifest), require_(tsManifest).bin.tsc);
 
 // The declarations for the bundle above. `tsc` mirrors `src/**` into `outdir`, so `index.d.ts`
 // lands beside `index.js` and its relative siblings (`./health.js` → `./health.d.ts`) resolve as
-// TypeScript expects. Those siblings have no runtime twin, which is correct: the bundle is
-// self-contained and nothing imports those paths at runtime.
+// TypeScript expects. The terminal launcher imports only the health and terminal entry points.
 execFileSync(
   process.execPath,
   [
@@ -99,14 +99,15 @@ execFileSync(
   ],
   { stdio: 'inherit' },
 );
-if (!existsSync(join(outdir, 'index.d.ts'))) {
-  console.error('inline-contract: tsc emitted no index.d.ts — the bundled contract would ship untyped');
-  process.exit(1);
+for (const name of modules) {
+  if (!existsSync(join(outdir, name + '.d.ts'))) throw new Error(`Missing declaration for bundled contract module ${name}.`);
 }
 
 for (const p of referrers) {
-  let rel = relative(dirname(p), join(outdir, 'index.js')).replaceAll('\\', '/');
-  if (!rel.startsWith('.')) rel = `./${rel}`;
-  writeFileSync(p, readFileSync(p, 'utf8').replace(SPEC, `'${rel}'`), 'utf8');
+  const source = readFileSync(p, 'utf8').replace(SPEC, (_, quote, module) => {
+    const rel = relative(dirname(p), join(outdir, (module ?? 'index') + '.js')).replaceAll('\\', '/');
+    return quote + (rel.startsWith('.') ? rel : './' + rel) + quote;
+  });
+  writeFileSync(p, source, 'utf8');
 }
 console.log(`inline-contract ok — contract bundled with declarations, ${referrers.length} file(s) repointed`);

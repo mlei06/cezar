@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { chmod, mkdir, readdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { healthResponseSchema } from '@open-mercato/cezar-contract';
+import { healthResponseSchema } from '@open-mercato/cezar-contract/health';
 import { z } from 'zod';
 import { apiOrigin } from '../api-origin.ts';
 import { assertCezarHomeWriteIsSandboxed, cezarHomeDir } from '../paths.ts';

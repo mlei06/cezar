@@ -1,5 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { terminalOutputSchema, terminalSessionSchema } from '@open-mercato/cezar-contract';
+import { terminalOutputSchema, terminalSessionSchema } from '@open-mercato/cezar-contract/terminal';
 import { z } from 'zod';
 
 const connection = z.discriminatedUnion('kind', [

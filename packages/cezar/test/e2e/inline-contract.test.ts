@@ -6,7 +6,7 @@ import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
 const execFile = promisify(execFileCallback);
@@ -36,7 +36,7 @@ async function referrers(): Promise<{ file: string; specifier: string }[]> {
       if (item.isDirectory()) {
         if (path !== join(dist, 'contract')) await walk(path);
       } else if (/\.(js|d\.ts)$/.test(item.name)) {
-        for (const match of (await readFile(path, 'utf8')).matchAll(/'([^']*contract\/index\.js)'/g)) {
+        for (const match of (await readFile(path, 'utf8')).matchAll(/'([^']*contract\/(?:index|health|terminal)\.js)'/g)) {
           found.push({ file: path, specifier: match[1] as string });
         }
       }
@@ -54,6 +54,15 @@ test('the build repointed something — otherwise every assertion below is vacuo
     'no dist file names ./contract/index.js. Either the contract is published now (delete ' +
       'scripts/inline-contract.mjs and this suite) or the repointing silently stopped working.',
   );
+});
+
+test('the packaged terminal launcher and server share the same response schemas', async () => {
+  const load = (entry: string) => import(pathToFileURL(join(dist, 'contract', entry + '.js')).href);
+  const [all, health, terminal] = await Promise.all(['index', 'health', 'terminal'].map(load));
+  assert.ok(health.healthResponseSchema && terminal.terminalSessionSchema && terminal.terminalOutputSchema);
+  assert.equal(health.healthResponseSchema, all.healthResponseSchema);
+  assert.equal(terminal.terminalSessionSchema, all.terminalSessionSchema);
+  assert.equal(terminal.terminalOutputSchema, all.terminalOutputSchema);
 });
 
 test('the bundled contract ships declarations, not just JavaScript', async () => {

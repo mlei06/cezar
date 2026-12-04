@@ -1,5 +1,5 @@
 import { readdir } from 'node:fs/promises';
-import { isLoopbackHostHeader } from '../server/capabilities.ts';
+import { isLoopbackHostHeader } from '../loopback-host.ts';
 
 export function localOrigin(value: string | undefined): string | undefined {
   try {

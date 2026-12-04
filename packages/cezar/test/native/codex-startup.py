@@ -3,6 +3,7 @@
 Build the server and web app, then run: python3 packages/cezar/test/native/codex-startup.py --run
 An optional positive pair count defaults to six. Both launches share the daemon, trust state and model.
 Reports first visible keystroke and time until the project thread is also registered.
+Add --cold-daemon to stop and verify the disposable native daemon before each measured launch.
 Add --discover to let the interactive shell find the running cockpit from its registered instance.
 Add --first-turn to submit a first keyboard request in a fresh manager after timing finishes.
 Add --clear to test the first cockpit request and a private keyboard draft after native /clear.
@@ -65,7 +66,7 @@ class Provider(BaseHTTPRequestHandler):
         pass
 
 
-def trial(root, model, count, entry, idle, first_turn, discover, clear):
+def trial(root, model, count, entry, idle, first_turn, discover, clear, cold_daemon):
     project_names = ['setup'] + [f'{mode}-{index}' for index in range(count) for mode in ('plain', 'managed')]
     if first_turn:
         project_names.append('first-key')
@@ -213,6 +214,10 @@ if (process.argv.slice(2, 5).join(' ') === 'manager terminal auto') {
             command = ['env', 'NODE_OPTIONS=--import=' + str(observer), 'CEZ_FIXTURE_READS=' + str(reads), *command]
         if discover:
             command = ['env', '-u', 'CEZ_API_URL', *command]
+        if cold_daemon and not warm:
+            run([codex, 'app-server', 'daemon', 'stop'], check=False)
+            probe = subprocess.run([codex, 'app-server', 'daemon', 'version'], env=env, capture_output=True, timeout=10)
+            assert probe.returncode != 0, 'The disposable Codex daemon was still running'
         token = 'CedarDraft' + str(time.monotonic_ns())
         started = time.monotonic()
         run([*mux, 'new-session', '-d', '-s', 'editor', '-x', '120', '-y', '34', '-c', root / name, shlex.join(command + options)])
@@ -280,7 +285,15 @@ if (process.argv.slice(2, 5).join(' ') === 'manager terminal auto') {
                     run([*mux, 'send-keys', '-t', 'editor', '-l', token])
                     typed = True
                 time.sleep(.035)
-            raise RuntimeError('Timed out waiting for the editable composer in ' + name)
+            if managed:
+                terminal = api('/workspace/managers/' + manager_ids[name] + '/native-terminal')
+                directory = cockpit_home / 'managers' / manager_ids[name] / 'terminal'
+                snapshots = [json.loads(path.read_text()) for path in directory.glob('*.json') if path.stem != 'current']
+                print(json.dumps({'project': name, 'typed': typed, 'visible': token in pane,
+                                  'nativeSession': terminal.get('projectSessionId'),
+                                  'owners': [{key: row.get(key) for key in ('projectId', 'threadId', 'endedAt', 'pid')}
+                                             for row in snapshots if isinstance(row, dict) and 'generation' in row]}), flush=True)
+            raise RuntimeError('Timed out waiting for an editable, registered terminal in ' + name + '\n' + pane[-1800:])
         finally:
             if typed:
                 run([*mux, 'send-keys', '-t', 'editor', 'C-u'])
@@ -336,7 +349,7 @@ if (process.argv.slice(2, 5).join(' ') === 'manager terminal auto') {
                     print(json.dumps({'pair': index + 1, 'firstKeyMs': {k: v[0] for k, v in pair.items()},
                                       'milliseconds': {k: v[1] for k, v in pair.items()}}), flush=True)
                 assert model.model_calls == 0, f'Startup made {model.model_calls} provider requests'
-                print(json.dumps({'version': run([codex, '--version']).strip(), 'pairs': count, 'modelRequests': model.model_calls,
+                print(json.dumps({'version': run([codex, '--version']).strip(), 'pairs': count, 'coldDaemon': cold_daemon, 'modelRequests': model.model_calls,
                       'medianFirstKeyAddedMs': statistics.median(row['managed'][0] - row['plain'][0] for row in pairs),
                       'medianAddedMs': statistics.median(row['managed'][1] - row['plain'][1] for row in pairs)}))
                 if first_turn:
@@ -364,6 +377,7 @@ if __name__ == '__main__':
     parser.add_argument('--first-turn', action='store_true')
     parser.add_argument('--clear', action='store_true')
     parser.add_argument('--idle', action='store_true')
+    parser.add_argument('--cold-daemon', action='store_true')
     parser.add_argument('--entry', type=Path, default=CHECKOUT / 'packages/cezar/dist/index.js')
     options = parser.parse_args(sys.argv[2:])
     if options.pairs < 1:
@@ -378,4 +392,4 @@ if __name__ == '__main__':
         model.draft_leaked = False
         model.contexts = []
         threading.Thread(target=model.serve_forever, daemon=True).start()
-        trial(Path(directory), model, options.pairs, options.entry.resolve(strict=True), options.idle, options.first_turn or options.clear, options.discover, options.clear)
+        trial(Path(directory), model, options.pairs, options.entry.resolve(strict=True), options.idle, options.first_turn or options.clear, options.discover, options.clear, options.cold_daemon)
