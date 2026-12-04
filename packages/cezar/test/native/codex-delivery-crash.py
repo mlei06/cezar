@@ -4,6 +4,7 @@ Pass shell-options to launch Codex from an enrolled shell with native model and 
 Pass offline-account to open a named-account manager with the cockpit stopped and a different shell account.
 Pass --opencode model-reset to exercise model selection across a native /new.
 Pass visibility to send a first cockpit message and measure subsequent terminal submissions in Chromium.
+Pass service-outage for a temporary HTTP 503 during a worker follow-up with the cockpit restarted during backoff.
 Pass quota for an installed Codex turn rejected by a loopback usage limit while processing a worker report.
 Real cockpit, PTYs and local provider daemon. The isolated loopback Responses fixture starts a worker
 through Codex's shell tool. Each invocation appends the actual attachment bytes once.
@@ -74,9 +75,15 @@ class Responses(BaseHTTPRequestHandler):
         contents = request['input']
         last = max((i for i, item in enumerate(contents) if item.get('role') == 'user'), default=-1)
         user = '\n'.join(v.get('text', '') for v in contents[last].get('content', [])) if last >= 0 else ''
-        if self.server.quota_trial and 'ORDER-CHECK-772' in user and request.get('text', {}).get('format', {}).get('type') != 'json_schema':
+        if self.server.followup_failure and 'ORDER-CHECK-772' in user and request.get('text', {}).get('format', {}).get('type') != 'json_schema':
             self.server.worker_attempts.append(time.time())
-            if len(self.server.worker_attempts) == 1 or time.time() < self.server.reset_at:
+            if self.server.followup_failure == 'service-outage' and len(self.server.worker_attempts) == 1:
+                self.send_response(503)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(b'{"error":{"type":"server_error","message":"Temporary outage"}}')
+                return
+            if self.server.followup_failure == 'quota' and (len(self.server.worker_attempts) == 1 or time.time() < self.server.reset_at):
                 if not self.server.reset_at:
                     self.server.reset_at = int(time.time()) + 45
                 self.send_response(429)
@@ -205,7 +212,8 @@ def trial(root, boundary, model, runner):
     run('git', 'init', '-q')
     (home / 'config.json').write_text(json.dumps({'projects': [{'id': 'sales', 'name': 'Sales', 'root': str(project)}]}))
     if runner == 'codex':
-        sandbox = 'sandbox_mode="read-only"\n' if boundary in ('visibility', 'quota', 'shell-options', 'offline-account') else ''
+        sandbox = 'sandbox_mode="read-only"\n' if boundary in ('visibility', 'quota', 'service-outage', 'shell-options', 'offline-account') else ''
+        provider_options = 'request_max_retries=0\nstream_max_retries=0\n' if boundary == 'service-outage' else ''
         (codex / 'config.toml').write_text(f'''{sandbox}model_provider="fixture"
 check_for_update_on_startup=false
 model="gpt-6.2-sol"
@@ -221,7 +229,7 @@ screen_reader_detection_done=true
 [tui.model_availability_nux]
 "gpt-6.1-sol" = 2
 [model_providers.fixture]
-name="Loopback fixture"
+{provider_options}name="Loopback fixture"
 base_url="http://127.0.0.1:{model.server_port}/v1"
 wire_api="responses"
 requires_openai_auth=false
@@ -249,7 +257,7 @@ requires_openai_auth=false
     model.turn_selections = set()
     model.user_models = []
     model.priced = boundary == 'model-reset'
-    model.quota_trial = boundary == 'quota'
+    model.followup_failure = boundary if boundary in ('quota', 'service-outage') else None
     model.worker_attempts = []
     model.reset_at = 0
     with socket.socket() as s:
@@ -298,7 +306,7 @@ requires_openai_auth=false
         return {**saved, 'threadId': saved['sessionId']}
     try:
         if runner == 'codex': run('codex', 'app-server', 'daemon', 'start')
-        start(boundary not in ('visibility', 'quota', 'model-reset', 'shell-options', 'offline-account'))
+        start(boundary not in ('visibility', 'quota', 'service-outage', 'model-reset', 'shell-options', 'offline-account'))
         selection = {'model': 'gpt-6.2-astra', 'effort': 'medium'} if runner == 'codex' and boundary in ('visibility', 'shell-options') else {}
         if boundary == 'offline-account':
             named = root / 'work-account'
@@ -403,7 +411,7 @@ requires_openai_auth=false
             print(json.dumps({'turns': 2, 'model': 'manager-choice', 'sameManagerAfterReset': True,
                               'reportedUsd': expected, 'extraModelRequests': 0, 'hiddenCostChecked': True}), flush=True)
             return
-        if boundary == 'quota':
+        if boundary in ('quota', 'service-outage'):
             open_from_chat(call, route, runner, project)
             cockpit.terminate()
             cockpit.wait(timeout=15)
@@ -418,7 +426,7 @@ requires_openai_auth=false
             def held():
                 wake = json.loads(saved.read_text()).get('terminalWake', {})
                 return wake if wake.get('retryAt') else None
-            pending = wait('usage limit and original worker receipt', held, 100)
+            pending = wait('provider retry time and original worker receipt', held, 100)
             assert len(model.worker_attempts) == 1
             cockpit.terminate()
             cockpit.wait(timeout=15)
@@ -431,8 +439,12 @@ requires_openai_auth=false
             assert len(model.worker_attempts) == 2
             assert model.worker_attempts[1] >= model.reset_at and model.worker_attempts[1] >= pending['retryAt'] / 1000
             notices = [m for m in call(route + '/messages')['messages'] if m['kind'] == 'notice' and 'account usage limit' in m.get('text', '')]
-            assert len(notices) == 1
-            print(json.dumps({'workerReports':1, 'attemptsBeforeReset':1, 'attemptsAfterReset':1, 'notices':1, 'restart':True}), flush=True)
+            assert len(notices) == (1 if boundary == 'quota' else 0)
+            if boundary == 'service-outage':
+                assert pending['serviceFailures'] == 1
+                assert not any(m['id'].startswith('terminal-failure:') for m in call(route + '/messages')['messages'])
+            print(json.dumps({'workerReports':1, 'failure':boundary, 'attemptsBeforeRetry':1, 'attemptsAfterRetry':1,
+                              'notices':len(notices), 'restart':True}), flush=True)
             return
         if runner == 'codex':
             tmux('new-session', '-d', '-s', 'owner', '-x', '140', '-y', '40',
@@ -617,7 +629,7 @@ if __name__ == '__main__':
     subprocess.run(['ip','link','set','lo','up'], check=True)
     runner = 'opencode' if '--opencode' in sys.argv else 'codex'
     for cut in [arg for arg in sys.argv[2:] if arg != '--opencode'] or ['queued','accepted']:
-        assert cut in ('queued','submitting','accepted','visibility') or (cut in ('quota', 'shell-options', 'offline-account') and runner == 'codex') or (cut == 'model-reset' and runner == 'opencode')
+        assert cut in ('queued','submitting','accepted','visibility') or (cut in ('quota', 'service-outage', 'shell-options', 'offline-account') and runner == 'codex') or (cut == 'model-reset' and runner == 'opencode')
         with tempfile.TemporaryDirectory(prefix='cez-t5-') as directory, ThreadingHTTPServer(('127.0.0.1',0), OpenCodeChat if runner == 'opencode' else Responses) as model:
             threading.Thread(target=model.serve_forever,daemon=True).start()
             trial(Path(directory), cut, model, runner)

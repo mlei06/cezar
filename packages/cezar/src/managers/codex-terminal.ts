@@ -25,6 +25,7 @@ const queuedPage = z.object({
   data: z.array(z.object({ id: z.string(), clientUserMessageId: z.string() })), nextCursor: z.string().nullable(),
 });
 const quotaError = z.object({ codexErrorInfo: z.literal('usageLimitExceeded'), message: z.string().optional() });
+const unavailableError = z.object({ codexErrorInfo: z.object({ httpConnectionFailed: z.object({ httpStatusCode: z.literal(503) }) }) });
 const turnPage = z.object({
   data: z.array(z.object({ id: z.string(), status: z.string(), items: z.array(z.unknown()),
     itemsView: z.unknown().optional(), error: z.unknown().optional(),
@@ -171,13 +172,15 @@ export class CodexTerminal {
       completedTurns: page.data.filter(turn => turn.status === 'completed').map(turn => turn.id),
       failedTurns: page.data.filter(turn => turn.status === 'failed').map(turn => {
         const quota = quotaError.safeParse(turn.error);
+        const unavailable = unavailableError.safeParse(turn.error).success;
         const input = turn.itemsView === 'full' && turn.items.length === 1 ? userMessage.safeParse(turn.items[0]) : undefined;
         const failedAt = turn.completedAt === undefined ? undefined : turn.completedAt * 1000;
         const reset = failedAt && quota.success ? parseUsageLimit(quota.data.message, failedAt)?.resetAt.getTime() : undefined;
         // Only a turn with a single identified user input can prove there was no assistant or tool activity.
-        const retry = input?.success && input.data.clientId && reset && failedAt && reset > failedAt
-          ? { clientId: input.data.clientId, at: reset } : undefined;
-        return { id: turn.id, usageLimited: quota.success, retry };
+        const resetInFuture = reset !== undefined && failedAt !== undefined && reset > failedAt;
+        const retryAt = resetInFuture ? reset : unavailable ? failedAt : undefined;
+        const retry = input?.success && input.data.clientId && retryAt ? { clientId: input.data.clientId, at: retryAt } : undefined;
+        return { id: turn.id, usageLimited: quota.success, unavailable, retry };
       }),
       turnIds: page.data.map(turn => turn.id),
     };

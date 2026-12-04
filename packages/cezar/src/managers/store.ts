@@ -100,6 +100,7 @@ const stateSchema = z
       job: z.object({ id: z.string(), name: z.string(), runAt: z.string() }).optional(),
       status: z.enum(['queued', 'submitting', 'accepted', 'uncertain']), threadId: z.string().optional(),
       receiptId: z.string().optional(), turnId: z.string().optional(), retryAt: z.number().finite().positive().optional(),
+      serviceFailures: z.number().int().nonnegative().optional(),
     }).optional(),
     /** The MCP servers the last Claude session reported (spec 2026-11-12-manager-connectors). */
     connectors: z

@@ -135,10 +135,14 @@ linux('elects one manager and keeps its generation across native resets', () => 
   expect(liveTerminalOwner(store.dir(id))).toBeUndefined();
 });
 
-linux('retains the delivery receipt and shows a failed turn once across a reconnect', async () => {
+linux.each([
+  { errorInfo: 'usageLimitExceeded', expected: 'account usage limit' },
+  { errorInfo: { httpConnectionFailed: { httpStatusCode: 503 } }, expected: 'stopped before finishing' },
+])('retains the client receipt and shows a failed turn once ($expected)', async ({ errorInfo, expected }) => {
   const clientId = chat('Check the report.');
   await sync();
-  turns.push({ id: 'failed-turn', status: 'failed', error: { codexErrorInfo: 'usageLimitExceeded', message: 'private provider diagnostic' },
+  turns.push({ id: 'failed-turn', status: 'failed', itemsView: 'full', completedAt: Math.floor(Date.now() / 1000),
+    error: { codexErrorInfo: errorInfo, message: 'private provider diagnostic' },
     items: [{ type: 'userMessage', id: 'native-user', clientId, content: [{ type: 'text', text: 'Check the report.' }] }] });
   await sync();
   store = new ManagerStore();
@@ -146,7 +150,7 @@ linux('retains the delivery receipt and shows a failed turn once across a reconn
   expect(store.message(id, clientId)).toMatchObject({ terminalDelivery: { status: 'delivered' } });
   const notices = store.messages(id).filter(message => message.kind === 'notice');
   expect(notices).toHaveLength(1);
-  expect(notices[0]?.text).toContain('account usage limit');
+  expect(notices[0]?.text).toContain(expected);
   expect(JSON.stringify(store.messages(id))).not.toContain('private provider diagnostic');
   expect(queued.map(receipt => receipt.clientUserMessageId)).toEqual([clientId]);
 });
@@ -181,6 +185,47 @@ linux.each([
   expect(queued).toHaveLength(retries ? 2 : 1);
   expect(store.state(id).followups.map(entry => entry.ledger)).toEqual([ledger]);
   if (retries) expect(queued[1]?.clientUserMessageId).not.toBe(wakeId);
+});
+
+linux.each([
+  { statusCode: 503, acted: false, retries: true },
+  { statusCode: 503, acted: true, retries: false },
+  { statusCode: 403, acted: false, retries: false },
+])('recovers an untouched worker report across a provider outage (HTTP $statusCode, tool activity $acted)', async ({ statusCode, acted, retries }) => {
+  const ledger = 'sales/report:done';
+  const wakeId = randomUUID();
+  const started = Date.UTC(2026, 10, 25, 9);
+  let clock = started;
+  const poll = () => syncTerminalDelivery(store, id, message => store.persistMessage(id, message), undefined, () => true, () => clock);
+  store.updateState(id, state => ({ ...state, followups: [{ ledger, line: 'Check the report.' }], terminalWake: {
+    id: wakeId, ledgers: [ledger], text: 'Check the report.', generation: owner.generation, status: 'queued',
+  } }));
+  await poll();
+  for (const delay of [30_000, 60_000, 120_000, 240_000, 480_000, 900_000, 900_000]) {
+    const clientId = queued.at(-1)!.clientUserMessageId;
+    turns.unshift({ id: 'failed-' + clientId, status: 'failed', itemsView: 'full', completedAt: clock / 1000,
+      error: { codexErrorInfo: { httpConnectionFailed: { httpStatusCode: statusCode } } },
+      items: [{ type: 'userMessage', id: 'input-' + clientId, clientId, content: [{ type: 'text', text: 'Check the report.' }] },
+        ...(acted ? [{ type: 'commandExecution', id: 'tool' }] : [])] });
+    await poll();
+    if (!retries) {
+      expect(store.state(id).terminalWake?.retryAt).toBeUndefined();
+      expect(queued).toHaveLength(1);
+      return;
+    }
+    expect(store.state(id).terminalWake?.retryAt).toBe(clock + delay);
+    store = new ManagerStore();
+    clock += delay - 1000;
+    await poll();
+    expect(queued.at(-1)!.clientUserMessageId).toBe(clientId);
+    clock += 1000;
+    await poll();
+    await poll();
+    expect(queued.at(-1)!.clientUserMessageId).not.toBe(clientId);
+  }
+  expect(queued).toHaveLength(8);
+  expect(store.messages(id).filter(message => message.kind === 'notice')).toHaveLength(0);
+  expect(store.state(id).followups.map(entry => entry.ledger)).toEqual([ledger]);
 });
 
 linux('reconciles a lost receipt after restart and projects a single reply, excluding tool output', async () => {

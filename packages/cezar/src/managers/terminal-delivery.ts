@@ -84,13 +84,13 @@ export async function syncTerminalDelivery(
       publish({ ...message, terminalDelivery: { ...message.terminalDelivery!, ...changes } });
     };
     const wakeFile = (clientId: string) => join(dir, 'terminal', 'wakes', clientId + '.json');
-    const jobTurns = new Map<string, string>();
+    const wakeTurns = new Map<string, string | undefined>();
     let prepared: Promise<void> | undefined;
     const project = async (sourceThread: string, native: CodexTerminalMessage) => {
       verifyOwner();
       if (native.clientId && z.string().uuid().safeParse(native.clientId).success && existsSync(wakeFile(native.clientId))) {
         const receipt = z.object({ jobName: z.string().optional() }).parse(JSON.parse(readFileSync(wakeFile(native.clientId), 'utf8')));
-        if (receipt.jobName) jobTurns.set(sourceThread + ':' + native.turnId, receipt.jobName);
+        wakeTurns.set(sourceThread + ':' + native.turnId, receipt.jobName);
         const state = store.state(id);
         if (state.terminalWake?.id === native.clientId && state.terminalWake.turnId !== native.turnId) {
           store.updateState(id, active => active.terminalWake?.id === native.clientId
@@ -110,7 +110,7 @@ export async function syncTerminalDelivery(
       await prepared;
       verifyOwner();
       const base = { id: key, at: existing?.at ?? new Date().toISOString(), seq: existing?.seq ?? store.nextSeq(id), text: native.text };
-      const jobName = jobTurns.get(sourceThread + ':' + native.turnId);
+      const jobName = wakeTurns.get(sourceThread + ':' + native.turnId);
       publish(native.kind === 'user' ? { ...base, kind: 'user' }
         : { ...base, kind: 'assistant', turn: jobName ? 'job' : 'chat', ...(jobName ? { jobName } : {}), streaming: false, commands: [] });
     };
@@ -138,9 +138,15 @@ export async function syncTerminalDelivery(
             const retry = failure.retry;
             if (retry && wake?.id === retry.clientId && wake.threadId === sourceThread && wake.turnId === turn && wake.retryAt === undefined) {
               verifyOwner();
+              const failures = wake.serviceFailures ?? 0;
+              // Back off from 30 seconds to 15 minutes while keeping the original work pending.
+              const delay = failure.unavailable ? Math.min(15 * 60_000, 30_000 * 2 ** Math.min(failures, 5)) : 0;
+              const backoff = failure.unavailable ? { serviceFailures: failures + 1 } : {};
               store.updateState(id, state => state.terminalWake?.id === wake.id
-                ? { ...state, terminalWake: { ...state.terminalWake, retryAt: retry.at } } : state);
+                ? { ...state, terminalWake: { ...state.terminalWake, retryAt: retry.at + delay, ...backoff } } : state);
             }
+            // Temporary outages on untouched worker reports recover silently. Client messages and partial turns still get a notice.
+            if (failure.unavailable && retry && wakeTurns.has(sourceThread + ':' + turn)) continue;
             const key = 'terminal-failure:' + sourceThread + ':' + turn;
             if (!store.message(id, key)) {
               verifyOwner();
