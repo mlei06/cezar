@@ -1,5 +1,6 @@
 """Linux T5. Run this file with --run using Node, tsx, ip, tmux and the local Codex CLI.
 Add --opencode for the managed OpenCode PTY. Pass submitting to test loss of evidence before the native RPC.
+Pass shell-options to launch Codex from an enrolled shell with native model and effort arguments.
 Pass --opencode model-reset to exercise model selection across a native /new.
 Pass visibility to send a first cockpit message and measure subsequent terminal submissions in Chromium.
 Pass quota for an installed Codex turn rejected by a loopback usage limit while processing a worker report.
@@ -155,9 +156,9 @@ else:
     return polls, passing
 
 
-def open_from_chat(call, route, runner, project):
+def open_from_chat(call, route, runner, project, *, existing=False):
     prompt = 'What is the status of the ledger?'
-    assert not call(route + '/native-terminal')['sessions']
+    assert bool(call(route + '/native-terminal')['sessions']) is existing
     call(route + '/messages', {'text': prompt})
     session, = call(route + '/native-terminal')['sessions']
     screen = call(route + '/connect-terminal', {})
@@ -199,7 +200,7 @@ def trial(root, boundary, model, runner):
     run('git', 'init', '-q')
     (home / 'config.json').write_text(json.dumps({'projects': [{'id': 'sales', 'name': 'Sales', 'root': str(project)}]}))
     if runner == 'codex':
-        sandbox = 'sandbox_mode="read-only"\n' if boundary in ('visibility', 'quota') else ''
+        sandbox = 'sandbox_mode="read-only"\n' if boundary in ('visibility', 'quota', 'shell-options') else ''
         (codex / 'config.toml').write_text(f'''{sandbox}model_provider="fixture"
 check_for_update_on_startup=false
 model="gpt-6.2-sol"
@@ -290,8 +291,8 @@ requires_openai_auth=false
         return {**saved, 'threadId': saved['sessionId']}
     try:
         if runner == 'codex': run('codex', 'app-server', 'daemon', 'start')
-        start(boundary not in ('visibility', 'quota', 'model-reset'))
-        selection = {'model': 'gpt-6.2-astra', 'effort': 'medium'} if runner == 'codex' and boundary == 'visibility' else {}
+        start(boundary not in ('visibility', 'quota', 'model-reset', 'shell-options'))
+        selection = {'model': 'gpt-6.2-astra', 'effort': 'medium'} if runner == 'codex' and boundary in ('visibility', 'shell-options') else {}
         if boundary == 'model-reset':
             selection = {'model': 'fixture/manager-choice'}
         manager = call(base, {**selection, 'instructions': 'Use the fixture worker for each order.', 'projects': ['sales'],
@@ -300,6 +301,16 @@ requires_openai_auth=false
         manager_dir = home / 'managers' / mid
         model.history = manager_dir / 'chat.ndjson'
         route = base + '/' + mid
+        if boundary == 'shell-options':
+            script = root / 'open-manager.sh'
+            script.write_text(run(*CLI, 'manager', 'terminal', 'shell') +
+                '\ncodex --model=gpt-6.2-sol --config=model_reasoning_effort=high\n')
+            tmux('new-session', '-d', '-s', 'owner', '-x', '140', '-y', '40', '-c', str(project), shlex.join(['bash', str(script)]))
+            wait('bare shell opened a managed terminal', lambda: call(route + '/native-terminal')['sessions'])
+            open_from_chat(call, route, runner, project, existing=True)
+            assert model.turn_selections == {('gpt-6.2-sol', 'high')}, model.turn_selections
+            print('The enrolled shell opened one manager and its native model and effort overrode the manager defaults.', flush=True)
+            return
         if boundary == 'visibility':
             session = open_from_chat(call, route, runner, project)
             subprocess.run(['node', str(HERE / 'terminal-visibility.mjs'), origin, mid, session], check=True, timeout=250)
@@ -540,7 +551,7 @@ if __name__ == '__main__':
     subprocess.run(['ip','link','set','lo','up'], check=True)
     runner = 'opencode' if '--opencode' in sys.argv else 'codex'
     for cut in [arg for arg in sys.argv[2:] if arg != '--opencode'] or ['queued','accepted']:
-        assert cut in ('queued','submitting','accepted','visibility') or (cut == 'quota' and runner == 'codex') or (cut == 'model-reset' and runner == 'opencode')
+        assert cut in ('queued','submitting','accepted','visibility') or (cut in ('quota', 'shell-options') and runner == 'codex') or (cut == 'model-reset' and runner == 'opencode')
         with tempfile.TemporaryDirectory(prefix='cez-t5-') as directory, ThreadingHTTPServer(('127.0.0.1',0), OpenCodeChat if runner == 'opencode' else Responses) as model:
             threading.Thread(target=model.serve_forever,daemon=True).start()
             trial(Path(directory), cut, model, runner)

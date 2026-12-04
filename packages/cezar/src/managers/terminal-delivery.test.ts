@@ -437,9 +437,15 @@ it('saves only reproducible terminal settings for unattended recovery', () => {
   expect(terminalRecoveryArgs([])).toEqual([]);
   const options = ['--sandbox', 'read-only', '--ask-for-approval', 'never', '-m', 'fixture-model'];
   expect(terminalRecoveryArgs(options)).toEqual(options);
+  expect(terminalRecoveryArgs(['--model=fixture-model', '--config=model_reasoning_effort=high', '--profile=fixture']))
+    .toEqual(['--model', 'fixture-model', '-c', 'model_reasoning_effort=high', '--profile', 'fixture']);
+  expect(terminalRecoveryArgs(['--config', 'model_reasoning_effort="ultra"']))
+    .toEqual(['-c', 'model_reasoning_effort="ultra"']);
   for (const unsafe of [
     ['a private client prompt'], ['--remote', 'https://another-host'], ['-C', '/other'],
     ['-c', 'provider.secret="fixture-token"'], ['--sandbox'], ['constructor', 'value'],
+    ['--config=provider.secret=fixture-token'], ['--profile='], ['--model=secret=other'],
+    ['--config=model_reasoning_effort="high'], ['--config=model_reasoning_effort=unknown'],
   ]) expect(terminalRecoveryArgs(unsafe)).toBeUndefined();
 });
 

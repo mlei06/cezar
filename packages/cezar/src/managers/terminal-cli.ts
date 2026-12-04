@@ -183,7 +183,7 @@ export async function runTerminalCommand(args: string[]): Promise<number> {
     console.log(`codex() {
   if [ -t 0 ] && [ -t 1 ]; then
     case "\${1-}" in
-      ''|-s|--sandbox|-a|--ask-for-approval|-m|--model|-p|--profile|-c)
+      ''|-s|--sandbox|--sandbox=*|-a|--ask-for-approval|--ask-for-approval=*|-m|--model|--model=*|-p|--profile|--profile=*|-c|--config|--config=*)
         ${launcher} manager terminal auto "$@"
         return "$?"
         ;;
@@ -267,7 +267,8 @@ ${bare('claude')}`);
   const prior = recover ? terminalOwner(project.dir) : undefined;
   if (recover && (!prior?.recovery || prior.generation !== rest[0] || prior.root !== project.root
     || prior.projectId !== project.project.id || socket !== prior.socket || !terminalRecoveryArgs(prior.recovery.args))) return 1;
-  const options = screen ? rest.slice(1) : [...(prior?.recovery?.args ?? rest)];
+  const supplied = screen ? rest.slice(1) : prior?.recovery?.args ?? rest;
+  const options = terminalRecoveryArgs(supplied) ?? supplied;
   // A named native profile owns its model and effort. Explicit shell settings override manager defaults.
   if (!prior && (project.manager.model || project.manager.effort) && terminalRecoveryArgs(options)
     && !options.includes('--profile') && !options.includes('-p') && !agentModelsLocked(project.root)) {
