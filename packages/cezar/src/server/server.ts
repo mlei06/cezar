@@ -73,8 +73,7 @@ import {
 import { describeAction, ensureManagerShim, ManagerEngine, MANAGER_INACTIVE, type ManagedScreenResume, type ManagerEngineDeps } from '../managers/engine.ts';
 import { ManagerRecordError, ProjectManagerRecords } from '../managers/records.ts';
 import { withLifecycleFileLock } from '../worktree-lifecycle/store.ts';
-import { takeManagerLease, terminalRecoveryArgs } from '../managers/terminal-owner.ts';
-import { terminalRecoveryProgram, terminalScreenProgram } from '../managers/terminal-hook.ts';
+import { terminalRecoveryArgs } from '../managers/terminal-owner.ts';
 import { pendingClaude, registeredClaude } from '../managers/claude-registration.ts';
 import { ClaudeScreen, claudeBridgeRequest } from '../managers/claude-screen.ts';
 import { OpenCodeScreens } from '../managers/opencode-screens.ts';
@@ -129,7 +128,7 @@ import { trackerAutomationOptionsSchema, trackerAutomationOptionsQuerySchema, sc
 import type { IncomingMessage } from 'node:http';
 import { access, constants as fsConstants, lstat, mkdir, readdir, readFile, realpath, stat, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, delimiter, dirname, extname, join, posix, relative, resolve, sep } from 'node:path';
+import { isAbsolute, basename, delimiter, dirname, extname, join, posix, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Hono, type Context } from 'hono';
 import { createMiddleware } from 'hono/factory';
@@ -518,7 +517,8 @@ import { fetchGithub, fetchGithubChecks, fetchGithubComments, fetchGithubPrDiff,
 import { ensureLaunchKey } from './launch-key.ts';
 import { resolveClaudeExecutable } from '../core/claude-cli-runner.ts';
 import { resolveCodexExecutable } from '../core/codex-app-server-transport.ts';
-import { localCockpitOrigin, localCockpitRuntimes, prepareWorkspaceOperator } from '../workspace/operator.ts';
+import { localCockpitOrigin, localCockpitRuntimes } from '../workspace/local-cockpit.ts';
+import { prepareWorkspaceOperator } from '../workspace/operator.ts';
 import { openInTerminal } from './open-in-terminal.ts';
 import { AGENT_SETUP_OWNER, agentSetupRoutes, withoutHostPaths } from './agent-setup-routes.ts';
 import { countActiveRuns } from './agent-active-runs.ts';
@@ -10633,7 +10633,7 @@ export function createAppParts(deps: ServerDeps) {
     if (live) return { kind: 'external' as const, generation: live.generation };
     const runner = configured;
     if (!root || process.platform !== 'linux' || (runner !== 'codex' && runner !== 'opencode' && runner !== 'claude')) return { kind: 'ordinary' as const };
-    const { terminalProject, configureTerminalHook, terminalOptOutFile } = await import('../managers/terminal-cli.ts');
+    const { terminalProject, configureTerminalHook, terminalOptOutFile, openCodexManager } = await import('../managers/terminal-cli.ts');
     const project = await terminalProject(root);
     if (project?.manager.id !== id || existsSync(terminalOptOutFile(root))) return { kind: 'ordinary' as const };
     const savedClaude = runner === 'claude' ? registeredClaude(manager, project.dir) : undefined;
@@ -10690,33 +10690,27 @@ export function createAppParts(deps: ServerDeps) {
     const prior = eligibleTerminalOwner(manager, managerStore.dir(id), 'recoverable');
     if (recoverCodex && (prior?.generation !== recoverCodex || prior.root !== root)) return { kind: 'ordinary' as const };
     if (!await configureTerminalHook(root, 'auto')) return { kind: 'ordinary' as const };
-    // The Codex child claims the manager after spawn. Reserve the hosted PTY before either cockpit can report it.
     let pty: string | undefined;
     let lost = false;
-    const release = takeManagerLease(join(project.dir, 'terminal', 'screen'), () => {
+    const env = { ...process.env, ...profile.env };
+    const owner = await openCodexManager(project, shell?.runner === 'codex' ? shell.args : [], prior, env, () => {
       lost = true;
       if (pty) terminalSessions.kill(pty);
     });
-    const result = await terminalSessions.create({
-      runId, cwd: root, label: 'Project manager · Codex', program: prior ? terminalRecoveryProgram(prior.generation) : terminalScreenProgram(id, shell?.runner === 'codex' ? shell.args : undefined),
-      env: { ...profile.env, CODEX_THREAD_ID: '', CLAUDECODE: '', CEZ_MANAGER_ID: '', CEZ_TASK_ID: '', CEZ_RUN_ID: '' },
-    }).catch((error: unknown) => {
-      if (!lost) release();
-      throw error;
-    });
-    if (!result.ok) {
-      if (!lost) release();
-      throw new Error(result.reason);
-    }
-    pty = result.session.id;
-    if (lost) {
-      terminalSessions.kill(pty);
-      throw new Error('The project terminal closed during launch.');
-    }
-    terminalSessions.onClose(pty, () => { if (!lost) release(); });
-    screenTerminals.set(id, pty);
-    registerTerminalTopic(pty);
-    return { kind: 'terminal' as const, session: withTopic(result.session), created: true };
+    try {
+      const result = await terminalSessions.create({ runId, cwd: root, label: 'Project manager · Codex', program: owner.program,
+        env: { ...profile.env, CODEX_THREAD_ID: '', CLAUDECODE: '', CEZ_MANAGER_ID: '', CEZ_TASK_ID: '', CEZ_RUN_ID: '' } });
+      if (!result.ok) throw new Error(result.reason);
+      pty = result.session.id;
+      if (lost) {
+        terminalSessions.kill(pty);
+        throw new Error('The project terminal closed during launch.');
+      }
+      terminalSessions.onClose(pty, () => { void owner.close(); });
+      screenTerminals.set(id, pty);
+      registerTerminalTopic(pty);
+      return { kind: 'terminal' as const, session: withTopic(result.session), created: true };
+    } catch (error) { await owner.close(); throw error; }
   }
   async function peerManagerTerminal(id: string) {
     const peers = (await localCockpitRuntimes(process.env)).filter(peer => peer.runtimeId !== runtimeId);
@@ -10730,7 +10724,11 @@ export function createAppParts(deps: ServerDeps) {
       } catch { /* A cockpit that closed during discovery cannot host this viewer. */ }
     }));
     const hosts = results.filter(peer => peer !== undefined);
-    return hosts.length === 1 ? hosts[0] : undefined;
+    if (hosts.length === 1) return { kind: 'external' as const, peer: hosts[0]! };
+    const owner = eligibleTerminalOwner(managerStore.get(id), managerStore.dir(id));
+    if (owner && peers.some(peer => peer.pid === owner.pid)) {
+      return { kind: 'waiting' as const, reason: 'Your project terminal is opening in another local cockpit.' };
+    }
   }
   const connectingScreens = new Map<string, { request: ScreenRequest; ready: ReturnType<typeof connectManagerScreen> }>();
   async function joinManagerScreen(id: string, request: ScreenRequest): ReturnType<typeof connectManagerScreen> {
@@ -10748,6 +10746,26 @@ export function createAppParts(deps: ServerDeps) {
   const managersRoutes = new Hono()
     .use('/workspace/managers', requireManagers)
     .use('/workspace/managers/*', requireManagers)
+    .post('/workspace/managers/connect-project-terminal', jsonZodValidator(z.object({
+      home: z.string().max(4096), root: z.string().max(4096), codexArgs: z.array(z.string().max(200)).max(32),
+    })), async c => {
+      const { home, root, codexArgs } = c.req.valid('json');
+      if (!isLoopbackHostHeader(c.req.header('host')) || operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER))) return c.json({ managerId: null });
+      if (home !== resolve(cezarHomeDir())) return c.json({ error: 'Different Cezar home.' }, 409);
+      if (!isAbsolute(root) || !terminalRecoveryArgs(codexArgs)) return c.json({ error: 'Unsupported project launch.' }, 400);
+      const { terminalProject } = await import('../managers/terminal-cli.ts');
+      const project = await terminalProject(root).catch((error: unknown) => {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        return undefined;
+      });
+      if (!project) return c.json({ managerId: null });
+      const id = project.manager.id;
+      try { return c.json({ managerId: id, screen: await joinManagerScreen(id, { shell: { runner: 'codex', args: codexArgs } }) }); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ELOCKED') return c.json({ managerId: null });
+        throw error;
+      }
+    })
     .post('/workspace/managers/:id/claude-bridge', paramZodValidator(managerIdParamSchema), jsonZodValidator(claudeBridgeRequest), async c => {
       if (operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER))) return c.json({ error: 'Claude terminal unavailable' }, 409);
       const result = await managerEngine.claudeBridge(c.req.valid('param').id, c.req.header('x-cezar-claude-screen'), c.req.valid('json'));
@@ -10787,7 +10805,7 @@ export function createAppParts(deps: ServerDeps) {
         result = { kind: 'waiting' as const, reason: 'The previous manager terminal still holds its lease. The terminal will reconnect automatically.' };
       }
       const peer = isLoopbackHostHeader(c.req.header('host')) && await peerManagerTerminal(id);
-      return peer ? c.json({ kind: 'external' as const, peer }) : c.json(result);
+      return peer ? c.json(peer) : c.json(result);
     })
     .get('/workspace/managers/:id/native-terminal', paramZodValidator(managerIdParamSchema), async (c) => {
       c.header('Cache-Control', 'no-store');

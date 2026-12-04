@@ -3,6 +3,7 @@
 Build the server and web app, then run: python3 packages/cezar/test/native/codex-startup.py --run
 An optional positive pair count defaults to six. Both launches share the daemon, trust state and model.
 Reports first visible keystroke and time until the project thread is also registered.
+Add --discover to let the interactive shell find the running cockpit from its registered instance.
 Add --first-turn to submit a first keyboard request in a fresh manager after timing finishes.
 Add --idle to count responses while the draft is untouched. --entry accepts another built Cezar CLI.
 """
@@ -56,7 +57,7 @@ class Provider(BaseHTTPRequestHandler):
         pass
 
 
-def trial(root, model, count, entry, idle, first_turn):
+def trial(root, model, count, entry, idle, first_turn, discover):
     project_names = ['setup'] + [f'{mode}-{index}' for index in range(count) for mode in ('plain', 'managed')]
     if first_turn:
         project_names.append('first-key')
@@ -156,6 +157,8 @@ if (process.argv.slice(2, 5).join(' ') === 'manager terminal auto') {
         command = [*cli, 'manager', 'terminal', 'auto'] if managed else [codex]
         if idle and managed and not warm:
             command = ['env', 'NODE_OPTIONS=--import=' + str(observer), 'CEZ_FIXTURE_READS=' + str(reads), *command]
+        if discover:
+            command = ['env', '-u', 'CEZ_API_URL', *command]
         token = 'CedarDraft' + str(time.monotonic_ns())
         started = time.monotonic()
         run([*mux, 'new-session', '-d', '-s', 'editor', '-x', '120', '-y', '34', '-c', root / name, shlex.join(command + options)])
@@ -303,6 +306,7 @@ if __name__ == '__main__':
         sys.exit(__doc__)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('pairs', nargs='?', type=int, default=6)
+    parser.add_argument('--discover', action='store_true')
     parser.add_argument('--first-turn', action='store_true')
     parser.add_argument('--idle', action='store_true')
     parser.add_argument('--entry', type=Path, default=CHECKOUT / 'packages/cezar/dist/index.js')
@@ -315,4 +319,4 @@ if __name__ == '__main__':
         model.prompt = None
         model.contexts = []
         threading.Thread(target=model.serve_forever, daemon=True).start()
-        trial(Path(directory), model, options.pairs, options.entry.resolve(strict=True), options.idle, options.first_turn)
+        trial(Path(directory), model, options.pairs, options.entry.resolve(strict=True), options.idle, options.first_turn, options.discover)

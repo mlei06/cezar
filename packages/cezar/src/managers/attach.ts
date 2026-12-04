@@ -10,7 +10,7 @@ import {
   type ManagerMessage,
   type QuestionQuestion,
 } from '@open-mercato/cezar-contract';
-import { localCockpitOrigin } from '../workspace/operator.ts';
+import { localCockpitOrigin } from '../workspace/local-cockpit.ts';
 
 const help = 'Usage: cezar manager attach <name-or-id>';
 const safe = (text: string) => text.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '');

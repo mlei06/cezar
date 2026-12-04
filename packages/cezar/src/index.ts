@@ -5,8 +5,13 @@ guardChildProcessKill();
 
 try {
   if (process.argv[2] === 'manager' && process.argv[3] === 'terminal') {
-    const { runTerminalCommand } = await import('./managers/terminal-cli.ts');
-    process.exitCode = await runTerminalCommand(process.argv.slice(4));
+    const args = process.argv.slice(4);
+    const attached = args[0] === 'auto' && await (await import('./managers/terminal-shell.ts')).openShellTerminal(args.slice(1));
+    if (typeof attached === 'number') process.exitCode = attached;
+    else {
+      const { runTerminalCommand } = await import('./managers/terminal-cli.ts');
+      process.exitCode = await runTerminalCommand(attached === 'ordinary' ? ['ordinary-codex', ...args.slice(1)] : args);
+    }
   } else {
     const { main } = await import('./cli.ts');
     await main();

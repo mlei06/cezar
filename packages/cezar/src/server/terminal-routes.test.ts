@@ -6,7 +6,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { ManagerEngine } from '../managers/engine.ts';
 import { hookCommand } from '../managers/terminal-hook.ts';
-import { claimTerminalOwner } from '../managers/terminal-owner.ts';
+import * as codexDaemon from '../managers/codex-terminal.ts';
+import * as codexConnection from '../managers/codex-terminal-launch.ts';
+import { claimTerminalOwner, liveTerminalOwner } from '../managers/terminal-owner.ts';
 import { ManagerStore } from '../managers/store.ts';
 import { RunStore } from '../runs/store.ts';
 import type { RunManager } from '../workflows/run.ts';
@@ -75,12 +77,17 @@ describe('the workspace terminal routes', () => {
         },
       },
     });
+    vi.spyOn(codexDaemon, 'codexDaemonSocket').mockResolvedValue(join(repoRoot, 'daemon.sock'));
+    vi.spyOn(codexConnection, 'openCodexTerminalConnection').mockResolvedValue({
+      path: join(repoRoot, 'terminal.sock'), close: async () => {},
+    });
     createSessions = () => new TerminalSessions(binding);
     sessions = createSessions();
   });
 
   afterEach(() => {
     sessions.dispose();
+    vi.restoreAllMocks();
     store.flush();
     rmSync(repoRoot, { recursive: true, force: true });
     for (const [key, saved] of [
@@ -231,6 +238,38 @@ describe('the workspace terminal routes', () => {
     } finally { ptys[0]?.exit(); await engine.shutdown(); vi.unstubAllEnvs(); }
   });
 
+  it.runIf(process.platform === 'linux')('opens a local shell in its enrolled root with its native options', async () => {
+    const home = join(repoRoot, 'home');
+    vi.stubEnv('CEZ_HOME', home);
+    mkdirSync(home);
+    writeFileSync(join(home, 'config.json'), JSON.stringify({ projects: [{ id: 'sales', name: 'Sales', root: repoRoot }] }));
+    let engine!: ManagerEngine;
+    const app = makeApp({ onManagerEngine: created => { engine = created; } });
+    const open = (fields: Record<string, unknown> = {}, headers: Record<string, string> = {}) =>
+      apiRequest(app, '/api/v1/workspace/managers/connect-project-terminal', { method: 'POST',
+        headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify({ home, root: repoRoot, codexArgs: ['-m', 'shell-model'], ...fields }) });
+    try {
+      const manager = await engine.create({ instructions: 'Lead', projects: ['sales'], autonomous: true, runner: 'codex', cronMinutes: 0 });
+      if ('error' in manager) throw Error(manager.error);
+      expect((await open({ home: worktree })).status).toBe(409);
+      expect((await open({ codexArgs: ['exec', 'prompt'] })).status).toBe(400);
+      expect(await (await open({ root: worktree })).json()).toEqual({ managerId: null });
+      const restricted = await open({}, { 'x-cezar-manager-agent': manager.id });
+      if (restricted.ok) expect(await restricted.json()).toEqual({ managerId: null });
+      else expect(restricted.status).toBe(403);
+      expect(commands).toHaveLength(0);
+      const first = await (await open()).json();
+      expect(first).toMatchObject({ managerId: manager.id, screen: { kind: 'terminal', created: true } });
+      expect((await (await open()).json())).toMatchObject({ managerId: manager.id, screen: { kind: 'terminal', created: false } });
+      expect(commands).toHaveLength(1);
+      expect(commands[0]?.args.slice(-2)).toEqual(['-m', 'shell-model']);
+    } finally {
+      ptys[0]?.exit();
+      await engine.shutdown();
+      vi.unstubAllEnvs();
+    }
+  });
+
   it.runIf(process.platform === 'linux')('reserves one Codex terminal across two cockpits before the child registers', async () => {
     const home = join(repoRoot, 'home');
     vi.stubEnv('CEZ_HOME', home);
@@ -250,10 +289,11 @@ describe('the workspace terminal routes', () => {
         return response.json() as Promise<{ kind: string; created?: boolean }>;
       };
       const results = await Promise.all(apps.map(connect));
-      expect(results.map(row => row.kind).sort()).toEqual(['terminal', 'waiting']);
+      expect(results.filter(row => row.kind === 'terminal')).toHaveLength(1);
+      expect(results.some(row => row.kind === 'waiting' || row.kind === 'external')).toBe(true);
       expect(commands).toHaveLength(1);
       const first = apps[results.findIndex(row => row.kind === 'terminal')]!;
-      const second = apps[results.findIndex(row => row.kind === 'waiting')]!;
+      const second = apps[results.findIndex(row => row.kind !== 'terminal')]!;
       const send = (app: typeof first, text: string) => apiRequest(app, '/api/v1/workspace/managers/' + manager.id + '/messages',
         { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text }) });
       expect((await send(first, 'East ledger')).status).toBe(200);
@@ -264,6 +304,7 @@ describe('the workspace terminal routes', () => {
       ]);
       expect(pending[1]?.terminalDelivery?.generation).toBe(pending[0]?.terminalDelivery?.generation);
       ptys[0]!.exit();
+      await vi.waitFor(() => expect(liveTerminalOwner(new ManagerStore().dir(manager.id))).toBeUndefined());
       expect(await connect(second)).toMatchObject({ kind: 'terminal', created: true });
       expect(commands).toHaveLength(2);
     } finally {
@@ -302,13 +343,14 @@ describe('the workspace terminal routes', () => {
       expect(new Set(results.map(row => row.session.id)).size).toBe(1);
       expect(results.filter(row => row.created)).toHaveLength(1);
       expect(commands).toHaveLength(1);
-      expect(commands[0]?.args.slice(-4)).toEqual(['manager', 'terminal', 'screen', manager.id]);
+      expect(commands[0]?.args).toEqual(['--remote', 'unix://' + join(repoRoot, 'terminal.sock'), '-C', repoRoot]);
       expect(spawned[0]?.cwd).toBe(repoRoot);
       expect(previous.state(manager.id).sessionId).toBe('previous-chat');
       expect((await apiRequest(app, route + '/messages', { method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ text: 'Please review the brief' }) })).status).toBe(200);
       expect(new ManagerStore().messages(manager.id).at(-1)).toMatchObject({ kind: 'user', terminalDelivery: { status: 'queued' } });
       ptys[0]?.exit();
+      await vi.waitFor(() => expect(liveTerminalOwner(new ManagerStore().dir(manager.id))).toBeUndefined());
       const lease = claimTerminalOwner(new ManagerStore().dir(manager.id), 'sales', repoRoot, '/unused', vi.fn());
       try {
         lease.bind(randomUUID());
@@ -343,8 +385,9 @@ describe('the workspace terminal routes', () => {
       const manager = await engine.create({ instructions: 'Lead', projects: ['sales'], autonomous: true, runner: 'codex', cronMinutes: 0 });
       if ('error' in manager) throw Error(manager.error);
       const records = new ManagerStore();
-      const owner = claimTerminalOwner(records.dir(manager.id), 'sales', repoRoot, '/unused', vi.fn(), { args: [] });
-      owner.bind(randomUUID(), 'fixture-policy');
+      const owner = claimTerminalOwner(records.dir(manager.id), 'sales', repoRoot, join(repoRoot, 'daemon.sock'), vi.fn(), { args: [] });
+      const previousThread = randomUUID();
+      owner.bind(previousThread, 'fixture-policy');
       owner.close();
       engine.send(manager.id, 'Finish the approved work');
       await started;
@@ -357,7 +400,7 @@ describe('the workspace terminal routes', () => {
       const response = await visit;
       expect(await response.json()).toMatchObject({ kind: 'terminal', created: false });
       expect(commands).toHaveLength(1);
-      expect(commands[0]?.args.slice(-2)).toEqual(['recover', owner.generation]);
+      expect(commands[0]?.args.slice(-2)).toEqual(['resume', previousThread]);
       expect(records.messages(manager.id).at(-1)).toMatchObject({ text: 'Finish the approved work', terminalDelivery: { status: 'queued' } });
     } finally { release(); await engine.shutdown(); vi.unstubAllEnvs(); }
   });

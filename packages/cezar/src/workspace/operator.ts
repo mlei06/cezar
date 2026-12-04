@@ -1,47 +1,17 @@
 import { spawn } from 'node:child_process';
-import { readdir } from 'node:fs/promises';
 import { parseArgs } from 'node:util';
 import { workspaceOperatorOpenInputSchema, type WorkspaceOperatorOpenInput } from '@open-mercato/cezar-contract';
 import { profileEnv } from '../core/agent-profiles.ts';
 import { resolveClaudeExecutable } from '../core/claude-cli-runner.ts';
 import { resolveCodexExecutable } from '../core/codex-app-server-transport.ts';
 import { resolveOpencodeExecutable } from '../core/opencode-model-catalog.ts';
-import { cockpitRuntimeRoot, inspectCockpitRuntime, instanceCockpitSlot } from '../runtime/cockpit-runtime.ts';
-import { isLoopbackHostHeader } from '../server/capabilities.ts';
+import { localCockpitOrigin } from './local-cockpit.ts';
 import { DEFAULT_AGENT_ACCOUNT_ID, loadAgentAccounts } from './agent-accounts.ts';
 import { resolveStoredProfile } from './agent-profiles.ts';
 import { loadWorkspaceConfig } from './config.ts';
 
 type OperatorOptions = WorkspaceOperatorOpenInput;
 const HELP = 'Usage: cezar operator [--runner codex|claude|opencode] [--profile <id>] [--full-access|--harness-permissions] [--resume <session-id>]';
-
-export function localOrigin(value: string | undefined): string | undefined {
-  try {
-    const url = new URL(value ?? '');
-    if (!['http:', 'https:'].includes(url.protocol) || !isLoopbackHostHeader(url.host)
-      || url.username || url.password || url.pathname !== '/' || url.search || url.hash) return;
-    return url.origin;
-  } catch {
-    return undefined;
-  }
-}
-
-export async function localCockpitRuntimes(env: NodeJS.ProcessEnv, selectedSlot?: string) {
-  const slots = selectedSlot ? [selectedSlot] : await readdir(cockpitRuntimeRoot(env)).catch(() => []);
-  const probes = await Promise.all(slots.map(slot => inspectCockpitRuntime(slot, { env }).catch(() => undefined)));
-  return probes.flatMap(probe => {
-    if (probe?.kind !== 'verified') return [];
-    const origin = localOrigin(probe.runtime.origin);
-    return origin ? [{ origin, runtimeId: probe.runtime.runtimeId }] : [];
-  });
-}
-
-export async function localCockpitOrigin(env: NodeJS.ProcessEnv): Promise<string | undefined> {
-  if (env.CEZ_API_URL) return localOrigin(env.CEZ_API_URL);
-  const runtimes = await localCockpitRuntimes(env, env.CEZ_INSTANCE_ID ? instanceCockpitSlot(env.CEZ_INSTANCE_ID) : undefined);
-  const origins = new Set(runtimes.map(entry => entry.origin));
-  return origins.size === 1 ? [...origins][0] : undefined;
-}
 
 export async function prepareWorkspaceOperator(options: OperatorOptions, env: NodeJS.ProcessEnv = process.env) {
   if (env.CEZ_MANAGER_ID || env.CEZ_TASK_ID || env.CEZ_RUN_ID) throw new Error('Start the workspace operator from your own terminal.');

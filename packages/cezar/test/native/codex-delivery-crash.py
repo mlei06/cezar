@@ -3,7 +3,7 @@ Add --opencode for the managed OpenCode PTY. Pass submitting to test loss of evi
 Pass shell-options to launch Codex from an enrolled shell with native model and effort arguments.
 Pass settings-effort to save a Codex effort in Chromium and verify what the first native turn uses.
 Pass simultaneous-open, simultaneous-chat or consecutive-chat for two cockpits opening or messaging one fresh manager.
-Pass offline-account to open a named-account manager with the cockpit stopped and a different shell account.
+Pass hosted-account or offline-account to open a named-account manager from a shell using a different account.
 Pass --opencode model-reset to exercise model selection across a native /new.
 Pass visibility to send a first cockpit message and measure subsequent terminal submissions in Chromium.
 Pass service-outage for a temporary HTTP 503 during a worker follow-up with the cockpit restarted during backoff.
@@ -229,7 +229,7 @@ def trial(root, boundary, model, runner):
     run('git', 'init', '-q')
     (home / 'config.json').write_text(json.dumps({'projects': [{'id': 'sales', 'name': 'Sales', 'root': str(project)}]}))
     if runner == 'codex':
-        sandbox = 'sandbox_mode="read-only"\n' if boundary in ('visibility', 'quota', 'service-outage', 'shell-options', 'settings-effort', 'offline-account', 'simultaneous-open', 'simultaneous-chat', 'consecutive-chat') else ''
+        sandbox = 'sandbox_mode="read-only"\n' if boundary in ('visibility', 'quota', 'service-outage', 'shell-options', 'settings-effort', 'hosted-account', 'offline-account', 'simultaneous-open', 'simultaneous-chat', 'consecutive-chat') else ''
         provider_options = 'request_max_retries=0\nstream_max_retries=0\n' if boundary == 'service-outage' else ''
         (codex / 'config.toml').write_text(f'''{sandbox}model_provider="fixture"
 check_for_update_on_startup=false
@@ -324,9 +324,9 @@ requires_openai_auth=false
         return {**saved, 'threadId': saved['sessionId']}
     try:
         if runner == 'codex': run('codex', 'app-server', 'daemon', 'start')
-        start(boundary not in ('visibility', 'quota', 'service-outage', 'model-reset', 'shell-options', 'settings-effort', 'offline-account', 'simultaneous-open', 'simultaneous-chat', 'consecutive-chat'))
+        start(boundary not in ('visibility', 'quota', 'service-outage', 'model-reset', 'shell-options', 'settings-effort', 'hosted-account', 'offline-account', 'simultaneous-open', 'simultaneous-chat', 'consecutive-chat'))
         selection = {'model': 'gpt-6.2-astra', 'effort': 'medium'} if runner == 'codex' and boundary in ('visibility', 'shell-options', 'settings-effort') else {}
-        if boundary == 'offline-account':
+        if boundary in ('hosted-account', 'offline-account'):
             named = root / 'work-account'
             named.mkdir(mode=0o700)
             (named / 'config.toml').write_text((codex / 'config.toml').read_text().replace('gpt-6.2-sol', 'gpt-6.2-astra'))
@@ -343,10 +343,11 @@ requires_openai_auth=false
         manager_dir = home / 'managers' / mid
         model.history = manager_dir / 'chat.ndjson'
         route = base + '/' + mid
-        if boundary == 'offline-account':
+        if boundary in ('hosted-account', 'offline-account'):
             assert manager['agentProfile'] == 'work'
-            cockpit.terminate()
-            cockpit.wait(timeout=15)
+            if boundary == 'offline-account':
+                cockpit.terminate()
+                cockpit.wait(timeout=15)
             script = root / 'open-manager.sh'
             script.write_text(run(*CLI, 'manager', 'terminal', 'shell') + '\ncodex --sandbox=read-only\n')
             tmux('new-session', '-d', '-s', 'owner', '-x', '140', '-y', '40', '-c', str(project), shlex.join(['bash', str(script)]))
@@ -358,7 +359,10 @@ requires_openai_auth=false
                     tmux('send-keys', '-t', 'owner', '2', 'Enter')
                 elif 'Press enter to continue' in pane:
                     tmux('send-keys', '-t', 'owner', 'Enter')
-            current = wait('offline manager terminal', registered_account)
+            current = wait('named-account manager terminal', registered_account)
+            if boundary == 'hosted-account':
+                screen = call(route + '/connect-terminal', {})
+                assert screen['kind'] == 'terminal' and not screen['created'], screen
             expected = json.loads(subprocess.check_output(['codex', 'app-server', 'daemon', 'version'], env=named_env))['socketPath']
             ambient = json.loads(run('codex', 'app-server', 'daemon', 'version'))['socketPath']
             assert expected != ambient
@@ -369,6 +373,10 @@ requires_openai_auth=false
             wait('selected account answered a keyboard message', lambda: 'T5 fixture complete' in tmux('capture-pane', '-p', '-t', 'owner'))
             assert model.turn_selections == {('gpt-6.2-astra', 'low')}, model.turn_selections
             tmux('kill-session', '-t', 'owner')
+            if boundary == 'hosted-account':
+                assert call(route + '/native-terminal')['projectSessionId'] == screen['session']['id']
+                print('The cockpit and shell shared the selected account. The terminal stayed open after the shell detached.', flush=True)
+                return
             accounts.write_text(json.dumps({'accounts': []}))
             gone = subprocess.run([*CLI, 'manager', 'terminal', 'open'], cwd=project, env=env, capture_output=True, text=True, timeout=15)
             assert gone.returncode and 'account selected for this manager is unavailable' in gone.stderr
@@ -735,7 +743,7 @@ if __name__ == '__main__':
     subprocess.run(['ip','link','set','lo','up'], check=True)
     runner = 'opencode' if '--opencode' in sys.argv else 'codex'
     for cut in [arg for arg in sys.argv[2:] if arg != '--opencode'] or ['queued','accepted']:
-        assert cut in ('queued','submitting','accepted','visibility', 'simultaneous-open', 'simultaneous-chat', 'consecutive-chat') or (cut in ('quota', 'service-outage', 'shell-options', 'settings-effort', 'offline-account') and runner == 'codex') or (cut == 'model-reset' and runner == 'opencode')
+        assert cut in ('queued','submitting','accepted','visibility', 'simultaneous-open', 'simultaneous-chat', 'consecutive-chat') or (cut in ('quota', 'service-outage', 'shell-options', 'settings-effort', 'hosted-account', 'offline-account') and runner == 'codex') or (cut == 'model-reset' and runner == 'opencode')
         with tempfile.TemporaryDirectory(prefix='cez-t5-') as directory, ThreadingHTTPServer(('127.0.0.1',0), OpenCodeChat if runner == 'opencode' else Responses) as model:
             threading.Thread(target=model.serve_forever,daemon=True).start()
             trial(Path(directory), cut, model, runner)

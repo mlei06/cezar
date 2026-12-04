@@ -17,16 +17,6 @@ export function commandPrefix() {
   return [process.execPath, ...(entrypoint.endsWith('.ts') ? ['--import', import.meta.resolve('tsx')] : []), entrypoint];
 }
 
-export function terminalScreenProgram(managerId: string, options: string[] = []) {
-  const [file, ...args] = commandPrefix();
-  return { file: file!, args: [...args, 'manager', 'terminal', 'screen', managerId, ...options] };
-}
-
-export function terminalRecoveryProgram(generation: string) {
-  const [file, ...args] = commandPrefix();
-  return { file: file!, args: [...args, 'manager', 'terminal', 'recover', generation] };
-}
-
 export function hookCommand() {
   return `CEZ_HOME=${shellQuote(cezarHomeDir())} ${commandPrefix().map(shellQuote).join(' ')} manager terminal context`;
 }

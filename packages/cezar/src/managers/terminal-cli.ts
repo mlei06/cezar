@@ -13,7 +13,7 @@ import { shellQuote } from '../core/shell-env.ts';
 import { cezarHomeDir } from '../paths.ts';
 import { loadConfig } from '../config.ts';
 import { shouldRegisterProject } from '../workspace/projects.ts';
-import { localCockpitOrigin } from '../workspace/operator.ts';
+import { localCockpitOrigin } from '../workspace/local-cockpit.ts';
 import { atomicWriteJsonSync, loadWorkspaceConfig } from '../workspace/config.ts';
 import { withLifecycleFileLock } from '../worktree-lifecycle/store.ts';
 import { codexDaemonSocket } from './codex-terminal.ts';
@@ -167,6 +167,7 @@ async function runHarness(runner: keyof typeof terminalExecutables, args: string
 
 export async function runTerminalCommand(args: string[]): Promise<number> {
   const [command, ...rest] = args;
+  if (command === 'ordinary-codex') return runHarness('codex', rest);
   if (command === 'claude-bridge') return (await import('./claude-bridge.ts')).runClaudeBridge(rest);
   if (command === 'context') { await emitContext(); return 0; }
   if (command === 'tool') {
@@ -279,9 +280,26 @@ ${bare('claude')}`);
   const prior = recover ? terminalOwner(project.dir) : undefined;
   if (recover && (!prior?.recovery || prior.generation !== rest[0] || prior.root !== project.root
     || prior.projectId !== project.project.id || !terminalRecoveryArgs(prior.recovery.args))) return 1;
-  const socket = await codexDaemonSocket('start', harnessEnv);
-  if (recover && socket !== prior?.socket) return 1;
-  const supplied = screen ? rest.slice(1) : prior?.recovery?.args ?? rest;
+  if (command === 'open') await configureTerminalHook(project.root, 'install');
+  const controller = new AbortController();
+  const options = screen ? rest.slice(1) : rest;
+  let owner;
+  try {
+    owner = await openCodexManager(project, options, prior, harnessEnv ?? process.env, () => controller.abort());
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ELOCKED') return recover || screen ? 0 : runHarness('codex', rest);
+    throw error;
+  }
+  try { return await runHarness('codex', owner.program.args, controller.signal, harnessEnv); }
+  finally { await owner.close(); }
+}
+
+export async function openCodexManager(project: NonNullable<Awaited<ReturnType<typeof terminalProject>>>,
+  args: string[], prior: ReturnType<typeof terminalOwner>, env: NodeJS.ProcessEnv, onLost: () => void) {
+  const socket = await codexDaemonSocket('start', env);
+  if (prior && (!prior.recovery || prior.root !== project.root || prior.projectId !== project.project.id
+    || !terminalRecoveryArgs(prior.recovery.args) || socket !== prior.socket)) throw new Error('The saved Codex manager or account has changed.');
+  const supplied = prior?.recovery?.args ?? args;
   const options = terminalRecoveryArgs(supplied) ?? supplied;
   // A named native profile owns its model and effort. Explicit shell settings override manager defaults.
   if (!prior && (project.manager.model || project.manager.effort) && terminalRecoveryArgs(options)
@@ -291,32 +309,23 @@ ${bare('claude')}`);
   }
   const resume = prior?.threadId ?? prior?.recovery?.resume;
   const savedArgs = terminalRecoveryArgs(options);
-  const controller = new AbortController();
-  let connection: Awaited<ReturnType<typeof openCodexTerminalConnection>> | undefined;
-  let claim: ReturnType<typeof claimTerminalOwner>;
+  const claim = claimTerminalOwner(project.dir, project.project.id, project.root, socket, onLost,
+    savedArgs && { args: savedArgs, resume, policy: prior?.recovery?.policy }, prior?.generation);
   try {
-    claim = claimTerminalOwner(project.dir, project.project.id, project.root, socket, () => controller.abort(new Error('The project manager lost its terminal lease.')),
-      savedArgs && { args: savedArgs, resume, policy: prior?.recovery?.policy }, prior?.generation);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ELOCKED') return recover || screen ? 0 : runHarness('codex', rest);
-    throw error;
-  }
-  try {
-    if (command === 'open') await configureTerminalHook(project.root, 'install');
     await writeTerminalTool(project, claim.generation);
     let verifyResume = !!resume;
-    connection = await openCodexTerminalConnection(socket, project.root, (id, policy) => {
+    const connection = await openCodexTerminalConnection(socket, project.root, (id, policy) => {
       if (verifyResume && (id !== resume || !policy || policy !== prior?.recovery?.policy)) {
-        controller.abort(new Error('Codex resumed with different permissions or a different thread.'));
+        onLost();
         return;
       }
       verifyResume = false;
       claim.bind(id, policy);
     }, claim.observeTurn);
-    return await runHarness('codex', ['--remote', 'unix://' + connection.path, '-C', project.root, ...(resume ? ['resume', resume] : options)], controller.signal, harnessEnv);
-  } finally {
-    try { await connection?.close(); } finally { claim.close(); }
-  }
+    const program = { file: resolveCodexExecutable(env.CEZ_CODEX_BIN),
+      args: ['--remote', 'unix://' + connection.path, '-C', project.root, ...(resume ? ['resume', resume] : options)] };
+    return { program, close: async () => { try { await connection.close(); } finally { claim.close(); } } };
+  } catch (error) { claim.close(); throw error; }
 }
 
 export { terminalOptOutFile } from './terminal-hook.ts';

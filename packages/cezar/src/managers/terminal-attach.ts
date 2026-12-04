@@ -8,8 +8,14 @@ const connection = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('external'), peer: z.object({ origin: z.string(), sessionId: z.string().min(1) }).optional() }), z.object({ kind: z.literal('ordinary') }),
 ]);
 
+export function attachLocatedTerminal(origin: string, raw: unknown, codexArgs: string[]) {
+  const target = z.object({ managerId: z.uuid().nullable(), screen: connection.optional() }).parse(raw);
+  if (!target.managerId || !target.screen) return 'ordinary' as const;
+  return attachProjectTerminal(origin, target.managerId, { codexArgs }, false, target.screen);
+}
+
 /** Attach the host shell to the cockpit's PTY. Closing this viewer keeps the owner alive. */
-export async function attachProjectTerminal(origin: string, managerId: string, launch: { codexArgs: string[] } | { shellRunner: 'opencode' | 'claude' } | undefined, joinExisting: boolean): Promise<number | 'ordinary' | undefined> {
+export async function attachProjectTerminal(origin: string, managerId: string, launch: { codexArgs: string[] } | { shellRunner: 'opencode' | 'claude' } | undefined, joinExisting: boolean, initial?: z.infer<typeof connection>): Promise<number | 'ordinary' | undefined> {
   let base = new URL('/api/v1/workspace/managers/' + encodeURIComponent(managerId) + '/', origin);
   const request = () => fetch(new URL('connect-terminal', base), {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(launch ?? {}),
@@ -18,10 +24,13 @@ export async function attachProjectTerminal(origin: string, managerId: string, l
     if (reason instanceof Error && (reason.cause as NodeJS.ErrnoException | undefined)?.code === 'ECONNREFUSED') return;
     throw reason;
   });
-  const response = await request();
-  if (!response || response.status === 404) return;
-  if (!response.ok) throw new Error(`The cockpit could not open the manager terminal (HTTP ${response.status}).`);
-  let target = connection.parse(await response.json());
+  let target = initial;
+  if (!target) {
+    const response = await request();
+    if (!response || response.status === 404) return;
+    if (!response.ok) throw new Error(`The cockpit could not open the manager terminal (HTTP ${response.status}).`);
+    target = connection.parse(await response.json());
+  }
   if (target.kind === 'waiting') {
     if (!joinExisting) return 'ordinary';
     process.stderr.write(target.reason + '\n');
@@ -39,7 +48,7 @@ export async function attachProjectTerminal(origin: string, managerId: string, l
       process.stderr.write('This manager is open in another physical terminal. Use that terminal or its cockpit conversation.\n');
       return 0;
     }
-    const { localOrigin } = await import('../workspace/operator.ts');
+    const { localOrigin } = await import('../workspace/local-cockpit.ts');
     if (localOrigin(target.peer.origin) !== target.peer.origin) throw new Error('The owning cockpit must have a local address.');
     base = new URL(base.pathname, target.peer.origin);
     sessionId = target.peer.sessionId;
