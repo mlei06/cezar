@@ -6,6 +6,7 @@ Reports first visible keystroke and time until the project thread is also regist
 Add --cold-daemon to stop and verify the disposable native daemon before each measured launch.
 Add --discover to let the interactive shell find the running cockpit from its registered instance.
 Add --first-turn to submit a first keyboard request in a fresh manager after timing finishes.
+Add --observer-first to connect a read-only Cezar observer to a fresh daemon before the first test message.
 Add --clear to test the first cockpit request and a private keyboard draft after native /clear.
 Add --idle to count responses while the draft is untouched. --entry accepts another built Cezar CLI.
 """
@@ -66,7 +67,7 @@ class Provider(BaseHTTPRequestHandler):
         pass
 
 
-def trial(root, model, count, entry, idle, first_turn, discover, clear, cold_daemon):
+def trial(root, model, count, entry, idle, first_turn, discover, clear, cold_daemon, observer_first):
     project_names = ['setup'] + [f'{mode}-{index}' for index in range(count) for mode in ('plain', 'managed')]
     if first_turn:
         project_names.append('first-key')
@@ -214,10 +215,16 @@ if (process.argv.slice(2, 5).join(' ') === 'manager terminal auto') {
             command = ['env', 'NODE_OPTIONS=--import=' + str(observer), 'CEZ_FIXTURE_READS=' + str(reads), *command]
         if discover:
             command = ['env', '-u', 'CEZ_API_URL', *command]
-        if cold_daemon and not warm:
+        prime_observer = observer_first and name == 'first-key'
+        if (cold_daemon and not warm) or prime_observer:
             run([codex, 'app-server', 'daemon', 'stop'], check=False)
             probe = subprocess.run([codex, 'app-server', 'daemon', 'version'], env=env, capture_output=True, timeout=10)
             assert probe.returncode != 0, 'The disposable Codex daemon was still running'
+        if prime_observer:
+            run([codex, 'app-server', 'daemon', 'start'])
+            module = (entry.parent / 'managers/codex-terminal.js').as_uri()
+            run([cli[0], '--input-type=module', '-e',
+                 'const {withCodexTerminal} = await import(' + json.dumps(module) + '); await withCodexTerminal(async () => {});'])
         token = 'CedarDraft' + str(time.monotonic_ns())
         started = time.monotonic()
         run([*mux, 'new-session', '-d', '-s', 'editor', '-x', '120', '-y', '34', '-c', root / name, shlex.join(command + options)])
@@ -378,6 +385,7 @@ if __name__ == '__main__':
     parser.add_argument('--clear', action='store_true')
     parser.add_argument('--idle', action='store_true')
     parser.add_argument('--cold-daemon', action='store_true')
+    parser.add_argument('--observer-first', action='store_true')
     parser.add_argument('--entry', type=Path, default=CHECKOUT / 'packages/cezar/dist/index.js')
     options = parser.parse_args(sys.argv[2:])
     if options.pairs < 1:
@@ -392,4 +400,4 @@ if __name__ == '__main__':
         model.draft_leaked = False
         model.contexts = []
         threading.Thread(target=model.serve_forever, daemon=True).start()
-        trial(Path(directory), model, options.pairs, options.entry.resolve(strict=True), options.idle, options.first_turn or options.clear, options.discover, options.clear, options.cold_daemon)
+        trial(Path(directory), model, options.pairs, options.entry.resolve(strict=True), options.idle, options.first_turn or options.clear or options.observer_first, options.discover, options.clear, options.cold_daemon, options.observer_first)

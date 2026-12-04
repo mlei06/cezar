@@ -323,7 +323,13 @@ requires_openai_auth=false
         wait('current OpenCode foreground', verified)
         return {**saved, 'threadId': saved['sessionId']}
     try:
-        if runner == 'codex': run('codex', 'app-server', 'daemon', 'start')
+        if runner == 'codex':
+            run('codex', 'app-server', 'daemon', 'start')
+            if boundary == 'simultaneous-chat':
+                # The first chat must reach the untouched editor even when an observer initializes the daemon first.
+                module = (CHECKOUT / 'packages/cezar/src/managers/codex-terminal.ts').as_uri()
+                run(*CLI[:3], '--input-type=module', '-e',
+                    'const {withCodexTerminal} = await import(' + json.dumps(module) + '); await withCodexTerminal(async () => {});')
         start(boundary not in ('visibility', 'quota', 'service-outage', 'model-reset', 'shell-options', 'settings-effort', 'hosted-account', 'offline-account', 'simultaneous-open', 'simultaneous-chat', 'consecutive-chat'))
         selection = {'model': 'gpt-6.2-astra', 'effort': 'medium'} if runner == 'codex' and boundary in ('visibility', 'shell-options', 'settings-effort') else {}
         if boundary in ('hosted-account', 'offline-account'):

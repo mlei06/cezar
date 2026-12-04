@@ -321,7 +321,7 @@ export async function openCodexManager(project: NonNullable<Awaited<ReturnType<t
       }
       verifyResume = false;
       claim.bind(id, policy);
-    }, claim.observeTurn);
+    }, claim.observeTurn, resume ? [...(prior?.threads ?? []), resume] : prior?.threads);
     const program = { file: resolveCodexExecutable(env.CEZ_CODEX_BIN),
       args: ['--remote', 'unix://' + connection.path, '-C', project.root, ...(resume ? ['resume', resume] : options)] };
     return { program, close: async () => { try { await connection.close(); } finally { claim.close(); } } };
