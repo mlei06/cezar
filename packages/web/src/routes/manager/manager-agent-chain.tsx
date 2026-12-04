@@ -15,6 +15,7 @@ import { modelsForRunner } from '@/routes/new-task-form'
 import {
   DEFAULT_AGENT_ACCOUNT_ID,
   MANAGER_BACKUPS_MAX,
+  runnerSupportsReasoningEffort,
   type ManagerAgentRef,
   type ManagerBackupAgent,
   type ManagerEffort,
@@ -94,7 +95,7 @@ function RowSummary({ row, fallbackRunner }: { row: Row; fallbackRunner: string 
     <>
       <span className="min-w-0 flex-1 truncate text-left">{runner} · <b className="font-semibold">{accountLabel}</b></span>
       <span data-slot="manager-chain-model" className="shrink-0 rounded-md border border-border bg-muted px-1.5 text-xs max-sm:hidden">
-        {model}{runner === 'claude' && row.effort ? ` · ${effortLabel(row.effort)}` : ''}
+        {model}{runnerSupportsReasoningEffort(runner) && row.effort ? ` · ${effortLabel(row.effort)}` : ''}
       </span>
     </>
   )

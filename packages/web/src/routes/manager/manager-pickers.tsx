@@ -25,6 +25,7 @@ import {
   MANAGER_CRON_MINUTES,
   managerCronMinutesSchema,
   managerEffortSchema,
+  runnerSupportsReasoningEffort,
   type ManagerEffort,
   type ManagerProjects,
   type ManagerTaskAgent,
@@ -228,8 +229,7 @@ export function ModelPicker({
   const catalog = useRunnerModels(runner)
   const models = modelsForRunner(runner, catalog.data, [model])
   const label = models.find((entry) => entry.id === (model ?? ''))?.label ?? model ?? 'auto'
-  // `--effort` is a Claude flag (spec, Tools); elsewhere the control would promise nothing.
-  const effortApplies = runner === 'claude'
+  const effortApplies = runnerSupportsReasoningEffort(runner)
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
@@ -280,7 +280,7 @@ export function ModelPicker({
               value={effort ?? ''}
               onValueChange={(next) => onChange({ effort: next === '' ? null : managerEffortSchema.parse(next) })}
             >
-              <DropdownMenuRadioItem value="">Default</DropdownMenuRadioItem>
+              <DropdownMenuRadioItem value="">Default effort</DropdownMenuRadioItem>
               {managerEffortSchema.options.map((entry) => (
                 <DropdownMenuRadioItem key={entry} value={entry}>{effortLabel(entry)}</DropdownMenuRadioItem>
               ))}

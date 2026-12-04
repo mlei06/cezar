@@ -1,6 +1,7 @@
 """Linux T5. Run this file with --run using Node, tsx, ip, tmux and the local Codex CLI.
 Add --opencode for the managed OpenCode PTY. Pass submitting to test loss of evidence before the native RPC.
 Pass shell-options to launch Codex from an enrolled shell with native model and effort arguments.
+Pass settings-effort to save a Codex effort in Chromium and verify what the first native turn uses.
 Pass offline-account to open a named-account manager with the cockpit stopped and a different shell account.
 Pass --opencode model-reset to exercise model selection across a native /new.
 Pass visibility to send a first cockpit message and measure subsequent terminal submissions in Chromium.
@@ -212,7 +213,7 @@ def trial(root, boundary, model, runner):
     run('git', 'init', '-q')
     (home / 'config.json').write_text(json.dumps({'projects': [{'id': 'sales', 'name': 'Sales', 'root': str(project)}]}))
     if runner == 'codex':
-        sandbox = 'sandbox_mode="read-only"\n' if boundary in ('visibility', 'quota', 'service-outage', 'shell-options', 'offline-account') else ''
+        sandbox = 'sandbox_mode="read-only"\n' if boundary in ('visibility', 'quota', 'service-outage', 'shell-options', 'settings-effort', 'offline-account') else ''
         provider_options = 'request_max_retries=0\nstream_max_retries=0\n' if boundary == 'service-outage' else ''
         (codex / 'config.toml').write_text(f'''{sandbox}model_provider="fixture"
 check_for_update_on_startup=false
@@ -306,8 +307,8 @@ requires_openai_auth=false
         return {**saved, 'threadId': saved['sessionId']}
     try:
         if runner == 'codex': run('codex', 'app-server', 'daemon', 'start')
-        start(boundary not in ('visibility', 'quota', 'service-outage', 'model-reset', 'shell-options', 'offline-account'))
-        selection = {'model': 'gpt-6.2-astra', 'effort': 'medium'} if runner == 'codex' and boundary in ('visibility', 'shell-options') else {}
+        start(boundary not in ('visibility', 'quota', 'service-outage', 'model-reset', 'shell-options', 'settings-effort', 'offline-account'))
+        selection = {'model': 'gpt-6.2-astra', 'effort': 'medium'} if runner == 'codex' and boundary in ('visibility', 'shell-options', 'settings-effort') else {}
         if boundary == 'offline-account':
             named = root / 'work-account'
             named.mkdir(mode=0o700)
@@ -356,6 +357,13 @@ requires_openai_auth=false
             assert gone.returncode and 'account selected for this manager is unavailable' in gone.stderr
             assert json.loads(run('codex', 'app-server', 'daemon', 'version'))['socketPath'] == ambient
             print('The offline shell used the selected account for its keyboard turn. Removing that account left the other daemon untouched.', flush=True)
+            return
+        if boundary == 'settings-effort':
+            subprocess.run(['node', str(HERE / 'codex-manager-effort.mjs'), origin, mid], check=True, timeout=90)
+            assert call(route)['effort'] == 'high'
+            open_from_chat(call, route, runner, project)
+            assert model.turn_selections == {('gpt-6.2-astra', 'high')}, model.turn_selections
+            print('The first native reply used the Codex effort saved in Chromium before reload.', flush=True)
             return
         if boundary == 'shell-options':
             script = root / 'open-manager.sh'
@@ -629,7 +637,7 @@ if __name__ == '__main__':
     subprocess.run(['ip','link','set','lo','up'], check=True)
     runner = 'opencode' if '--opencode' in sys.argv else 'codex'
     for cut in [arg for arg in sys.argv[2:] if arg != '--opencode'] or ['queued','accepted']:
-        assert cut in ('queued','submitting','accepted','visibility') or (cut in ('quota', 'service-outage', 'shell-options', 'offline-account') and runner == 'codex') or (cut == 'model-reset' and runner == 'opencode')
+        assert cut in ('queued','submitting','accepted','visibility') or (cut in ('quota', 'service-outage', 'shell-options', 'settings-effort', 'offline-account') and runner == 'codex') or (cut == 'model-reset' and runner == 'opencode')
         with tempfile.TemporaryDirectory(prefix='cez-t5-') as directory, ThreadingHTTPServer(('127.0.0.1',0), OpenCodeChat if runner == 'opencode' else Responses) as model:
             threading.Thread(target=model.serve_forever,daemon=True).start()
             trial(Path(directory), cut, model, runner)

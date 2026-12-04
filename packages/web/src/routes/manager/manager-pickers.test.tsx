@@ -51,9 +51,9 @@ describe('manager agent and account selection', () => {
     expect(onChange).toHaveBeenCalledWith({ runner: 'claude' })
   })
 
-  it('offers model and effort alone when the dialog has separate agent/account fields', async () => {
+  it.each(['claude', 'codex'])('offers model and effort for %s when the dialog has separate agent/account fields', async runner => {
     const onChange = vi.fn()
-    render(<ModelPicker runner="claude" modelOnly onChange={onChange} />)
+    render(<ModelPicker runner={runner} modelOnly onChange={onChange} />)
     fireEvent.pointerDown(screen.getByRole('button', { name: 'Model and effort' }))
     expect(await screen.findByRole('menuitemradio', { name: 'High' })).toBeTruthy()
     expect(screen.queryByRole('menuitemradio', { name: 'codex' })).toBeNull()
