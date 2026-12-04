@@ -10800,11 +10800,16 @@ export function createAppParts(deps: ServerDeps) {
       }
     })
     .get('/workspace/managers/:id/native-terminal/:sessionId/output', paramZodValidator(managerTerminalParams),
-      queryZodValidator(terminalOutputQuerySchema), (c) => {
+      queryZodValidator(terminalOutputQuerySchema.extend({ wait: z.literal('1').optional() })), async (c) => {
         const refusal = operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
         if (refusal) return c.json({ error: refusal }, 409);
         const { id, sessionId } = c.req.valid('param');
-        const result = managerTerminalFor(id, sessionId) ? terminalSessions.read(sessionId, c.req.valid('query').cursor ?? 0) : null;
+        if (!managerTerminalFor(id, sessionId)) return c.json({ error: 'terminal session not found' }, 404);
+        const { cursor = 0, wait } = c.req.valid('query');
+        const result = wait
+          ? await terminalSessions.waitForOutput(sessionId, cursor, c.req.raw.signal)
+          : terminalSessions.read(sessionId, cursor);
+        if (wait) c.header('X-Cezar-Terminal-Wait', '1');
         if (!result) return c.json({ error: 'terminal session not found' }, 404);
         c.header('Cache-Control', 'no-store');
         return c.json(terminalOutputSchema.parse(result));
@@ -10888,7 +10893,26 @@ export function createAppParts(deps: ServerDeps) {
         }
         if (reactivate === true && managerStore.get(id)?.inactive) await managerEngine.update(id, { active: true });
         if (deps.semaphore?.releaseHold?.current()) return c.json({ error: 'Wait for the harness release before sending a manager message.' }, 409);
-        await connectingScreens.get(id)?.ready;
+        let connection = connectingScreens.get(id)?.ready;
+        if (!connection && !askId && manager.autonomous && manager.projects !== 'all' && manager.projects.length === 1
+          && !operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER)) && managerEngine.canOpenProjectTerminal(id)
+          && !managerStore.state(id).sessionId && !managerStore.messages(id).some(message => message.kind === 'user')) {
+          // A first chat can arrive before the desktop's connect request. Both use the same launch.
+          connection = joinManagerScreen(id, {});
+        }
+        if (connection) {
+          try {
+            const target = await connection;
+            if (target.kind === 'waiting' && !askId && managerEngine.canOpenProjectTerminal(id)) {
+              return c.json({ error: target.reason }, 409);
+            }
+          } catch (error) {
+            return c.json({ error: error instanceof Error ? error.message : 'The manager terminal could not open.' }, 409);
+          }
+        }
+        const current = managerStore.get(id);
+        if (!current) return c.json(MANAGER_NOT_FOUND, 404);
+        if (current.inactive) return c.json({ error: MANAGER_INACTIVE }, 409);
         const pty = screenTerminals.get(id);
         const opening = pty && terminalSessions.get(pty)?.exitCode === null ? pty : undefined;
         if (!managerEngine.send(id, text, attachments, askId, opening, messageId)) return c.json(MANAGER_NOT_FOUND, 404);

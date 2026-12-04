@@ -84,7 +84,7 @@ def enroll_shell(root, project, env, cli, path, api, until, seen, removal=False)
     return owner
 
 
-def exercise(root, model, shell=False, crash=None, enrollment=False, previous=None):
+def exercise(root, model, shell=False, crash=None, enrollment=False, previous=None, chat_first=False):
     project, home, config = (root / name for name in ['project', 'cezar', 'account'])
     for directory in [project, home, config]: directory.mkdir(mode=0o700)
     subprocess.run(['git', 'init', '-q', str(project)], check=True)
@@ -245,7 +245,8 @@ def exercise(root, model, shell=False, crash=None, enrollment=False, previous=No
             manager = api('', {'name':'Native Claude', 'instructions':'Qualification role CLAUDE-ROLE-MARKER.',
                                'projects':['sales'], 'runner':'claude', 'autonomous':True, 'cronMinutes':0})
             path = '/' + manager['id']
-            assert api(path+'/connect-terminal', {}) == {'kind': 'ordinary', 'experimentalClaude': True}
+            if not chat_first:
+                assert api(path+'/connect-terminal', {}) == {'kind': 'ordinary', 'experimentalClaude': True}
             probe_bin.unlink()
             if enrollment:
                 missed = root / 'inventory-unavailable-once'
@@ -254,6 +255,24 @@ def exercise(root, model, shell=False, crash=None, enrollment=False, previous=No
                 probe_bin.chmod(0o700)
             else:
                 probe_bin.symlink_to(claude)
+            if chat_first:
+                first = 'First enrolled sales request'
+                assert not api(path + '/native-terminal')['sessions'] and not seen
+                api(path + '/messages', {'text': first})
+                sessions = api(path + '/native-terminal')['sessions']
+                assert len(sessions) == 1
+                screen = api(path + '/connect-terminal', {})
+                assert not screen['created'] and screen['session']['id'] == sessions[0]['id']
+                def first_reply():
+                    messages = api(path + '/messages')['messages']
+                    client = [m for m in messages if m.get('text') == first]
+                    answers = [m for m in messages if m.get('text') == 'Received the first sales request.']
+                    return (len(client) == len(answers) == 1 and
+                            client[0].get('terminalDelivery', {}).get('status') == 'delivered')
+                until('first chat reached the same terminal that the desktop joined', first_reply, 100)
+                assert any('CLAUDE-ROLE-MARKER' in request and first in request for request in seen)
+                print('The first local chat opened one Claude terminal and its reply reached the desktop.', flush=True)
+                return
             if shell or enrollment:
                 screen = enroll_shell(root, project, env, command[:4], path, api, until, seen, enrollment)
                 if enrollment:
@@ -466,10 +485,10 @@ if __name__ == '__main__':
     crash = sys.argv[3] if len(sys.argv) == 4 and sys.argv[1:3] == ['--run', '--crash'] else None
     previous = Path(sys.argv[3]).resolve(strict=True) if len(sys.argv) == 4 and sys.argv[1:3] == ['--run', '--rollback'] else None
     if previous: crash = 'queued'
-    if crash not in ('queued', 'read', 'effect') and sys.argv[1:] not in (['--run'], ['--run', '--shell'], ['--run', '--enrollment']):
-        sys.exit('Run with --run [--shell|--enrollment], --run --crash queued|read|effect, or --run --rollback PATH_TO_PREVIOUS_DIST_INDEX_JS.')
+    if crash not in ('queued', 'read', 'effect') and sys.argv[1:] not in (['--run'], ['--run', '--shell'], ['--run', '--enrollment'], ['--run', '--chat-first']):
+        sys.exit('Run with --run [--shell|--enrollment|--chat-first], --run --crash queued|read|effect, or --run --rollback PATH_TO_PREVIOUS_DIST_INDEX_JS.')
     with tempfile.TemporaryDirectory(prefix='cez-claude-cockpit-') as directory:
         with ThreadingHTTPServer(('127.0.0.1',0),raw.Messages) as model:
             threading.Thread(target=model.serve_forever,daemon=True).start()
-            try: exercise(Path(directory), model, '--shell' in sys.argv, crash, '--enrollment' in sys.argv, previous)
+            try: exercise(Path(directory), model, '--shell' in sys.argv, crash, '--enrollment' in sys.argv, previous, '--chat-first' in sys.argv)
             finally: model.shutdown()

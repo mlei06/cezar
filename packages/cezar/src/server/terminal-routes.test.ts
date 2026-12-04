@@ -203,6 +203,32 @@ describe('the workspace terminal routes', () => {
     }
   });
 
+  it.runIf(process.platform === 'linux')('opens one owner when the first local chat arrives before any manager screen', async () => {
+    const home = join(repoRoot, 'home');
+    vi.stubEnv('CEZ_HOME', home);
+    mkdirSync(home);
+    writeFileSync(join(home, 'config.json'), JSON.stringify({ projects: [{ id: 'sales', name: 'Sales', root: repoRoot }] }));
+    let engine!: ManagerEngine;
+    const app = makeApp({ onManagerEngine: created => { engine = created; } });
+    try {
+      const manager = await engine.create({ instructions: 'Lead', projects: ['sales'], autonomous: true, runner: 'codex', cronMinutes: 0 });
+      if ('error' in manager) throw Error(manager.error);
+      const route = '/api/v1/workspace/managers/' + manager.id;
+      const send = (text: string) => apiRequest(app, route + '/messages', { method: 'POST',
+        headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text }) });
+      const responses = await Promise.all([send('First ledger'), send('Second ledger')]);
+      expect(responses.map(response => response.status)).toEqual([200, 200]);
+      expect(commands).toHaveLength(1);
+      const messages = new ManagerStore().messages(manager.id).filter(row => row.kind === 'user');
+      expect(messages.map(row => row.text).sort()).toEqual(['First ledger', 'Second ledger']);
+      expect(messages.map(row => row.terminalDelivery?.status)).toEqual(['queued', 'queued']);
+      const screen = await apiRequest(app, route + '/connect-terminal', { method: 'POST',
+        headers: { 'content-type': 'application/json' }, body: '{}' });
+      expect(await screen.json()).toMatchObject({ kind: 'terminal', created: false });
+      expect(commands).toHaveLength(1);
+    } finally { ptys[0]?.exit(); await engine.shutdown(); vi.unstubAllEnvs(); }
+  });
+
   it.runIf(process.platform === 'linux')('opens one project owner for two screens and queues the first chat during launch', async () => {
     const home = join(repoRoot, 'home');
     vi.stubEnv('CEZ_HOME', home);

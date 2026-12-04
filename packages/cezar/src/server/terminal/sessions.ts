@@ -328,9 +328,26 @@ export class TerminalSessions {
     };
   }
 
+  /** An attached terminal can wait at the end of scrollback until output, exit or disconnect. */
+  async waitForOutput(id: string, cursor: number, disconnect: AbortSignal): Promise<TerminalRead | null> {
+    const ready = this.read(id, cursor);
+    if (!ready || ready.data || ready.exitCode !== null || ready.cursor !== cursor || disconnect.aborted) return ready;
+    await new Promise<void>(resolve => {
+      const finish = () => {
+        release();
+        clearTimeout(timeout);
+        disconnect.removeEventListener('abort', finish);
+        resolve();
+      };
+      const release = this.subscribe(id, finish);
+      const timeout = setTimeout(finish, 10_000);
+      disconnect.addEventListener('abort', finish, { once: true });
+    });
+    return this.read(id, cursor);
+  }
+
   /** Fires whenever output arrives or the shell exits, and once more when the session is
-   *  forgotten (`get` is null by then). The WS topic's publisher is the only intended caller; the
-   *  returned release is idempotent. */
+   *  forgotten (`get` is null by then). The returned release is idempotent. */
   subscribe(id: string, listener: () => void): () => void {
     const entry = this.entries.get(id);
     if (!entry) return () => {};

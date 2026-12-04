@@ -72,13 +72,14 @@ export async function attachProjectTerminal(origin: string, managerId: string, l
   resize();
   try {
     while (!viewer.signal.aborted) {
-      const res = await fetch(new URL(path + 'output?cursor=' + cursor, base), { signal: viewer.signal, redirect: 'error' });
+      const res = await fetch(new URL(path + 'output?wait=1&cursor=' + cursor, base), { signal: viewer.signal, redirect: 'error' });
       if (!res.ok) throw new Error(`Terminal output unavailable (HTTP ${res.status}).`);
       const output = terminalOutputSchema.parse(await res.json());
       cursor = output.cursor;
       if (output.data) stdout.write(output.data);
       if (output.exitCode !== null) return output.exitCode;
-      await delay(40, undefined, { signal: viewer.signal });
+      // Earlier cockpits answer immediately even when the terminal is idle.
+      if (!res.headers.has('X-Cezar-Terminal-Wait')) await delay(40, undefined, { signal: viewer.signal });
     }
     return 0;
   } catch (reason) {

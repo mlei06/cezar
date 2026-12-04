@@ -110,6 +110,27 @@ describe('reading output', () => {
     expect(next.cursor).toBe(12);
   });
 
+  it('releases waiting viewers on fresh output, disconnect, exit and removal', async () => {
+    const { sessions, spawned } = harness();
+    const session = await open(sessions);
+    const controller = new AbortController();
+    const read = (cursor: number) => sessions.waitForOutput(session.id, cursor, controller.signal);
+    const first = read(0);
+    spawned[0]!.emit('new');
+    expect(await first).toMatchObject({ data: 'new', cursor: 3 });
+    expect(await read(0)).toMatchObject({ data: 'new' });
+    const waiting = read(3);
+    controller.abort();
+    expect(await waiting).toMatchObject({ data: '', cursor: 3, exitCode: null });
+    const exit = sessions.waitForOutput(session.id, 3, new AbortController().signal);
+    spawned[0]!.finish(7);
+    expect(await exit).toMatchObject({ exitCode: 7 });
+    const second = await open(sessions);
+    const removed = sessions.waitForOutput(second.id, 0, new AbortController().signal);
+    sessions.kill(second.id);
+    expect(await removed).toBeNull();
+  });
+
   it('reports truncation rather than silently skipping dropped scrollback', async () => {
     const { sessions, spawned } = harness();
     const session = await open(sessions);

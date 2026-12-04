@@ -2,7 +2,9 @@
 
 Build the server and web app, then run: python3 packages/cezar/test/native/codex-startup.py --run
 An optional positive pair count defaults to six. Both launches share the daemon, trust state and model.
+Add --idle to count responses while the draft is untouched. --entry accepts another built Cezar CLI.
 """
+import argparse
 import json
 import os
 import shlex
@@ -32,7 +34,7 @@ class Provider(BaseHTTPRequestHandler):
         pass
 
 
-def trial(root, model, count):
+def trial(root, model, count, entry, idle):
     project_names = ['setup'] + [f'{mode}-{index}' for index in range(count) for mode in ('plain', 'managed')]
     home, cockpit_home, profile, runtime = (root / part for part in ('home', 'cezar', 'codex', 'runtime'))
     for directory in (home, cockpit_home, profile, runtime):
@@ -42,13 +44,29 @@ def trial(root, model, count):
         port = sock.getsockname()[1]
     origin = f'http://127.0.0.1:{port}'
     codex = shutil.which('codex')
-    cli = [shutil.which('node'), str(CHECKOUT / 'packages/cezar/dist/index.js')]
+    cli = [shutil.which('node'), str(entry)]
     env = dict(PATH=os.environ['PATH'], HOME=str(home), SHELL='/bin/bash', LANG='C.UTF-8', TERM='xterm-256color',
                XDG_RUNTIME_DIR=str(runtime), CODEX_HOME=str(profile), CEZ_HOME=str(cockpit_home), CEZ_API_URL=origin,
                CEZ_CODEX_BIN=codex, CEZ_SECRETS_KEYRING='0', CEZ_AUTO_PROJECT_MANAGERS='0',
                CEZ_SKILLS_AUTO_UPDATE='0', CEZ_TELEMETRY='0', CEZ_NO_BANNER='1', CEZ_SCORING='0',
                CEZ_SELF_IMPROVEMENT='0', CEZ_DRY_RUN='1', CEZ_AGENT_VERSION_CHECK='0', CEZ_AUTOMATIONS='0')
     mux = ['tmux', '-S', str(root / 'tmux')]
+    reads = root / 'viewer-reads'
+    observer = root / 'observe-reads.mjs'
+    if idle:
+        reads.touch()
+        observer.write_text(r"""
+import { appendFileSync } from 'node:fs';
+if (process.argv.slice(2, 5).join(' ') === 'manager terminal auto') {
+  const request = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    const response = await request(url, options);
+    if (new URL(url).pathname.endsWith('/output')) appendFileSync(process.env.CEZ_FIXTURE_READS, Date.now() + '\n');
+    return response;
+  };
+}
+""")
+
 
     def run(args, cwd=root, check=True):
         return subprocess.run(args, cwd=cwd, env=env, capture_output=True, text=True, timeout=45, check=check).stdout
@@ -74,6 +92,8 @@ def trial(root, model, count):
     def measure(name, managed, warm=False):
         options = ['--sandbox', 'read-only', '--ask-for-approval', 'never']
         command = [*cli, 'manager', 'terminal', 'auto'] if managed else [codex]
+        if idle and managed and not warm:
+            command = ['env', 'NODE_OPTIONS=--import=' + str(observer), 'CEZ_FIXTURE_READS=' + str(reads), *command]
         token = 'CedarDraft' + str(time.monotonic_ns())
         started = time.monotonic()
         run([*mux, 'new-session', '-d', '-s', 'editor', '-x', '120', '-y', '34', '-c', root / name, shlex.join(command + options)])
@@ -82,7 +102,22 @@ def trial(root, model, count):
             while time.monotonic() - started < 45:
                 pane = run([*mux, 'capture-pane', '-p', '-t', 'editor'])
                 if typed and token in pane:
-                    return round((time.monotonic() - started) * 1000)
+                    elapsed = round((time.monotonic() - started) * 1000)
+                    if idle and managed and not warm:
+                        time.sleep(1)
+                        begin = time.time_ns() // 1_000_000
+                        time.sleep(12)
+                        end = time.time_ns() // 1_000_000
+                        responses = sum(begin <= int(at) < end for at in reads.read_text().splitlines())
+                        run([*mux, 'send-keys', '-t', 'editor', '-l', 'StillEditable'])
+                        for _ in range(40):
+                            if token + 'StillEditable' in run([*mux, 'capture-pane', '-p', '-t', 'editor']):
+                                break
+                            time.sleep(.05)
+                        else:
+                            raise RuntimeError('The original draft did not accept input after the idle window')
+                        print(json.dumps({'idleMillis': end - begin, 'outputResponses': responses, 'stillEditable': True}), flush=True)
+                    return elapsed
                 review = any(text in pane for text in ('Hooks need review', 'Trust all and continue', 'Try new model'))
                 trust = any(text in pane for text in ('Trust this folder?', 'Press enter to continue'))
                 if review or trust:
@@ -180,13 +215,17 @@ def trial(root, model, count):
 if __name__ == '__main__':
     if sys.argv[1:2] == ['--run']:
         os.execvp('unshare', ['unshare', '-Urn', sys.executable, str(Path(__file__).resolve()), '--isolated', *sys.argv[2:]])
-    if sys.argv[1:2] != ['--isolated'] or len(sys.argv) > 3 or [n for _, n in socket.if_nameindex()] != ['lo']:
+    if sys.argv[1:2] != ['--isolated'] or [n for _, n in socket.if_nameindex()] != ['lo']:
         sys.exit(__doc__)
-    pairs = int(sys.argv[2]) if len(sys.argv) == 3 else 6
-    if pairs < 1:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('pairs', nargs='?', type=int, default=6)
+    parser.add_argument('--idle', action='store_true')
+    parser.add_argument('--entry', type=Path, default=CHECKOUT / 'packages/cezar/dist/index.js')
+    options = parser.parse_args(sys.argv[2:])
+    if options.pairs < 1:
         sys.exit('Supply a positive pair count')
     subprocess.run(['ip', 'link', 'set', 'lo', 'up'], check=True)
     with tempfile.TemporaryDirectory(prefix='cez-codex-startup-') as directory, ThreadingHTTPServer(('127.0.0.1', 0), Provider) as model:
         model.model_calls = 0
         threading.Thread(target=model.serve_forever, daemon=True).start()
-        trial(Path(directory), model, pairs)
+        trial(Path(directory), model, options.pairs, options.entry.resolve(strict=True), options.idle)
