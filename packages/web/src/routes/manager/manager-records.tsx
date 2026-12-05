@@ -7,6 +7,9 @@ import { Button } from '@/components/ui/button'
 import { Link } from '@/lib/project-router'
 import { Markdown } from '@/routes/task-thread/markdown'
 
+const PLAN_LABEL: Record<ManagerPlan['status'], string> = { draft: 'Draft', active: 'Active', blocked: 'Blocked', done: 'Complete', withdrawn: 'Withdrawn' }
+const STEP_LABEL: Partial<Record<ManagerPlan['steps'][number]['state'], string>> = { done: 'Complete', 'awaiting-verification': 'Awaiting check' }
+
 const recordKeys = ['manager-records'] as const
 const projectRecords = () => cez.api.v1.p[':projectId']['manager-records']
 const managerRecords = () => cez.api.v1.workspace.managers[':id'].records
@@ -60,10 +63,10 @@ function PlanRows({ projectId, plans }: { projectId: string; plans: ManagerPlan[
           <summary className="cursor-pointer break-words text-sm focus-visible:outline-ring">
             <span className="font-medium">{plan.objective}</span>
             <span className="ml-2 text-muted-foreground">
-              {plan.status === 'done' ? 'Complete' : plan.status === 'withdrawn' ? 'Withdrawn' : plan.status === 'blocked' ? 'Blocked' : 'Active'} · {plan.steps.filter((step) => step.state === 'done').length}/{plan.steps.length} steps
+              {PLAN_LABEL[plan.status]} · {plan.steps.filter((step) => step.state === 'done').length}/{plan.steps.length} steps
             </span>
           </summary>
-          {plan.status === 'active' || plan.status === 'blocked' ? <p className="mt-1 break-words text-sm text-muted-foreground">{plan.blocker ?? plan.nextAction}</p> : null}
+          {plan.status === 'draft' || plan.status === 'active' || plan.status === 'blocked' ? <p className="mt-1 break-words text-sm text-muted-foreground">{plan.blocker ?? plan.nextAction}</p> : null}
           <div className="mt-3 space-y-3 break-words text-sm">
             <Markdown>{plan.acceptance}</Markdown>
             {plan.status === 'withdrawn' ? <Markdown>{plan.history.at(-1)?.detail ?? ''}</Markdown> : null}
@@ -79,7 +82,7 @@ function PlanRows({ projectId, plans }: { projectId: string; plans: ManagerPlan[
               <ol className="list-decimal space-y-2 pl-5">
                 {plan.steps.map((step) => (
                   <li key={step.id}>
-                    <span>{step.title} <span className="text-muted-foreground">· {step.state === 'done' ? 'Complete' : step.state.replaceAll('-', ' ')}</span></span>
+                    <span>{step.title} <span className="text-muted-foreground">· {STEP_LABEL[step.state] ?? step.state.replaceAll('-', ' ')}</span></span>
                     {step.evidence ? <Markdown>{step.evidence}</Markdown> : null}
                     {step.taskIds.map((taskId) => (
                       <Link key={taskId} className="mr-3 underline underline-offset-2" title={taskId} to={`${taskBase}/${encodeURIComponent(taskId)}`}>
@@ -111,6 +114,7 @@ export function ProjectManagerRecordsRoute() {
   const notes = records.data?.notes ?? []
   const unread = notes.filter((note) => !note.acknowledged && !note.resolved)
   const history = notes.filter((note) => note.acknowledged || note.resolved)
+  const drafts = plans.filter((plan) => plan.status === 'draft')
   const active = plans.filter((plan) => plan.status === 'active' || plan.status === 'blocked')
   const completed = plans.filter((plan) => plan.status === 'done')
   const withdrawn = plans.filter((plan) => plan.status === 'withdrawn')
@@ -120,6 +124,7 @@ export function ProjectManagerRecordsRoute() {
       {records.isPending ? <p role="status">Loading project brief…</p> : null}
       {records.isError ? <p role="alert">{records.error.message}</p> : null}
       {records.data && !plans.length && !notes.length ? <p className="text-sm text-muted-foreground">No plans or notes yet.</p> : null}
+      {drafts.length ? <section><h2 className="text-sm font-semibold">Drafts</h2><PlanRows projectId={id} plans={drafts} /></section> : null}
       {active.length ? <section><h2 className="text-sm font-semibold">Active plans</h2><PlanRows projectId={id} plans={active} /></section> : null}
       {notes.length ? (
         <section id="manager-notes">

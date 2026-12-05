@@ -36,6 +36,11 @@ describe('ensureDataGitignore', () => {
     expect(gitignore().split('\n')).toContain('attachments/');
   });
 
+  it('ignores manager plan and note files, which are the manager\'s own working files', () => {
+    ensureDataGitignore(repoRoot);
+    expect(gitignore().split('\n')).toEqual(expect.arrayContaining(['plans/', 'notes/']));
+  });
+
   it('ignores tracker association state and its atomic temporary file', () => {
     ensureDataGitignore(repoRoot);
     expect(gitignore().split('\n')).toEqual(expect.arrayContaining([

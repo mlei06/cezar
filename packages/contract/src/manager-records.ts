@@ -4,7 +4,7 @@ import { secretNameSchema } from './secrets.ts';
 const id = z.string().min(1).max(200);
 const title = z.string().trim().min(1).max(300);
 const description = z.string().trim().min(1).max(12_000);
-const stepState = z.enum(['pending', 'in-progress', 'blocked', 'done']);
+const stepState = z.enum(['pending', 'in-progress', 'blocked', 'awaiting-verification', 'done']);
 const step = z.object({
   id,
   title,
@@ -29,9 +29,10 @@ const planFields = z.object({
   nextAction: title,
   steps: z.array(step).min(1).max(100),
 });
-const record = z.object({ id, managerId: id, revision, history });
+// `file` is the plan or note's markdown path under the data dir; optional so records written before files existed still parse.
+const record = z.object({ id, managerId: id, revision, history, file: z.string().min(1).max(300).optional() });
 export const managerPlanSchema = record.extend(planFields.shape).extend({
-  status: z.enum(['active', 'blocked', 'done', 'withdrawn']),
+  status: z.enum(['draft', 'active', 'blocked', 'done', 'withdrawn']),
   blocker: title.optional(),
   connectionRetry: z.object({ id: z.uuid(), at: z.iso.datetime(), attempt: z.int().positive() }).optional(),
   credentialWait: z.object({ name: secretNameSchema, id: z.uuid(), previousWrite: z.string().nullable() }).optional(),
