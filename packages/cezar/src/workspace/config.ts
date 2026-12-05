@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { chmodSync, closeSync, fsyncSync, mkdirSync, openSync, promises as fsp, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, fsyncSync, mkdirSync, openSync, promises as fsp, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { z } from 'zod';
 import { readFileWithRetry, renameSyncWithRetry, renameWithRetry } from '../fs-rename.ts';
@@ -405,6 +405,14 @@ async function loadWorkspaceConfigBackup(path: string): Promise<WorkspaceConfig 
   if (raw === null) return null;
   const parsed = parseWorkspaceConfig(raw);
   return parsed && parsed.projects.length > 0 ? parsed : null;
+}
+
+/** A synchronous, silent `loadWorkspaceConfig` for read paths that cannot await: the file, else its
+ *  snapshot while that holds projects, else null. Never writes and never warns. */
+export function readWorkspaceConfigSync(path: string = workspaceConfigPath()): WorkspaceConfig | null {
+  const read = (file: string) => { try { return parseWorkspaceConfig(readFileSync(file, 'utf8')); } catch { return null; } };
+  const backup = () => { const parsed = read(workspaceConfigBackupPath(path)); return parsed?.projects.length ? parsed : null; };
+  return read(path) ?? backup();
 }
 
 /** Thrown by a merge-write that could not read the file it was about to replace. */

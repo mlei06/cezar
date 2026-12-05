@@ -1,0 +1,239 @@
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, expect, it } from 'vitest';
+import { managerRecordCommandSchema, managerRecordsSchema, type ManagerPlan } from '@open-mercato/cezar-contract';
+import { workspaceConfigPath } from '../paths.ts';
+import { defaultWorkspaceConfig } from '../workspace/config.ts';
+import { overlayPlanFiles, resolvePlanFileOwner } from './plan-files.ts';
+import { ProjectManagerRecords } from './records.ts';
+import { ManagerStore } from './store.ts';
+
+const ownerId = 'shop-manager';
+const actor = { type: 'manager', managerId: ownerId } as const;
+const previous = process.env.CEZ_HOME;
+let home: string;
+let root: string;
+let dataDir: string;
+
+const plan = (status: string, steps = '- [ ] build: Build the report. Done when: it renders.\n- [ ] publish: Publish it') =>
+  `# Weekly sales report\nStatus: ${status}\n\n## Approval\nClient said go.\n\n## Goal and success\nThe client gets a weekly report.\n\n## Prerequisites\n- SALES_TOKEN - verified by a test call\n\n## Steps\n${steps}\n\n## Decisions\n- 2026-12-05: weekly, not daily (client)\n`;
+const writePlan = (id: string, text: string) => {
+  mkdirSync(join(dataDir, 'plans'), { recursive: true });
+  writeFileSync(join(dataDir, 'plans', `${id}.md`), text);
+};
+const writeNote = (id: string, text: string) => {
+  mkdirSync(join(dataDir, 'notes'), { recursive: true });
+  writeFileSync(join(dataDir, 'notes', `${id}.md`), text);
+};
+const recordsOnDisk = () => JSON.parse(readFileSync(join(dataDir, 'manager-records', 'records.json'), 'utf8'));
+const apply = (records: ProjectManagerRecords, input: unknown, readWrite?: () => Promise<string | null>) =>
+  records.apply(ownerId, managerRecordCommandSchema.parse(input), actor, () => true, undefined, readWrite);
+
+beforeEach(() => {
+  home = mkdtempSync(join(tmpdir(), 'cezar-plan-files-home-'));
+  root = realpathSync(mkdtempSync(join(tmpdir(), 'cezar-plan-files-root-')));
+  dataDir = join(root, '.ai', 'cezar');
+  mkdirSync(dataDir, { recursive: true });
+  process.env.CEZ_HOME = home;
+  writeFileSync(workspaceConfigPath(), JSON.stringify({ ...defaultWorkspaceConfig(),
+    projects: [{ id: 'shop', root, name: 'shop', addedAt: '', lastOpenedAt: '', source: 'local' }] }));
+  const now = new Date().toISOString();
+  new ManagerStore(() => {}).mutate(() => [{ id: ownerId, name: 'Shop', instructions: '', avatar: 0, projects: ['shop'],
+    autonomous: true, cronMinutes: 15, jobs: [], createdAt: now, updatedAt: now }]);
+});
+afterEach(() => {
+  if (previous === undefined) delete process.env.CEZ_HOME;
+  else process.env.CEZ_HOME = previous;
+  rmSync(home, { recursive: true, force: true });
+  rmSync(root, { recursive: true, force: true });
+});
+
+it('resolves the owner only for an active, autonomous, single-project manager with write access', () => {
+  expect(resolvePlanFileOwner(root)).toBe(ownerId);
+  expect(resolvePlanFileOwner(join(root, 'elsewhere'))).toBeUndefined();
+  new ManagerStore(() => {}).mutate(managers => managers.map(manager => ({ ...manager, inactive: { since: new Date().toISOString() } })));
+  expect(resolvePlanFileOwner(root)).toBeUndefined();
+  new ManagerStore(() => {}).mutate(managers => managers.map(({ inactive: _, ...manager }) => ({ ...manager, access: 'read' as const })));
+  expect(resolvePlanFileOwner(root)).toBeUndefined();
+});
+
+it('overlays a new draft file as a draft plan', () => {
+  writePlan('weekly-report', plan('draft'));
+  const { plans } = new ProjectManagerRecords(dataDir).list(ownerId);
+  expect(plans).toHaveLength(1);
+  expect(plans[0]).toMatchObject({
+    id: 'weekly-report', managerId: ownerId, status: 'draft', revision: 0, file: 'plans/weekly-report.md',
+    objective: 'Weekly sales report', acceptance: 'The client gets a weekly report.', nextAction: 'Build the report',
+    prerequisites: ['SALES_TOKEN - verified by a test call'], decisions: ['2026-12-05: weekly, not daily (client)'],
+  });
+  expect(plans[0]?.steps.map(step => [step.id, step.title, step.state])).toEqual([['build', 'Build the report', 'pending'], ['publish', 'Publish it', 'pending']]);
+  // list() never writes.
+  expect(() => recordsOnDisk()).toThrow();
+});
+
+it('approval reads as active and a blocked record stays blocked', async () => {
+  writePlan('weekly-report', plan('approved'));
+  const records = new ProjectManagerRecords(dataDir);
+  expect(records.list().plans[0]?.status).toBe('active');
+  await records.syncFiles();
+  await apply(records, { action: 'wait-for-credential', id: 'weekly-report', revision: 1, name: 'SALES_TOKEN' }, async () => null);
+  expect(records.list().plans[0]).toMatchObject({ status: 'blocked', credentialWait: { name: 'SALES_TOKEN' } });
+  writePlan('weekly-report', plan('approved').replace('weekly report.', 'weekly report by Monday.'));
+  expect(records.list().plans[0]).toMatchObject({ status: 'blocked', acceptance: 'The client gets a weekly report by Monday.' });
+});
+
+it('checked boxes read as done steps', () => {
+  writePlan('weekly-report', plan('approved', '- [x] build: Build the report\n- [ ] publish: Publish it'));
+  const records = new ProjectManagerRecords(dataDir);
+  const [current] = records.list().plans;
+  expect(current?.steps[0]).toMatchObject({ state: 'done', evidence: 'Checked in plans/weekly-report.md' });
+  expect(current?.nextAction).toBe('Publish it');
+  writePlan('weekly-report', plan('approved', '- [x] build: Build the report\n- [X] publish: Publish it'));
+  expect(records.list().plans[0]?.nextAction).toBe('Verify delivery');
+});
+
+it('done and withdrawn map to the record statuses', () => {
+  writePlan('finished', plan('done', '- [x] build: Build the report'));
+  writePlan('dropped', plan('withdrawn').replace('Status: withdrawn', 'Status: withdrawn\nFinish running work: yes'));
+  const plans = new ProjectManagerRecords(dataDir).list().plans;
+  expect(plans.find(item => item.id === 'finished')?.status).toBe('done');
+  expect(plans.find(item => item.id === 'dropped')).toMatchObject({ status: 'withdrawn', finishInFlight: true });
+});
+
+it.each([false, true])('a synced withdrawal reads back as withdrawn and does not churn (finish in flight %s)', async finish => {
+  writePlan('dropped', plan('withdrawn').replace('Status: withdrawn', `Status: withdrawn\nFinish running work: ${finish ? 'yes' : 'no'}`));
+  const records = new ProjectManagerRecords(dataDir);
+  await records.syncFiles();
+  await records.syncFiles();
+  rmSync(join(dataDir, 'plans'), { recursive: true });
+  const [read] = records.list().plans;
+  expect(read).toMatchObject({ status: 'withdrawn', revision: 1 });
+  expect(read?.finishInFlight).toBe(finish || undefined);
+});
+
+it('syncFiles writes overlaid plans with a file-sync history entry', async () => {
+  writePlan('weekly-report', plan('draft'));
+  const records = new ProjectManagerRecords(dataDir);
+  expect(await records.syncFiles()).toEqual([]);
+  const [written] = recordsOnDisk().plans as ManagerPlan[];
+  expect(written).toMatchObject({ id: 'weekly-report', revision: 1, status: 'draft', file: 'plans/weekly-report.md' });
+  expect(written?.history.map(entry => entry.action)).toEqual(['file-sync']);
+  await records.syncFiles();
+  expect(recordsOnDisk().plans[0].revision).toBe(1);
+  writePlan('weekly-report', plan('approved'));
+  await records.syncFiles();
+  expect(recordsOnDisk().plans[0]).toMatchObject({ revision: 2, status: 'active' });
+});
+
+it('the file wins on shown fields', async () => {
+  writePlan('a', plan('approved'));
+  const records = new ProjectManagerRecords(dataDir);
+  await records.syncFiles();
+  await expect(apply(records, { action: 'update-plan', id: 'a', revision: 1, objective: 'Something else' }))
+    .rejects.toMatchObject({ status: 409, message: expect.stringContaining('edit plans/a.md') });
+  await expect(apply(records, { action: 'update-step', id: 'a', revision: 1, stepId: 'build', state: 'done', evidence: 'Done' }))
+    .rejects.toMatchObject({ status: 409, message: expect.stringContaining('edit plans/a.md') });
+  await expect(apply(records, { action: 'complete-plan', id: 'a', revision: 1, evidence: 'Done' })).rejects.toMatchObject({ status: 409 });
+  await expect(apply(records, { action: 'withdraw-plan', id: 'a', revision: 1, instruction: 'Stop', finishInFlight: false })).rejects.toMatchObject({ status: 409 });
+  const linked = await apply(records, { action: 'update-step', id: 'a', revision: 1, stepId: 'build', taskIds: ['task-1'] });
+  expect(linked).toMatchObject({ revision: 2 });
+  const waiting = await apply(records, { action: 'wait-for-credential', id: 'a', revision: 2, name: 'SALES_TOKEN' }, async () => null);
+  expect(waiting).toMatchObject({ status: 'blocked', revision: 3 });
+  expect(records.list().plans[0]?.steps[0]?.taskIds).toEqual(['task-1']);
+  await expect(apply(records, { action: 'update-plan', id: 'a', revision: 3, status: 'active', nextAction: 'Go' })).rejects.toMatchObject({ status: 409 });
+  // Resuming only clears Cezar's wait; the file already says approved.
+  expect(await apply(records, { action: 'update-plan', id: 'a', revision: 3, status: 'active' })).toMatchObject({ status: 'active', revision: 4 });
+  expect(records.list().plans[0]?.credentialWait).toBeUndefined();
+});
+
+it('JSON-only plans keep their commands, including awaiting-verification', async () => {
+  const records = new ProjectManagerRecords(dataDir);
+  const created = await apply(records, { action: 'create-plan', objective: 'Legacy', acceptance: 'Works', nextAction: 'Build',
+    steps: [{ id: 'build', title: 'Build' }] });
+  expect(created).toMatchObject({ status: 'active', revision: 1 });
+  expect(await apply(records, { action: 'update-step', id: created.id, revision: 1, stepId: 'build', state: 'awaiting-verification' }))
+    .toMatchObject({ revision: 2 });
+});
+
+it('note files become notes and keep read receipts', async () => {
+  writePlan('weekly-report', plan('approved'));
+  writeNote('token-expired', '# The sales token expired\nPlan: weekly-report\n\nPlease rotate SALES_TOKEN.\n');
+  const records = new ProjectManagerRecords(dataDir);
+  expect(records.list().notes[0]).toMatchObject({ id: 'token-expired', title: 'The sales token expired', planId: 'weekly-report',
+    body: 'Please rotate SALES_TOKEN.', file: 'notes/token-expired.md', revision: 0 });
+  await records.syncFiles();
+  await records.apply(ownerId, managerRecordCommandSchema.parse({ action: 'acknowledge-note', id: 'token-expired', revision: 1 }),
+    { type: 'owner' }, () => true);
+  writeNote('token-expired', '# The sales token expired\n\nPlease rotate SALES_TOKEN today.\n');
+  const [note] = records.list().notes;
+  expect(note).toMatchObject({ body: 'Please rotate SALES_TOKEN today.', acknowledged: { actor: { type: 'owner' } } });
+  expect(note?.planId).toBeUndefined();
+});
+
+it('a malformed file keeps the last good record and is reported', async () => {
+  writePlan('weekly-report', plan('approved'));
+  const records = new ProjectManagerRecords(dataDir);
+  await records.syncFiles();
+  writePlan('weekly-report', plan('approved').replace('Status: approved\n', ''));
+  writePlan('fresh', plan('shipped'));
+  expect(records.list().plans.map(item => [item.id, item.status])).toEqual([['weekly-report', 'active']]);
+  const problems = records.planFileProblems();
+  expect(problems).toEqual(expect.arrayContaining([
+    { file: 'plans/weekly-report.md', error: expect.stringContaining('Status:') },
+    { file: 'plans/fresh.md', error: expect.stringContaining('unknown status') },
+  ]));
+  expect(await records.syncFiles()).toHaveLength(2);
+  expect(recordsOnDisk().plans).toHaveLength(1);
+  expect(recordsOnDisk().plans[0].revision).toBe(1);
+});
+
+it('a deleted file keeps its written record and is reported missing', async () => {
+  writePlan('weekly-report', plan('approved'));
+  const records = new ProjectManagerRecords(dataDir);
+  await records.syncFiles();
+  unlinkSync(join(dataDir, 'plans', 'weekly-report.md'));
+  expect(records.list().plans[0]).toMatchObject({ id: 'weekly-report', status: 'active' });
+  expect(records.planFileProblems()).toEqual([{ file: 'plans/weekly-report.md', error: expect.stringContaining('missing') }]);
+  expect(await records.syncFiles()).toHaveLength(1);
+  expect(recordsOnDisk().plans[0]).toMatchObject({ status: 'active', revision: 1 });
+});
+
+it('two concurrent syncFiles write one record', async () => {
+  writePlan('weekly-report', plan('approved'));
+  writeNote('hello', '# Hello\n\nA note.\n');
+  await Promise.all([new ProjectManagerRecords(dataDir).syncFiles(), new ProjectManagerRecords(dataDir).syncFiles()]);
+  const disk = recordsOnDisk();
+  expect(disk.plans.map((item: ManagerPlan) => [item.id, item.revision, item.history.length])).toEqual([['weekly-report', 1, 1]]);
+  expect(disk.notes.map((item: ManagerPlan) => [item.id, item.revision])).toEqual([['hello', 1]]);
+});
+
+it('rollback leaves records the previous schema parses', async () => {
+  writePlan('weekly-report', plan('approved'));
+  writePlan('idea', plan('draft'));
+  writeNote('hello', '# Hello\n\nA note.\n');
+  const records = new ProjectManagerRecords(dataDir);
+  await records.syncFiles();
+  // A settled task marks its step awaiting verification in the record only.
+  const disk = recordsOnDisk();
+  disk.plans.find((item: ManagerPlan) => item.id === 'weekly-report').steps[0].state = 'awaiting-verification';
+  writeFileSync(join(dataDir, 'manager-records', 'records.json'), JSON.stringify(disk));
+  await records.prepareRollback();
+  const after = recordsOnDisk();
+  expect(after.plans.map((item: ManagerPlan) => item.id)).toEqual(['weekly-report']);
+  expect(after.plans[0].steps[0].state).toBe('in-progress');
+  const raw = JSON.stringify(after);
+  expect(raw).not.toContain('"file"');
+  expect(raw).not.toContain('awaiting-verification');
+  expect(raw).not.toContain('"draft"');
+  expect(managerRecordsSchema.parse(after).notes).toHaveLength(1);
+});
+
+it('overlayPlanFiles leaves other managers and the input untouched', () => {
+  writePlan('weekly-report', plan('approved'));
+  const data = { plans: [], notes: [] };
+  const { data: overlaid, problems } = overlayPlanFiles(dataDir, ownerId, data);
+  expect(problems).toEqual([]);
+  expect(overlaid.plans).toHaveLength(1);
+  expect(data.plans).toHaveLength(0);
+});

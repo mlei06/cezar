@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   managerRecordsSchema, type ManagerNote, type ManagerPlan, type ManagerRecordActor,
@@ -7,6 +7,7 @@ import {
 } from '@open-mercato/cezar-contract';
 import { childrenOf } from '../dispatch/engine.ts';
 import type { RunRecord } from '../runs/store.ts';
+import { overlayPlanFiles, planFileRoot, resolvePlanFileOwner, type PlanFileProblem } from './plan-files.ts';
 import { LifecycleConflictError, withLifecycleFileLock } from '../worktree-lifecycle/store.ts';
 import { atomicWriteJsonSync } from '../workspace/config.ts';
 
@@ -56,10 +57,68 @@ function restoreNoteRequest(note: ManagerNote): ManagerNote {
   return { ...note, requestId, history: [entry, ...changes] };
 }
 
+// Key order differs between a parsed record and a derived one; compare values only.
+const canonical = (value: unknown): string => JSON.stringify(value, (_, item: unknown) =>
+  item && typeof item === 'object' && !Array.isArray(item)
+    ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) : item);
+
+const fileEdit = (planId: string) => `This plan is a file: edit plans/${planId}.md instead.`;
+
 export class ProjectManagerRecords {
   private readonly path: string;
-  constructor(dataDir: string) {
+  constructor(private readonly dataDir: string) {
     this.path = join(dataDir, 'manager-records', 'records.json');
+  }
+
+  /** The records with the owner's plan and note files applied, read-only. */
+  private overlay(data: ManagerRecords): { data: ManagerRecords; problems: PlanFileProblem[]; ownerId?: string } {
+    const root = planFileRoot(this.dataDir);
+    // Skip the registry read for projects that have never had a plan or note file.
+    const used = existsSync(join(this.dataDir, 'plans')) || existsSync(join(this.dataDir, 'notes'))
+      || data.plans.some((plan) => plan.file !== undefined) || data.notes.some((note) => note.file !== undefined);
+    const ownerId = root && used ? resolvePlanFileOwner(root) : undefined;
+    if (!ownerId) return { data, problems: [] };
+    return { ...overlayPlanFiles(this.dataDir, ownerId, data), ownerId };
+  }
+
+  /** Call inside the records lock: writes the overlay, bumping each changed record with a `file-sync` entry. */
+  private syncLocked(): { data: ManagerRecords; problems: PlanFileProblem[]; ownerId?: string } {
+    const before = this.read();
+    const result = this.overlay(before);
+    const { data, ownerId } = result;
+    if (!ownerId) return result;
+    const at = new Date().toISOString();
+    let changed = false;
+    const stamp = (after: (ManagerPlan | ManagerNote)[], prior: (ManagerPlan | ManagerNote)[]) => {
+      for (const record of after) {
+        const old = prior.find((item) => item.id === record.id && item.managerId === record.managerId);
+        if (old && canonical(old) === canonical(record)) continue;
+        record.revision++;
+        // A withdrawal is stored as `done` and recognised by its last action, so it must stay `withdraw-plan`.
+        const action = 'status' in record && record.status === 'withdrawn' ? 'withdraw-plan' : 'file-sync';
+        record.history.push({ at, actor: { type: 'manager', managerId: ownerId }, action, ...(record.file ? { detail: record.file } : {}) });
+        changed = true;
+      }
+    };
+    stamp(data.plans, before.plans);
+    stamp(data.notes, before.notes);
+    if (changed) this.write(data);
+    return result;
+  }
+
+  /** Plan and note files that could not be applied, or whose written record has lost its file. */
+  planFileProblems(): PlanFileProblem[] {
+    return this.overlay(this.read()).problems;
+  }
+
+  /** Write the files' state into `records.json`. Missing files are reported, never treated as deletions. */
+  async syncFiles(): Promise<PlanFileProblem[]> {
+    try {
+      return await withLifecycleFileLock(`${this.path}.lock`, async () => this.syncLocked().problems);
+    } catch (error) {
+      if (error instanceof LifecycleConflictError) throw new ManagerRecordError('Project records are busy. Retry the change.', 409);
+      throw error;
+    }
   }
 
   private read(): ManagerRecords {
@@ -72,16 +131,23 @@ export class ProjectManagerRecords {
     }
   }
 
-  /** Rewrite any first-generation withdrawal literals before a previous release opens this project. */
+  /** Rewrite what a previous release cannot parse before it opens this project: withdrawal literals,
+   *  draft plans, awaiting-verification steps and file links. */
   async prepareRollback(): Promise<void> {
     await withLifecycleFileLock(`${this.path}.lock`, async () => {
-      const data = this.read();
-      const retry = data.plans.find(plan => plan.connectionRetry);
+      const synced = this.syncLocked().data;
+      const retry = synced.plans.find(plan => plan.connectionRetry);
       if (retry) throw new ManagerRecordError(`Plan ${retry.id} has a scheduled connection retry. Finish or withdraw it before rollback.`, 409);
-      const waiting = data.plans.find(plan => plan.status === 'blocked' && plan.credentialWait);
+      const waiting = synced.plans.find(plan => plan.status === 'blocked' && plan.credentialWait);
       if (waiting) throw new ManagerRecordError(
         `Plan ${waiting.id} is waiting for a project credential. Resolve or withdraw it before rolling back this project.`, 409);
-      if (data.plans.length || data.notes.length) this.write(data);
+      const data: ManagerRecords = {
+        plans: synced.plans.filter((plan) => plan.status !== 'draft').map(({ file: _, ...plan }) => ({
+          ...plan, steps: plan.steps.map((step) => (step.state === 'awaiting-verification' ? { ...step, state: 'in-progress' as const } : step)),
+        })),
+        notes: synced.notes.map(({ file: _, ...note }) => note),
+      };
+      if (data.plans.length || data.notes.length || synced.plans.length) this.write(data);
     });
   }
 
@@ -90,7 +156,7 @@ export class ProjectManagerRecords {
   }
 
   list(managerId?: string): ManagerRecords {
-    const data = this.read();
+    const data = this.overlay(this.read()).data;
     if (!managerId) return data;
     return {
       plans: data.plans.filter((plan) => plan.managerId === managerId),
@@ -147,13 +213,13 @@ export class ProjectManagerRecords {
   ): Promise<ManagerPlan | ManagerNote> {
     try {
       return await withLifecycleFileLock(`${this.path}.lock`, async () => {
-        const data = this.read();
+        const { data, ownerId } = this.syncLocked();
         let previousWrite: string | null = null;
         if (command.action === 'wait-for-credential') {
           if (!readCredentialWrite) throw new ManagerRecordError('Project vault is unavailable', 409);
           previousWrite = await readCredentialWrite(command.name);
         }
-        const result = applyRecord(data, managerId, command, actor, taskExists, previousWrite);
+        const result = applyRecord(data, managerId, command, actor, taskExists, previousWrite, ownerId);
         this.write(data);
         await afterWrite?.(result);
         return result;
@@ -188,6 +254,16 @@ function validateSteps(plan: ManagerPlan): void {
   }
 }
 
+// Waits, retries and task links are Cezar's; resuming a blocked plan only clears a Cezar wait.
+function editsFileFields(command: ManagerRecordCommand, plan: ManagerPlan): boolean {
+  if (command.action === 'update-step') return command.state !== undefined || command.evidence !== undefined;
+  if (command.action === 'update-plan') {
+    const { action: _, id: __, revision: ___, status, ...fields } = command;
+    return !(plan.status === 'blocked' && status === 'active' && Object.values(fields).every((value) => value === undefined));
+  }
+  return command.action === 'complete-plan' || command.action === 'withdraw-plan';
+}
+
 function applyRecord(
   data: ManagerRecords,
   managerId: string,
@@ -195,6 +271,7 @@ function applyRecord(
   actor: ManagerRecordActor,
   taskExists: (id: string) => boolean,
   previousWrite: string | null,
+  fileOwner?: string,
 ): ManagerPlan | ManagerNote {
   const links = command.action === 'create-plan' ? command.steps.flatMap((step) => step.taskIds)
     : command.action === 'update-plan' ? command.addSteps?.flatMap((step) => step.taskIds)
@@ -246,6 +323,9 @@ function applyRecord(
   }
   const plan = data.plans.find((item) => item.id === command.id && item.managerId === managerId);
   if (!plan) throw new ManagerRecordError('Plan not found', 404);
+  if (plan.file !== undefined && plan.managerId === fileOwner && editsFileFields(command, plan)) {
+    throw new ManagerRecordError(fileEdit(plan.id), 409);
+  }
   if (plan.status === 'withdrawn' && command.action === 'withdraw-plan' && plan.history.at(-1)?.detail === command.instruction
     && Boolean(plan.finishInFlight) === command.finishInFlight) return plan;
   if (command.action === 'wait-for-credential' && plan.status === 'blocked' && plan.credentialWait?.name === command.name

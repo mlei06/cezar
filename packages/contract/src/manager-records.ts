@@ -30,7 +30,8 @@ const planFields = z.object({
   steps: z.array(step).min(1).max(100),
 });
 // `file` is the plan or note's markdown path under the data dir; optional so records written before files existed still parse.
-const record = z.object({ id, managerId: id, revision, history, file: z.string().min(1).max(300).optional() });
+// A file that has not been synced yet reads as revision 0; commands still need a written revision.
+const record = z.object({ id, managerId: id, revision: z.number().int().nonnegative(), history, file: z.string().min(1).max(300).optional() });
 export const managerPlanSchema = record.extend(planFields.shape).extend({
   status: z.enum(['draft', 'active', 'blocked', 'done', 'withdrawn']),
   blocker: title.optional(),
