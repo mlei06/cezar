@@ -1,6 +1,6 @@
 # Manager skills, native plans and client questions
 
-Status: draft for owner review, 2026-12-05. Branch `local/manager-native-skills`, cut from `local/terminal-first-managers` at `31c6ba11`. This design is separate from the in-flight [terminal-first managers plan](../plans/2026-12-03-terminal-first-managers.md). A second design will cover manager-owned terminals for multi-repo managers.
+Status: draft for owner review, 2026-12-05. Branch `local/manager-native-skills`, cut from `local/terminal-first-managers` at `31c6ba11`. This design is separate from the in-flight [terminal-first managers plan](../plans/2026-12-03-terminal-first-managers.md). A second design will cover manager-owned terminals for multi-repo managers and retire background turns. This design targets the manager's long-running terminal session only.
 
 ## Why
 
@@ -26,7 +26,7 @@ The owner also wants the manager to work the way its agent already works: plain 
 ## Non-goals
 
 - Manager-owned terminals for multi-repo managers. That is the next design.
-- Retiring background (non-terminal) manager turns. Depends on the next design.
+- Background (non-terminal) manager turns. They stay exactly as they are today, and nothing in this design applies to them. The next design retires them.
 - Moving existing message delivery onto the new adapter interface.
 - Qualifying Claude Code 2.1.337 for the non-experimental manager terminal.
 - Replacing the plan and note records. They stay as Cezar's state.
@@ -44,11 +44,11 @@ The owner also wants the manager to work the way its agent already works: plain 
 |---|---|---|
 | Plan | JSON record in `.ai/cezar/manager-records/records.json`, written with `records --apply '<json>'`. Workers never see it. | Markdown file in `.ai/cezar/plans/`. Cezar derives the record from it. Workers get the path. |
 | Client note | Record, written with `records --apply` or the undocumented `records --note "<title>" --stdin`. | Markdown file in `.ai/cezar/notes/`. Read receipts stay in the record. |
-| Project charter | Committed `.ai/project.md`, read on background turns only. Its prompt points at "charter drafting guidance in manage-project", which no longer exists. | `client-intake` drafts or updates it. Fix the dangling pointer. The terminal role also points at it. |
+| Project charter | Committed `.ai/project.md`, read on background turns only. | `client-intake` drafts or updates it. The terminal role points at it. |
 | Task handoff | `.ai/cezar/runs/<run>.handoff.md` | Unchanged. Skills tell the manager to read it directly. |
 | Manager memory | `~/.cezar/managers/<id>/memory.json` | Unchanged. |
 | Manager skills | Bundled `manager-skills/` plus `~/.cezar/manager-skills/`. Linked into the working folder of a background manager. Listed by path in a terminal manager's role. | Linked into the terminal project root as native skills. |
-| `resolve-task-question` | Policy for worker questions plus the `CEZ:ASK` card format. | Retired. Policy moves to `escalate-to-client`. The card format stays in the background-turn prompt and `cez-manager` help. |
+| `resolve-task-question` | Policy for worker questions plus the `CEZ:ASK` card format. | Retired. Its policy moves to `escalate-to-client`. Terminal managers ask with the native question tool. |
 | Native question tool | A terminal question reaches nobody outside the terminal. | Checked by a hook, copied to the cockpit and phone, answerable there. |
 
 ## Approaches considered
@@ -67,7 +67,7 @@ The owner also wants the manager to work the way its agent already works: plain 
 
 ### 1. Shared framing
 
-One block, identical text, at the top of the terminal role, the background-turn prompt and every manager skill. A test asserts the copies match. Proposed text (wording is the builder's to polish within the length):
+One block, identical text, at the top of the terminal role and every manager skill. A test asserts the copies match. Proposed text (wording is the builder's to polish within the length):
 
 > The user is your client. You are this project's manager and hold the highest authority over its delivery. The client agrees the goal with you and then leaves. From approval until verified delivery you own every decision, blocker and result. Write to the client in plain words a high school student would understand, and keep it short. Put technical detail in task briefs and the plan file.
 
@@ -149,7 +149,7 @@ The plan's ID is its file name. A task started with `--request-id <plan-id>.<ste
 
 **File and record conflicts (my call).** The file is authoritative for what it shows: status, goal, steps and checkboxes. The record is authoritative for credential waits, connection retries and task links. A JSON command that changes a field a file-backed plan shows is refused with an error that says to edit the file.
 
-**Existing plans (my call).** An active plan that has only a JSON record counts as approved for the mode line and the hooks. The manager writes its file the next time it touches the plan. Cezar does not generate files.
+**Existing plans (my call).** An active plan that has only a JSON record counts as approved for the mode line and the hooks. Session-start context lists such plans and asks the manager to write their files. Cezar does not generate files.
 
 **Ownership (my call).** Plan and note files in a project belong to the manager that owns the project's terminal. Other managers on the project keep using records until the multi-repo design.
 
@@ -161,11 +161,16 @@ Path: `<project>/.ai/cezar/notes/<note-id>.md`. A heading for the title, then on
 
 When a project is enrolled for a terminal manager (when Cezar installs its terminal hook), Cezar links each manager skill into `<root>/.claude/skills/<name>` and `<root>/.agents/skills/<name>`. It keeps the links out of the client's git through `.git/info/exclude`, and removes them with the terminal hook. Each description opens with "For this project's Cezar manager only:", so an ordinary second session in the same folder ignores them. User overrides in `~/.cezar/manager-skills/` still win on a name. Codex reads skill folders at startup, so linking at enrollment rather than at claim time means the first manager session sees them (my call). The role's path list goes away.
 
-Skill set after this change: `client-intake` (new), `escalate-to-client` (new), `manage-project` (trimmed to delegation and plan-file use), `verify-task-result` (adds the screenshot check), `recover-task`, `manage-harness`. `resolve-task-question` is removed from the bundle. A user override with that name keeps loading.
+Skill set after this change: `client-intake` (new), `escalate-to-client` (new), `manage-project` (trimmed to delegation and plan-file use), `verify-task-result` (adds the screenshot check), `recover-task`, `manage-harness`. `resolve-task-question` is removed from the bundle. A user override with that name keeps loading. Background turns lose that skill too. Their base prompt already describes the `CEZ:ASK` line, so they keep asking the way they do today.
 
 ### 7. Mode line
 
-Cezar tells the manager its mode in plain words, never by inference. The line goes in session-start context, every delivered cockpit message and follow-up, and every hook message.
+Cezar tells the manager its mode in plain words, never by inference. The session runs for days, so the line is not repeated on every message. It goes in:
+
+- session-start context, which fires on a new session, a resume, `/clear` and context compaction,
+- every hook message from sections 9 and 10.
+
+The manager flips plan status itself, so it knows when its mode changes within a session.
 
 - No approved plan: "No plan is approved. You are planning with the client."
 - One or more approved plans: "Plans `<id>`, `<id>` are approved. You are delivering them. New work from the client goes through intake."
@@ -176,11 +181,14 @@ One TypeScript interface, implemented for Codex, Claude Code and OpenCode. Opera
 
 - **Question asked.** Report a native question with its options. Deliver the client's answer from the cockpit or phone into the waiting session.
 - **Turn ending.** Run the turn-end check and, when it fails, send the manager back with a reason.
-- **Session start.** Inject the role, the mode line and the plan file paths.
+- **Session start.** Inject the role, the mode line and the plan file paths on a new session, a resume, `/clear` and context compaction. A long-running session compacts its context many times, and the plan files are what carries the work across. Each adapter proves its agent fires this after compaction, or names the event that does.
 
 Each adapter gets a reference note in the repo: tested agent version, exact mechanism and evidence. This follows Firstmate's `.agents/skills/harness-adapters/references/harness/*.md`.
 
 ### 9. Question check
+
+The hooks in this section and section 10 read plan state from local files: the `Status:` lines in `.ai/cezar/plans/*.md` and active plans in `records.json` that have no file yet. They never call the cockpit, so they work while it restarts.
+
 
 Before a native question reaches the client (Claude `PreToolUse` on `AskUserQuestion`, Codex `PreToolUse` on `request_user_input`, OpenCode `tool.execute.before`):
 
@@ -201,7 +209,7 @@ It is unverified whether Codex 0.172 fires `PreToolUse` for `request_user_input`
 
 ### 10. Turn-end check
 
-On turn end (Claude and Codex `Stop`, OpenCode's passive event): when an approved plan is active and the final message waits on the client, push back once with the owner's message from section 9. Waiting means a question to the client, a `CEZ:ASK` card, or a request for client action. The builder picks the detection and proves it on the acceptance cases.
+On turn end (Claude and Codex `Stop`, OpenCode's passive event): when an approved plan is active and the final message waits on the client, push back once with the owner's message from section 9. Waiting means a question to the client or a request for client action. The builder picks the detection and proves it on the acceptance cases.
 
 Carry over from Firstmate's [turn-end guard](https://github.com/kunchenguid/firstmate/blob/23e5584714e6765cc223a1740d385d0e85f8ad8e/docs/turnend-guard.md), credited:
 
@@ -215,16 +223,13 @@ Adapt `tests/fm-turnend-guard.test.sh` cases into the Cezar suite.
 
 ### 11. Questions reach the cockpit and phone
 
-A native question that passes the check becomes a question card in manager chat. Paired phones get the existing notification. The card's answer goes back into the waiting native question through the adapter: Codex by answering the server request on the proxy, Claude by the mechanism the builder proves works. Whichever surface answers first wins, and the other closes. Background turns keep `CEZ:ASK` until the next design retires them.
+A native question that passes the check becomes a question card in manager chat. Paired phones get the existing notification. The card's answer goes back into the waiting native question through the adapter: Codex by answering the server request on the proxy, Claude by the mechanism the builder proves works. Whichever surface answers first wins, and the other closes.
 
-### 12. Background turns until the next design
+While a native question waits, the session cannot take input. Worker reports and cockpit messages wait in Cezar's existing durable delivery and reach the session after the answer. The cockpit shows the manager as waiting on the client, so the client knows why work has paused.
 
-The background-turn prompt gets the shared framing, the mode line and the escalation rule. It keeps `CEZ:ASK` for questions, because a background turn has no question tool.
+### 12. Charter pointer
 
-### 13. Small fixes
-
-- Point the charter prompt at `client-intake` instead of the missing manage-project guidance, and add the charter pointer to the terminal role.
-- Document `records --note` in `cez-manager` help until note files replace it.
+Add a pointer to `.ai/project.md` to the terminal role. Today only background turns read the charter.
 
 ## Acceptance
 
@@ -235,7 +240,8 @@ The background-turn prompt gets the shared framing, the mode line and the escala
 5. **Mirroring.** A native question passes the check. It appears as a card in the cockpit and on a paired phone. Answering on the phone resumes the terminal session.
 6. **Plan files.** Flipping the status line activates the record. A linked task's settlement marks its step awaiting verification. The manager's checkbox marks it done. A worker's brief contains the plan path and the worker can read it.
 7. **Native skills.** `/client-intake` runs in the Claude and Codex manager terminals. `git status` in the project shows none of the links.
-8. **Repeat QDTS.** The CRIT question on QDTS goes straight to the repository with no detour. The cause was fixed in `31c6ba11`, so this case is a regression check, not a work item.
+8. **Long-running session.** After `/clear` and after a context compaction, the manager still states its mode and continues the approved plan from its file. A worker report that arrives while a native question waits reaches the session after the answer.
+9. **Repeat QDTS.** The CRIT question on QDTS goes straight to the repository with no detour. The cause was fixed in `31c6ba11`, so this case is a regression check, not a work item.
 
 Each case runs on Claude Code and on Codex (once its usage limit resets), and on OpenCode where the adapter can do it.
 
