@@ -24,3 +24,9 @@ export function terminalRecoveryArgs(args: readonly string[]): string[] | undefi
   }
   return options;
 }
+
+/** A new manager gets the project's highest access; the client's own sandbox, approval or profile wins. */
+export function managerCodexPermissions(options: string[]): string[] {
+  const own = ['-s', '--sandbox', '-a', '--ask-for-approval', '-p', '--profile'];
+  return own.some(flag => options.includes(flag)) ? options : [...options, '--sandbox', 'danger-full-access', '--ask-for-approval', 'never'];
+}

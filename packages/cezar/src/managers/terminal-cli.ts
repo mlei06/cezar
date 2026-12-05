@@ -1,10 +1,11 @@
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
-import { lstat, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
-import { commandPrefix, hookCommand, hasTerminalHook, terminalOptOutFile } from './terminal-hook.ts';
+import { managerCodexPermissions } from './terminal-options.ts';
+import { codexToolRule, codexToolRulesFile, commandPrefix, hookCommand, hasTerminalHook, terminalOptOutFile } from './terminal-hook.ts';
 import { z } from 'zod';
 import { DEFAULT_AGENT_ACCOUNT_ID, managerAccessOf } from '@open-mercato/cezar-contract';
 import { agentModelsLocked } from '../core/agent-model-policy.ts';
@@ -112,6 +113,7 @@ export async function configureTerminalHook(root: string, action: 'auto' | 'inst
       else delete hooks.SessionStart;
       atomicWriteJsonSync(path, { ...settings, hooks });
     }
+    if (action === 'remove') await rm(codexToolRulesFile(root), { force: true });
     if (action === 'install') await rm(disabled, { force: true });
     return install;
   });
@@ -139,6 +141,13 @@ export async function writeTerminalTool(project: NonNullable<Awaited<ReturnType<
   const prefix = commandPrefix().map(shellQuote).join(' ');
   await writeFile(toolPath, `#!/bin/sh\nexport CEZ_HOME=${shellQuote(cezarHomeDir())}\n${origin ? `export CEZ_API_URL=${shellQuote(origin)}\n` : ''}exec ${prefix} manager terminal tool ${shellQuote(project.root)} ${shellQuote(generation)} "$@"\n`, { flag: 'wx', mode: 0o700 });
   return toolPath;
+}
+
+export async function writeCodexToolRule(root: string, toolPath: string) {
+  const path = codexToolRulesFile(root);
+  await mkdir(dirname(path), { recursive: true });
+  await writeFile(path + '.tmp', codexToolRule(toolPath));
+  await rename(path + '.tmp', path);
 }
 
 async function emitContext() {
@@ -304,7 +313,9 @@ export async function openCodexManager(project: NonNullable<Awaited<ReturnType<t
   if (prior && (!prior.recovery || prior.root !== project.root || prior.projectId !== project.project.id
     || !terminalRecoveryArgs(prior.recovery.args))) throw new Error('The saved Codex manager or account has changed.');
   const supplied = prior?.recovery?.args ?? args;
-  const options = terminalRecoveryArgs(supplied) ?? supplied;
+  const parsed = terminalRecoveryArgs(supplied);
+  // A resumed thread keeps its saved permissions; Codex rejects them again on remote resume.
+  const options = parsed && !prior ? managerCodexPermissions(parsed) : parsed ?? supplied;
   // A named native profile owns its model and effort. Explicit shell settings override manager defaults.
   if (!prior && (project.manager.model || project.manager.effort) && terminalRecoveryArgs(options)
     && !options.includes('--profile') && !options.includes('-p') && !agentModelsLocked(project.root)) {
@@ -321,7 +332,7 @@ export async function openCodexManager(project: NonNullable<Awaited<ReturnType<t
   const claim = claimTerminalOwner(project.dir, project.project.id, project.root, resolveSocket, onLost,
     savedArgs && { args: savedArgs, resume, policy: prior?.recovery?.policy }, prior?.generation);
   try {
-    await writeTerminalTool(project, claim.generation);
+    await writeCodexToolRule(project.root, await writeTerminalTool(project, claim.generation));
     let verifyResume = !!resume;
     const connection = await openCodexTerminalConnection(claim.ready, project.root, (id, policy) => {
       if (verifyResume && (id !== resume || !policy || policy !== prior?.recovery?.policy)) {

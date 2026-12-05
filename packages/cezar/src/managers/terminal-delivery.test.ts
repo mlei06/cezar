@@ -9,6 +9,7 @@ import { WebSocketServer } from 'ws';
 import type { ManagerMessage } from '@open-mercato/cezar-contract';
 import { ManagerStore } from './store.ts';
 import { claimTerminalOwner, liveTerminalOwner, terminalOwner, terminalRecoveryArgs } from './terminal-owner.ts';
+import { managerCodexPermissions } from './terminal-options.ts';
 import { rollbackTerminal } from './terminal-rollback.ts';
 import { nativeNoteRequest, syncTerminalDelivery } from './terminal-delivery.ts';
 
@@ -532,4 +533,13 @@ linux('acknowledges only the client’s explicit note request in the current nat
   turn.status = 'inProgress';
   owner.bind(randomUUID());
   expect(await nativeNoteRequest(store, id, note)).toBeUndefined();
+});
+
+it('starts a new Codex manager with full access unless the client chose its permissions', () => {
+  const full = ['--sandbox', 'danger-full-access', '--ask-for-approval', 'never'];
+  expect(managerCodexPermissions([])).toEqual(full);
+  expect(managerCodexPermissions(['--no-alt-screen', '-m', 'fixture'])).toEqual(['--no-alt-screen', '-m', 'fixture', ...full]);
+  expect(terminalRecoveryArgs(managerCodexPermissions([]))).toEqual(full);
+  for (const own of [['-s', 'workspace-write'], ['--ask-for-approval', 'on-request'], ['-a', 'untrusted'], ['--profile', 'fixture'], ['-p', 'fixture']])
+    expect(managerCodexPermissions(own)).toEqual(own);
 });

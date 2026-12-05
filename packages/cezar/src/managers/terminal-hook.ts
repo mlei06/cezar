@@ -29,3 +29,14 @@ export function hasTerminalHook(root: string): boolean {
     return settings.hooks.SessionStart.some(group => group.hooks.some(hook => owned.safeParse(hook).success));
   } catch { return false; }
 }
+
+/** Codex's sandbox denies every socket, loopback included, so the manager's wrapper runs outside it.
+ *  Only this exact path is exempt, the Codex twin of #2258; `.codex/` is read-only inside the sandbox. */
+export function codexToolRulesFile(root: string) {
+  return join(root, '.codex', 'rules', 'cezar.rules');
+}
+
+export function codexToolRule(toolPath: string) {
+  if (/[\0-\x1f"\\]/.test(toolPath)) throw new Error('The manager command path cannot be written as a Codex rule.');
+  return `# Written by cezar: lets this project's manager reach the local cockpit.\nprefix_rule(pattern=["${toolPath}"], decision="allow")\n`;
+}

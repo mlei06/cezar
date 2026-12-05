@@ -1,12 +1,12 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { managerRecordCommandSchema } from '@open-mercato/cezar-contract';
 import { attachProjectTerminal } from './terminal-attach.ts';
-import { configureTerminalHook, terminalProject, terminalRole } from './terminal-cli.ts';
-import { hasTerminalHook } from './terminal-hook.ts';
+import { configureTerminalHook, terminalProject, terminalRole, writeCodexToolRule } from './terminal-cli.ts';
+import { codexToolRule, codexToolRulesFile, hasTerminalHook } from './terminal-hook.ts';
 import { ProjectManagerRecords } from './records.ts';
 import { ManagerStore } from './store.ts';
 
@@ -95,4 +95,17 @@ it('requests the configured manager when explicitly joining from a shell', async
     expect(await attachProjectTerminal('http://127.0.0.1:4400', 'lead', undefined, true)).toBe('ordinary');
     expect(JSON.parse(String(fetch.mock.calls[0]?.[1]?.body))).toEqual({});
   } finally { fetch.mockRestore(); }
+});
+
+it('exempts only the manager command from the Codex sandbox and drops the rule with the hook', async () => {
+  await configureTerminalHook(root, 'install');
+  const tool = join(home, 'managers', 'lead', 'terminal', 'g1-cez-manager');
+  await writeCodexToolRule(root, tool);
+  await writeCodexToolRule(root, tool.replace('g1', 'g2'));
+  const rule = readFileSync(codexToolRulesFile(root), 'utf8');
+  expect(rule.match(/prefix_rule/g)).toHaveLength(1);
+  expect(rule).toContain(`prefix_rule(pattern=["${tool.replace('g1', 'g2')}"], decision="allow")`);
+  await configureTerminalHook(root, 'remove');
+  expect(existsSync(codexToolRulesFile(root))).toBe(false);
+  expect(() => codexToolRule('/tmp/a"]) , prefix_rule(pattern=["curl')).toThrow();
 });

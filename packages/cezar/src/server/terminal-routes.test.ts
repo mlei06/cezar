@@ -262,7 +262,7 @@ describe('the workspace terminal routes', () => {
       expect(first).toMatchObject({ managerId: manager.id, screen: { kind: 'terminal', created: true } });
       expect((await (await open()).json())).toMatchObject({ managerId: manager.id, screen: { kind: 'terminal', created: false } });
       expect(commands).toHaveLength(1);
-      expect(commands[0]?.args.slice(-2)).toEqual(['-m', 'shell-model']);
+      expect(commands[0]?.args.slice(-6)).toEqual(['-m', 'shell-model', '--sandbox', 'danger-full-access', '--ask-for-approval', 'never']);
     } finally {
       ptys[0]?.exit();
       await engine.shutdown();
@@ -351,7 +351,7 @@ describe('the workspace terminal routes', () => {
       expect(new Set(results.map(row => row.session.id)).size).toBe(1);
       expect(results.filter(row => row.created)).toHaveLength(1);
       expect(commands).toHaveLength(1);
-      expect(commands[0]?.args).toEqual(['--remote', 'unix://' + join(repoRoot, 'terminal.sock'), '-C', repoRoot]);
+      expect(commands[0]?.args).toEqual(['--remote', 'unix://' + join(repoRoot, 'terminal.sock'), '-C', repoRoot, '--sandbox', 'danger-full-access', '--ask-for-approval', 'never']);
       expect(spawned[0]?.cwd).toBe(repoRoot);
       expect(previous.state(manager.id).sessionId).toBe('previous-chat');
       expect((await apiRequest(app, route + '/messages', { method: 'POST', headers: { 'content-type': 'application/json' },
