@@ -166,7 +166,7 @@ import { activeTaskRequestId } from '../runs/task-asks.ts';
 import { ManagerRecordError, ProjectManagerRecords, boundedManagerRecords, managerRecordPointers, planStepOf } from './records.ts';
 import { discoverSteeringSkills } from '../skills.ts';
 import type { ManagerPlan, ManagerRecordCommand } from '@open-mercato/cezar-contract';
-import { chatPrompt, followupPrompt, jobPrompt, managerSystemPrompt, MANAGER_QUIET, sessionPreamble, watchAttention, watchPrompt } from './prompts.ts';
+import { chatPrompt, followupPrompt, jobPrompt, managerSystemPrompt, MANAGER_QUIET, sessionPreamble, turnMarker, watchAttention, watchPrompt } from './prompts.ts';
 import { claudeAutoMemory, memoryBytes, readMemory, removeMemoryEntry, renderMemory, setMemoryEntry, writeMemory, type MemoryFile } from './memory.ts';
 import { buildSnapshot, findRun, gateAttention, openTaskAskId, prTie, taskDetailRows, taskBudgetEvents, taskEventOf, type ManagerGithubFacts, type ManagerProjectSource, type TaskEvent } from './snapshot.ts';
 import {
@@ -2524,6 +2524,7 @@ export class ManagerEngine {
   }
 
   private askChanged(id: string, message: AssistantMessage, closed: boolean): void {
+    if (message.ask) this.refreshQueuedWake(id);
     if (!message.ask || this.askListeners.size === 0) return;
     const manager = this.deps.store.get(id);
     if (!manager) return;
@@ -2711,6 +2712,19 @@ export class ManagerEngine {
     if (!current || !openAsk(current) || (current.askStale && stale.why !== 'partly-reasked')) return;
     const written = this.publish(id, { ...current, askStale: { ...stale, detail: stale.detail.slice(0, 300) } }, true);
     if (written.kind === 'assistant') this.askChanged(id, written, false);
+  }
+
+  /** A wake staged while a card was open lists the cards as of now when the terminal reads it, not as of staging. */
+  private refreshQueuedWake(id: string): void {
+    const { store } = this.deps;
+    const wake = store.state(id).terminalWake;
+    if (wake?.status !== 'queued') return;
+    const at = wake.text.indexOf(turnMarker(wake.job ? 'job' : 'followup'));
+    if (at < 0) return;
+    const text = this.openCards(id) + wake.text.slice(at);
+    if (text === wake.text) return;
+    store.updateState(id, (state) => state.terminalWake?.id === wake.id && state.terminalWake.status === 'queued'
+      ? { ...state, terminalWake: { ...state.terminalWake, text } } : state);
   }
 
   /** A chat resuming a session that already saw these cards gets their ids; `drive` restores the list for a fresh one. */

@@ -3509,6 +3509,24 @@ describe('ManagerEngine', () => {
       } finally { owner.close(); }
     });
 
+    it('refreshes a queued wake when a question opens or closes before the terminal reads it', async () => {
+      // Live Claude run 2026-12-06: a worker report staged while a native question was open still listed it as waiting after the answer.
+      const engine = makeEngine();
+      const manager = await engine.create({ instructions: 'Lead', projects: ['alpha'], autonomous: true, cronMinutes: 0 });
+      if ('error' in manager) throw new Error(manager.error);
+      const { id } = manager;
+      const tail = '[cez-manager:followup]\nWorker update DISK-5512';
+      store.updateState(id, state => ({ ...state, terminalWake: { id: randomUUID(), generation: 'g1', ledgers: ['worker:disk'], text: tail, status: 'queued' } }));
+      const questions = [{ id: '0', header: 'Day', question: 'Which day suits?', multiSelect: false, options: [{ label: 'Tuesday', description: 'Early.' }, { label: 'Friday', description: 'Late.' }] }];
+      const { cardId } = engine.openTerminalQuestion(id, { generation: 'g1', requestId: 'r1', questions });
+      expect(store.state(id).terminalWake?.text).toMatch(new RegExp(`^Your questions still waiting on the user:\\n- ${cardId} \\(Day\\)[\\s\\S]*\\[cez-manager:followup\\]\\nWorker update DISK-5512$`));
+      engine.closeTerminalQuestion(id, 'r1');
+      expect(store.state(id).terminalWake?.text).toBe(tail);
+      store.updateState(id, state => ({ ...state, terminalWake: { ...state.terminalWake!, status: 'accepted' } }));
+      engine.openTerminalQuestion(id, { generation: 'g1', requestId: 'r2', questions });
+      expect(store.state(id).terminalWake?.text).toBe(tail);
+    });
+
     it.runIf(process.platform === 'linux')('keeps a due job for the registered terminal when it cannot automatically reopen', async () => {
       let now = Date.parse('2026-11-01T12:00:00.000Z');
       const root = join(home, 'registered');
