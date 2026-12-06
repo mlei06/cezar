@@ -1084,6 +1084,8 @@ export class ManagerEngine {
     for (const { watcher } of this.codexTurnWatches.values()) watcher.close();
     this.codexTurnWatches.clear();
     this.pendingTerminalChanges.clear();
+    // Release long polls now so shutdown does not wait out their 25 seconds.
+    for (const open of this.terminalQuestions.values()) for (const question of open.values()) this.settleTerminalQuestion(question);
     for (const off of this.offRestartGate.splice(0)) off();
     if (this.timer) clearTimeout(this.timer);
     if (this.recoveryTimer) clearTimeout(this.recoveryTimer);
@@ -2625,7 +2627,7 @@ export class ManagerEngine {
     const question = this.terminalQuestions.get(id)?.get(requestId);
     if (!question || question.closed) return;
     question.closed = true;
-    if (!question.answers) this.expireNativeQuestion(id, question.card);
+    if (!question.answers) this.closeCard(id, question.card, { reason: 'expired', at: this.iso(), detail: 'Answered or closed in the terminal.' });
     this.settleTerminalQuestion(question);
   }
 
