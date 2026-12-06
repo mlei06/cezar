@@ -112,10 +112,41 @@ it.each([false, true])('a synced withdrawal reads back as withdrawn and does not
   expect(read?.finishInFlight).toBe(finish || undefined);
 });
 
+it('syncFiles reports a plan the file withdrew in that sync, once, inside the lock', async () => {
+  writePlan('dropped', plan('approved'));
+  const records = new ProjectManagerRecords(dataDir);
+  expect((await records.syncFiles()).withdrawn).toEqual([]);
+  writePlan('dropped', plan('withdrawn').replace('Status: withdrawn', 'Status: withdrawn\nFinish running work: yes'));
+  const seen: unknown[] = [];
+  expect(await records.syncFiles(async plans => { seen.push(...plans.map(item => [item.id, item.finishInFlight])); }))
+    .toEqual({ problems: [], withdrawn: ['dropped'] });
+  expect(seen).toEqual([['dropped', true]]);
+  expect((await records.syncFiles()).withdrawn).toEqual([]);
+});
+
+it('linkStep links a run and marks the step on a file-backed plan, never past a checked box', async () => {
+  writePlan('a', plan('approved'));
+  const records = new ProjectManagerRecords(dataDir);
+  await records.linkStep(ownerId, 'a', 'build', 'run-1', 'in-progress');
+  expect(recordsOnDisk().plans[0].steps[0]).toMatchObject({ taskIds: ['run-1'], state: 'in-progress' });
+  await records.linkStep(ownerId, 'a', 'build', 'run-1', 'awaiting-verification');
+  expect(recordsOnDisk().plans[0]).toMatchObject({ revision: 3, steps: [{ taskIds: ['run-1'], state: 'awaiting-verification' }, {}] });
+  writePlan('a', plan('approved', '- [x] build: Build the report\n- [ ] publish: Publish it'));
+  await records.linkStep(ownerId, 'a', 'build', 'run-1', 'blocked');
+  expect(recordsOnDisk().plans[0].steps[0]).toMatchObject({ taskIds: ['run-1'], state: 'done' });
+  // A settlement that beat the start link keeps its state.
+  await records.linkStep(ownerId, 'a', 'publish', 'run-2', 'awaiting-verification');
+  await records.linkStep(ownerId, 'a', 'publish', 'run-2', 'in-progress');
+  expect(recordsOnDisk().plans[0].steps[1]).toMatchObject({ taskIds: ['run-2'], state: 'awaiting-verification' });
+  await records.linkStep(ownerId, 'a', 'missing', 'run-1', 'blocked');
+  await records.linkStep('someone-else', 'a', 'publish', 'run-1', 'blocked');
+  expect(recordsOnDisk().plans[0].steps[1]).toMatchObject({ taskIds: ['run-2'], state: 'awaiting-verification' });
+});
+
 it('syncFiles writes overlaid plans with a file-sync history entry', async () => {
   writePlan('weekly-report', plan('draft'));
   const records = new ProjectManagerRecords(dataDir);
-  expect(await records.syncFiles()).toEqual([]);
+  expect((await records.syncFiles()).problems).toEqual([]);
   const [written] = recordsOnDisk().plans as ManagerPlan[];
   expect(written).toMatchObject({ id: 'weekly-report', revision: 1, status: 'draft', file: 'plans/weekly-report.md' });
   expect(written?.history.map(entry => entry.action)).toEqual(['file-sync']);
@@ -183,7 +214,7 @@ it('a malformed file keeps the last good record and is reported', async () => {
     { file: 'plans/weekly-report.md', error: expect.stringContaining('Status:') },
     { file: 'plans/fresh.md', error: expect.stringContaining('unknown status') },
   ]));
-  expect(await records.syncFiles()).toHaveLength(2);
+  expect((await records.syncFiles()).problems).toHaveLength(2);
   expect(recordsOnDisk().plans).toHaveLength(1);
   expect(recordsOnDisk().plans[0].revision).toBe(1);
 });
@@ -195,7 +226,7 @@ it('a deleted file keeps its written record and is reported missing', async () =
   unlinkSync(join(dataDir, 'plans', 'weekly-report.md'));
   expect(records.list().plans[0]).toMatchObject({ id: 'weekly-report', status: 'active' });
   expect(records.planFileProblems()).toEqual([{ file: 'plans/weekly-report.md', error: expect.stringContaining('missing') }]);
-  expect(await records.syncFiles()).toHaveLength(1);
+  expect((await records.syncFiles()).problems).toHaveLength(1);
   expect(recordsOnDisk().plans[0]).toMatchObject({ status: 'active', revision: 1 });
 });
 

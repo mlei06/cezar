@@ -162,9 +162,9 @@ import { closestAntigravityEffort, isAntigravityModel, resolveAntigravityEffort 
 import { readAgentModelSettings } from '../agent-config/models.ts';
 import { TurnStatsCollector } from './turn-stats.ts';
 import { activeTaskRequestId } from '../runs/task-asks.ts';
-import { ManagerRecordError, ProjectManagerRecords, boundedManagerRecords, managerRecordPointers } from './records.ts';
+import { ManagerRecordError, ProjectManagerRecords, boundedManagerRecords, managerRecordPointers, planStepOf } from './records.ts';
 import { discoverSteeringSkills } from '../skills.ts';
-import type { ManagerRecordCommand } from '@open-mercato/cezar-contract';
+import type { ManagerPlan, ManagerRecordCommand } from '@open-mercato/cezar-contract';
 import { chatPrompt, followupPrompt, jobPrompt, managerSystemPrompt, MANAGER_QUIET, sessionPreamble, watchAttention, watchPrompt } from './prompts.ts';
 import { claudeAutoMemory, memoryBytes, readMemory, removeMemoryEntry, renderMemory, setMemoryEntry, writeMemory, type MemoryFile } from './memory.ts';
 import { buildSnapshot, findRun, gateAttention, openTaskAskId, prTie, taskDetailRows, taskBudgetEvents, taskEventOf, type ManagerGithubFacts, type ManagerProjectSource, type TaskEvent } from './snapshot.ts';
@@ -360,6 +360,11 @@ const TASK_STATE_LINE: Record<TaskEvent['state'], string> = {
   'needs-you': 'Needs you',
   cancelled: 'Cancelled',
   budget: 'Task budget reached',
+};
+
+// Only the manager's checkbox marks a step done; a settled task leaves it for verification.
+const SETTLED_STEP_STATE: Partial<Record<TaskEvent['state'], 'awaiting-verification' | 'blocked'>> = {
+  done: 'awaiting-verification', review: 'awaiting-verification', failed: 'blocked', cancelled: 'blocked', budget: 'blocked',
 };
 
 const firstLine = (text: string | undefined, limit: number): string | undefined =>
@@ -732,6 +737,8 @@ export class ManagerEngine {
   private readonly leases = new Map<string, () => void>();
   private readonly nativeChats = new Set<string>();
   private readonly settling = new Set<Promise<unknown>>();
+  /** Settled tasks mark their plan steps in event order. */
+  private stepLinks: Promise<void> = Promise.resolve();
   private timer?: NodeJS.Timeout;
   private recoveryTimer?: NodeJS.Timeout;
   private terminalTimer?: NodeJS.Timeout;
@@ -2906,6 +2913,17 @@ export class ManagerEngine {
     const id = manager.id;
     const messageId = `task-report:${event.ledger}`;
     if (store.message(id, messageId)) return false;
+    const settledStep = SETTLED_STEP_STATE[event.state];
+    if (settledStep && run.startedByManager?.id === id && planStepOf(run.startedByManager.requestId)) {
+      const requestId = run.startedByManager.requestId;
+      const link = this.stepLinks.then(async () => {
+        const source = (await this.deps.projects().catch(() => [])).find(candidate => candidate.id === projectId);
+        await this.linkPlanStep(id, projectId, new ProjectManagerRecords(dataDir), () => source?.runs() ?? [], requestId, run.id, settledStep);
+      });
+      this.stepLinks = link;
+      this.settling.add(link);
+      void link.finally(() => this.settling.delete(link));
+    }
     const title = run.titleSummary ?? run.title;
     const card = `[[task:${projectId}/${run.id}]]`;
     const detail = firstLine(event.detail, REPORT_REASON_LIMIT);
@@ -4277,9 +4295,11 @@ export class ManagerEngine {
       command = { ...command, ownerRequestMessageId: intent };
     }
     try {
+      const records = this.projectRecords(source);
+      // `apply` syncs too, but would drop a file withdrawal's cancellation.
+      await this.syncPlanFiles(projectId, records, () => source.runs());
       const runs = source.runs();
       const linked = new Set(runs.map((run) => run.id));
-      const records = this.projectRecords(source);
       const vault = this.deps.secrets;
       let cancelError: ManagerRefusal | undefined;
       const record = await records.apply(id, command, { type: 'manager', managerId: id }, (runId) => linked.has(runId), async record => {
@@ -4293,15 +4313,7 @@ export class ManagerEngine {
         const current = source.runs();
         this.pruneWithdrawnFollowups(id, projectId, records, current);
         if (command.action !== 'withdraw-plan') return;
-        // Hold the record lock through cancellation so a second plan cannot acquire the worker midway.
-        const owned = records.withdrawnWorkers(current, record.id);
-        for (const run of current) {
-          if (!owned.has(run.id) || run.startedByManager?.id !== id) continue;
-          if (record.finishInFlight && (run.status === 'running' || descendantsOf(current, run.id).some(child => child.status === 'running'))) continue;
-          if (!LIVE_STATUSES.has(run.status) && !run.autoResumeAt) continue;
-          const result = await this.cancelTask(id, { projectId, runId: run.id, reason: 'Client withdrew the project plan.' });
-          if ('error' in result) cancelError ??= result;
-        }
+        cancelError = await this.cancelWithdrawnWorkers(id, projectId, records, current, record);
       }, vault && (name => vault.agentCredentialWrite({ projectId, root: source.root }, name)));
       return cancelError ? { ...cancelError, record } : { record };
     } catch (error) {
@@ -4309,6 +4321,33 @@ export class ManagerEngine {
       if (error instanceof SecretsError) return { error: error.message, status: 409 } as const;
       throw error;
     }
+  }
+
+  /** Call inside the records lock, so a second plan cannot acquire the worker midway. */
+  private async cancelWithdrawnWorkers(id: string, projectId: string, records: ProjectManagerRecords, runs: RunRecord[],
+    plan: Pick<ManagerPlan, 'id' | 'finishInFlight'>): Promise<ManagerRefusal | undefined> {
+    let cancelError: ManagerRefusal | undefined;
+    const owned = records.withdrawnWorkers(runs, plan.id);
+    for (const run of runs) {
+      if (!owned.has(run.id) || run.startedByManager?.id !== id) continue;
+      if (plan.finishInFlight && (run.status === 'running' || descendantsOf(runs, run.id).some(child => child.status === 'running'))) continue;
+      if (!LIVE_STATUSES.has(run.status) && !run.autoResumeAt) continue;
+      const result = await this.cancelTask(id, { projectId, runId: run.id, reason: 'Client withdrew the project plan.' });
+      if ('error' in result) cancelError ??= result;
+    }
+    return cancelError;
+  }
+
+  /** Sync the plan files; a plan set to `Status: withdrawn` ends its workers as `withdraw-plan` does. */
+  private async syncPlanFiles(projectId: string, records: ProjectManagerRecords, runs: () => RunRecord[]): Promise<void> {
+    await records.syncFiles(async (withdrawn) => {
+      const current = runs();
+      for (const plan of withdrawn) {
+        this.pruneWithdrawnFollowups(plan.managerId, projectId, records, current);
+        const refusal = await this.cancelWithdrawnWorkers(plan.managerId, projectId, records, current, plan);
+        if (refusal) console.warn(`[cezar] withdrawn plan ${plan.id}: ${refusal.error}`);
+      }
+    });
   }
 
   private async forward(path: string, init?: { method: string; body?: unknown; managerId?: string }): Promise<Response> {
@@ -4443,7 +4482,36 @@ export class ManagerEngine {
       }
       this.rememberTaskSource(id, input.projectId, run.id);
       return { projectId: input.projectId, runId: run.id };
-    }, reserve => this.startManagerTask(id, input, scope, retry, reserve));
+    }, async reserve => {
+      const result = await this.startManagerTask(id, input, scope, retry, reserve);
+      const source = scope.source;
+      if (!('error' in result) && source) {
+        await this.linkPlanStep(id, input.projectId, this.projectRecords(source), () => source.runs(), input.requestId, result.runId, 'in-progress');
+      }
+      return result;
+    });
+  }
+
+  /** Link a run started as `<plan-id>.<step-id>` to that step. The task already runs, so a failure only warns. */
+  private async linkPlanStep(id: string, projectId: string, records: ProjectManagerRecords, runs: () => RunRecord[],
+    requestId: string | undefined, runId: string, state: 'in-progress' | 'awaiting-verification' | 'blocked'): Promise<void> {
+    const step = planStepOf(requestId);
+    if (!step || this.disposed) return;
+    try {
+      await this.syncPlanFiles(projectId, records, runs);
+      await records.linkStep(id, step.planId, step.stepId, runId, state);
+    } catch (error) {
+      console.warn(`[cezar] manager ${id} plan step ${requestId}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  /** `<data dir>/plans/<id>.md` when the request ID names a step of this manager's file-backed plan. */
+  private planFileOf(id: string, source: ManagerProjectSource, requestId: string | undefined): { path: string; stepId: string } | undefined {
+    const step = planStepOf(requestId);
+    if (!step) return undefined;
+    const plan = this.projectRecords(source).list(id).plans.find(item => item.id === step.planId && item.file !== undefined);
+    if (!plan?.steps.some(item => item.id === step.stepId)) return undefined;
+    return { path: join(source.dataDir ?? join(source.root, '.ai/cezar'), 'plans', `${plan.id}.md`), stepId: step.stepId };
   }
 
   private async startManagerTask(id: string, input: ManagerCreateTaskInput, scope: { manager: Manager; source?: ManagerProjectSource },
@@ -4457,6 +4525,13 @@ export class ManagerEngine {
     const composed = this.composed(id, input.task, input);
     if ('error' in composed) return composed;
     const { forward } = composed;
+    const planFile = scope.source && this.planFileOf(id, scope.source, input.requestId);
+    const task = planFile
+      ? [composed.text, `Plan: \`${planFile.path}\`. Your step is \`${planFile.stepId}\`. Read the plan first.`].filter(Boolean).join('\n\n')
+      : composed.text;
+    if (task.length > FORWARD_TEXT_LIMIT) {
+      return { error: `the task and its plan line come to ${task.length} characters; a task takes at most ${FORWARD_TEXT_LIMIT}. Shorten your part.`, status: 400 };
+    }
     const workflowName = input.workflow ?? 'quick-task';
     const root = scope.source?.root;
     const workflowCatalog = root ? (await loadWorkflows(root)).workflows : [];
@@ -4646,7 +4721,7 @@ export class ManagerEngine {
       method: 'POST',
       body: {
         workflow: input.workflow ?? 'quick-task',
-        task: composed.text,
+        task,
         ...(forward && forward.images.length > 0 ? { images: forward.images } : {}),
         ...(input.artifactIds?.length ? { artifacts: input.artifactIds.map((publishedId) => ({ publishedId })) } : {}),
         ...(readOnly ? { readOnly: true, enforceReadOnly: true } : {}),

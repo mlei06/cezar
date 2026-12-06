@@ -7,6 +7,7 @@ import {
 } from '@open-mercato/cezar-contract';
 import { childrenOf } from '../dispatch/engine.ts';
 import type { RunRecord } from '../runs/store.ts';
+import { FILE_ID } from './plan-file.ts';
 import { overlayPlanFiles, planFileRoot, resolvePlanFileOwner, type PlanFileProblem } from './plan-files.ts';
 import { LifecycleConflictError, withLifecycleFileLock } from '../worktree-lifecycle/store.ts';
 import { atomicWriteJsonSync } from '../workspace/config.ts';
@@ -62,6 +63,17 @@ const canonical = (value: unknown): string => JSON.stringify(value, (_, item: un
   item && typeof item === 'object' && !Array.isArray(item)
     ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) : item);
 
+/** A task request ID `<plan-id>.<step-id>` names that plan step (spec 2026-12-05, section 4). */
+export function planStepOf(requestId: string | undefined): { planId: string; stepId: string } | undefined {
+  const dot = requestId?.lastIndexOf('.') ?? -1;
+  if (!requestId || dot < 0) return undefined;
+  const planId = requestId.slice(0, dot);
+  const stepId = requestId.slice(dot + 1);
+  return FILE_ID.test(planId) && FILE_ID.test(stepId) ? { planId, stepId } : undefined;
+}
+
+export interface PlanFileSync { problems: PlanFileProblem[]; withdrawn: string[] }
+
 const fileEdit = (planId: string) => `This plan is a file: edit plans/${planId}.md instead.`;
 
 export class ProjectManagerRecords {
@@ -82,9 +94,9 @@ export class ProjectManagerRecords {
   }
 
   /** Call inside the records lock: writes the overlay, bumping each changed record with a `file-sync` entry. */
-  private syncLocked(): { data: ManagerRecords; problems: PlanFileProblem[]; ownerId?: string } {
+  private syncLocked(): { data: ManagerRecords; problems: PlanFileProblem[]; ownerId?: string; withdrawn: ManagerPlan[] } {
     const before = this.read();
-    const result = this.overlay(before);
+    const result = { ...this.overlay(before), withdrawn: [] as ManagerPlan[] };
     const { data, ownerId } = result;
     if (!ownerId) return result;
     const at = new Date().toISOString();
@@ -103,6 +115,8 @@ export class ProjectManagerRecords {
     stamp(data.plans, before.plans);
     stamp(data.notes, before.notes);
     if (changed) this.write(data);
+    result.withdrawn = data.plans.filter((plan) => plan.status === 'withdrawn'
+      && before.plans.find((old) => old.id === plan.id && old.managerId === plan.managerId)?.status !== 'withdrawn');
     return result;
   }
 
@@ -111,10 +125,41 @@ export class ProjectManagerRecords {
     return this.overlay(this.read()).problems;
   }
 
-  /** Write the files' state into `records.json`. Missing files are reported, never treated as deletions. */
-  async syncFiles(): Promise<PlanFileProblem[]> {
+  /** Write the files' state into `records.json`. Missing files are reported, never treated as deletions.
+   *  `withdrawn` names the plans a file withdrew in this sync; `afterWithdraw` runs for them inside the lock. */
+  async syncFiles(afterWithdraw?: (plans: ManagerPlan[]) => Promise<void>): Promise<PlanFileSync> {
+    return this.locked(async () => {
+      const { problems, withdrawn } = this.syncLocked();
+      if (withdrawn.length) await afterWithdraw?.(withdrawn);
+      return { problems, withdrawn: withdrawn.map((plan) => plan.id) };
+    });
+  }
+
+  /** Cezar's own step marking: a linked task and its settled state. Bypasses the file-edit refusal, which is for
+   *  the manager's JSON commands. A closed plan, unknown step or checked (done) step's state is left alone. */
+  async linkStep(managerId: string, planId: string, stepId: string, runId: string,
+    state: 'in-progress' | 'awaiting-verification' | 'blocked'): Promise<void> {
+    await this.locked(async () => {
+      const { data } = this.syncLocked();
+      const plan = data.plans.find((item) => item.id === planId && item.managerId === managerId);
+      const step = plan?.steps.find((item) => item.id === stepId);
+      if (!plan || !step || plan.status === 'done' || plan.status === 'withdrawn') return;
+      const linked = step.taskIds.includes(runId);
+      const link = !linked && step.taskIds.length < 100;
+      // A settlement that arrived before the start link wins; a checked step stays done.
+      const next = step.state === 'done' || (state === 'in-progress' && linked) ? step.state : state;
+      if (!link && next === step.state) return;
+      if (link) step.taskIds.push(runId);
+      step.state = next;
+      plan.revision++;
+      plan.history.push({ at: new Date().toISOString(), actor: { type: 'manager', managerId }, action: 'link-task', detail: `${stepId}: ${runId}` });
+      this.write(data);
+    });
+  }
+
+  private async locked<T>(action: () => Promise<T>): Promise<T> {
     try {
-      return await withLifecycleFileLock(`${this.path}.lock`, async () => this.syncLocked().problems);
+      return await withLifecycleFileLock(`${this.path}.lock`, action);
     } catch (error) {
       if (error instanceof LifecycleConflictError) throw new ManagerRecordError('Project records are busy. Retry the change.', 409);
       throw error;
