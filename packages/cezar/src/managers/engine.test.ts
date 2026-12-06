@@ -189,6 +189,44 @@ describe('ManagerEngine', () => {
     rmSync(home, { recursive: true, force: true });
   });
 
+  it.runIf(process.platform === 'linux')('does not bind a message to a closed Codex terminal once the manager runs on another agent', async () => {
+    // Live QDTS run 2026-12-06: switched from Codex to Claude, the resent question waited on the ended Codex terminal and never reached Claude.
+    const root = join(home, 'switched');
+    mkdirSync(join(root, '.codex'), { recursive: true });
+    writeFileSync(join(root, '.codex', 'hooks.json'), JSON.stringify({ hooks: { SessionStart: [
+      { hooks: [{ type: 'command', command: hookCommand() }] },
+    ] } }));
+    const engine = makeEngine({ projects: async () => [{ ...connected, root }] });
+    const manager = await engine.create({ instructions: 'Lead', projects: ['alpha'], autonomous: true, cronMinutes: 0, runner: 'claude' });
+    if ('error' in manager) throw new Error(manager.error);
+    const owner = claimTerminalOwner(store.dir(manager.id), 'alpha', root, '/unused', vi.fn(), { args: [] });
+    owner.bind(randomUUID(), 'fixture-policy');
+    owner.close();
+    engine.send(manager.id, 'Investigate the case data');
+    expect(store.messages(manager.id).find(m => m.kind === 'user')?.terminalDelivery?.generation).not.toBe(owner.generation);
+  });
+
+  it.runIf(process.platform === 'linux')('hands a message stranded on a closed Codex terminal to the Claude screen that replaced it', async () => {
+    const root = join(home, 'stranded');
+    mkdirSync(join(root, '.codex'), { recursive: true });
+    writeFileSync(join(root, '.codex', 'hooks.json'), JSON.stringify({ hooks: { SessionStart: [
+      { hooks: [{ type: 'command', command: hookCommand() }] },
+    ] } }));
+    const handle = vi.fn(async () => undefined);
+    const screen = { ownsCapability: () => true, generation: 'screen-1', deliveryGeneration: 'claude:binding:screen-1', handle };
+    const engine = makeEngine({ projects: async () => [{ ...connected, root }], claudeScreen: (() => screen) as never });
+    const manager = await engine.create({ instructions: 'Lead', projects: ['alpha'], autonomous: true, cronMinutes: 0, runner: 'claude' });
+    if ('error' in manager) throw new Error(manager.error);
+    const owner = claimTerminalOwner(store.dir(manager.id), 'alpha', root, '/unused', vi.fn(), { args: [] });
+    owner.bind(randomUUID(), 'fixture-policy');
+    owner.close();
+    // Written before the fix above: queued for the ended Codex terminal.
+    store.persistMessage(manager.id, { kind: 'user', id: 'stuck', seq: store.nextSeq(manager.id), at: new Date().toISOString(), text: 'Investigate the case data',
+      terminalDelivery: { status: 'queued', generation: owner.generation } });
+    engine.send(manager.id, 'Any update?');
+    expect(store.messages(manager.id).filter(m => m.kind === 'user').map(m => m.terminalDelivery?.generation)).toEqual(['claude:binding:screen-1', 'claude:binding:screen-1']);
+  });
+
   it.runIf(process.platform === 'linux')('keeps a client message queued through a release hold and reopens its closed terminal once', async () => {
     let hold = true;
     const reopenTerminal = vi.fn(async () => {});

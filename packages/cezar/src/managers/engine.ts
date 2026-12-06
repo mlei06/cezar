@@ -1024,6 +1024,25 @@ export class ManagerEngine {
     return screens?.registered(manager, dir) ?? eligibleTerminalOwner(manager, dir, 'registered');
   }
 
+  /** The ended Codex terminal of a manager that now runs another agent: messages queued for it wait forever. */
+  private strandedCodexGeneration(manager: Manager): string | undefined {
+    if (!manager.runner || manager.runner === 'codex') return;
+    const dir = this.deps.store.dir(manager.id);
+    if (eligibleTerminalOwner(manager, dir)) return;
+    return terminalOwner(dir)?.generation;
+  }
+
+  /** Re-queue them for the Claude screen that replaced that terminal. */
+  private adoptStranded(id: string, manager: Manager, deliveryGeneration: string): void {
+    const stranded = this.strandedCodexGeneration(manager);
+    if (!stranded) return;
+    for (const message of this.deps.store.messages(id)) {
+      if (message.kind !== 'user' || message.terminalDelivery?.status !== 'queued' || message.terminalDelivery.generation !== stranded
+        || message.terminalDelivery.threadId) continue;
+      this.publish(id, { ...message, terminalDelivery: { status: 'queued', generation: deliveryGeneration } }, true);
+    }
+  }
+
   /** A registered terminal retains delivery through a pause; legacy managers summarize missed reports. */
   private keepsFollowups(manager: Manager): boolean {
     return manager.followUp !== false && (!manager.inactive || !!scopedTerminalOwner(manager, this.deps.store.dir(manager.id), 'registered')
@@ -1164,6 +1183,7 @@ export class ManagerEngine {
     const manager = this.deps.store.get(id);
     const screen = manager && this.deps.claudeScreen?.(manager);
     if (!screen?.ownsCapability(token) || !manager) return;
+    this.adoptStranded(id, manager, screen.deliveryGeneration);
     let prepared: Promise<void> | undefined;
     const prepare = () => prepared ??= this.sources(manager).then(sources => this.agentSecretEnv(sources)).then(() => {});
     if (input.action === 'stop' && input.text) await prepare();
@@ -1904,10 +1924,14 @@ export class ManagerEngine {
     const seq = this.deps.store.nextSeq(id);
     const files = attachments.map((attachment) => this.deps.store.saveAttachment(id, attachment, seq));
     const manager = this.deps.store.get(id)!;
-    const terminal = !native && eligibleTerminalOwner(manager, this.deps.store.dir(id), 'registered');
+    // A closed Codex terminal only takes the message while Codex is still this manager's agent; a live one always does.
+    const closedCodex = !manager.runner || manager.runner === 'codex' ? 'registered' as const : undefined;
+    const terminal = !native && eligibleTerminalOwner(manager, this.deps.store.dir(id), closedCodex);
+    const pendingLaunch = openingTerminal ?? pendingTerminalLaunch(messages);
     const launching = manager.autonomous && !manager.inactive && manager.projects !== 'all' && manager.projects.length === 1
-      && managerAccessOf(manager, manager.projects[0]!) === 'write' ? openingTerminal ?? pendingTerminalLaunch(messages) : undefined;
+      && managerAccessOf(manager, manager.projects[0]!) === 'write' && (openingTerminal || pendingLaunch !== this.strandedCodexGeneration(manager)) ? pendingLaunch : undefined;
     const claude = this.deps.claudeScreen?.(manager);
+    if (claude) this.adoptStranded(id, manager, claude.deliveryGeneration);
     const screens = this.deps.openCodeScreens;
     const preferCodex = !screens?.get(manager) && (openingTerminal || eligibleTerminalOwner(manager, this.deps.store.dir(id)));
     const openCode = preferCodex ? undefined : screens?.registered(manager, this.deps.store.dir(id));
