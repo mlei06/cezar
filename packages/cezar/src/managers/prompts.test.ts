@@ -80,6 +80,8 @@ describe('managerSystemPrompt and the manager goal', () => {
   it('opens the terminal role with the framing and points plan bookkeeping at files', () => {
     const prompt = managerSystemPrompt(manager(''), [{ id: 'alpha', name: 'Alpha' }], '', { full: true, terminalTool: '/t/cez-manager' });
     expect(prompt.startsWith(MANAGER_FRAMING)).toBe(true);
+    // Spec 2026-12-05 section 1, verbatim.
+    expect(MANAGER_FRAMING).toBe("The user is your client. You are this project's manager and hold the highest authority over its delivery. The client agrees the goal with you and then leaves. From approval until verified delivery you own every decision, blocker and result. Write to the client in plain words a high school student would understand, and keep it short. Put technical detail in task briefs and the plan file.");
     expect(prompt).toContain('.ai/cezar/plans/<plan-id>.md');
     expect(prompt).toContain('.ai/cezar/notes/<note-id>.md');
     expect(prompt).toContain('wait-for-credential');
