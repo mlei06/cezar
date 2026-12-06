@@ -11,6 +11,7 @@ import {
   readImportedSkills,
   type Skill,
 } from './skills.ts';
+import { BUNDLED_MANAGER_SKILLS_DIR, ownLink, userManagerSkillsDir } from './managers/manager-skills.ts';
 
 /**
  * The opt-out gate's two pure halves (#391 follow-up: the promo banner is gone, replaced by
@@ -157,6 +158,37 @@ describe('discoverSkills local entrypoints', () => {
 
     expect(skills).toHaveLength(1);
     expect(skills[0]?.source).toBe('agents');
+  });
+
+  it("leaves out a manager's linked skills but keeps a real skill or a link elsewhere with the same kind of name", async () => {
+    const repoRoot = await mkdtemp(join(tmpdir(), 'cezar-skills-'));
+    const home = await mkdtemp(join(tmpdir(), 'cezar-skills-home-'));
+    tempDirs.push(repoRoot, home);
+    const previous = process.env.CEZ_HOME;
+    process.env.CEZ_HOME = home;
+    try {
+      const skills = join(repoRoot, '.agents/skills');
+      await mkdir(skills, { recursive: true });
+      await symlink(join(BUNDLED_MANAGER_SKILLS_DIR, 'client-intake'), join(skills, 'client-intake'), 'dir');
+      await mkdir(join(userManagerSkillsDir(), 'house-rules'), { recursive: true });
+      await writeFile(join(userManagerSkillsDir(), 'house-rules', 'SKILL.md'), '---\nname: house-rules\n---\nManager only.');
+      await symlink(join(userManagerSkillsDir(), 'house-rules'), join(skills, 'house-rules'), 'dir');
+      await mkdir(join(skills, 'recover-task'));
+      await writeFile(join(skills, 'recover-task', 'SKILL.md'), '---\nname: recover-task\n---\nThe project\'s own.');
+      const elsewhere = join(home, 'team-manager-skills', 'triage');
+      await mkdir(elsewhere, { recursive: true });
+      await writeFile(join(elsewhere, 'SKILL.md'), '---\nname: triage\n---\nShared.');
+      await symlink(elsewhere, join(skills, 'triage'), 'dir');
+
+      const names = (await discoverSkills(repoRoot)).filter((skill) => skill.source === 'agents').map((skill) => skill.name).sort();
+      expect(names).toEqual(['recover-task', 'triage']);
+      expect(ownLink(join(skills, 'client-intake'))).toBe(join(BUNDLED_MANAGER_SKILLS_DIR, 'client-intake'));
+      expect(ownLink(join(skills, 'house-rules'))).toBe(join(userManagerSkillsDir(), 'house-rules'));
+      expect(ownLink(join(skills, 'triage'))).toBeUndefined();
+    } finally {
+      if (previous === undefined) delete process.env.CEZ_HOME;
+      else process.env.CEZ_HOME = previous;
+    }
   });
 });
 

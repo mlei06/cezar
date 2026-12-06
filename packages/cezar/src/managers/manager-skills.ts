@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseFrontmatter } from '../skills.ts';
 import { managersDir } from '../paths.ts';
@@ -76,8 +76,16 @@ export const ownLink = (path: string): string | undefined => {
   try {
     if (!lstatSync(path).isSymbolicLink()) return undefined;
     const to = resolve(dirname(path), readlinkSync(path));
-    // Only a link into a manager-skills folder is ours to replace or drop.
-    return /manager-skills/.test(to) ? to : undefined;
+    // Only a link into cezar's own manager-skills folders is ours to replace or drop; a user's link elsewhere is theirs.
+    if ([BUNDLED_MANAGER_SKILLS_DIR, userManagerSkillsDir()].some((dir) => {
+      const inside = relative(resolve(dir), to);
+      return inside !== '' && inside !== '..' && !inside.startsWith('..' + sep) && !isAbsolute(inside);
+    })) return to;
+    // A link from an earlier cezar install (another npx version, a removed checkout) must still be replaced on upgrade.
+    const folder = dirname(to);
+    if (basename(folder) !== 'manager-skills') return undefined;
+    if (!existsSync(to)) return to;
+    return JSON.parse(readFileSync(join(folder, '..', 'package.json'), 'utf8')).name === '@open-mercato/cezar' ? to : undefined;
   } catch {
     return undefined;
   }

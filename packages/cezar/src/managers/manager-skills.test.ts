@@ -1,9 +1,9 @@
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
 import { parseFrontmatter } from '../skills.ts';
-import { BUNDLED_MANAGER_SKILLS_DIR, managerSkillSources } from './manager-skills.ts';
+import { BUNDLED_MANAGER_SKILLS_DIR, managerSkillSources, ownLink } from './manager-skills.ts';
 import { MANAGER_FRAMING } from './prompts.ts';
 
 const bundled = readdirSync(BUNDLED_MANAGER_SKILLS_DIR).sort();
@@ -41,4 +41,18 @@ it('resolve-task-question is not bundled and a user override still loads', () =>
 
 it('manage-project teaches a numbered request ID for another task on a step', () => {
   expect(skill('manage-project').body).toContain('`<plan-id>.<step-id>.2`');
+});
+
+it("a link into another cezar install's bundled skills, or a dangling one, is still cezar's to replace", () => {
+  scratch = mkdtempSync(join(tmpdir(), 'cezar-links-'));
+  const install = join(scratch, 'old-install');
+  mkdirSync(join(install, 'manager-skills', 'recover-task'), { recursive: true });
+  writeFileSync(join(install, 'package.json'), JSON.stringify({ name: '@open-mercato/cezar' }));
+  const team = join(scratch, 'team', 'manager-skills', 'recover-task');
+  mkdirSync(team, { recursive: true });
+  writeFileSync(join(scratch, 'team', 'package.json'), JSON.stringify({ name: 'team-skills' }));
+  const link = (name: string, to: string) => { symlinkSync(to, join(scratch!, name), 'dir'); return join(scratch!, name); };
+  expect(ownLink(link('old', join(install, 'manager-skills', 'recover-task')))).toBe(join(install, 'manager-skills', 'recover-task'));
+  expect(ownLink(link('gone', join(scratch, 'removed', 'manager-skills', 'recover-task')))).toBeDefined();
+  expect(ownLink(link('team-link', team))).toBeUndefined();
 });

@@ -9,6 +9,7 @@ import { getTeamSkillsCached } from './skills-remote.ts';
 import { readUiState } from './ui-state.ts';
 import { builtinSkills } from './automations/builtin-skill.ts';
 import type { RunnerId } from './core/agent-runner.ts';
+import { ownLink } from './managers/manager-skills.ts';
 
 /**
  * A skill is a Markdown file with optional YAML-ish frontmatter (`name`,
@@ -280,6 +281,8 @@ async function skillEntryPaths(
     const path = join(dir, entry.name);
     let isDir = entry.isDirectory();
     if (entry.isSymbolicLink()) {
+      // A manager's own skill linked into the project is not a task skill, and must not reach workers.
+      if (ownLink(path) !== undefined) continue;
       try {
         isDir = (await stat(path)).isDirectory(); // stat follows the link
       } catch {
