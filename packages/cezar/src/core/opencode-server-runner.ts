@@ -44,7 +44,8 @@ import {
   type OpencodeUiMapperState,
   type OpencodeUiMapping,
 } from './opencode-ui-mapper.ts';
-import { opencodeConfigContent, opencodeReadOnlyConfig } from './private-mcp.ts';
+import { opencodeConfigContent, opencodeHiddenSkillsConfig, opencodeReadOnlyConfig } from './private-mcp.ts';
+import { managerSkillSources } from '../managers/manager-skills.ts';
 import { armInactivityDeadline, inactivityTimeoutMessage, type InactivityDeadline } from './inactivity-deadline.ts';
 
 export interface OpencodeRunnerOptions {
@@ -547,6 +548,10 @@ class OpencodeSession implements AgentSession {
       }
       if (!this.spec.noTools && this.spec.enforceReadOnly) {
         env.OPENCODE_CONFIG_CONTENT = opencodeReadOnlyConfig(env.OPENCODE_CONFIG_CONTENT);
+      }
+      // A task's worker must not see the manager skills linked into the project (`.agents/skills`). Last, so read-only keeps it.
+      if (this.spec.env?.CEZ_TASK_ID) {
+        env.OPENCODE_CONFIG_CONTENT = opencodeHiddenSkillsConfig([...managerSkillSources().keys()], env.OPENCODE_CONFIG_CONTENT);
       }
       const [file, argv] = disclaimedCommand(this.bin, ['serve', '--hostname', '127.0.0.1', '--port', String(port)], env);
       child = nodeSpawn(file, argv, { cwd: this.spec.cwd, env, detached: process.platform !== 'win32' });

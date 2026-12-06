@@ -8,7 +8,10 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { OpenCodeForegroundError, openCodeInputId, prepareOpenCodeTerminal } from './opencode-terminal.ts';
 import { openCodeResetHook, removeOpenCodeHook } from './opencode-reset.ts';
-import { OpenCodeScreens } from './opencode-screens.ts';
+import { managerSessionHook } from './opencode-admission-plugin.ts';
+import { OpenCodeScreens, openCodeHookCheck } from './opencode-screens.ts';
+import { ESCALATION_MESSAGE } from './escalation-check.ts';
+import { terminalProject } from './terminal-cli.ts';
 import { ManagerStore } from './store.ts';
 import tui from './opencode-tui/tui.ts';
 
@@ -163,6 +166,65 @@ if (op === 'session.create' || op === 'session.get') {
       try { expect((await terminal.messages()).find(row => row.current)?.id).toBe(expected); }
       finally { await terminal.close(); }
     }
+  });
+
+  // A delivering OpenCode manager, its terminal with the reset socket, and the project plugin driven through a fake service context.
+  async function deliveringManager(rows: object[]) {
+    const options = await fixture(rows);
+    const home = join(options.cwd, 'cezar');
+    await mkdir(home);
+    vi.stubEnv('CEZ_HOME', home);
+    execFileSync('git', ['init', '-q', options.cwd]);
+    await writeFile(join(home, 'config.json'), JSON.stringify({ projects: [{ id: 'shop', name: 'Shop', root: options.cwd }] }));
+    const now = new Date().toISOString();
+    new ManagerStore().mutate(() => [{ id: 'shop-manager', name: 'Shop', instructions: '', avatar: 0, projects: ['shop'], runner: 'opencode',
+      autonomous: true, cronMinutes: 0, jobs: [], createdAt: now, updatedAt: now }]);
+    await mkdir(join(options.cwd, '.ai', 'cezar', 'plans'), { recursive: true });
+    await writeFile(join(options.cwd, '.ai', 'cezar', 'plans', 'weekly-report.md'),
+      '# Weekly sales report\nStatus: approved\n\n## Approval\nClient said go.\n\n## Goal and success\nThe client gets a weekly report.\n\n## Steps\n- [ ] build: Build the report. Done when: it renders.\n');
+    const project = await terminalProject(options.cwd);
+    if (!project) throw new Error('Fixture project was not registered');
+    const stateDir = join(project.dir, 'terminal');
+    await mkdir(stateDir, { recursive: true });
+    const terminal = await prepareOpenCodeTerminal({ ...options, reset: { stateDir, role: async () => undefined, commit: () => {},
+      check: openCodeHookCheck(project) } });
+    const hooks = new Map<string, (event: object) => Promise<void>>();
+    const synthetic = vi.fn(async (_input: { sessionID: string; text: string }) => ({}));
+    await managerSessionHook(join(stateDir, 'opencode-reset-socket.json')).setup({
+      session: { hook: async (name: string, handler: (event: never) => Promise<void>) => { hooks.set(name, handler as never); }, synthetic },
+      tool: { hook: async (name: string, handler: (event: never) => Promise<void>) => { hooks.set('tool.' + name, handler as never); } },
+    } as never);
+    return { terminal, hooks, synthetic };
+  }
+  const reason = 'Plans `weekly-report` are approved. You are delivering them. New work from the client goes through intake.\n\n' + ESCALATION_MESSAGE;
+
+  it("the first delivery question throws the owner's message", async () => {
+    const { terminal, hooks } = await deliveringManager([{ type: 'user', id: 'msg_turn', text: 'Ship the weekly report' }]);
+    try {
+      const before = hooks.get('tool.execute.before')!;
+      const question = { tool: 'question', sessionID: terminal.sessionId, messageID: 'msg_reply', input: {} };
+      await expect(before({ ...question, tool: 'read' })).resolves.toBeUndefined();
+      await expect(before({ ...question, sessionID: 'ses_other' })).resolves.toBeUndefined();
+      await expect(before(question)).rejects.toThrow(reason);
+      // The same turn may ask again: the push back is one per turn, never a trap.
+      await expect(before(question)).resolves.toBeUndefined();
+    } finally { await terminal.close(); vi.unstubAllEnvs(); }
+  });
+
+  it('an idle turn waiting on the client gets one follow-up', async () => {
+    const { terminal, hooks, synthetic } = await deliveringManager([
+      { type: 'user', id: 'msg_turn', text: 'Ship the weekly report' },
+      { type: 'assistant', id: 'msg_reply', finish: 'stop', content: [{ type: 'text', text: 'Could you confirm the deploy target?' }] },
+    ]);
+    try {
+      const idle = hooks.get('experimental.idle')!;
+      await idle({ sessionID: 'ses_other', background: [] });
+      expect(synthetic).not.toHaveBeenCalled();
+      await idle({ sessionID: terminal.sessionId, background: [] });
+      await idle({ sessionID: terminal.sessionId, background: [] });
+      expect(synthetic).toHaveBeenCalledTimes(1);
+      expect(synthetic).toHaveBeenCalledWith({ sessionID: terminal.sessionId, text: reason });
+    } finally { await terminal.close(); vi.unstubAllEnvs(); }
   });
 
   it('refuses an unrelated session returned on resume', async () => {

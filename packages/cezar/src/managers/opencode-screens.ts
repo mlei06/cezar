@@ -9,8 +9,9 @@ import { loadConfig } from '../config.ts';
 import { agentModelsLocked } from '../core/agent-model-policy.ts';
 import { assertReasoningEffortSupported } from '../core/agent-runner.ts';
 import { atomicWriteJsonSync } from '../workspace/config.ts';
-import { OpenCodeForegroundError, openCodeInputId, prepareOpenCodeTerminal, type OpenCodeTerminal } from './opencode-terminal.ts';
-import { terminalOptOutFile, terminalRole, writeTerminalTool, terminalProject } from './terminal-cli.ts';
+import { hookAdapter } from './harness-adapter.ts';
+import { OpenCodeForegroundError, openCodeInputId, prepareOpenCodeTerminal, type OpenCodeHookCheck, type OpenCodeTerminal } from './opencode-terminal.ts';
+import { managerHookCheck, terminalOptOutFile, terminalRole, writeTerminalTool, terminalProject } from './terminal-cli.ts';
 import { takeManagerLease } from './terminal-owner.ts';
 import { finishTerminalWake, interruptClientDelivery, obsoletePlanWake, recordTerminalJobStart, terminalWakeEnabled } from './terminal-wake.ts';
 import type { ManagerStore } from './store.ts';
@@ -27,6 +28,17 @@ function moveQueuedWork(store: ManagerStore, id: string, previous: string, next:
     store.updateState(id, state => state.terminalWake?.id === wake.id && state.terminalWake.status === 'queued'
       ? { ...state, terminalWake: { ...state.terminalWake, threadId: next, generation } } : state);
   }
+}
+
+/** The OpenCode manager's question and turn-end checks, sharing the per-turn budget the other harnesses use. */
+export function openCodeHookCheck(project: Parameters<typeof managerHookCheck>[0]): OpenCodeHookCheck {
+  const adapter = hookAdapter('opencode');
+  return async (kind, turn) => {
+    const turnKey = kind === 'question' ? adapter.questionTurnKey(turn) : undefined;
+    const end = kind === 'turnEnd' ? adapter.turnEnd(turn) : undefined;
+    if (turnKey) return adapter.reply(await managerHookCheck(project, { kind: 'question', turnKey })).stdout;
+    if (end) return adapter.reply(await managerHookCheck(project, { kind: 'turnEnd', ...end })).stdout;
+  };
 }
 
 const retiredSession = z.object({ id: z.string(), at: z.number() });
@@ -157,7 +169,7 @@ export class OpenCodeScreens {
           save(next, [...retired, old]);
           retired.push(old);
           draining.add(previous);
-        } },
+        }, check: openCodeHookCheck(project) },
         env: { ...env, CEZ_MANAGER_ID: '', CEZ_PROJECT_ID: '', CEZ_TASK_ID: '', CEZ_RUN_ID: '', CODEX_THREAD_ID: '',
           CLAUDECODE: '', OPENCODE_SESSION_ID: '' }, resume, model: locked ? undefined : manager.model });
       if (closed) { await terminal.close(); throw new Error('The manager lease expired during launch.'); }

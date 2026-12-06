@@ -240,6 +240,36 @@ export function opencodeReadOnlyConfig(existing?: string): string {
 
 const OPENCODE_BUILTIN_AGENTS = ['build', 'plan', 'general'];
 
+// A string permission covers every action or resource, so it becomes the `*` rule the denials follow.
+const rulesOf = (value: unknown): Record<string, unknown> =>
+  isObject(value) ? value : typeof value === 'string' ? { '*': value } : {};
+
+/**
+ * Hides skills from a worker: OpenCode drops a denied skill from its skill list and refuses to load it.
+ * Loaded after the project's config and merged into it, so the project's other permissions stay.
+ */
+export function opencodeHiddenSkillsConfig(names: readonly string[], existing?: string): string {
+  let base: Record<string, unknown> = {};
+  try {
+    const parsed: unknown = JSON.parse(existing ?? '{}');
+    if (isObject(parsed)) base = parsed;
+  } catch {
+    // an unparseable host value cannot be merged into; the denial still applies
+  }
+  const deny = Object.fromEntries(names.map((name) => [name, 'deny']));
+  const hide = (permission: unknown) => {
+    const own = rulesOf(permission);
+    return { ...own, skill: { ...rulesOf(own.skill), ...deny } };
+  };
+  // A repository's own agent definitions carry their own `permission`, which outranks the top level.
+  const agents = isObject(base.agent) ? base.agent : {};
+  const agent = Object.fromEntries([...new Set([...Object.keys(agents), ...OPENCODE_BUILTIN_AGENTS])].map((name) => {
+    const own = isObject(agents[name]) ? agents[name] as Record<string, unknown> : {};
+    return [name, { ...own, permission: hide(own.permission) }];
+  }));
+  return JSON.stringify({ ...base, permission: hide(base.permission), agent });
+}
+
 const isObject = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
 

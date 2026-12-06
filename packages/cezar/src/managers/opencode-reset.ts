@@ -23,12 +23,21 @@ export async function removeOpenCodeHook(root: string, stateDir?: string) {
 // Keep the checkout entry stable across restart. Only its owning cockpit can
 // update the private address, and an offline project remains usable.
 export async function openCodeResetHook(root: string, stateDir: string, socket: string,
-  admit: (session: string, message: string) => Promise<void>) {
+  admit: (session: string, message: string) => Promise<void>,
+  check?: (session: string, kind: 'question' | 'idle') => Promise<string | undefined>) {
   const plugins = join(root, '.opencode', 'plugins');
   const target = join(stateDir, 'opencode-session-hook.ts');
   const pointer = join(stateDir, 'opencode-reset-socket.json');
   const entry = join(root, relativeEntry);
   const server = createServer(async (req, res) => {
+    const asked = /^\/(ses_[\w-]+)\/(question|idle)$/.exec(req.url ?? '');
+    if (req.method === 'POST' && asked) {
+      // 204 allows; a failed check allows too.
+      const reason = await check?.(asked[1]!, asked[2] as 'question' | 'idle').catch(() => undefined);
+      if (reason) res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' }).end(reason);
+      else res.writeHead(204).end();
+      return;
+    }
     const match = /^\/(ses_[\w-]+)\/(created|msg_[\w-]+)$/.exec(req.url ?? '');
     if (req.method !== 'POST' || !match) { res.writeHead(404).end(); return; }
     try {

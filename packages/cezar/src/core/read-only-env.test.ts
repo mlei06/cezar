@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { buildGeminiArgs } from './gemini-acp-runner.ts';
-import { opencodeReadOnlyConfig } from './private-mcp.ts';
+import { opencodeHiddenSkillsConfig, opencodeReadOnlyConfig } from './private-mcp.ts';
 import { createRunner, canEnforceReadOnly, readOnlyUnsupportedMessage } from './runner-factory.ts';
 import { readOnlyEnv } from './read-only-env.ts';
 
@@ -51,6 +51,23 @@ describe('opencodeReadOnlyConfig', () => {
 
   it('still denies when the host value cannot be read', () => {
     expect(JSON.parse(opencodeReadOnlyConfig('not json')).permission.bash).toBe('deny');
+  });
+});
+
+describe('opencodeHiddenSkillsConfig', () => {
+  it("hides the manager's skills from a worker, keeping the host's own permissions and a read-only denial", () => {
+    const host = opencodeReadOnlyConfig('{"permission":{"skill":{"*":"allow"}},"agent":{"mine":{"permission":{"skill":"allow"}}}}');
+    const config = JSON.parse(opencodeHiddenSkillsConfig(['client-intake', 'escalate-to-client'], host));
+    const denied = { 'client-intake': 'deny', 'escalate-to-client': 'deny' };
+    expect(config.permission).toEqual({ edit: 'deny', bash: 'deny', skill: denied });
+    // An agent's own permission outranks the top level, so each named agent carries the denial too.
+    expect(config.agent.mine.permission).toEqual({ edit: 'deny', bash: 'deny', skill: denied });
+    expect(config.agent.build.permission.skill).toEqual(denied);
+    expect(JSON.parse(opencodeHiddenSkillsConfig(['client-intake'], '{"permission":{"skill":{"*":"ask"}}}')).permission.skill)
+      .toEqual({ '*': 'ask', 'client-intake': 'deny' });
+    expect(JSON.parse(opencodeHiddenSkillsConfig(['client-intake'], '{"permission":"allow"}')).permission)
+      .toEqual({ '*': 'allow', skill: { 'client-intake': 'deny' } });
+    expect(JSON.parse(opencodeHiddenSkillsConfig(['client-intake'], 'not json')).permission.skill).toEqual({ 'client-intake': 'deny' });
   });
 });
 

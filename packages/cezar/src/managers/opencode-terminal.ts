@@ -57,10 +57,13 @@ async function terminalSettings(env: NodeJS.ProcessEnv) {
   }
 }
 
+/** The `{ sessionID, messageID, lastMessage? }` turn the OpenCode hook adapter reads. Returns the push back, or undefined to allow. */
+export type OpenCodeHookCheck = (kind: 'question' | 'turnEnd', turn: { sessionID: string; messageID: string; lastMessage?: string }) => Promise<string | undefined>;
+
 /** Prepare under the manager lease, then pass program and env to the owning PTY. */
 export async function prepareOpenCodeTerminal(options: {
   onTurn?: () => void;
-  reset?: { stateDir: string; role(): Promise<string | undefined>; commit(previous: string, next: string): void };
+  reset?: { stateDir: string; role(): Promise<string | undefined>; commit(previous: string, next: string): void; check?: OpenCodeHookCheck };
   cwd: string; role: string; title: string; model?: string; resume?: string; env?: Record<string, string>; bin?: string;
 }) {
   const cwd = await realpath(options.cwd);
@@ -152,6 +155,15 @@ export async function prepareOpenCodeTerminal(options: {
         const ready = pending.then(() => transfer(previous, next, proof));
         pending = ready.catch(() => {});
         return ready;
+      }, async (thread, kind) => {
+        if (closed || thread !== sessionId || !reset.check) return;
+        // A synthetic push back is not a user row, so the turn key stays put and the budget holds.
+        const rows = await terminal.messages(thread);
+        const start = rows.map(row => row.kind).lastIndexOf('user');
+        if (start < 0) return;
+        const lastMessage = rows.slice(start + 1).filter(row => row.kind === 'assistant' && row.text).pop()?.text;
+        const turn = { sessionID: thread, messageID: rows[start]!.id, ...(lastMessage ? { lastMessage } : {}) };
+        return reset.check(kind === 'idle' ? 'turnEnd' : 'question', turn);
       });
     } catch (error) {
       await bridge.destroy();
@@ -160,7 +172,7 @@ export async function prepareOpenCodeTerminal(options: {
     }
   }
   activity = observeOpenCodeActivity(origin, headers, () => sessionId, () => serviceRequest('/api/session/active', 'GET'), options.onTurn);
-  return {
+  const terminal = {
     activity: activity.activity,
     activityRevision: activity.revision,
     get sessionId() { return sessionId; },
@@ -232,6 +244,7 @@ export async function prepareOpenCodeTerminal(options: {
       }
     },
   };
+  return terminal;
 }
 
 export type OpenCodeTerminal = Awaited<ReturnType<typeof prepareOpenCodeTerminal>>;
