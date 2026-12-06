@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AgentEvent } from './agent-runner.js';
 import type { UiEvent } from './ui-events.ts';
 import { KILL_GRACE_MS } from './claude-cli-runner.js';
-import { CodexAppServerRunner, codexThreadOverrides, userInputAnswers } from './codex-app-server-runner.js';
+import { CodexAppServerRunner, codexQuestionsOf, codexTerminalQuestionsOf, codexThreadOverrides, userInputAnswers } from './codex-app-server-runner.js';
 import { recordOwnSignal, resetOwnSignalsForTests } from './process-signals.ts';
 import { RunStore } from '../runs/store.ts';
 
@@ -904,5 +904,24 @@ describe('userInputAnswers — the ask card answer read back for requestUserInpu
   it('passes a request for more information through as the answer', () => {
     const more = 'I need more information to answer this — please explain the context and ask again.';
     expect(userInputAnswers(questions, `Library: ${more}\nParts: A`).library).toEqual({ answers: [more] });
+  });
+});
+
+describe('codexTerminalQuestionsOf — the manager card mapping for a terminal question', () => {
+  const question = (over: Record<string, unknown> = {}) => ({ id: 'target', header: 'Deployment target env', question: 'Which target?',
+    isOther: true, isSecret: false, options: [{ label: 'Staging', description: 'safe' }], ...over });
+
+  it('keeps a long header and a single option, which the task ask card would refuse', () => {
+    const params = { threadId: 't', questions: [question()] };
+    expect(codexQuestionsOf(params)).toBeUndefined();
+    expect(codexTerminalQuestionsOf(params)).toEqual({ questions: [{ id: 'target', header: 'Deployment target env', question: 'Which target?',
+      multiSelect: false, options: [{ label: 'Staging', description: 'safe' }] }] });
+    expect(codexTerminalQuestionsOf({ questions: [question({ options: null })] })).toMatchObject({ questions: [{ options: [] }] });
+  });
+
+  it('never mirrors a secret question and names why it skipped one', () => {
+    expect(codexTerminalQuestionsOf({ questions: [question(), question({ id: 'token', isSecret: true })] })).toEqual({ skipped: 'a secret question' });
+    expect(codexTerminalQuestionsOf({ questions: [] })).toEqual({ skipped: 'no questions' });
+    expect(codexTerminalQuestionsOf({ questions: [question({ header: '' })] })).toEqual({ skipped: 'a malformed question' });
   });
 });

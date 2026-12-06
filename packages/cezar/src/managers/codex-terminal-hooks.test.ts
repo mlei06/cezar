@@ -152,8 +152,8 @@ function fakeCockpit() {
   return { server, cards, deleted };
 }
 
-async function until(check: () => boolean) {
-  for (let i = 0; i < 200 && !check(); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+async function until(check: () => boolean, ms = 2000) {
+  for (let i = 0; i < ms / 10 && !check(); i++) await new Promise((resolve) => setTimeout(resolve, 10));
   expect(check()).toBe(true);
 }
 
@@ -205,14 +205,26 @@ linux('the proxy mirrors a foreground requestUserInput, relays the cockpit answe
     await until(() => cockpit.cards.has('call_8'));
     const tui = { id: 8, result: { answers: { target: { answers: ['Production'] } } } };
     client.send(JSON.stringify(tui));
-    await until(() => cockpit.deleted.includes('call_8'));
+    await until(() => cockpit.deleted.includes('call_8'), 500);
     expect(toDaemon.filter((frame) => (frame as { id?: unknown }).id === 8)).toEqual([tui]);
 
     // Another surface resolved it: the daemon says so and the card closes.
     peer.send(JSON.stringify(ask(9)));
     await until(() => cockpit.cards.has('call_9'));
     peer.send(JSON.stringify({ method: 'serverRequest/resolved', params: { threadId, requestId: 9 } }));
-    await until(() => cockpit.deleted.includes('call_9'));
+    await until(() => cockpit.deleted.includes('call_9'), 500);
+
+    // A long header with one option is mirrored; a secret question never leaves the terminal.
+    const single = { ...ask(11), params: { ...ask(11).params, questions: [{ id: 'go', header: 'Production deploy ok', question: 'Ship it?', isOther: false, isSecret: false, options: [{ label: 'Yes', description: 'ship' }] }] } };
+    peer.send(JSON.stringify(single));
+    await until(() => cockpit.cards.has('call_11'));
+    expect((cockpit.cards.get('call_11')!.body as { questions: unknown }).questions).toEqual([{ id: 'go', header: 'Production deploy ok', question: 'Ship it?', multiSelect: false, options: [{ label: 'Yes', description: 'ship' }] }]);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const secret = { ...ask(12), params: { ...ask(12).params, questions: [{ id: 'token', header: 'Token', question: 'Paste the token', isOther: false, isSecret: true, options: null }] } };
+    peer.send(JSON.stringify(secret));
+    await until(() => warn.mock.calls.length === 1);
+    expect(String(warn.mock.calls[0]?.[0])).toContain('a secret question');
+    expect(cockpit.cards.has('call_12')).toBe(false);
 
     // A background thread's question is not mirrored.
     peer.send(JSON.stringify(ask(10, randomUUID())));

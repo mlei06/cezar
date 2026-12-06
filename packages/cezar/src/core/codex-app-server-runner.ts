@@ -932,6 +932,35 @@ export function codexQuestionsOf(params: unknown): AskQuestion[] | undefined {
   return codexAskQuestions((params as Record<string, unknown>).questions) ?? undefined;
 }
 
+/**
+ * The manager card mapping for a Codex terminal's question. The manager card has none of the task ask
+ * card's header or option limits, so only a secret (which must never reach a phone) or a malformed question is skipped.
+ */
+export function codexTerminalQuestionsOf(params: unknown): { questions: AskQuestion[] } | { skipped: string } {
+  const value = params && typeof params === 'object' && !Array.isArray(params) ? (params as Record<string, unknown>).questions : undefined;
+  if (!Array.isArray(value) || value.length === 0) return { skipped: 'no questions' };
+  if (value.length > ASK_MAX_QUESTIONS) return { skipped: `more than ${ASK_MAX_QUESTIONS} questions` };
+  const questions: AskQuestion[] = [];
+  for (const raw of value) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { skipped: 'a malformed question' };
+    const question = raw as Record<string, unknown>;
+    if (question.isSecret === true) return { skipped: 'a secret question' };
+    const id = stringField(question, 'id');
+    const header = stringField(question, 'header');
+    const prompt = stringField(question, 'question');
+    const rawOptions = question.options ?? [];
+    if (!id || !header || !prompt || !Array.isArray(rawOptions)) return { skipped: 'a malformed question' };
+    const options = rawOptions.flatMap((option) => {
+      if (!option || typeof option !== 'object' || Array.isArray(option)) return [];
+      const label = stringField(option as Record<string, unknown>, 'label');
+      const description = stringField(option as Record<string, unknown>, 'description');
+      return label ? [{ label, ...(description ? { description } : {}) }] : [];
+    });
+    questions.push({ id, header, question: prompt, options, multiSelect: false });
+  }
+  return { questions };
+}
+
 /** The `requestUserInput` result for per-question answers. Anything malformed answers nothing, which Codex treats as no input. */
 export function codexUserInputResult(answers: unknown): { answers: Record<string, { answers: string[] }> } {
   const result: Record<string, { answers: string[] }> = {};

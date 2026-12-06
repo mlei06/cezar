@@ -76,5 +76,5 @@ The TUI shows "N hooks need review before they can run" (`tui/src/startup_hooks_
 - Auto compaction in the middle of a turn is unverified (question 3). The turn-end reason carries the mode line either way.
 - Whether the TUI closes its dialog after a proxy answer is unverified (question 4).
 - Mirroring is in memory in the cockpit. After a cockpit restart, the open card expires and the TUI dialog is the only way to answer.
-- A question that Cezar's card shape cannot hold is not mirrored and stays TUI-only. That covers a header longer than 12 characters, fewer than two options, or a secret question. It uses the same mapping as background Codex runs (`codexQuestionsOf`).
+- A secret question (`isSecret`) is never mirrored, so it cannot reach a phone; the proxy logs one warning line naming why. Long headers, single options and free-form questions are mirrored (`codexTerminalQuestionsOf`); background runs keep their stricter task-card mapping.
 - With no local cockpit origin, the proxy mirrors nothing and the question is answered in the TUI only.

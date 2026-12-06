@@ -85,11 +85,17 @@ export async function openCodexTerminalConnection(daemonPath: string | Promise<s
       void (async () => {
         try {
           // Loaded on first use: the hook commands share this module and should start fast.
-          const { codexQuestionsOf, codexUserInputResult } = await import('../core/codex-app-server-runner.ts');
-          const mapped = codexQuestionsOf(request.params);
-          if (!mapped || stop.signal.aborted || !await questions.open(request.params.threadId, requestId, mapped)) return;
+          const { codexTerminalQuestionsOf, codexUserInputResult } = await import('../core/codex-app-server-runner.ts');
+          const mapped = codexTerminalQuestionsOf(request.params);
+          if ('skipped' in mapped) {
+            console.warn(`[cezar] A Codex terminal question was not mirrored to the cockpit: ${mapped.skipped}.`);
+            return;
+          }
+          if (stop.signal.aborted || !await questions.open(request.params.threadId, requestId, mapped.questions)) return;
           while (!stop.signal.aborted) {
             const answer = await questions.answer(requestId, stop.signal).catch(async () => {
+              // Settled meanwhile: go straight to the close, not the retry wait.
+              if (stop.signal.aborted) return 'pending' as const;
               // The cockpit may be restarting; the TUI can still answer meanwhile.
               await new Promise<void>((resolve) => {
                 const timer = setTimeout(resolve, MIRROR_RETRY_MS);
