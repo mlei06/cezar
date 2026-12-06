@@ -180,6 +180,10 @@ describe('waitsOnClient', () => {
     ['Deployed and verified at 14:02.\n\n  \n', false],
     ['I confirmed the region and chose eu-west-1.', false],
     ['Fixed the `?` operator handling in the parser.', false],
+    ['Let me know if you want anything else.', false],
+    ['Done. Let me know if you need further changes.', false],
+    ['The parser now uses the `?`', false],
+    ['Let me know whether to use eu-west-1 or us-east-1.', true],
     ['', false],
     [undefined, false],
   ])('%j -> %s', (text, expected) => {
