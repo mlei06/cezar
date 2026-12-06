@@ -71,6 +71,18 @@ it('two Claude stops after an asyncRewake share one turn key', () => {
   expect(claude.turnEnd(payload)?.turnKey).toBe(rewoken);
 });
 
+it('a Claude compaction summary inside a turn keeps the turn key', () => {
+  const transcript = join(temp, 'compacted.jsonl');
+  const payload = { session_id: 'sess', transcript_path: transcript };
+  writeFileSync(transcript, prompt('u1', 'Deploy the report.') + assistant('a1') + prompt('m1', 'Stop hook feedback:\nResolve it yourself.', { isMeta: true }));
+  // Claude 2.1.337 writes this entry, not isMeta, when it compacts in the middle of a turn.
+  appendFileSync(transcript, prompt('c1', 'This session is being continued from a previous conversation that ran out of context.',
+    { isCompactSummary: true, isVisibleInTranscriptOnly: true }) + assistant('a2'));
+  expect(hookAdapter('claude').turnEnd(payload)?.turnKey).toBe('sess:u1');
+  appendFileSync(transcript, prompt('v1', 'Shown in the transcript only.', { isVisibleInTranscriptOnly: true }));
+  expect(hookAdapter('claude').questionTurnKey(payload)).toBe('sess:u1');
+});
+
 it('finds the Claude prompt in a transcript larger than one read', () => {
   const transcript = join(temp, 'large.jsonl');
   writeFileSync(transcript, prompt('u1', [{ type: 'text', text: 'Build the report.' }]));

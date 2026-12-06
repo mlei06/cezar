@@ -1165,8 +1165,13 @@ export class ManagerEngine {
     let prepared: Promise<void> | undefined;
     const prepare = () => prepared ??= this.sources(manager).then(sources => this.agentSecretEnv(sources)).then(() => {});
     if (input.action === 'stop' && input.text) await prepare();
+    const generation = screen.generation;
     return screen.handle(input, token, this.deps.store, message => this.publishTerminal(id, message),
-      () => !this.disposed && !this.deps.releaseHoldActive?.() && !this.deps.restartGate?.holding, prepare);
+      () => !this.disposed && !this.deps.releaseHoldActive?.() && !this.deps.restartGate?.holding, prepare, {
+        open: (requestId, questions) => { this.openTerminalQuestion(id, { generation, requestId, questions }); },
+        wait: (requestId, ms) => this.waitTerminalAnswer(id, requestId, ms),
+        close: (requestId) => this.closeTerminalQuestion(id, requestId),
+      });
   }
 
   /** A competing cockpit can reserve the terminal before its harness writes the shared registration. */
@@ -1738,6 +1743,7 @@ export class ManagerEngine {
     const claude = this.deps.claudeScreen?.(manager);
     if (claude) {
       this.watchCodexOwner(id);
+      this.expireTerminalQuestions(id, claude.generation);
       this.syncingTerminals.add(id);
       const sync = claude.syncHistory(this.deps.store, message => this.publishTerminal(id, message), async () => {
         await this.agentSecretEnv(await this.sources(manager));
@@ -2598,7 +2604,7 @@ export class ManagerEngine {
     this.closeCard(id, message, { reason: 'expired', at: this.iso(), detail: 'The provider request is no longer available.' });
   }
 
-  /** A Codex terminal's native question, mirrored by its proxy. A repeat of the same request returns the same card. */
+  /** A terminal's native question: Codex's proxy or Claude's PermissionRequest hook mirrors it. A repeat of the same request returns the same card. */
   openTerminalQuestion(id: string, request: { generation: string; requestId: string; questions: ManagerAsk['questions'] }): { cardId: string } {
     const open = this.terminalQuestions.get(id) ?? new Map<string, TerminalQuestion>();
     this.terminalQuestions.set(id, open);

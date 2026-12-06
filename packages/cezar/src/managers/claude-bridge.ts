@@ -5,22 +5,35 @@ import { ManagerStore } from './store.ts';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import { runManagerCommand } from './manager-cli.ts';
+import { managerHookCheck, terminalProject } from './terminal-cli.ts';
 import type { ClaudeBridgeRequest } from './claude-screen.ts';
+import { hookAdapter } from './harness-adapter.ts';
 
-const reply = z.object({ text: z.string().optional(), ticket: z.uuid().optional(), ready: z.boolean().optional(), finished: z.boolean().optional() });
+const reply = z.object({ text: z.string().optional(), ticket: z.uuid().optional(), ready: z.boolean().optional(), finished: z.boolean().optional(),
+  deny: z.string().optional(), answers: z.record(z.string(), z.string()).optional() });
 const hook = z.object({ session_id: z.uuid(), transcript_path: z.string().optional(), last_assistant_message: z.string().optional() });
+const toolHook = hook.extend({ cwd: z.string().optional(), tool_input: z.record(z.string(), z.unknown()).optional() });
+const CHECKS = new Set(['pretool', 'stop-check', 'question', 'question-closed']);
 
 export async function runClaudeBridge(args: string[]): Promise<number> {
   const [origin, managerId, generation, action, ...words] = args;
   if (!origin || !managerId || !generation || !z.uuid().safeParse(managerId).success || !z.uuid().safeParse(generation).success) return 1;
-  const token = await readFile(join(new ManagerStore().dir(managerId), 'terminal', generation + '-claude-token'), 'utf8');
+  const token = await readFile(join(new ManagerStore().dir(managerId), 'terminal', generation + '-claude-token'), 'utf8').catch((error: unknown) => {
+    if (CHECKS.has(action!)) return undefined;
+    throw error;
+  });
+  if (token === undefined) return 0;
   const url = new URL('/api/v1/workspace/managers/' + encodeURIComponent(managerId) + '/claude-bridge', origin);
   if (url.protocol !== 'http:' || !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) return 1;
-  const call = async (body: ClaudeBridgeRequest) => {
+  const call = async (body: ClaudeBridgeRequest, ms = 8000) => {
     const res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', 'x-cezar-claude-screen': token }, body: JSON.stringify(body),
-      signal: AbortSignal.timeout(8000), redirect: 'error' });
+      signal: AbortSignal.timeout(ms), redirect: 'error' });
     return res.ok ? reply.parse(await res.json()) : undefined;
   };
+  if (CHECKS.has(action!)) {
+    // These hooks fail open: anything unexpected lets Claude carry on as if no hook ran.
+    try { return await toolCheck(action!, managerId, generation, call); } catch { return 0; }
+  }
   if (action === 'tool') {
     const session = process.env.CLAUDE_CODE_SESSION_ID;
     if (!session || process.env.CEZ_TASK_ID || process.env.CEZ_RUN_ID) return 1;
@@ -66,4 +79,67 @@ export async function runClaudeBridge(args: string[]): Promise<number> {
     }
   }
   return 0;
+}
+
+type Call = (body: ClaudeBridgeRequest, ms?: number) => Promise<z.infer<typeof reply> | undefined>;
+
+async function toolCheck(action: string, managerId: string, generation: string, call: Call): Promise<number> {
+  const chunks = [];
+  for await (const chunk of process.stdin) chunks.push(chunk);
+  const payload: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  const event = toolHook.parse(payload);
+  const base = { generation, session: event.session_id };
+  const questions = event.tool_input?.questions;
+  const adapter = hookAdapter('claude');
+  if (action === 'pretool' || action === 'stop-check') {
+    const turnKey = action === 'pretool' ? adapter.questionTurnKey(payload) : adapter.turnEnd(payload)?.turnKey;
+    if (!turnKey) return 0;
+    const text = event.last_assistant_message ?? '';
+    let deny: string | undefined;
+    try {
+      deny = (await call(action === 'pretool' ? { action, ...base, turnKey, questions } : { action, ...base, turnKey, text }))?.deny;
+    } catch {
+      // The cockpit is restarting: decide from the plan files, which the check reads anyway.
+      deny = await localDecision(event.cwd, managerId, action === 'pretool' ? { kind: 'question', turnKey } : { kind: 'turnEnd', turnKey, lastMessage: text });
+    }
+    if (!deny) return 0;
+    process.stderr.write(adapter.reply({ allow: false, reason: deny }).stderr ?? deny);
+    return 2;
+  }
+  if (action === 'question-closed') {
+    await call({ action, ...base, questions });
+    return 0;
+  }
+  // PermissionRequest: Claude's dialog is open while this waits. Claude does not stop this hook when the
+  // terminal answers (question-closed then closes the card), but it sends SIGTERM when the dialog is cancelled.
+  const cancelled = () => { void call({ action: 'question-closed', ...base, questions }, 2000).finally(() => process.exit(0)); };
+  process.once('SIGTERM', cancelled);
+  try {
+    let failures = 0;
+    for (let start = true; ;) {
+      const result = await call({ action: 'question', ...base, questions, start }, 30_000).catch(() => null);
+      if (result === null) {
+        // A cockpit that does not come back leaves the question to the terminal.
+        if (++failures >= 3) return 0;
+        await delay(2000);
+        continue;
+      }
+      failures = 0;
+      start = false;
+      if (!result || result.finished) return 0;
+      if (result.answers) {
+        process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PermissionRequest',
+          decision: { behavior: 'allow', updatedInput: { ...event.tool_input, answers: result.answers } } } }));
+        return 0;
+      }
+    }
+  } finally { process.off('SIGTERM', cancelled); }
+}
+
+async function localDecision(cwd: string | undefined, managerId: string, check: Parameters<typeof managerHookCheck>[1]) {
+  if (!cwd) return undefined;
+  const project = await terminalProject(cwd);
+  if (project?.manager.id !== managerId) return undefined;
+  const decision = await managerHookCheck(project, check);
+  return decision.allow ? undefined : decision.reason;
 }

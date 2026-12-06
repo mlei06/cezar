@@ -92,6 +92,8 @@ function promptUuid(line: string): string | undefined {
     return undefined;
   }
   if (entry.type !== 'user' || entry.isMeta === true || entry.isSidechain === true || 'toolUseResult' in entry) return undefined;
+  // A compaction summary can land between a pushed-back stop and the next one; it must not start a turn.
+  if (entry.isCompactSummary === true || entry.isVisibleInTranscriptOnly === true) return undefined;
   const content = fields(entry.message).content;
   const visible = typeof content === 'string'
     ? !content.startsWith('Stop hook feedback:')

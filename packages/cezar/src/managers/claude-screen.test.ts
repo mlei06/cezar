@@ -1,11 +1,16 @@
 import { randomUUID } from 'node:crypto';
 import { chmod, lstat, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
+import { Readable } from 'node:stream';
 import { afterEach, expect, it, vi } from 'vitest';
 import { ManagerStore } from './store.ts';
 import { terminalProject } from './terminal-cli.ts';
-import { ClaudeScreen, type ClaudeBridgeRequest } from './claude-screen.ts';
+import { ClaudeScreen, claudeBridgeRequest, type ClaudeBridgeRequest } from './claude-screen.ts';
+import { runClaudeBridge } from './claude-bridge.ts';
+import { ESCALATION_MESSAGE } from './escalation-check.ts';
 
 let temp: string | undefined;
 let active: ClaudeScreen | undefined;
@@ -138,4 +143,200 @@ it('requires the current Claude account, foreground session, launch capability a
   expect(await resumed({ action: 'register', session: fresh, generation: nextGeneration })).toHaveProperty('text');
   expect(store.message(id, lastId)).toMatchObject({ terminalDelivery: { status: 'uncertain', receiptId: lastTicket } });
 
+});
+
+const question = { question: 'Which region should the production deploy use?', header: 'Deploy region', multiSelect: false,
+  options: [{ label: 'eu-west', description: 'Closest to the client.' }] };
+
+/** A screen behind a local bridge route, with the bridge CLI run in-process against it. */
+async function bridgeFixture() {
+  temp = await mkdtemp(join(tmpdir(), 'cez-claude-hooks-'));
+  const home = join(temp, 'cezar');
+  const root = join(temp, 'sales');
+  await Promise.all([mkdir(home), mkdir(root)]);
+  vi.stubEnv('CEZ_HOME', home);
+  const endpoint = join(temp, 'endpoints.json');
+  const bin = join(temp, 'claude');
+  await writeFile(bin, '#!/bin/sh\n[ "$1" = agents ] && [ "$2" = --json ] && cat "$CLAUDE_CONFIG_DIR/endpoints.json"\n');
+  await chmod(bin, 0o700);
+  vi.stubEnv('CEZ_CLAUDE_BIN', bin);
+  const foreground = (sessionId: string) => writeFile(endpoint, JSON.stringify([{ kind: 'interactive', sessionId, pid: 19, cwd: root }]));
+  await writeFile(join(home, 'config.json'), JSON.stringify({ projects: [{ id: 'sales', name: 'Sales', root }] }));
+  const store = new ManagerStore();
+  const id = randomUUID();
+  const now = new Date().toISOString();
+  store.mutate(() => [{ id, name: 'Sales', instructions: 'Check sales', avatar: 0, projects: ['sales'], runner: 'claude',
+    autonomous: true, cronMinutes: 0, jobs: [], createdAt: now, updatedAt: now }]);
+  const project = await terminalProject(root);
+  if (!project) throw new Error('Fixture project was not registered');
+  // The fake engine side of a mirrored question: the card, its answer and its close.
+  const cards = new Map<string, { questions: unknown; answers?: Record<string, { answers: string[] }>; closed?: boolean; wake: Set<() => void> }>();
+  const port = {
+    open(requestId: string, questions: unknown) { if (!cards.has(requestId)) cards.set(requestId, { questions, wake: new Set() }); },
+    async wait(requestId: string, ms: number) {
+      const card = cards.get(requestId);
+      const state = () => card?.answers ?? (!card || card.closed ? 'closed' as const : 'pending' as const);
+      if (!card || state() !== 'pending') return state();
+      await new Promise<void>(resolve => { const done = () => { clearTimeout(timer); card.wake.delete(done); resolve(); }; const timer = setTimeout(done, ms); card.wake.add(done); });
+      return state();
+    },
+    close(requestId: string) { const card = cards.get(requestId); if (card && !card.closed) { card.closed = true; for (const wake of [...card.wake]) wake(); } },
+  };
+  let screen: ClaudeScreen | undefined;
+  const server = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk as Buffer);
+    const input = claudeBridgeRequest.safeParse(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+    const result = input.success && await screen?.handle(input.data, req.headers['x-cezar-claude-screen'] as string | undefined, store,
+      m => { store.persistMessage(id, m); }, () => true, async () => {}, port);
+    res.writeHead(result ? 200 : 409, { 'content-type': 'application/json' }).end(JSON.stringify(result || { error: 'changed' }));
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  servers.push(server);
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const opened = await ClaudeScreen.open(project, { CLAUDE_CONFIG_DIR: temp }, origin, () => 19, () => {});
+  screen = active = opened.screen;
+  const session = randomUUID();
+  await foreground(session);
+  const transcript = join(temp, 'session.jsonl');
+  const bridge = async (action: string, payload: object, at = origin) => {
+    vi.spyOn(process, 'stdin', 'get').mockReturnValue(Readable.from([Buffer.from(JSON.stringify(payload))]) as typeof process.stdin);
+    let stdout = '';
+    let stderr = '';
+    const out = vi.spyOn(process.stdout, 'write').mockImplementation((chunk: string | Uint8Array) => { stdout += String(chunk); return true; });
+    const err = vi.spyOn(process.stderr, 'write').mockImplementation((chunk: string | Uint8Array) => { stderr += String(chunk); return true; });
+    const log = vi.spyOn(console, 'log').mockImplementation((text: string) => { stdout += text + '\n'; });
+    try {
+      const code = await runClaudeBridge([at, id, opened.screen.generation, action]);
+      return { code, stdout, stderr };
+    } finally { out.mockRestore(); err.mockRestore(); log.mockRestore(); }
+  };
+  const approvePlan = async () => {
+    await mkdir(join(root, '.ai', 'cezar', 'plans'), { recursive: true });
+    await writeFile(join(root, '.ai', 'cezar', 'plans', 'weekly-report.md'),
+      '# Weekly sales report\nStatus: approved\n\n## Approval\nClient said go.\n\n## Goal and success\nThe client gets a weekly report.\n\n## Steps\n- [ ] build: Build the report. Done when: it renders.\n');
+  };
+  const hookPayload = (extra: object = {}) => ({ session_id: session, transcript_path: transcript, cwd: root, ...extra });
+  expect(await bridge('register', hookPayload({ source: 'startup' }))).toMatchObject({ code: 0 });
+  return { root, project, store, id, screen: opened.screen, session, transcript, bridge, approvePlan, hookPayload, cards, port, foreground, origin };
+}
+
+const servers: Server[] = [];
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await Promise.all(servers.splice(0).map(server => new Promise(resolve => server.close(resolve))));
+});
+
+const entry = (value: object) => JSON.stringify(value) + '\n';
+const userPrompt = (uuid: string, content: string, extra: object = {}) => entry({ type: 'user', uuid, isSidechain: false, message: { role: 'user', content }, ...extra });
+const reply = (uuid: string) => entry({ type: 'assistant', uuid, message: { role: 'assistant', content: [{ type: 'text', text: 'Working.' }] } });
+
+it('settings register PreToolUse for AskUserQuestion and stop-check in the Stop group', async () => {
+  const { project, screen } = await bridgeFixture();
+  const settings = JSON.parse(await readFile(join(project.dir, 'terminal', screen.generation + '-claude-settings.json'), 'utf8'));
+  const command = (action: string) => expect.stringMatching(new RegExp(` ${action}$`));
+  expect(settings.hooks.PreToolUse).toEqual([{ matcher: 'AskUserQuestion', hooks: [{ type: 'command', command: command('pretool') }] }]);
+  expect(settings.hooks.Stop).toEqual([{ hooks: [
+    { type: 'command', command: command('stop') },
+    { type: 'command', command: command('stop-check') },
+    { type: 'command', command: command('wait'), asyncRewake: true, timeout: 86400 },
+  ] }]);
+  // Claude shows its dialog while this hook runs, so the cockpit and the terminal race to answer.
+  expect(settings.hooks.PermissionRequest).toEqual([{ matcher: 'AskUserQuestion', hooks: [{ type: 'command', command: command('question'), timeout: 86400 }] }]);
+  expect(settings.hooks.PostToolUse).toEqual([{ matcher: 'AskUserQuestion', hooks: [{ type: 'command', command: command('question-closed') }] }]);
+  expect(settings.hooks.SessionStart[0].hooks.map((hook: { command: string }) => hook.command.split(' ').pop())).toEqual(['register', 'wait']);
+});
+
+it('stop-check pushes back once per turn even after an asyncRewake', async () => {
+  const { bridge, approvePlan, hookPayload, transcript } = await bridgeFixture();
+  const waiting = 'The deploy is ready.\n\nWhich region should I use?';
+  await writeFile(transcript, userPrompt('u1', 'Deploy the report.', { origin: { kind: 'human' } }) + reply('a1'));
+  expect(await bridge('stop-check', hookPayload({ stop_hook_active: false, last_assistant_message: waiting }))).toEqual({ code: 0, stdout: '', stderr: '' });
+  await approvePlan();
+  const first = await bridge('stop-check', hookPayload({ stop_hook_active: false, last_assistant_message: waiting }));
+  expect(first.code).toBe(2);
+  expect(first.stderr).toContain('Plans `weekly-report` are approved. You are delivering them.');
+  expect(first.stderr).toContain(ESCALATION_MESSAGE);
+  // The push back's feedback and a compaction summary in the same turn keep the turn key.
+  await writeFile(transcript, userPrompt('m1', 'Stop hook feedback:\n' + first.stderr, { isMeta: true })
+    + userPrompt('c1', 'This session is being continued from a previous conversation.', { isCompactSummary: true, isVisibleInTranscriptOnly: true }) + reply('a2'), { flag: 'a' });
+  expect(await bridge('stop-check', hookPayload({ stop_hook_active: true, last_assistant_message: waiting }))).toMatchObject({ code: 0 });
+  // A cockpit message woken through asyncRewake is a new turn; stop_hook_active stays true from now on.
+  await writeFile(transcript, userPrompt('u2', '<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>', { origin: { kind: 'task-notification' } }) + reply('a3'), { flag: 'a' });
+  expect(await bridge('stop-check', hookPayload({ stop_hook_active: true, last_assistant_message: waiting }))).toMatchObject({ code: 2 });
+  expect(await bridge('stop-check', hookPayload({ stop_hook_active: true, last_assistant_message: waiting }))).toMatchObject({ code: 0 });
+  // A finished delivery is not pushed back.
+  await writeFile(transcript, userPrompt('u3', 'Status?') + reply('a4'), { flag: 'a' });
+  expect(await bridge('stop-check', hookPayload({ stop_hook_active: true, last_assistant_message: 'The report is live.' }))).toMatchObject({ code: 0 });
+});
+
+it('pretool denies the first delivery question with the owner\'s message', async () => {
+  const { bridge, approvePlan, hookPayload, transcript, root } = await bridgeFixture();
+  const ask = hookPayload({ tool_name: 'AskUserQuestion', tool_input: { questions: [question] } });
+  await writeFile(transcript, userPrompt('u1', 'Plan the deploy with me.'));
+  expect(await bridge('pretool', ask)).toEqual({ code: 0, stdout: '', stderr: '' });
+  await approvePlan();
+  await writeFile(transcript, userPrompt('u2', 'Deploy the report.'), { flag: 'a' });
+  const denied = await bridge('pretool', ask);
+  expect(denied.code).toBe(2);
+  expect(denied.stderr).toBe('Plans `weekly-report` are approved. You are delivering them. New work from the client goes through intake.\n\n' + ESCALATION_MESSAGE);
+  expect(await bridge('pretool', ask)).toMatchObject({ code: 0 });
+  // While the cockpit restarts, the bridge decides from the plan files.
+  await writeFile(transcript, userPrompt('u3', 'Deploy again.'), { flag: 'a' });
+  expect(await bridge('pretool', ask, 'http://127.0.0.1:1')).toMatchObject({ code: 2 });
+  expect(await bridge('pretool', ask, 'http://127.0.0.1:1')).toMatchObject({ code: 0 });
+  // Unreadable input lets the question through.
+  expect(await bridge('pretool', { cwd: root })).toMatchObject({ code: 0 });
+});
+
+it('a passed question becomes a card and the chosen answer path resumes the session', async () => {
+  const { bridge, hookPayload, cards, port, screen, session, root, project, store } = await bridgeFixture();
+  const input = { questions: [question, { question: 'Notify the client?', header: 'Notify', multiSelect: true,
+    options: [{ label: 'Email' }, { label: 'Phone' }] }] };
+  const ask = hookPayload({ hook_event_name: 'PermissionRequest', tool_name: 'AskUserQuestion', tool_input: input });
+  const waiting = bridge('question', ask);
+  await vi.waitFor(() => expect(cards.size).toBe(1), { timeout: 5000 });
+  const [card] = cards.values();
+  // Long headers and single options are mirrored as they are.
+  expect(card!.questions).toEqual([
+    { id: '0', header: 'Deploy region', question: question.question, multiSelect: false, options: question.options },
+    { id: '1', header: 'Notify', question: 'Notify the client?', multiSelect: true, options: [{ label: 'Email' }, { label: 'Phone' }] },
+  ]);
+  card!.answers = { 0: { answers: ['eu-west'] }, 1: { answers: ['Email', 'Phone'] } };
+  for (const wake of [...card!.wake]) wake();
+  const answered = await waiting;
+  expect(answered.code).toBe(0);
+  expect(JSON.parse(answered.stdout)).toEqual({ hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'allow',
+    updatedInput: { ...input, answers: { [question.question]: 'eu-west', 'Notify the client?': 'Email, Phone' } } } } });
+  await bridge('question-closed', hookPayload({ tool_name: 'AskUserQuestion', tool_input: { ...input, answers: {} } }));
+
+  // The same question asked again gets a new card; answering in the terminal closes it and ends the wait.
+  const again = bridge('question', ask);
+  await vi.waitFor(() => expect(cards.size).toBe(2), { timeout: 5000 });
+  const second = [...cards.values()][1]!;
+  await bridge('question-closed', hookPayload({ tool_name: 'AskUserQuestion', tool_input: { ...input, answers: { [question.question]: 'eu-west' } } }));
+  expect(second.closed).toBe(true);
+  expect(await again).toEqual({ code: 0, stdout: '', stderr: '' });
+
+  // Esc closes the dialog with no PostToolUse or Stop; once Claude reports the session idle, the card closes.
+  const cancelled = bridge('question', ask);
+  await vi.waitFor(() => expect(cards.size).toBe(3), { timeout: 5000 });
+  await mkdir(join(temp!, 'sessions'), { recursive: true });
+  await writeFile(join(temp!, 'sessions', '19.json'), JSON.stringify({ kind: 'interactive', pid: 19, sessionId: session, cwd: root, status: 'idle' }));
+  const token = await readFile(join(project.dir, 'terminal', screen.generation + '-claude-token'), 'utf8');
+  await screen.handle({ action: 'wait', generation: screen.generation, session, watcher: randomUUID(), start: true }, token, store, () => {}, () => true, async () => {}, port);
+  expect([...cards.values()][2]!.closed).toBe(true);
+  expect(await cancelled).toEqual({ code: 0, stdout: '', stderr: '' });
+});
+
+it('register returns the role with the mode line for clear and compact sources', async () => {
+  const { bridge, approvePlan, hookPayload, foreground, transcript, root } = await bridgeFixture();
+  const context = (result: { stdout: string }) => JSON.parse(result.stdout).hookSpecificOutput.additionalContext as string;
+  expect(context(await bridge('register', hookPayload({ source: 'compact' })))).toContain('No plan is approved. You are planning with the client.');
+  await approvePlan();
+  expect(context(await bridge('register', hookPayload({ source: 'compact' })))).toContain('Plans `weekly-report` are approved. You are delivering them.');
+  const cleared = randomUUID();
+  await foreground(cleared);
+  expect(context(await bridge('register', { session_id: cleared, transcript_path: transcript, cwd: root, source: 'clear' })))
+    .toContain('Plans `weekly-report` are approved. You are delivering them.');
 });

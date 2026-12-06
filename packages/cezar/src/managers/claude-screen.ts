@@ -6,7 +6,7 @@ import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { z } from 'zod';
-import { managerAccessOf, type Manager, type ManagerMessage } from '@open-mercato/cezar-contract';
+import { managerAccessOf, type Manager, type ManagerAsk, type ManagerMessage, type ManagerTerminalAnswers } from '@open-mercato/cezar-contract';
 import { agentModelsLocked } from '../core/agent-model-policy.ts';
 import { loadConfig } from '../config.ts';
 import { resolveClaudeExecutable } from '../core/claude-cli-runner.ts';
@@ -14,7 +14,7 @@ import { shellQuote } from '../core/shell-env.ts';
 import { atomicWriteJsonSync } from '../workspace/config.ts';
 import { commandPrefix } from './terminal-hook.ts';
 import { takeManagerLease } from './terminal-owner.ts';
-import { terminalOptOutFile, terminalRole, terminalProject } from './terminal-cli.ts';
+import { managerHookCheck, terminalOptOutFile, terminalRole, terminalProject } from './terminal-cli.ts';
 import { claudeCheckpoint } from './claude-registration.ts';
 import { ClaudeTranscript } from './claude-transcript.ts';
 import { interruptClientDelivery } from './terminal-wake.ts';
@@ -32,12 +32,49 @@ export const claudeBridgeRequest = z.discriminatedUnion('action', [
   z.object({ action: z.literal('read'), ...actor, ticket: z.uuid() }),
   z.object({ action: z.literal('ack'), ...actor, ticket: z.uuid() }),
   z.object({ action: z.literal('stop'), ...actor, text: z.string() }),
+  z.object({ action: z.literal('pretool'), ...actor, turnKey: z.string().max(1000), questions: z.unknown() }),
+  z.object({ action: z.literal('stop-check'), ...actor, turnKey: z.string().max(1000), text: z.string() }),
+  z.object({ action: z.literal('question'), ...actor, questions: z.unknown(), start: z.boolean() }),
+  z.object({ action: z.literal('question-closed'), ...actor, questions: z.unknown() }),
 ]);
 export type ClaudeBridgeRequest = z.infer<typeof claudeBridgeRequest>;
 type Project = NonNullable<Awaited<ReturnType<typeof terminalProject>>>;
 type User = Extract<ManagerMessage, { kind: 'user' }>;
-type Reply = { text?: string; ticket?: string; ready?: boolean; finished?: boolean };
+type Reply = { text?: string; ticket?: string; ready?: boolean; finished?: boolean; deny?: string; answers?: Record<string, string> };
 type Publish = (message: ManagerMessage) => void;
+/** The engine's terminal question cards, as `openTerminalQuestion` and friends serve them. */
+export interface ClaudeQuestionPort {
+  open(requestId: string, questions: ManagerAsk['questions']): void;
+  wait(requestId: string, ms: number): Promise<ManagerTerminalAnswers | 'pending' | 'closed'>;
+  close(requestId: string): void;
+}
+const QUESTION_POLL_MS = 20_000;
+
+/** Claude's `AskUserQuestion` input as card questions. Long headers and single options are kept; only malformed input is skipped. */
+export function claudeTerminalQuestionsOf(questions: unknown): { questions: ManagerAsk['questions'] } | { skipped: string } {
+  if (!Array.isArray(questions) || questions.length === 0) return { skipped: 'no questions' };
+  if (questions.length > 20) return { skipped: 'more than 20 questions' };
+  const mapped: ManagerAsk['questions'] = [];
+  for (const [index, raw] of questions.entries()) {
+    const q = z.object({ question: z.string().min(1), header: z.string().optional(), multiSelect: z.boolean().optional(), isSecret: z.boolean().optional(),
+      options: z.array(z.object({ label: z.string(), description: z.string().optional() })).nullish() }).safeParse(raw);
+    if (!q.success) return { skipped: 'a malformed question' };
+    if (q.data.isSecret) return { skipped: 'a secret question' };
+    // A `kind: "text"` or `"number"` question has no options and takes the card's free text.
+    const options = (q.data.options ?? []).filter(o => o.label).map(o => ({ label: o.label, ...(o.description ? { description: o.description } : {}) }));
+    mapped.push({ id: String(index), header: q.data.header || q.data.question.slice(0, 40), question: q.data.question, multiSelect: q.data.multiSelect ?? false, options });
+  }
+  return { questions: mapped };
+}
+
+/** The card's per-question answers as Claude's `answers`, keyed by question text. */
+function claudeAnswers(questions: ManagerAsk['questions'], answers: ManagerTerminalAnswers): Record<string, string> {
+  return Object.fromEntries(questions.flatMap((q, index) => {
+    const chosen = answers[q.id ?? String(index)]?.answers ?? [];
+    return chosen.length ? [[q.question, chosen.join(', ')]] : [];
+  }));
+}
+const fingerprint = (session: string, questions: unknown) => createHash('sha256').update(session + '\0' + JSON.stringify(questions ?? null)).digest('hex');
 
 export class ClaudeScreen {
   static async supportsAutomaticLaunch(cwd: string, profileEnv: NodeJS.ProcessEnv) {
@@ -65,6 +102,8 @@ export class ClaudeScreen {
   private resumable = false;
   private stopped = false;
   private release?: () => void;
+  /** Open terminal questions by session and questions, so PermissionRequest and PostToolUse find the card PreToolUse passed. */
+  private questions = new Map<string, string>();
   private constructor(private project: Project, private profileEnv: Record<string, string>, private pid: () => number | undefined, private onChange?: () => void) {
     this.account = profileEnv.CLAUDE_CONFIG_DIR || process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude');
     this.binding = 'claude:' + createHash('sha256').update(JSON.stringify([
@@ -93,7 +132,11 @@ export class ClaudeScreen {
       const wake = { ...hook('wait'), asyncRewake: true, timeout: 86400 };
       const inboxTools = ['read', 'ack'].map(action => 'Bash(' + screen.shim + ' inbox ' + action + ' *)');
       atomicWriteJsonSync(screen.settings, { permissions: { allow: inboxTools }, hooks: {
-        SessionStart: [{ hooks: [hook('register'), wake] }], Stop: [{ hooks: [hook('stop'), wake] }],
+        SessionStart: [{ hooks: [hook('register'), wake] }], Stop: [{ hooks: [hook('stop'), hook('stop-check'), wake] }],
+        PreToolUse: [{ matcher: 'AskUserQuestion', hooks: [hook('pretool')] }],
+        // Claude shows its question dialog while this hook waits, so the cockpit and the terminal race to answer.
+        PermissionRequest: [{ matcher: 'AskUserQuestion', hooks: [{ ...hook('question'), timeout: 86400 }] }],
+        PostToolUse: [{ matcher: 'AskUserQuestion', hooks: [hook('question-closed')] }],
       } });
       let resume: string | undefined;
       try {
@@ -202,8 +245,16 @@ export class ClaudeScreen {
     }, current);
   }
 
+  private closeQuestions(port: ClaudeQuestionPort | undefined, key?: string) {
+    for (const [k, requestId] of this.questions) {
+      if (key !== undefined && k !== key) continue;
+      this.questions.delete(k);
+      port?.close(requestId);
+    }
+  }
+
   async handle(input: ClaudeBridgeRequest, token: string | undefined, store: ManagerStore, publish: Publish, mayStart = () => true,
-    prepareHistory: () => Promise<void> = async () => {}): Promise<Reply | undefined> {
+    prepareHistory: () => Promise<void> = async () => {}, questions?: ClaudeQuestionPort): Promise<Reply | undefined> {
     const id = this.project.manager.id;
     const current = () => this.matches(store.get(id)) && input.generation === this.generation && !this.retired.has(input.session);
     if (!current() || !this.ownsCapability(token)) return;
@@ -216,9 +267,12 @@ export class ClaudeScreen {
         this.watcher = { session: input.session, id: input.watcher };
       }
       if (this.watcher?.id !== input.watcher || this.watcher.session !== input.session) return { finished: true };
+      // Claude reports `waiting` while its dialog is open, so an idle session left a question behind (Esc sends no Stop).
+      if (this.questions.size && this.activity() === 'idle') this.closeQuestions(questions);
       const head = pending()?.terminalDelivery;
       if (this.registeredSession !== input.session || head?.status === 'accepted') return { ready: false };
-      if ((!head && !this.wake.canOffer(store)) || !mayStart() || this.wake.active(store) || this.awaitingReply || this.session !== input.session || (head?.generation === this.deliveryGeneration && head.threadId === input.session
+      // A message waits behind an open question; it reaches the session after the answer.
+      if ((!head && !this.wake.canOffer(store)) || !mayStart() || this.wake.active(store) || this.awaitingReply || this.questions.size || this.session !== input.session || (head?.generation === this.deliveryGeneration && head.threadId === input.session
         && head.receiptId && this.announced === head.receiptId)) return { ready: false };
     }
     const foreground = await this.foreground(input.session);
@@ -237,6 +291,7 @@ export class ClaudeScreen {
           if (!current()) return;
         }
         previous?.close();
+        this.closeQuestions(questions);
         this.transcript = undefined;
         this.wake.reset(store);
         this.retired.add(this.session);
@@ -261,11 +316,49 @@ export class ClaudeScreen {
     }
     if (this.session !== input.session) return;
     if (input.action === 'tool') return { ready: true };
+    if (input.action === 'pretool' || input.action === 'stop-check') {
+      const decision = await managerHookCheck(this.project, input.action === 'pretool'
+        ? { kind: 'question', turnKey: input.turnKey } : { kind: 'turnEnd', turnKey: input.turnKey, lastMessage: input.text });
+      if (!current() || this.session !== input.session) return;
+      if (!decision.allow) return { deny: decision.reason };
+      // A passed question gets a fresh card, even when the same question was asked before.
+      if (input.action === 'pretool') {
+        const key = fingerprint(input.session, input.questions);
+        this.closeQuestions(questions, key);
+        this.questions.set(key, randomUUID());
+      }
+      return { ready: true };
+    }
+    if (input.action === 'question' || input.action === 'question-closed') {
+      const key = fingerprint(input.session, input.questions);
+      if (input.action === 'question-closed') {
+        this.closeQuestions(questions, key);
+        return { ready: true };
+      }
+      if (!questions) return { finished: true };
+      const mapped = claudeTerminalQuestionsOf(input.questions);
+      if ('skipped' in mapped) {
+        console.warn(`[cezar] A Claude terminal question was not mirrored to the cockpit: ${mapped.skipped}.`);
+        return { finished: true };
+      }
+      let requestId = this.questions.get(key);
+      if (!requestId && input.start) this.questions.set(key, requestId = randomUUID());
+      if (!requestId) return { finished: true };
+      if (input.start) questions.open(requestId, mapped.questions);
+      const answer = await questions.wait(requestId, QUESTION_POLL_MS);
+      if (!current() || this.session !== input.session) return;
+      if (answer === 'pending') return { ready: false };
+      if (answer === 'closed') return { finished: true };
+      const answers = claudeAnswers(mapped.questions, answer);
+      return Object.keys(answers).length ? { answers } : { finished: true };
+    }
     if (input.action === 'stop') {
       const same = () => current() && this.session === input.session;
       const complete = await this.transcript?.flush(store, id, publish, async () => { await prepareHistory(); return same(); }, same)
         .catch(() => { /* The periodic reader will retry. */ });
       if (!same()) return;
+      // The turn ended, so no question of it still waits.
+      this.closeQuestions(questions);
       const answerId = complete && this.transcript?.projectedAnswer(input.text);
       const projected = answerId ? store.message(id, answerId) : undefined;
       this.wake.finish(store, input.session, input.text, publish, projected?.kind === 'assistant' ? projected : undefined);

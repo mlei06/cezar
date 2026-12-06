@@ -24,7 +24,7 @@ import { cockpitQuestionMirror } from './terminal-questions.ts';
 import { managerSkillIndex, managerSkillSources, ownLink, projectManagerSkills, provisionManagerSkills, unlinkManagerSkills } from './manager-skills.ts';
 import { excludeFromGit, unexcludeFromGit } from '../skills-remote.ts';
 import { readPlanMode, modeLine } from './plan-mode.ts';
-import { questionCheck, turnEndCheck } from './escalation-check.ts';
+import { questionCheck, turnEndCheck, type CheckDecision } from './escalation-check.ts';
 import { hookAdapter, type HookReply } from './harness-adapter.ts';
 import { managerSystemPrompt } from './prompts.ts';
 import { ProjectManagerRecords, boundedManagerRecords, managerRecordPointers } from './records.ts';
@@ -206,18 +206,29 @@ async function checkHook(kind: 'pretool' | 'stop'): Promise<HookReply> {
     // A second Codex session in the same root is an ordinary session, not the manager.
     const owner = liveTerminalOwner(project.dir);
     if (!owner || owner.root !== project.root || owner.threadId !== event.data.session_id) return allow;
-    const dataDir = join(project.root, '.ai', 'cezar');
-    await new ProjectManagerRecords(dataDir).syncFiles().catch(() => undefined);
-    const input = { dataDir, managerId: project.manager.id, stateDir: join(project.dir, 'terminal', 'escalation') };
     const adapter = hookAdapter('codex');
     if (kind === 'pretool') {
       const turnKey = adapter.questionTurnKey(payload);
-      return turnKey ? adapter.reply(questionCheck({ ...input, turnKey })) : allow;
+      return turnKey ? adapter.reply(await managerHookCheck(project, { kind: 'question', turnKey })) : allow;
     }
     const turn = adapter.turnEnd(payload);
-    return turn ? adapter.reply(turnEndCheck({ ...input, ...turn })) : allow;
+    return turn ? adapter.reply(await managerHookCheck(project, { kind: 'turnEnd', ...turn })) : allow;
   } catch {
     return allow;
+  }
+}
+
+type HookCheck = { kind: 'question'; turnKey: string } | { kind: 'turnEnd'; turnKey: string; lastMessage?: string; continued?: boolean };
+
+/** The question or turn-end check for a manager terminal, from local files. Every harness shares one budget per turn. */
+export async function managerHookCheck(project: { root: string; dir: string; manager: { id: string } }, check: HookCheck): Promise<CheckDecision> {
+  try {
+    const dataDir = join(project.root, '.ai', 'cezar');
+    await new ProjectManagerRecords(dataDir).syncFiles().catch(() => undefined);
+    const input = { dataDir, managerId: project.manager.id, stateDir: join(project.dir, 'terminal', 'escalation'), turnKey: check.turnKey };
+    return check.kind === 'question' ? questionCheck(input) : turnEndCheck({ ...input, lastMessage: check.lastMessage, continued: check.continued });
+  } catch {
+    return { allow: true };
   }
 }
 
