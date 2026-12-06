@@ -13,7 +13,7 @@ const reply = z.object({ text: z.string().optional(), ticket: z.uuid().optional(
   deny: z.string().optional(), answers: z.record(z.string(), z.string()).optional() });
 const hook = z.object({ session_id: z.uuid(), transcript_path: z.string().optional(), last_assistant_message: z.string().optional() });
 const toolHook = hook.extend({ cwd: z.string().optional(), tool_input: z.record(z.string(), z.unknown()).optional() });
-const CHECKS = new Set(['pretool', 'stop-check', 'question', 'question-closed']);
+const CHECKS = new Set(['pretool', 'stop', 'question', 'question-closed']);
 
 export async function runClaudeBridge(args: string[]): Promise<number> {
   const [origin, managerId, generation, action, ...words] = args;
@@ -22,17 +22,18 @@ export async function runClaudeBridge(args: string[]): Promise<number> {
     if (CHECKS.has(action!)) return undefined;
     throw error;
   });
-  if (token === undefined) return 0;
   const url = new URL('/api/v1/workspace/managers/' + encodeURIComponent(managerId) + '/claude-bridge', origin);
   if (url.protocol !== 'http:' || !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) return 1;
   const call = async (body: ClaudeBridgeRequest, ms = 8000) => {
+    // A closed screen deletes its token: treat it as an unreachable cockpit, so the checks decide locally.
+    if (token === undefined) throw new Error('The Claude screen has closed.');
     const res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', 'x-cezar-claude-screen': token }, body: JSON.stringify(body),
       signal: AbortSignal.timeout(ms), redirect: 'error' });
     return res.ok ? reply.parse(await res.json()) : undefined;
   };
   if (CHECKS.has(action!)) {
     // These hooks fail open: anything unexpected lets Claude carry on as if no hook ran.
-    try { return await toolCheck(action!, managerId, generation, call); } catch { return 0; }
+    try { return await toolCheck(action!, managerId, generation, call, token); } catch { return 0; }
   }
   if (action === 'tool') {
     const session = process.env.CLAUDE_CODE_SESSION_ID;
@@ -62,8 +63,6 @@ export async function runClaudeBridge(args: string[]): Promise<number> {
     }
     console.error('Cezar could not verify the foreground Claude session.');
     return 1;
-  } else if (action === 'stop') {
-    await call({ action, ...base, text: event.last_assistant_message ?? '' });
   } else if (action === 'wait') {
     const watcher = randomUUID();
     let start = true;
@@ -83,7 +82,7 @@ export async function runClaudeBridge(args: string[]): Promise<number> {
 
 type Call = (body: ClaudeBridgeRequest, ms?: number) => Promise<z.infer<typeof reply> | undefined>;
 
-async function toolCheck(action: string, managerId: string, generation: string, call: Call): Promise<number> {
+async function toolCheck(action: string, managerId: string, generation: string, call: Call, token: string | undefined): Promise<number> {
   const chunks = [];
   for await (const chunk of process.stdin) chunks.push(chunk);
   const payload: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
@@ -91,21 +90,23 @@ async function toolCheck(action: string, managerId: string, generation: string, 
   const base = { generation, session: event.session_id };
   const questions = event.tool_input?.questions;
   const adapter = hookAdapter('claude');
-  if (action === 'pretool' || action === 'stop-check') {
+  if (action === 'pretool' || action === 'stop') {
+    // One stop hook both checks and finishes the turn: hooks in a group run in parallel, so a separate check could not hold back the finish.
     const turnKey = action === 'pretool' ? adapter.questionTurnKey(payload) : adapter.turnEnd(payload)?.turnKey;
-    if (!turnKey) return 0;
+    if (action === 'pretool' && !turnKey) return 0;
     const text = event.last_assistant_message ?? '';
     let deny: string | undefined;
     try {
-      deny = (await call(action === 'pretool' ? { action, ...base, turnKey, questions } : { action, ...base, turnKey, text }))?.deny;
+      deny = (await call(action === 'pretool' ? { action, ...base, turnKey: turnKey!, questions } : { action, ...base, text, turnKey }))?.deny;
     } catch {
       // The cockpit is restarting: decide from the plan files, which the check reads anyway.
-      deny = await localDecision(event.cwd, managerId, action === 'pretool' ? { kind: 'question', turnKey } : { kind: 'turnEnd', turnKey, lastMessage: text });
+      deny = turnKey && await localDecision(event.cwd, managerId, action === 'pretool' ? { kind: 'question', turnKey } : { kind: 'turnEnd', turnKey, lastMessage: text }) || undefined;
     }
     if (!deny) return 0;
     process.stderr.write(adapter.reply({ allow: false, reason: deny }).stderr ?? deny);
     return 2;
   }
+  if (token === undefined) return 0;
   if (action === 'question-closed') {
     await call({ action, ...base, questions });
     return 0;

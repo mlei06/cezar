@@ -231,14 +231,14 @@ const entry = (value: object) => JSON.stringify(value) + '\n';
 const userPrompt = (uuid: string, content: string, extra: object = {}) => entry({ type: 'user', uuid, isSidechain: false, message: { role: 'user', content }, ...extra });
 const reply = (uuid: string) => entry({ type: 'assistant', uuid, message: { role: 'assistant', content: [{ type: 'text', text: 'Working.' }] } });
 
-it('settings register PreToolUse for AskUserQuestion and stop-check in the Stop group', async () => {
+it('settings register PreToolUse for AskUserQuestion and the turn-end check in the Stop hook', async () => {
   const { project, screen } = await bridgeFixture();
   const settings = JSON.parse(await readFile(join(project.dir, 'terminal', screen.generation + '-claude-settings.json'), 'utf8'));
   const command = (action: string) => expect.stringMatching(new RegExp(` ${action}$`));
   expect(settings.hooks.PreToolUse).toEqual([{ matcher: 'AskUserQuestion', hooks: [{ type: 'command', command: command('pretool') }] }]);
   expect(settings.hooks.Stop).toEqual([{ hooks: [
+    // Hooks in a group run in parallel, so the turn-end check lives in `stop` itself, ahead of finishing the turn.
     { type: 'command', command: command('stop') },
-    { type: 'command', command: command('stop-check') },
     { type: 'command', command: command('wait'), asyncRewake: true, timeout: 86400 },
   ] }]);
   // Claude shows its dialog while this hook runs, so the cockpit and the terminal race to answer.
@@ -247,31 +247,69 @@ it('settings register PreToolUse for AskUserQuestion and stop-check in the Stop 
   expect(settings.hooks.SessionStart[0].hooks.map((hook: { command: string }) => hook.command.split(' ').pop())).toEqual(['register', 'wait']);
 });
 
-it('stop-check pushes back once per turn even after an asyncRewake', async () => {
+it('stop pushes back once per turn even after an asyncRewake', async () => {
   const { bridge, approvePlan, hookPayload, transcript } = await bridgeFixture();
   const waiting = 'The deploy is ready.\n\nWhich region should I use?';
   await writeFile(transcript, userPrompt('u1', 'Deploy the report.', { origin: { kind: 'human' } }) + reply('a1'));
-  expect(await bridge('stop-check', hookPayload({ stop_hook_active: false, last_assistant_message: waiting }))).toEqual({ code: 0, stdout: '', stderr: '' });
+  expect(await bridge('stop', hookPayload({ stop_hook_active: false, last_assistant_message: waiting }))).toEqual({ code: 0, stdout: '', stderr: '' });
   await approvePlan();
-  const first = await bridge('stop-check', hookPayload({ stop_hook_active: false, last_assistant_message: waiting }));
+  const first = await bridge('stop', hookPayload({ stop_hook_active: false, last_assistant_message: waiting }));
   expect(first.code).toBe(2);
   expect(first.stderr).toContain('Plans `weekly-report` are approved. You are delivering them.');
   expect(first.stderr).toContain(ESCALATION_MESSAGE);
   // The push back's feedback and a compaction summary in the same turn keep the turn key.
   await writeFile(transcript, userPrompt('m1', 'Stop hook feedback:\n' + first.stderr, { isMeta: true })
     + userPrompt('c1', 'This session is being continued from a previous conversation.', { isCompactSummary: true, isVisibleInTranscriptOnly: true }) + reply('a2'), { flag: 'a' });
-  expect(await bridge('stop-check', hookPayload({ stop_hook_active: true, last_assistant_message: waiting }))).toMatchObject({ code: 0 });
+  expect(await bridge('stop', hookPayload({ stop_hook_active: true, last_assistant_message: waiting }))).toMatchObject({ code: 0 });
   // A cockpit message woken through asyncRewake is a new turn; stop_hook_active stays true from now on.
   await writeFile(transcript, userPrompt('u2', '<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>', { origin: { kind: 'task-notification' } }) + reply('a3'), { flag: 'a' });
-  expect(await bridge('stop-check', hookPayload({ stop_hook_active: true, last_assistant_message: waiting }))).toMatchObject({ code: 2 });
-  expect(await bridge('stop-check', hookPayload({ stop_hook_active: true, last_assistant_message: waiting }))).toMatchObject({ code: 0 });
+  expect(await bridge('stop', hookPayload({ stop_hook_active: true, last_assistant_message: waiting }))).toMatchObject({ code: 2 });
+  expect(await bridge('stop', hookPayload({ stop_hook_active: true, last_assistant_message: waiting }))).toMatchObject({ code: 0 });
   // A finished delivery is not pushed back.
   await writeFile(transcript, userPrompt('u3', 'Status?') + reply('a4'), { flag: 'a' });
-  expect(await bridge('stop-check', hookPayload({ stop_hook_active: true, last_assistant_message: 'The report is live.' }))).toMatchObject({ code: 0 });
+  expect(await bridge('stop', hookPayload({ stop_hook_active: true, last_assistant_message: 'The report is live.' }))).toMatchObject({ code: 0 });
+});
+
+it('a pushed-back stop leaves the accepted wake ticket open until the turn really ends', async () => {
+  const { bridge, approvePlan, hookPayload, transcript, screen, store, id, session, project, root } = await bridgeFixture();
+  const token = await readFile(join(project.dir, 'terminal', screen.generation + '-claude-token'), 'utf8');
+  const call = (input: ClaudeBridgeRequest) => screen.handle(input, token, store, m => { store.persistMessage(id, m); });
+  const ring = () => call({ action: 'wait', generation: screen.generation, session, watcher: randomUUID(), start: true });
+  const activity = async (status: 'busy' | 'idle') => {
+    await mkdir(join(temp!, 'sessions'), { recursive: true });
+    await writeFile(join(temp!, 'sessions', '19.json'), JSON.stringify({ kind: 'interactive', pid: 19, sessionId: session, cwd: root, status }));
+  };
+  await approvePlan();
+  await activity('idle');
+  const message = randomUUID();
+  store.persistMessage(id, { id: message, seq: store.nextSeq(id), kind: 'user', text: 'Deploy the report', at: new Date().toISOString(),
+    terminalDelivery: { status: 'queued', generation: screen.deliveryGeneration } });
+  const ticket = (await ring())!.ticket!;
+  expect(await call({ action: 'read', generation: screen.generation, session, ticket })).toHaveProperty('text');
+  expect(await call({ action: 'ack', generation: screen.generation, session, ticket })).toEqual({ ready: true });
+  await writeFile(transcript, userPrompt('u1', '<task-notification>ticket</task-notification>', { origin: { kind: 'task-notification' } }) + reply('a1'));
+  const second = randomUUID();
+  store.persistMessage(id, { id: second, seq: store.nextSeq(id), kind: 'user', text: 'Then send the summary', at: new Date().toISOString(),
+    terminalDelivery: { status: 'queued', generation: screen.deliveryGeneration } });
+
+  // Claude reads busy through its Stop hooks and the continued turn: no ticket goes out meanwhile.
+  await activity('busy');
+  const pushed = await bridge('stop', hookPayload({ stop_hook_active: true, last_assistant_message: 'Which region should I deploy to?' }));
+  expect(pushed.code).toBe(2);
+  expect(pushed.stderr).toContain(ESCALATION_MESSAGE);
+  expect(await ring()).toEqual({ ready: false });
+  expect(store.message(id, 'claude-answer:' + message)).toBeUndefined();
+
+  // The stop that really ends the turn credits the reply written after the push back.
+  await writeFile(transcript, userPrompt('m1', 'Stop hook feedback:\n' + pushed.stderr, { isMeta: true }) + reply('a2'), { flag: 'a' });
+  expect(await bridge('stop', hookPayload({ stop_hook_active: true, last_assistant_message: 'Deployed to eu-west.' }))).toMatchObject({ code: 0 });
+  expect(store.message(id, 'claude-answer:' + message)).toMatchObject({ kind: 'assistant', text: 'Deployed to eu-west.' });
+  await activity('idle');
+  expect(await ring()).toEqual({ ticket: expect.any(String) });
 });
 
 it('pretool denies the first delivery question with the owner\'s message', async () => {
-  const { bridge, approvePlan, hookPayload, transcript, root } = await bridgeFixture();
+  const { bridge, approvePlan, hookPayload, transcript, root, project, screen } = await bridgeFixture();
   const ask = hookPayload({ tool_name: 'AskUserQuestion', tool_input: { questions: [question] } });
   await writeFile(transcript, userPrompt('u1', 'Plan the deploy with me.'));
   expect(await bridge('pretool', ask)).toEqual({ code: 0, stdout: '', stderr: '' });
@@ -285,6 +323,12 @@ it('pretool denies the first delivery question with the owner\'s message', async
   await writeFile(transcript, userPrompt('u3', 'Deploy again.'), { flag: 'a' });
   expect(await bridge('pretool', ask, 'http://127.0.0.1:1')).toMatchObject({ code: 2 });
   expect(await bridge('pretool', ask, 'http://127.0.0.1:1')).toMatchObject({ code: 0 });
+  // A cockpit that closed its screen on the way down deleted the token; the checks still decide locally.
+  await rm(join(project.dir, 'terminal', screen.generation + '-claude-token'));
+  await writeFile(transcript, userPrompt('u4', 'Deploy once more.'), { flag: 'a' });
+  expect(await bridge('pretool', ask)).toMatchObject({ code: 2 });
+  expect(await bridge('stop', hookPayload({ last_assistant_message: 'Which region should I use?' }))).toMatchObject({ code: 2 });
+  expect(await bridge('question', ask)).toEqual({ code: 0, stdout: '', stderr: '' });
   // Unreadable input lets the question through.
   expect(await bridge('pretool', { cwd: root })).toMatchObject({ code: 0 });
 });

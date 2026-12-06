@@ -31,9 +31,8 @@ export const claudeBridgeRequest = z.discriminatedUnion('action', [
   z.object({ action: z.literal('tool'), ...actor }),
   z.object({ action: z.literal('read'), ...actor, ticket: z.uuid() }),
   z.object({ action: z.literal('ack'), ...actor, ticket: z.uuid() }),
-  z.object({ action: z.literal('stop'), ...actor, text: z.string() }),
+  z.object({ action: z.literal('stop'), ...actor, text: z.string(), turnKey: z.string().max(1000).optional() }),
   z.object({ action: z.literal('pretool'), ...actor, turnKey: z.string().max(1000), questions: z.unknown() }),
-  z.object({ action: z.literal('stop-check'), ...actor, turnKey: z.string().max(1000), text: z.string() }),
   z.object({ action: z.literal('question'), ...actor, questions: z.unknown(), start: z.boolean() }),
   z.object({ action: z.literal('question-closed'), ...actor, questions: z.unknown() }),
 ]);
@@ -132,7 +131,7 @@ export class ClaudeScreen {
       const wake = { ...hook('wait'), asyncRewake: true, timeout: 86400 };
       const inboxTools = ['read', 'ack'].map(action => 'Bash(' + screen.shim + ' inbox ' + action + ' *)');
       atomicWriteJsonSync(screen.settings, { permissions: { allow: inboxTools }, hooks: {
-        SessionStart: [{ hooks: [hook('register'), wake] }], Stop: [{ hooks: [hook('stop'), hook('stop-check'), wake] }],
+        SessionStart: [{ hooks: [hook('register'), wake] }], Stop: [{ hooks: [hook('stop'), wake] }],
         PreToolUse: [{ matcher: 'AskUserQuestion', hooks: [hook('pretool')] }],
         // Claude shows its question dialog while this hook waits, so the cockpit and the terminal race to answer.
         PermissionRequest: [{ matcher: 'AskUserQuestion', hooks: [{ ...hook('question'), timeout: 86400 }] }],
@@ -271,8 +270,9 @@ export class ClaudeScreen {
       if (this.questions.size && this.activity() === 'idle') this.closeQuestions(questions);
       const head = pending()?.terminalDelivery;
       if (this.registeredSession !== input.session || head?.status === 'accepted') return { ready: false };
-      // A message waits behind an open question; it reaches the session after the answer.
-      if ((!head && !this.wake.canOffer(store)) || !mayStart() || this.wake.active(store) || this.awaitingReply || this.questions.size || this.session !== input.session || (head?.generation === this.deliveryGeneration && head.threadId === input.session
+      // A message waits behind an open question; it reaches the session after the answer. Claude reads `busy`
+      // through Stop hooks and a pushed-back turn, so a ticket only goes to a turn that has really ended.
+      if ((!head && !this.wake.canOffer(store)) || !mayStart() || this.activity() === 'busy' || this.wake.active(store) || this.awaitingReply || this.questions.size || this.session !== input.session || (head?.generation === this.deliveryGeneration && head.threadId === input.session
         && head.receiptId && this.announced === head.receiptId)) return { ready: false };
     }
     const foreground = await this.foreground(input.session);
@@ -316,17 +316,14 @@ export class ClaudeScreen {
     }
     if (this.session !== input.session) return;
     if (input.action === 'tool') return { ready: true };
-    if (input.action === 'pretool' || input.action === 'stop-check') {
-      const decision = await managerHookCheck(this.project, input.action === 'pretool'
-        ? { kind: 'question', turnKey: input.turnKey } : { kind: 'turnEnd', turnKey: input.turnKey, lastMessage: input.text });
+    if (input.action === 'pretool') {
+      const decision = await managerHookCheck(this.project, { kind: 'question', turnKey: input.turnKey });
       if (!current() || this.session !== input.session) return;
       if (!decision.allow) return { deny: decision.reason };
       // A passed question gets a fresh card, even when the same question was asked before.
-      if (input.action === 'pretool') {
-        const key = fingerprint(input.session, input.questions);
-        this.closeQuestions(questions, key);
-        this.questions.set(key, randomUUID());
-      }
+      const key = fingerprint(input.session, input.questions);
+      this.closeQuestions(questions, key);
+      this.questions.set(key, randomUUID());
       return { ready: true };
     }
     if (input.action === 'question' || input.action === 'question-closed') {
@@ -354,6 +351,12 @@ export class ClaudeScreen {
     }
     if (input.action === 'stop') {
       const same = () => current() && this.session === input.session;
+      if (input.turnKey) {
+        const decision = await managerHookCheck(this.project, { kind: 'turnEnd', turnKey: input.turnKey, lastMessage: input.text });
+        if (!same()) return;
+        // A pushed-back turn continues: its reply, wake and awaited answer stay open until the stop that ends it.
+        if (!decision.allow) return { deny: decision.reason };
+      }
       const complete = await this.transcript?.flush(store, id, publish, async () => { await prepareHistory(); return same(); }, same)
         .catch(() => { /* The periodic reader will retry. */ });
       if (!same()) return;

@@ -12,12 +12,14 @@ Cezar launches the Claude manager terminal with `--settings <manager terminal>/<
 | --- | --- |
 | Session start | `SessionStart` runs `register`. It returns the role with the mode line and plan paths as `hookSpecificOutput.additionalContext` for every `source` (`startup`, `resume`, `clear`, `compact`). `/clear` arrives as a new `session_id` and replaces the old session. |
 | Question check | `PreToolUse` with matcher `AskUserQuestion` runs `pretool`. The bridge reads the turn key from the transcript and the cockpit runs `questionCheck`. A push back exits 2 with the reason on stderr. |
-| Turn-end check | The existing `Stop` group (`stop`, `wait`) gains `stop-check`. The bridge reads the turn key and `last_assistant_message`, and the cockpit runs `turnEndCheck`. A push back exits 2 with the reason on stderr. |
+| Turn-end check | The `stop` hook itself runs the check. The bridge sends the turn key with `last_assistant_message`, and the cockpit runs `turnEndCheck` before it finishes the turn. A push back exits 2 with the reason on stderr and leaves the turn open: no reply, wake result or awaited answer is recorded until the stop that really ends the turn. Hooks in one group run in parallel, so a separate check hook could not hold back `stop`. |
 | Question mirroring | `PermissionRequest` with matcher `AskUserQuestion` runs `question`. Claude shows its question dialog and runs this hook at the same time. The hook opens the cockpit card and long-polls for its answer. A cockpit answer returns `{ hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'allow', updatedInput: { ...tool_input, answers } } } }`, which closes the dialog and gives the model the answer. `PostToolUse` with matcher `AskUserQuestion` runs `question-closed`, which closes the card when the terminal answered first. |
 
 The per-turn budget is the transcript turn key, not `stop_hook_active`: Claude sets `stop_hook_active` on every stop after any `asyncRewake`, and Cezar's `wait` hook is an `asyncRewake`. The key is `session_id` plus the UUID of the latest real user prompt. Hidden entries (`isMeta`), sidechains, tool results, `Stop hook feedback:` and compaction summaries (`isCompactSummary` or `isVisibleInTranscriptOnly`) do not start a turn.
 
-Both checks fail open. They allow when the hook input or transcript is unreadable, the session is not the screen's verified foreground session, or the plan files cannot be read. When the cockpit cannot be reached, the bridge runs the same check from the local plan files, so the checks keep working while the cockpit restarts.
+Both checks fail open. They allow when the hook input or transcript is unreadable, the session is not the screen's verified foreground session, or the plan files cannot be read. When the cockpit cannot be reached, or its screen has closed and deleted the token file, the bridge runs the same check from the local plan files, so the checks keep working while the cockpit restarts.
+
+The `wait` hook hands out no inbox ticket while Claude's session record reads `busy`. Claude reads `busy` through its Stop hooks and through a pushed-back turn, so a ticket only goes to a turn that has really ended.
 
 ## Evidence
 
@@ -65,6 +67,7 @@ Either surface can answer, and the other closes: the card closes when the termin
 ### 5. Stop push back and `asyncRewake`
 
 - A `Stop` hook exit 2 continued the turn. The next `Stop` had `stop_hook_active: true` and the same `prompt_id`. The transcript entry was `{"type":"user","isMeta":true,"message":{"content":"Stop hook feedback:\n…"}}`.
+- The session record (`<config>/sessions/<pid>.json`) read `status: "busy"` throughout a 3-second `Stop` hook and `idle` after it (one extra haiku turn, review round 1).
 - An `asyncRewake` exit 2 started a new prompt: a `UserPromptSubmit` with a new `prompt_id`, and a transcript entry `{"type":"user","origin":{"kind":"task-notification"},"message":{"content":"<task-notification>\n<summary>Stop hook feedback</summary>…"}}`. Every `Stop` after it had `stop_hook_active: true`, so `stop_hook_active` cannot bound push backs.
 
 ### 6. Compaction and `/clear`
