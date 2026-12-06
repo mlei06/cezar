@@ -83,8 +83,8 @@ const CLIENT_ACTION = /\b(provide|confirm|approve|choose|decide|pick|share|send)
 const LET_ME_KNOW = /\blet me know (?:which|whether|what|where|when|how)\b/i;
 // A sentence that opens by asking for the client's reply ("Reply "offline" or "online" and I'll run it").
 const REPLY_TO_ME = /(?:^|[.!:,]\s+)(?:just\s+|please\s+)?(?:reply|respond|answer\b|tell me (?:which|whether|what|where|when|how)\b)/i;
-// "Nothing runs until you choose" holds the work for the client.
-const UNTIL_CLIENT = /\buntil you (?:tell|let|decide|choose|confirm|reply|answer|approve|say|pick|send|give)\b/i;
+// "Nothing runs until you choose", "as soon as you say", "I'm waiting for your choice" hold the work for the client.
+const UNTIL_CLIENT = /\b(?:until|once|when|whenever|as soon as|after) you(?:'ve| have)? (?:tell|let|decided?|chosen|choose|confirm|reply|answer|approve|say|pick|send|give|get back)\b|\b(?:waiting|holding) (?:on|for) (?:you|your)\b/i;
 
 /** True when the last paragraph asks the client something or asks them to act. */
 export function waitsOnClient(text: string | undefined): boolean {
