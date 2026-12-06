@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { tmpdir } from 'node:os';
@@ -11,7 +11,7 @@ import { openCodeResetHook, removeOpenCodeHook } from './opencode-reset.ts';
 import { managerSessionHook } from './opencode-admission-plugin.ts';
 import { OpenCodeScreens, openCodeHookCheck } from './opencode-screens.ts';
 import { ESCALATION_MESSAGE } from './escalation-check.ts';
-import { terminalProject } from './terminal-cli.ts';
+import { runTerminalCommand, terminalProject } from './terminal-cli.ts';
 import { ManagerStore } from './store.ts';
 import tui from './opencode-tui/tui.ts';
 
@@ -238,6 +238,33 @@ if (op === 'session.create' || op === 'session.get') {
     await expect(managerSessionHook('/nonexistent/opencode-reset-socket.json').setup({
       session: { hook: async (name: string) => { registered.push(name); }, synthetic: vi.fn() },
     } as never)).resolves.toBeUndefined();
+  });
+
+  it('links the manager skills when the OpenCode screen opens and drops them on terminal remove', async () => {
+    const options = await fixture();
+    const home = join(options.cwd, 'cezar');
+    await mkdir(home);
+    for (const [name, value] of Object.entries({ CEZ_HOME: home, CEZ_OPENCODE_BIN: options.bin, CEZ_TASK_ID: '', CEZ_RUN_ID: '',
+      CEZ_MANAGER_ID: '', CODEX_THREAD_ID: '', CLAUDECODE: '', OPENCODE_SESSION_ID: '' })) vi.stubEnv(name, value);
+    const start = process.cwd();
+    try {
+      execFileSync('git', ['init', '-q', options.cwd]);
+      await writeFile(join(home, 'config.json'), JSON.stringify({ projects: [{ id: 'shop', name: 'Shop', root: options.cwd }] }));
+      const now = new Date().toISOString();
+      new ManagerStore().mutate(() => [{ id: 'shop-manager', name: 'Shop', instructions: '', avatar: 0, projects: ['shop'], runner: 'opencode',
+        autonomous: true, cronMinutes: 0, jobs: [], createdAt: now, updatedAt: now }]);
+      const project = await terminalProject(options.cwd);
+      if (!project) throw new Error('Fixture project was not registered');
+      const link = join(options.cwd, '.agents', 'skills', 'client-intake');
+      const screen = await new OpenCodeScreens(new ManagerStore()).open(project, options.env, () => {});
+      try {
+        expect((await lstat(link)).isSymbolicLink()).toBe(true);
+        expect(execFileSync('git', ['-C', options.cwd, 'status', '--porcelain', '--untracked-files=all'], { encoding: 'utf8' })).not.toContain('.agents');
+      } finally { await screen.close(); }
+      process.chdir(options.cwd);
+      expect(await runTerminalCommand(['remove'])).toBe(0);
+      await expect(lstat(link)).rejects.toThrow('ENOENT');
+    } finally { process.chdir(start); vi.unstubAllEnvs(); }
   });
 
   it('refuses an unrelated session returned on resume', async () => {

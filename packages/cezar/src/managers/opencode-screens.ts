@@ -11,7 +11,7 @@ import { assertReasoningEffortSupported } from '../core/agent-runner.ts';
 import { atomicWriteJsonSync } from '../workspace/config.ts';
 import { hookAdapter } from './harness-adapter.ts';
 import { OpenCodeForegroundError, openCodeInputId, prepareOpenCodeTerminal, type OpenCodeHookCheck, type OpenCodeTerminal } from './opencode-terminal.ts';
-import { managerHookCheck, terminalOptOutFile, terminalRole, writeTerminalTool, terminalProject } from './terminal-cli.ts';
+import { managerHookCheck, syncOpenCodeManagerSkills, terminalOptOutFile, terminalRole, writeTerminalTool, terminalProject } from './terminal-cli.ts';
 import { takeManagerLease } from './terminal-owner.ts';
 import { finishTerminalWake, interruptClientDelivery, obsoletePlanWake, recordTerminalJobStart, terminalWakeEnabled } from './terminal-wake.ts';
 import type { ManagerStore } from './store.ts';
@@ -150,6 +150,8 @@ export class OpenCodeScreens {
         if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
       }
       if (expectedSession && resume !== expectedSession) throw new Error('The saved OpenCode manager session changed before recovery.');
+      // OpenCode reads .agents/skills, so the manager skills are linked there as Codex enrollment does.
+      await syncOpenCodeManagerSkills(root, true);
       const shim = await writeTerminalTool(project, generation);
       tool = shim;
       const save = (sessionId: string, history: RetiredSession[]) => atomicWriteJsonSync(file, { generation, projectId, root, profile, sessionId, retired: history });

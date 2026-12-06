@@ -92,7 +92,7 @@ export async function configureTerminalHook(root: string, action: 'auto' | 'inst
   const path = join(root, '.codex', 'hooks.json');
   const folder = await lstat(dirname(path)).catch(() => undefined);
   if (folder && !folder.isDirectory()) throw new Error('The project .codex path must be a directory');
-  return withLifecycleFileLock(path + '.cezar.lock', async () => {
+  return withLifecycleFileLock(enrollmentLock(root), async () => {
     if (action === 'auto' && existsSync(disabled)) return false;
     if (action === 'remove') atomicWriteJsonSync(disabled, { root });
     // A blocked skills folder costs the manager its playbooks, not its enrollment.
@@ -128,6 +128,16 @@ export async function configureTerminalHook(root: string, action: 'auto' | 'inst
     if (action === 'remove') await rm(codexToolRulesFile(root), { force: true });
     if (action === 'install') await rm(disabled, { force: true });
     return install;
+  });
+}
+
+// Codex enrollment and an OpenCode screen both change the skill links and git excludes; one lock keeps them consistent.
+const enrollmentLock = (root: string) => join(root, '.codex', 'hooks.json.cezar.lock');
+
+/** Link (or drop) the manager skills for an OpenCode manager, which has no Codex hook to enroll. Never throws. */
+export async function syncOpenCodeManagerSkills(root: string, install: boolean): Promise<void> {
+  await withLifecycleFileLock(enrollmentLock(root), () => syncProjectSkills(root, install)).catch((error: unknown) => {
+    console.warn(`[cezar] manager skills: ${error instanceof Error ? error.message : String(error)}`);
   });
 }
 
@@ -333,6 +343,7 @@ ${bare('claude')}`);
       const marker = terminalOptOutFile(root);
       if (command === 'install') await rm(marker, { force: true });
       else atomicWriteJsonSync(marker, { root });
+      if (runner === 'opencode' || command === 'remove') await syncOpenCodeManagerSkills(root, command === 'install');
     } else {
       await configureTerminalHook(root, command);
     }
