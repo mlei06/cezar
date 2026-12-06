@@ -94,9 +94,9 @@ export class ProjectManagerRecords {
   }
 
   /** Call inside the records lock: writes the overlay, bumping each changed record with a `file-sync` entry. */
-  private syncLocked(): { data: ManagerRecords; problems: PlanFileProblem[]; ownerId?: string; withdrawn: ManagerPlan[] } {
+  private syncLocked(): { data: ManagerRecords; problems: PlanFileProblem[]; ownerId?: string } {
     const before = this.read();
-    const result = { ...this.overlay(before), withdrawn: [] as ManagerPlan[] };
+    const result = this.overlay(before);
     const { data, ownerId } = result;
     if (!ownerId) return result;
     const at = new Date().toISOString();
@@ -115,8 +115,6 @@ export class ProjectManagerRecords {
     stamp(data.plans, before.plans);
     stamp(data.notes, before.notes);
     if (changed) this.write(data);
-    result.withdrawn = data.plans.filter((plan) => plan.status === 'withdrawn'
-      && before.plans.find((old) => old.id === plan.id && old.managerId === plan.managerId)?.status !== 'withdrawn');
     return result;
   }
 
@@ -126,10 +124,12 @@ export class ProjectManagerRecords {
   }
 
   /** Write the files' state into `records.json`. Missing files are reported, never treated as deletions.
-   *  `withdrawn` names the plans a file withdrew in this sync; `afterWithdraw` runs for them inside the lock. */
+   *  `withdrawn` names every withdrawn file-backed plan, on every sync: any locked sync may have written the
+   *  withdrawal, so cancellation is level-triggered. `afterWithdraw` runs for them inside the lock. */
   async syncFiles(afterWithdraw?: (plans: ManagerPlan[]) => Promise<void>): Promise<PlanFileSync> {
     return this.locked(async () => {
-      const { problems, withdrawn } = this.syncLocked();
+      const { data, problems, ownerId } = this.syncLocked();
+      const withdrawn = data.plans.filter((plan) => plan.status === 'withdrawn' && plan.file !== undefined && plan.managerId === ownerId);
       if (withdrawn.length) await afterWithdraw?.(withdrawn);
       return { problems, withdrawn: withdrawn.map((plan) => plan.id) };
     });

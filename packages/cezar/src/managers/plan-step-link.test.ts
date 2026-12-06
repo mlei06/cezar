@@ -208,3 +208,21 @@ it('a file withdrawal with "Finish running work: no" cancels the plan\'s running
   expect(requests.filter((call) => call.path.endsWith('/cancel')).map((call) => call.path)).toEqual(['/api/v1/p/alpha/runs/run-a/cancel']);
   expect(new ProjectManagerRecords(dataDir).list().plans.map((item) => item.status)).toEqual(['withdrawn', 'withdrawn']);
 });
+
+it('a file withdrawal stored by another writer still cancels at the next engine sync', async () => {
+  writePlan('a', plan('approved'));
+  const engine = makeEngine();
+  const id = await lead(engine);
+  await engine.createTask(id, { projectId: 'alpha', requestId: 'a.s1', task: 'Build the report' });
+  runs = [worker(id)];
+  writePlan('a', plan('withdrawn', 'Finish running work: no\n'));
+  // The owner's note route calls `apply` directly; its sync writes the withdrawal with no cancellation.
+  const records = new ProjectManagerRecords(dataDir);
+  const note = await records.apply(id, managerRecordCommandSchema.parse({ action: 'create-note', title: 'Dropped', body: 'The client dropped it.' }),
+    { type: 'owner' }, () => true);
+  await records.apply(id, managerRecordCommandSchema.parse({ action: 'acknowledge-note', id: note.id, revision: 1 }), { type: 'owner' }, () => true);
+  expect(onDisk()[0]?.history.at(-1)?.action).toBe('withdraw-plan');
+  expect(requests.filter((call) => call.path.endsWith('/cancel'))).toEqual([]);
+  await engine.changeRecord(id, 'alpha', managerRecordCommandSchema.parse({ action: 'create-note', title: 'Later', body: 'Another note.' }));
+  expect(requests.filter((call) => call.path.endsWith('/cancel')).map((call) => call.path)).toEqual(['/api/v1/p/alpha/runs/new-run/cancel']);
+});

@@ -112,7 +112,7 @@ it.each([false, true])('a synced withdrawal reads back as withdrawn and does not
   expect(read?.finishInFlight).toBe(finish || undefined);
 });
 
-it('syncFiles reports a plan the file withdrew in that sync, once, inside the lock', async () => {
+it('syncFiles reports every withdrawn file plan on each sync, inside the lock', async () => {
   writePlan('dropped', plan('approved'));
   const records = new ProjectManagerRecords(dataDir);
   expect((await records.syncFiles()).withdrawn).toEqual([]);
@@ -121,7 +121,8 @@ it('syncFiles reports a plan the file withdrew in that sync, once, inside the lo
   expect(await records.syncFiles(async plans => { seen.push(...plans.map(item => [item.id, item.finishInFlight])); }))
     .toEqual({ problems: [], withdrawn: ['dropped'] });
   expect(seen).toEqual([['dropped', true]]);
-  expect((await records.syncFiles()).withdrawn).toEqual([]);
+  // Level-triggered: a sync elsewhere may have stored the withdrawal without cancelling.
+  expect((await records.syncFiles()).withdrawn).toEqual(['dropped']);
 });
 
 it('linkStep links a run and marks the step on a file-backed plan, never past a checked box', async () => {

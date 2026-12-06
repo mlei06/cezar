@@ -4338,11 +4338,13 @@ export class ManagerEngine {
     return cancelError;
   }
 
-  /** Sync the plan files; a plan set to `Status: withdrawn` ends its workers as `withdraw-plan` does. */
+  /** Sync the plan files; a plan set to `Status: withdrawn` ends its workers as `withdraw-plan` does.
+   *  Repeats on every sync, since another writer may have stored the withdrawal; settled runs are skipped. */
   private async syncPlanFiles(projectId: string, records: ProjectManagerRecords, runs: () => RunRecord[]): Promise<void> {
     await records.syncFiles(async (withdrawn) => {
       const current = runs();
       for (const plan of withdrawn) {
+        if (!current.some(run => run.startedByManager?.id === plan.managerId && (LIVE_STATUSES.has(run.status) || run.autoResumeAt))) continue;
         this.pruneWithdrawnFollowups(plan.managerId, projectId, records, current);
         const refusal = await this.cancelWithdrawnWorkers(plan.managerId, projectId, records, current, plan);
         if (refusal) console.warn(`[cezar] withdrawn plan ${plan.id}: ${refusal.error}`);
