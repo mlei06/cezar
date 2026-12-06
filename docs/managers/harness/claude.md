@@ -23,7 +23,7 @@ The `wait` hook hands out no inbox ticket while Claude's session record reads `b
 
 ## Evidence
 
-All runs used Claude Code 2.1.337 directly, not Cezar's launcher (Cezar's automatic launch still allows only 2.1.333 and 2.1.336). They ran in a disposable git repo under the session scratchpad with a temporary settings file:
+All runs used Claude Code 2.1.337 directly, not Cezar's launcher (at the time, Cezar's automatic launch allowed only 2.1.333 and 2.1.336; 2.1.337 was added on December 6). They ran in a disposable git repo under the session scratchpad with a temporary settings file:
 
 ```sh
 cd <scratchpad>/claude-spike/repo   # git init, one commit
@@ -79,4 +79,4 @@ Either surface can answer, and the other closes: the card closes when the termin
 - The cockpit card lives in cockpit memory. After a cockpit restart the old screen is gone, the bridge's poll gets 409 and stops, and only the terminal can answer.
 - While a question is open, the `wait` hook offers no inbox ticket, so a worker report or cockpit message reaches the session after the answer.
 - Claude's `kind: "text"` and `kind: "number"` questions become cards with no options, answered with free text. A cockpit answer to a number question reaches Claude as text.
-- Cezar's automatic launch accepts only Claude Code 2.1.333 and 2.1.336. These hooks were checked on 2.1.337 outside the launcher.
+- Cezar's automatic launch accepts Claude Code 2.1.333, 2.1.336 and 2.1.337. These hooks were checked on 2.1.337 outside the launcher; a launched run is still pending.

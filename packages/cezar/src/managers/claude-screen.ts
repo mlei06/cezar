@@ -82,7 +82,7 @@ export class ClaudeScreen {
         cwd, env: { ...process.env, ...profileEnv }, timeout: 5000,
       });
       // The native cockpit fixture covers this release's foreground identity, hooks and transcript.
-      return ['2.1.333 (Claude Code)', '2.1.336 (Claude Code)'].includes(stdout.trim());
+      return ['2.1.333 (Claude Code)', '2.1.336 (Claude Code)', '2.1.337 (Claude Code)'].includes(stdout.trim());
     } catch { return false; }
   }
 
