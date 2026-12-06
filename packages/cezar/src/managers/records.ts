@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { z } from 'zod';
 import {
   managerRecordsSchema, type ManagerNote, type ManagerPlan, type ManagerRecordActor,
   type ManagerRecordCommand, type ManagerRecords,
@@ -30,12 +31,32 @@ function includeDispatchedWorkers(tasks: Set<string>, runs: RunRecord[]): void {
 // survive an unrelated edit, including the client's choice about workers already running.
 const withdrawAndFinish = 'withdraw-plan-finish-in-flight';
 
+// A release before draft plans and awaiting-verification steps rejects the whole file on either value. A draft is
+// stored as blocked on this exact blocker, so an older cockpit holds it rather than delivering it. An awaiting step is
+// stored in progress with a marker an older writer drops, which leaves it in progress as a rollback does.
+const draftBlocker = 'Draft plan: not approved by the client yet.';
+const awaitingMarker = 'awaitingVerification';
+
 function planForDisk(plan: ManagerPlan): ManagerPlan {
-  if (plan.status !== 'withdrawn') return plan;
+  const steps = plan.steps.map((step) => (step.state === 'awaiting-verification' ? { ...step, state: 'in-progress' as const, [awaitingMarker]: true } : step));
+  if (plan.status === 'draft') return { ...plan, steps, status: 'blocked', blocker: draftBlocker };
+  if (plan.status !== 'withdrawn') return { ...plan, steps };
   const history = [...plan.history];
   const last = history.at(-1);
   if (last && plan.finishInFlight) history[history.length - 1] = { ...last, action: withdrawAndFinish };
-  return { ...plan, status: 'done', history };
+  return { ...plan, steps, status: 'done', history };
+}
+
+/** `raw` is the same plan as stored, before the schema dropped the step markers. */
+function restorePlan(plan: ManagerPlan, raw: unknown): ManagerPlan {
+  const rawSteps = z.object({ steps: z.array(z.object({ [awaitingMarker]: z.literal(true).optional() }).loose()) }).loose().safeParse(raw);
+  const steps = plan.steps.map((step, index) => (step.state === 'in-progress' && rawSteps.success && rawSteps.data.steps[index]?.[awaitingMarker]
+    ? { ...step, state: 'awaiting-verification' as const } : step));
+  if (plan.status === 'blocked' && plan.blocker === draftBlocker) {
+    const { blocker: _, ...draft } = plan;
+    return { ...draft, steps, status: 'draft' };
+  }
+  return restoreWithdrawal({ ...plan, steps });
 }
 
 function restoreWithdrawal(plan: ManagerPlan): ManagerPlan {
@@ -56,6 +77,13 @@ function restoreNoteRequest(note: ManagerNote): ManagerNote {
   if (created?.action !== 'create-note' || !created.detail) return note;
   const { detail: requestId, ...entry } = created;
   return { ...note, requestId, history: [entry, ...changes] };
+}
+
+/** Parse `records.json` as written, restoring what is encoded for older releases. Throws on a file the schema rejects. */
+export function recordsFromDisk(raw: unknown): ManagerRecords {
+  const data = managerRecordsSchema.parse(raw);
+  const rawPlans = (raw as { plans: unknown[] }).plans;
+  return { plans: data.plans.map((plan, index) => restorePlan(plan, rawPlans[index])), notes: data.notes.map(restoreNoteRequest) };
 }
 
 // Key order differs between a parsed record and a derived one; compare values only.
@@ -167,8 +195,7 @@ export class ProjectManagerRecords {
 
   private read(): ManagerRecords {
     try {
-      const data = managerRecordsSchema.parse(JSON.parse(readFileSync(this.path, 'utf8')));
-      return { plans: data.plans.map(restoreWithdrawal), notes: data.notes.map(restoreNoteRequest) };
+      return recordsFromDisk(JSON.parse(readFileSync(this.path, 'utf8')));
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { plans: [], notes: [] };
       throw error;

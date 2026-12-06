@@ -1,16 +1,16 @@
 // Planning or delivering, from local files only: hooks run while the cockpit may be down.
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { managerRecordsSchema, type ManagerRecords } from '@open-mercato/cezar-contract';
+import type { ManagerRecords } from '@open-mercato/cezar-contract';
 import { overlayPlanFiles, type PlanFileProblem } from './plan-files.ts';
+import { recordsFromDisk } from './records.ts';
 
 export interface PlanMode { approved: string[]; jsonOnly: string[]; problems: PlanFileProblem[] }
 
 // Missing, unreadable or corrupt records read as none; the plan files still count.
 function readRecords(dataDir: string): ManagerRecords {
   try {
-    const parsed = managerRecordsSchema.safeParse(JSON.parse(readFileSync(join(dataDir, 'manager-records', 'records.json'), 'utf8')));
-    if (parsed.success) return parsed.data;
+    return recordsFromDisk(JSON.parse(readFileSync(join(dataDir, 'manager-records', 'records.json'), 'utf8')));
   } catch { /* nothing there */ }
   return { plans: [], notes: [] };
 }

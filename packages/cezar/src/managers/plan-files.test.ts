@@ -2,10 +2,12 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, unlinkSync,
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { managerRecordCommandSchema, managerRecordsSchema, type ManagerPlan } from '@open-mercato/cezar-contract';
+import { managerNoteSchema, managerPlanSchema, managerRecordCommandSchema, managerRecordsSchema, type ManagerPlan } from '@open-mercato/cezar-contract';
+import { z } from 'zod';
 import { workspaceConfigPath } from '../paths.ts';
 import { defaultWorkspaceConfig } from '../workspace/config.ts';
 import { overlayPlanFiles, resolvePlanFileOwner } from './plan-files.ts';
+import { readPlanMode } from './plan-mode.ts';
 import { ProjectManagerRecords } from './records.ts';
 import { ManagerStore } from './store.ts';
 
@@ -131,24 +133,24 @@ it('linkStep links a run and marks the step on a file-backed plan, never past a 
   await records.linkStep(ownerId, 'a', 'build', 'run-1', 'in-progress');
   expect(recordsOnDisk().plans[0].steps[0]).toMatchObject({ taskIds: ['run-1'], state: 'in-progress' });
   await records.linkStep(ownerId, 'a', 'build', 'run-1', 'awaiting-verification');
-  expect(recordsOnDisk().plans[0]).toMatchObject({ revision: 3, steps: [{ taskIds: ['run-1'], state: 'awaiting-verification' }, {}] });
+  expect(records.list().plans[0]).toMatchObject({ revision: 3, steps: [{ taskIds: ['run-1'], state: 'awaiting-verification' }, {}] });
   writePlan('a', plan('approved', '- [x] build: Build the report\n- [ ] publish: Publish it'));
   await records.linkStep(ownerId, 'a', 'build', 'run-1', 'blocked');
   expect(recordsOnDisk().plans[0].steps[0]).toMatchObject({ taskIds: ['run-1'], state: 'done' });
   // A settlement that beat the start link keeps its state.
   await records.linkStep(ownerId, 'a', 'publish', 'run-2', 'awaiting-verification');
   await records.linkStep(ownerId, 'a', 'publish', 'run-2', 'in-progress');
-  expect(recordsOnDisk().plans[0].steps[1]).toMatchObject({ taskIds: ['run-2'], state: 'awaiting-verification' });
+  expect(records.list().plans[0]?.steps[1]).toMatchObject({ taskIds: ['run-2'], state: 'awaiting-verification' });
   await records.linkStep(ownerId, 'a', 'missing', 'run-1', 'blocked');
   await records.linkStep('someone-else', 'a', 'publish', 'run-1', 'blocked');
-  expect(recordsOnDisk().plans[0].steps[1]).toMatchObject({ taskIds: ['run-2'], state: 'awaiting-verification' });
+  expect(records.list().plans[0]?.steps[1]).toMatchObject({ taskIds: ['run-2'], state: 'awaiting-verification' });
 });
 
 it('syncFiles writes overlaid plans with a file-sync history entry', async () => {
   writePlan('weekly-report', plan('draft'));
   const records = new ProjectManagerRecords(dataDir);
   expect((await records.syncFiles()).problems).toEqual([]);
-  const [written] = recordsOnDisk().plans as ManagerPlan[];
+  const [written] = records.list().plans;
   expect(written).toMatchObject({ id: 'weekly-report', revision: 1, status: 'draft', file: 'plans/weekly-report.md' });
   expect(written?.history.map(entry => entry.action)).toEqual(['file-sync']);
   await records.syncFiles();
@@ -272,6 +274,28 @@ it('rollback leaves records the previous schema parses', async () => {
   expect(raw).not.toContain('awaiting-verification');
   expect(raw).not.toContain('"draft"');
   expect(managerRecordsSchema.parse(after).notes).toHaveLength(1);
+});
+
+it('records.json stays readable by the previous release, and drafts and awaiting checks survive a round trip', async () => {
+  writePlan('weekly-report', plan('approved'));
+  writePlan('idea', plan('draft'));
+  const records = new ProjectManagerRecords(dataDir);
+  await records.syncFiles();
+  await records.linkStep(ownerId, 'weekly-report', 'build', 'run-1', 'awaiting-verification');
+  // The schema before draft plans and awaiting-verification steps (the release before 32b37b5d).
+  const step = managerPlanSchema.shape.steps.element.extend({ state: z.enum(['pending', 'in-progress', 'blocked', 'done']).default('pending') });
+  const previousSchema = z.object({
+    plans: z.array(managerPlanSchema.extend({ revision: z.number().int().positive(), status: z.enum(['active', 'blocked', 'done', 'withdrawn']), steps: z.array(step).min(1).max(100) })),
+    notes: z.array(managerNoteSchema.extend({ revision: z.number().int().positive() })),
+  });
+  const old = previousSchema.parse(recordsOnDisk());
+  // An older cockpit holds a draft as blocked rather than delivering it.
+  expect(old.plans.map((item) => [item.id, item.status, item.steps[0]?.state])).toEqual([['idea', 'blocked', 'pending'], ['weekly-report', 'active', 'in-progress']]);
+  for (const id of ['weekly-report', 'idea']) unlinkSync(join(dataDir, 'plans', `${id}.md`));
+  const stored = new ProjectManagerRecords(dataDir).list().plans;
+  expect(stored.map((item) => [item.id, item.status, item.steps[0]?.state])).toEqual([['idea', 'draft', 'pending'], ['weekly-report', 'active', 'awaiting-verification']]);
+  expect(stored[0]?.blocker).toBeUndefined();
+  expect(readPlanMode(dataDir, ownerId).approved).toEqual(['weekly-report']);
 });
 
 it('overlayPlanFiles leaves other managers and the input untouched', () => {
