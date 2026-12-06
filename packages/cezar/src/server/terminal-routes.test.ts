@@ -212,6 +212,55 @@ describe('the workspace terminal routes', () => {
     }
   });
 
+  it.runIf(process.platform === 'linux')('mirrors a terminal question as a card, hands its answer to the long poll and closes it', async () => {
+    vi.stubEnv('CEZ_HOME', join(repoRoot, 'home'));
+    let engine!: ManagerEngine;
+    const app = makeApp({ onManagerEngine: created => { engine = created; } });
+    try {
+      const manager = await engine.create({ instructions: 'Lead', projects: ['sales'], autonomous: true, cronMinutes: 0 });
+      if ('error' in manager) throw new Error(manager.error);
+      const managers = new ManagerStore();
+      const owner = claimTerminalOwner(managers.dir(manager.id), 'sales', repoRoot, '/unused', vi.fn());
+      try {
+        const threadId = randomUUID();
+        owner.bind(threadId);
+        const base = `/api/v1/workspace/managers/${manager.id}/terminal-questions`;
+        const questions = [{ id: 'target', header: 'Target', question: 'Which target?', options: [{ label: 'Staging' }, { label: 'Production' }] }];
+        const open = (requestId: string, generation = owner.generation) => apiRequest(app, base, { method: 'POST',
+          headers: { 'content-type': 'application/json' }, body: JSON.stringify({ generation, threadId, requestId, questions }) });
+        const poll = (requestId: string, generation = owner.generation) => apiRequest(app, `${base}/${requestId}/answer?generation=${generation}`);
+
+        expect((await open('call_1', randomUUID())).status).toBe(409);
+        const opened = await open('call_1');
+        expect(opened.status).toBe(200);
+        const { cardId } = await opened.json() as { cardId: string };
+        expect(await (await open('call_1')).json()).toEqual({ cardId });
+        expect(managers.message(manager.id, cardId)).toMatchObject({ nativeQuestion: true, ask: { questions } });
+        expect((await poll('call_1', randomUUID())).status).toBe(409);
+
+        const waiting = poll('call_1');
+        expect(engine.answerAsk(manager.id, cardId, 'Target: Staging').ok).toBe(true);
+        const answered = await waiting;
+        expect(answered.status).toBe(200);
+        expect(await answered.json()).toEqual({ answers: { target: { answers: ['Staging'] } } });
+        expect(engine.answerOf(manager.id, 'call_1')).toEqual({ target: { answers: ['Staging'] } });
+        expect(managers.message(manager.id, cardId)).toMatchObject({ askAnswer: 'Target: Staging' });
+        // The answer travels through the proxy, never as a second terminal message.
+        expect(managers.messages(manager.id).filter(message => message.kind === 'user').map(message => message.terminalDelivery)).toEqual([undefined]);
+
+        const second = await (await open('call_2')).json() as { cardId: string };
+        const closing = await apiRequest(app, `${base}/call_2?generation=${owner.generation}`, { method: 'DELETE' });
+        expect(closing.status).toBe(200);
+        expect((await poll('call_2')).status).toBe(410);
+        expect(managers.message(manager.id, second.cardId)).toMatchObject({ askClosed: { reason: 'expired' } });
+        expect((await poll('unknown')).status).toBe(410);
+      } finally { owner.close(); }
+    } finally {
+      await engine.shutdown();
+      vi.unstubAllEnvs();
+    }
+  });
+
   it.runIf(process.platform === 'linux')('opens one owner when the first local chat arrives before any manager screen', async () => {
     const home = join(repoRoot, 'home');
     vi.stubEnv('CEZ_HOME', home);

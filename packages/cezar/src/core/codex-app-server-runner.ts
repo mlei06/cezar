@@ -417,7 +417,7 @@ class CodexSession implements AgentSession {
     const pending = this.pendingUserInput;
     if (!this.stdinOpen || !pending || requestId !== `codex-${String(pending.rpcId)}`) return false;
     this.pendingUserInput = undefined;
-    this.rpc.respond({ id: pending.rpcId, result: { answers: userInputAnswers(pending.questions, text) } });
+    this.rpc.respond({ id: pending.rpcId, result: codexUserInputResult(userInputAnswers(pending.questions, text)) });
     return true;
   }
 
@@ -708,7 +708,7 @@ class CodexSession implements AgentSession {
   }
 
   private handleUserInputRequest(rpcId: number | string, params: Record<string, unknown>): void {
-    const questions = codexAskQuestions(params.questions);
+    const questions = codexQuestionsOf(params);
     if (!questions) {
       this.rpc.respond({ id: rpcId, error: { code: -32602, message: 'unsupported or malformed requestUserInput payload' } });
       return;
@@ -924,6 +924,24 @@ function codexAskQuestions(value: unknown): AskQuestion[] | null {
     questions.push({ id, header, question: prompt, options, multiSelect: false });
   }
   return parseAskRequest({ questions })?.questions ?? null;
+}
+
+/** A native `requestUserInput` request's questions in the portable ask shape; undefined when malformed or secret. */
+export function codexQuestionsOf(params: unknown): AskQuestion[] | undefined {
+  if (!params || typeof params !== 'object' || Array.isArray(params)) return undefined;
+  return codexAskQuestions((params as Record<string, unknown>).questions) ?? undefined;
+}
+
+/** The `requestUserInput` result for per-question answers. Anything malformed answers nothing, which Codex treats as no input. */
+export function codexUserInputResult(answers: unknown): { answers: Record<string, { answers: string[] }> } {
+  const result: Record<string, { answers: string[] }> = {};
+  if (answers && typeof answers === 'object' && !Array.isArray(answers)) {
+    for (const [id, entry] of Object.entries(answers)) {
+      const list = entry && typeof entry === 'object' ? (entry as Record<string, unknown>).answers : undefined;
+      if (Array.isArray(list) && list.every((answer) => typeof answer === 'string')) result[id] = { answers: list };
+    }
+  }
+  return { answers: result };
 }
 
 /** Read the ask card's `Header: answer` lines back into Codex's per-question answers. Only a

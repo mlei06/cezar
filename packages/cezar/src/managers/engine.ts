@@ -74,7 +74,7 @@ import {
   questionCardPartlyReasked,
   questionCardSharedHeaders,
 } from '@open-mercato/cezar-contract';
-import type { AttentionKind, AutomationDefinition, AutomationReportMode, ManagerBashDenial } from '@open-mercato/cezar-contract';
+import type { AttentionKind, AutomationDefinition, AutomationReportMode, ManagerAsk, ManagerBashDenial, ManagerTerminalAnswers } from '@open-mercato/cezar-contract';
 import { questionKey } from '@open-mercato/cezar-contract';
 import type { AnswerOptions, QuestionResult } from '../questions/types.ts';
 import { DEFAULT_AGENT_ACCOUNT_ID } from '../workspace/agent-accounts.ts';
@@ -83,6 +83,7 @@ import { loadConfig } from '../config.ts';
 import { atomicWriteJsonSync, loadWorkspaceConfig } from '../workspace/config.ts';
 import { agentModelsLocked } from '../core/agent-model-policy.ts';
 import { parseAskCloseMarkers, stripAskCloseMarkers, type AskCloseMarker } from '../core/ask.ts';
+import { userInputAnswers } from '../core/codex-app-server-runner.ts';
 import { HEADLINE_LIMIT, judged, judgedFields, nativeReply, type Judged } from './native-reply.ts';
 import type { RunRecord } from '../runs/store.ts';
 import { isIdleParked, readRunEvents } from '../runs/store.ts';
@@ -453,6 +454,15 @@ type QueueItem =
   /** The chat a usage limit cut off; read from state under the lease, so only one cockpit replays it. */
   | { kind: 'resume' };
 
+interface TerminalQuestion {
+  generation: string;
+  card: AskMessage;
+  answers?: ManagerTerminalAnswers;
+  closed?: true;
+  /** Long polls waiting for this question to settle. */
+  waiting: Set<() => void>;
+}
+
 interface ActiveTurn {
   sourceTasks?: ReturnType<typeof taskSources>;
   kind: ManagerTurnKind;
@@ -748,6 +758,8 @@ export class ManagerEngine {
   private readonly syncingTerminals = new Set<string>();
   private readonly pendingTerminalChanges = new Set<string>();
   private readonly codexTurnWatches = new Map<string, { generation: string; watcher: FSWatcher }>();
+  /** Codex terminal questions mirrored as cards, per manager and native request ID. Lost on restart, like their cards. */
+  private readonly terminalQuestions = new Map<string, Map<string, TerminalQuestion>>();
   private readonly terminalStates = new Map<string, 'busy' | 'unknown'>();
   private readonly terminalRetryAt = new Map<string, number>();
   /** Managers `recover` could not lease: swept by whichever lease this process takes first. */
@@ -1770,6 +1782,7 @@ export class ManagerEngine {
     const dir = this.deps.store.dir(id);
     const live = eligibleTerminalOwner(manager, dir);
     this.watchCodexOwner(id, live?.generation);
+    this.expireTerminalQuestions(id, live?.generation);
     const reopen = this.deps.reopenTerminal;
     if (!live && ((this.terminalRetryAt.get(id) ?? 0) > this.now() || !maySubmit())) return;
     this.syncingTerminals.add(id);
@@ -1825,7 +1838,15 @@ export class ManagerEngine {
     const open = messages.filter(openAsk);
     const answered = askId === undefined ? [] : open.filter((message) => message.id === askId);
     const native = answered.find((message) => message.nativeQuestion);
-    if (native) {
+    const mirrored = native && this.terminalQuestionOf(id, native.id);
+    if (mirrored) {
+      if (mirrored.closed || mirrored.answers) {
+        this.expireNativeQuestion(id, native);
+        return true;
+      }
+      mirrored.answers = userInputAnswers(mirrored.card.ask.questions, text);
+      this.settleTerminalQuestion(mirrored);
+    } else if (native) {
       const turn = this.runtime(id).active;
       const request = turn?.nativeQuestion;
       if (request?.card.id !== native.id || !turn?.session?.answerNativeQuestion?.(request.requestId, text)) {
@@ -2573,6 +2594,72 @@ export class ManagerEngine {
 
   private expireNativeQuestion(id: string, message: AskMessage): void {
     this.closeCard(id, message, { reason: 'expired', at: this.iso(), detail: 'The provider request is no longer available.' });
+  }
+
+  /** A Codex terminal's native question, mirrored by its proxy. A repeat of the same request returns the same card. */
+  openTerminalQuestion(id: string, request: { generation: string; requestId: string; questions: ManagerAsk['questions'] }): { cardId: string } {
+    const open = this.terminalQuestions.get(id) ?? new Map<string, TerminalQuestion>();
+    this.terminalQuestions.set(id, open);
+    const existing = open.get(request.requestId);
+    if (existing?.generation === request.generation) return { cardId: existing.card.id };
+    if (existing) this.closeTerminalQuestion(id, request.requestId);
+    const cardId = randomUUID();
+    const card: AskMessage = {
+      id: cardId, seq: this.deps.store.nextSeq(id), at: this.iso(),
+      kind: 'assistant', turn: 'chat', text: '', streaming: false, commands: [],
+      ask: { id: cardId, questions: request.questions }, nativeQuestion: true,
+    };
+    open.set(request.requestId, { generation: request.generation, card, waiting: new Set() });
+    const written = this.publish(id, card, true);
+    if (written.kind === 'assistant') this.askChanged(id, written, false);
+    this.emitChange(id);
+    return { cardId };
+  }
+
+  answerOf(id: string, requestId: string): unknown | undefined {
+    return this.terminalQuestions.get(id)?.get(requestId)?.answers;
+  }
+
+  /** Answered in the TUI, resolved elsewhere or abandoned: the card closes unless the cockpit already answered it. */
+  closeTerminalQuestion(id: string, requestId: string): void {
+    const question = this.terminalQuestions.get(id)?.get(requestId);
+    if (!question || question.closed) return;
+    question.closed = true;
+    if (!question.answers) this.expireNativeQuestion(id, question.card);
+    this.settleTerminalQuestion(question);
+  }
+
+  /** The long poll: the answers, `pending` after `ms` with none, or `closed`. */
+  async waitTerminalAnswer(id: string, requestId: string, ms: number): Promise<ManagerTerminalAnswers | 'pending' | 'closed'> {
+    const question = this.terminalQuestions.get(id)?.get(requestId);
+    const state = () => question?.answers ?? (!question || question.closed ? 'closed' as const : 'pending' as const);
+    if (!question || state() !== 'pending') return state();
+    await new Promise<void>((resolve) => {
+      const done = () => { clearTimeout(timer); question.waiting.delete(done); resolve(); };
+      const timer = setTimeout(done, ms);
+      question.waiting.add(done);
+    });
+    return state();
+  }
+
+  /** A terminal that ended or was replaced cannot take an answer any more. */
+  private expireTerminalQuestions(id: string, liveGeneration: string | undefined): void {
+    const open = this.terminalQuestions.get(id);
+    if (!open) return;
+    for (const [requestId, question] of open) {
+      if (question.generation === liveGeneration) continue;
+      this.closeTerminalQuestion(id, requestId);
+      open.delete(requestId);
+    }
+    if (!open.size) this.terminalQuestions.delete(id);
+  }
+
+  private terminalQuestionOf(id: string, cardId: string): TerminalQuestion | undefined {
+    for (const question of this.terminalQuestions.get(id)?.values() ?? []) if (question.card.id === cardId) return question;
+  }
+
+  private settleTerminalQuestion(question: TerminalQuestion): void {
+    for (const wake of [...question.waiting]) wake();
   }
 
   private closeCard(id: string, message: AskMessage, closed: QuestionClosed): void {

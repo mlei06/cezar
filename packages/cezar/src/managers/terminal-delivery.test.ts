@@ -543,3 +543,28 @@ it('starts a new Codex manager with full access unless the client chose its perm
   for (const own of [['-s', 'workspace-write'], ['--ask-for-approval', 'on-request'], ['-a', 'untrusted'], ['--profile', 'fixture'], ['-p', 'fixture']])
     expect(managerCodexPermissions(own)).toEqual(own);
 });
+
+linux('a follow-up queued while the question waits is delivered after it resolves', async () => {
+  // The manager's turn is open on a native question: the report must queue, not steer or start a turn.
+  owner.observeTurn(threadId, 'asking', true);
+  turns.push({ id: 'asking', status: 'inProgress', items: [
+    { type: 'userMessage', id: 'u1', content: [{ type: 'text', text: 'Plan the export' }] },
+  ] });
+  const report = chat('Worker report: the export finished.');
+  await sync();
+  expect(queued.map(row => row.clientUserMessageId)).toEqual([report]);
+  expect(startedReceipts).toEqual([]);
+  expect(store.message(id, report)).toMatchObject({ terminalDelivery: { status: 'accepted' } });
+
+  // The client answers; Codex finishes the turn and starts the queued report on its own.
+  turns[0] = { ...turns[0]!, status: 'completed', completedAt: Math.floor(Date.now() / 1000) };
+  owner.observeTurn(threadId, 'asking', false);
+  queued.length = 0;
+  turns.push({ id: 'report-turn', status: 'completed', completedAt: Math.floor(Date.now() / 1000), items: [
+    { type: 'userMessage', id: 'u2', clientId: report, content: [{ type: 'text', text: 'Worker report: the export finished.' }] },
+    { type: 'agentMessage', id: 'reply', phase: 'final_answer', text: 'Noted.' },
+  ] });
+  await sync();
+  expect(store.message(id, report)).toMatchObject({ terminalDelivery: { status: 'delivered' } });
+  expect(startedReceipts).toEqual([]);
+});

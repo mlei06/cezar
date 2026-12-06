@@ -17,8 +17,21 @@ export function commandPrefix() {
   return [process.execPath, ...(entrypoint.endsWith('.ts') ? ['--import', import.meta.resolve('tsx')] : []), entrypoint];
 }
 
-export function hookCommand() {
-  return `CEZ_HOME=${shellQuote(cezarHomeDir())} ${commandPrefix().map(shellQuote).join(' ')} manager terminal context`;
+export type TerminalHookCommand = 'context' | 'pretool' | 'stop';
+
+export function hookCommand(command: TerminalHookCommand = 'context') {
+  return `CEZ_HOME=${shellQuote(cezarHomeDir())} ${commandPrefix().map(shellQuote).join(' ')} manager terminal ${command}`;
+}
+
+/** The project hook groups Cezar owns in `.codex/hooks.json`, keyed by Codex hook event. */
+type OwnedHookGroup = { matcher?: string; hooks: [{ type: 'command'; command: string }] };
+
+export function terminalHookGroups(): Record<'SessionStart' | 'PreToolUse' | 'Stop', OwnedHookGroup> {
+  return {
+    SessionStart: { hooks: [{ type: 'command', command: hookCommand('context') }] },
+    PreToolUse: { matcher: 'request_user_input', hooks: [{ type: 'command', command: hookCommand('pretool') }] },
+    Stop: { hooks: [{ type: 'command', command: hookCommand('stop') }] },
+  };
 }
 
 export function hasTerminalHook(root: string): boolean {

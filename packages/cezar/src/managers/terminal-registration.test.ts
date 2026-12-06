@@ -108,7 +108,7 @@ it('automatically enrolls once, preserves user hooks and honors opt-out across l
   expect(read()).toEqual(original);
   expect(await configureTerminalHook(root, 'install')).toBe(true);
   expect(hasTerminalHook(root)).toBe(true);
-  expect(read().hooks.Stop).toEqual(original.hooks.Stop);
+  expect(read().hooks.Stop[0]).toEqual(original.hooks.Stop[0]);
 });
 
 it('leaves a linked worker worktree ordinary even if it is listed in the project registry', async () => {

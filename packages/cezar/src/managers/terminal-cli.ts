@@ -5,7 +5,7 @@ import { lstat, mkdir, readFile, realpath, rename, rm, writeFile } from 'node:fs
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { managerCodexPermissions } from './terminal-options.ts';
-import { codexToolRule, codexToolRulesFile, commandPrefix, hookCommand, hasTerminalHook, terminalOptOutFile } from './terminal-hook.ts';
+import { codexToolRule, codexToolRulesFile, commandPrefix, hasTerminalHook, terminalHookGroups, terminalOptOutFile } from './terminal-hook.ts';
 import { z } from 'zod';
 import { DEFAULT_AGENT_ACCOUNT_ID, managerAccessOf } from '@open-mercato/cezar-contract';
 import { agentModelsLocked } from '../core/agent-model-policy.ts';
@@ -20,9 +20,12 @@ import { withLifecycleFileLock } from '../worktree-lifecycle/store.ts';
 import { codexDaemonSocket } from './codex-terminal.ts';
 import { attachProjectTerminal } from './terminal-attach.ts';
 import { openCodexTerminalConnection } from './codex-terminal-launch.ts';
+import { cockpitQuestionMirror } from './terminal-questions.ts';
 import { managerSkillIndex, managerSkillSources, ownLink, projectManagerSkills, provisionManagerSkills, unlinkManagerSkills } from './manager-skills.ts';
 import { excludeFromGit, unexcludeFromGit } from '../skills-remote.ts';
 import { readPlanMode, modeLine } from './plan-mode.ts';
+import { questionCheck, turnEndCheck } from './escalation-check.ts';
+import { hookAdapter, type HookReply } from './harness-adapter.ts';
 import { managerSystemPrompt } from './prompts.ts';
 import { ProjectManagerRecords, boundedManagerRecords, managerRecordPointers } from './records.ts';
 import { ManagerStore } from './store.ts';
@@ -89,7 +92,6 @@ export async function configureTerminalHook(root: string, action: 'auto' | 'inst
   const path = join(root, '.codex', 'hooks.json');
   const folder = await lstat(dirname(path)).catch(() => undefined);
   if (folder && !folder.isDirectory()) throw new Error('The project .codex path must be a directory');
-  const command = hookCommand();
   return withLifecycleFileLock(path + '.cezar.lock', async () => {
     if (action === 'auto' && existsSync(disabled)) return false;
     if (action === 'remove') atomicWriteJsonSync(disabled, { root });
@@ -108,17 +110,21 @@ export async function configureTerminalHook(root: string, action: 'auto' | 'inst
     }
     const settings = hookSettings.parse(JSON.parse(raw));
     const hooks = settings.hooks ?? {};
-    const groups = z.array(hookGroup).parse(hooks.SessionStart ?? []);
-    const owned = (hook: unknown) => z.object({ command: z.literal(command) }).safeParse(hook).success;
-    const found = groups.some(group => group.hooks.some(owned));
-    if (install !== found) {
-      if (install) groups.push({ hooks: [{ type: 'command', command }] });
-      else for (const group of groups) group.hooks = group.hooks.filter(hook => !owned(hook));
-      const remaining = groups.filter(group => group.hooks.length);
-      if (remaining.length) hooks.SessionStart = remaining;
-      else delete hooks.SessionStart;
-      atomicWriteJsonSync(path, { ...settings, hooks });
+    let changed = false;
+    // Each event is checked on its own, so `auto` also upgrades an install that predates a group.
+    for (const [event, group] of Object.entries(terminalHookGroups())) {
+      const command = group.hooks[0].command;
+      const groups = z.array(hookGroup).parse(hooks[event] ?? []);
+      const owned = (hook: unknown) => z.object({ command: z.literal(command) }).safeParse(hook).success;
+      if (install === groups.some(entry => entry.hooks.some(owned))) continue;
+      changed = true;
+      if (install) groups.push(structuredClone(group));
+      else for (const entry of groups) entry.hooks = entry.hooks.filter(hook => !owned(hook));
+      const remaining = groups.filter(entry => entry.hooks.length);
+      if (remaining.length) hooks[event] = remaining;
+      else delete hooks[event];
     }
+    if (changed) atomicWriteJsonSync(path, { ...settings, hooks });
     if (action === 'remove') await rm(codexToolRulesFile(root), { force: true });
     if (action === 'install') await rm(disabled, { force: true });
     return install;
@@ -182,10 +188,41 @@ export async function writeCodexToolRule(root: string, toolPath: string) {
   await rename(path + '.tmp', path);
 }
 
-async function emitContext() {
+async function readStdin() {
   const chunks = [];
   for await (const chunk of process.stdin) chunks.push(chunk);
-  const event = sessionEvent.safeParse(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+/** `manager terminal pretool | stop`. Any failure allows, so a broken check never traps the manager. */
+async function checkHook(kind: 'pretool' | 'stop'): Promise<HookReply> {
+  const allow = { exitCode: 0 };
+  try {
+    const payload: unknown = JSON.parse(await readStdin());
+    const event = z.object({ session_id: z.string(), cwd: z.string() }).safeParse(payload);
+    if (!event.success) return allow;
+    const project = await terminalProject(event.data.cwd);
+    if (!project) return allow;
+    // A second Codex session in the same root is an ordinary session, not the manager.
+    const owner = liveTerminalOwner(project.dir);
+    if (!owner || owner.root !== project.root || owner.threadId !== event.data.session_id) return allow;
+    const dataDir = join(project.root, '.ai', 'cezar');
+    await new ProjectManagerRecords(dataDir).syncFiles().catch(() => undefined);
+    const input = { dataDir, managerId: project.manager.id, stateDir: join(project.dir, 'terminal', 'escalation') };
+    const adapter = hookAdapter('codex');
+    if (kind === 'pretool') {
+      const turnKey = adapter.questionTurnKey(payload);
+      return turnKey ? adapter.reply(questionCheck({ ...input, turnKey })) : allow;
+    }
+    const turn = adapter.turnEnd(payload);
+    return turn ? adapter.reply(turnEndCheck({ ...input, ...turn })) : allow;
+  } catch {
+    return allow;
+  }
+}
+
+async function emitContext() {
+  const event = sessionEvent.safeParse(JSON.parse(await readStdin()));
   if (!event.success) return;
   const project = await terminalProject(event.data.cwd);
   if (!project) return;
@@ -215,6 +252,12 @@ export async function runTerminalCommand(args: string[]): Promise<number> {
   if (command === 'ordinary-codex') return runHarness('codex', rest);
   if (command === 'claude-bridge') return (await import('./claude-bridge.ts')).runClaudeBridge(rest);
   if (command === 'context') { await emitContext(); return 0; }
+  if (command === 'pretool' || command === 'stop') {
+    const reply = await checkHook(command);
+    if (reply.stdout) process.stdout.write(reply.stdout);
+    if (reply.stderr) process.stderr.write(reply.stderr);
+    return reply.exitCode;
+  }
   if (command === 'tool') {
     const [root, generation, ...words] = rest;
     const env = root && generation && await terminalToolEnvironment(root, process.env, generation);
@@ -375,7 +418,8 @@ export async function openCodexManager(project: NonNullable<Awaited<ReturnType<t
       }
       verifyResume = false;
       claim.bind(id, policy);
-    }, claim.observeTurn, resume ? [...(prior?.threads ?? []), resume] : prior?.threads);
+    }, claim.observeTurn, resume ? [...(prior?.threads ?? []), resume] : prior?.threads,
+    cockpitQuestionMirror(() => localCockpitOrigin(process.env, project.manager.id), project.manager.id, claim.generation));
     const displayArgs = options[0] === '--no-alt-screen' ? ['--no-alt-screen'] : [];
     const launchArgs = resume ? [...displayArgs, 'resume', resume] : options;
     const program = { file: resolveCodexExecutable(env.CEZ_CODEX_BIN),

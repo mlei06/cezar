@@ -64,6 +64,9 @@ import {
   runsListQuerySchema,
   managerAttachmentParamSchema,
   sendManagerMessageInputSchema,
+  managerTerminalQuestionInputSchema,
+  managerTerminalQuestionParamSchema,
+  managerTerminalQuestionQuerySchema,
   updateManagerInputSchema,
   managerActivityInputSchema,
   workspaceEventsQuerySchema,
@@ -10736,6 +10739,12 @@ export function createAppParts(deps: ServerDeps) {
     connectingScreens.set(id, { request, ready });
     return ready;
   }
+  // The terminal-question routes take the proxy's word only for the live Codex owner's generation and thread.
+  const codexTerminalOwns = (id: string, generation: string, threadId?: string) => {
+    const owner = eligibleTerminalOwner(managerStore.get(id), managerStore.dir(id));
+    return owner?.generation === generation && (threadId === undefined || owner.threadId === threadId);
+  };
+  const TERMINAL_NOT_OWNER = { error: 'This terminal does not own the project.' };
   const managersRoutes = new Hono()
     .use('/workspace/managers', requireManagers)
     .use('/workspace/managers/*', requireManagers)
@@ -10778,6 +10787,29 @@ export function createAppParts(deps: ServerDeps) {
           return c.json({ error: 'This terminal does not own the project.' }, 409);
         }
         return c.body(null, 204);
+      })
+    .post('/workspace/managers/:id/terminal-questions', paramZodValidator(managerIdParamSchema), jsonZodValidator(managerTerminalQuestionInputSchema), (c) => {
+      const { id } = c.req.valid('param');
+      const { generation, threadId, requestId, questions } = c.req.valid('json');
+      if (!codexTerminalOwns(id, generation, threadId)) return c.json(TERMINAL_NOT_OWNER, 409);
+      return c.json(managerEngine.openTerminalQuestion(id, { generation, requestId, questions }));
+    })
+    .get('/workspace/managers/:id/terminal-questions/:requestId/answer', paramZodValidator(managerTerminalQuestionParamSchema),
+      queryZodValidator(managerTerminalQuestionQuerySchema), async (c) => {
+        c.header('Cache-Control', 'no-store');
+        const { id, requestId } = c.req.valid('param');
+        if (!codexTerminalOwns(id, c.req.valid('query').generation)) return c.json(TERMINAL_NOT_OWNER, 409);
+        const answer = await managerEngine.waitTerminalAnswer(id, requestId, 25_000);
+        if (answer === 'pending') return c.body(null, 204);
+        if (answer === 'closed') return c.json({ error: 'The question is closed.' }, 410);
+        return c.json({ answers: answer });
+      })
+    .delete('/workspace/managers/:id/terminal-questions/:requestId', paramZodValidator(managerTerminalQuestionParamSchema),
+      queryZodValidator(managerTerminalQuestionQuerySchema), (c) => {
+        const { id, requestId } = c.req.valid('param');
+        if (!codexTerminalOwns(id, c.req.valid('query').generation)) return c.json(TERMINAL_NOT_OWNER, 409);
+        managerEngine.closeTerminalQuestion(id, requestId);
+        return c.json({ ok: true as const });
       })
     .post('/workspace/managers/:id/connect-terminal', paramZodValidator(managerIdParamSchema),
       jsonZodValidator(z.object({ codexArgs: z.array(z.string().max(200)).max(32).optional(), shellRunner: z.enum(['opencode', 'claude']).optional(), experimentalClaude: z.literal(true).optional() })), async (c) => {

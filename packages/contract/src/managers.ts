@@ -722,6 +722,27 @@ export type ManagerActivityInput = z.infer<typeof managerActivityInputSchema>;
 export const managerActivityResponseSchema = z.object({ ok: z.literal(true), changed: z.array(managerIdSchema) });
 export type ManagerActivityResponse = z.infer<typeof managerActivityResponseSchema>;
 
+// ---- Codex terminal questions (mirrored by the terminal proxy) ----------------
+
+/** The terminal's native request ID: the tool call's item ID, or the JSON-RPC ID as text. */
+export const managerTerminalRequestIdSchema = z.string().regex(/^[A-Za-z0-9._:-]{1,200}$/);
+export const managerTerminalQuestionParamSchema = z.object({ id: managerIdSchema, requestId: managerTerminalRequestIdSchema });
+export const managerTerminalQuestionQuerySchema = z.object({ generation: z.string().uuid() });
+/** `POST /workspace/managers/:id/terminal-questions`. */
+export const managerTerminalQuestionInputSchema = z.object({
+  generation: z.string().uuid(),
+  threadId: z.string().uuid(),
+  requestId: managerTerminalRequestIdSchema,
+  questions: managerAskSchema.shape.questions.min(1).max(20),
+});
+export type ManagerTerminalQuestionInput = z.infer<typeof managerTerminalQuestionInputSchema>;
+export const managerTerminalQuestionResponseSchema = z.object({ cardId: z.string() });
+/** Codex's `request_user_input` answers, keyed by question ID. */
+export const managerTerminalAnswersSchema = z.record(z.string(), z.object({ answers: z.array(z.string()) }));
+export type ManagerTerminalAnswers = z.infer<typeof managerTerminalAnswersSchema>;
+/** `GET …/terminal-questions/:requestId/answer`: 200 with this, 204 while open, 410 once closed. */
+export const managerTerminalAnswerResponseSchema = z.object({ answers: managerTerminalAnswersSchema });
+
 /** `attachments` is what the server kept: the client's proof that nothing was dropped on the way. */
 export const managerSendResponseSchema = z.object({ ok: z.literal(true), attachments: z.number().int().min(0) });
 
