@@ -108,8 +108,10 @@ function overlayFolder<T extends ManagerPlan | ManagerNote>(
     else records.push(result);
   }
   // The stored `file` value is only a flag: the path is always derived from the ID.
+  // A closed plan or resolved note needs nothing more from its file, so deleting it is not a problem.
+  const closed = (record: T) => ('status' in record ? record.status === 'done' || record.status === 'withdrawn' : !!record.resolved);
   for (const record of records) {
-    if (record.managerId === ownerId && record.file !== undefined && !present.has(record.id)) {
+    if (record.managerId === ownerId && record.file !== undefined && !present.has(record.id) && !closed(record)) {
       problems.push({ file: `${folder}/${record.id}.md`, error: MISSING });
     }
   }

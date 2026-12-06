@@ -231,6 +231,19 @@ it('a deleted file keeps its written record and is reported missing', async () =
   expect(recordsOnDisk().plans[0]).toMatchObject({ status: 'active', revision: 1 });
 });
 
+it('a deleted closed plan or resolved note is not reported missing', async () => {
+  writePlan('weekly-report', plan('done', '- [x] build: Build the report.\n- [x] publish: Publish it'));
+  writePlan('old-idea', plan('withdrawn'));
+  writeNote('hello', '# Hello\n\nA note.\n');
+  writeNote('open-one', '# Still open\n\nA note.\n');
+  const records = new ProjectManagerRecords(dataDir);
+  await records.syncFiles();
+  const note = records.list().notes.find((item) => item.id === 'hello')!;
+  await apply(records, { action: 'resolve-note', id: 'hello', revision: note.revision });
+  for (const file of ['plans/weekly-report.md', 'plans/old-idea.md', 'notes/hello.md', 'notes/open-one.md']) unlinkSync(join(dataDir, file));
+  expect(records.planFileProblems()).toEqual([{ file: 'notes/open-one.md', error: expect.stringContaining('missing') }]);
+});
+
 it('two concurrent syncFiles write one record', async () => {
   writePlan('weekly-report', plan('approved'));
   writeNote('hello', '# Hello\n\nA note.\n');
