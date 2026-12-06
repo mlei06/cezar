@@ -38,4 +38,25 @@ describe('project brief', () => {
     expect(draft.textContent).toContain('Awaiting check')
     expect(screen.getByText('Live work').closest('details')!.textContent).toContain('Active ·')
   })
+
+  it('shows a withdrawal instruction but not the file path a file withdrawal records', async () => {
+    const at = '2026-12-05T00:00:00.000Z'
+    const actor = { type: 'manager', managerId: 'global' }
+    const records = {
+      plans: [
+        plan({ id: 'by-file', objective: 'File plan', status: 'withdrawn', file: 'plans/by-file.md', history: [{ at, actor, action: 'withdraw-plan', detail: 'plans/by-file.md' }] }),
+        plan({ id: 'by-command', objective: 'Command plan', status: 'withdrawn', history: [{ at, actor, action: 'withdraw-plan', detail: 'Client stopped the report.' }] }),
+      ],
+      notes: [],
+    }
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(records), { status: 200, headers: { 'content-type': 'application/json' } })))
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <MemoryRouter><ProjectManagerRecordsRoute /></MemoryRouter>
+      </QueryClientProvider>,
+    )
+    const command = (await screen.findByText('Command plan')).closest('details')!
+    expect(command.textContent).toContain('Client stopped the report.')
+    expect(screen.getByText('File plan').closest('details')!.textContent).not.toContain('plans/by-file.md')
+  })
 })

@@ -69,7 +69,8 @@ function PlanRows({ projectId, plans }: { projectId: string; plans: ManagerPlan[
           {plan.status === 'draft' || plan.status === 'active' || plan.status === 'blocked' ? <p className="mt-1 break-words text-sm text-muted-foreground">{plan.blocker ?? plan.nextAction}</p> : null}
           <div className="mt-3 space-y-3 break-words text-sm">
             <Markdown>{plan.acceptance}</Markdown>
-            {plan.status === 'withdrawn' ? <Markdown>{plan.history.at(-1)?.detail ?? ''}</Markdown> : null}
+            {/* A file withdrawal records only the plan's path, which says nothing to the client. */}
+            {plan.status === 'withdrawn' && plan.history.at(-1)?.detail !== plan.file ? <Markdown>{plan.history.at(-1)?.detail ?? ''}</Markdown> : null}
             {plan.completionEvidence ? <Markdown>{plan.completionEvidence}</Markdown> : null}
             {plan.decisions.length ? (
               <section>
