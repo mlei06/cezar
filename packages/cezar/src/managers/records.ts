@@ -63,12 +63,11 @@ const canonical = (value: unknown): string => JSON.stringify(value, (_, item: un
   item && typeof item === 'object' && !Array.isArray(item)
     ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) : item);
 
-/** A task request ID `<plan-id>.<step-id>` names that plan step (spec 2026-12-05, section 4). */
+/** A task request ID `<plan-id>.<step-id>` names that plan step (spec 2026-12-05, section 4). An optional
+ *  `.<suffix>` (`.2`, `.3`) names another task on the same step, since a request ID starts one task only. */
 export function planStepOf(requestId: string | undefined): { planId: string; stepId: string } | undefined {
-  const dot = requestId?.lastIndexOf('.') ?? -1;
-  if (!requestId || dot < 0) return undefined;
-  const planId = requestId.slice(0, dot);
-  const stepId = requestId.slice(dot + 1);
+  const [planId, stepId, suffix, ...rest] = requestId?.split('.') ?? [];
+  if (planId === undefined || stepId === undefined || rest.length || (suffix !== undefined && !/^[a-z0-9-]{1,40}$/.test(suffix))) return undefined;
   return FILE_ID.test(planId) && FILE_ID.test(stepId) ? { planId, stepId } : undefined;
 }
 

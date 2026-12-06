@@ -102,9 +102,25 @@ it('a request ID names a plan step', () => {
   expect(planStepOf('monthly-summary')).toBeUndefined();
   expect(planStepOf('6f1c2d3e-4b5a-4c7d-8e9f-0a1b2c3d4e5f')).toBeUndefined();
   expect(planStepOf(undefined)).toBeUndefined();
-  expect(planStepOf('a.b.c')).toBeUndefined();
+  expect(planStepOf('a.b.c')).toEqual({ planId: 'a', stepId: 'b' });
+  expect(planStepOf('crit-search.build-report.2')).toEqual({ planId: 'crit-search', stepId: 'build-report' });
+  expect(planStepOf('a.b.c.d')).toBeUndefined();
+  expect(planStepOf('a.b.')).toBeUndefined();
+  expect(planStepOf('a.b.Retry')).toBeUndefined();
+  expect(planStepOf(`a.b.${'x'.repeat(41)}`)).toBeUndefined();
   expect(planStepOf('Plan.step')).toBeUndefined();
   expect(planStepOf('plan.')).toBeUndefined();
+});
+
+it('a numbered request ID starts a second task on the same step', async () => {
+  writePlan('a', plan('approved'));
+  const engine = makeEngine();
+  const id = await lead(engine);
+  nextRun = 'first-run';
+  expect(await engine.createTask(id, { projectId: 'alpha', requestId: 'a.s1', task: 'Build the report' })).toMatchObject({ runId: 'first-run' });
+  nextRun = 'second-run';
+  expect(await engine.createTask(id, { projectId: 'alpha', requestId: 'a.s1.2', task: 'Build the report again' })).toMatchObject({ runId: 'second-run' });
+  expect(stepOf('s1')).toMatchObject({ taskIds: ['first-run', 'second-run'], state: 'in-progress' });
 });
 
 it('starting a task links it to the step', async () => {

@@ -38,3 +38,7 @@ it('resolve-task-question is not bundled and a user override still loads', () =>
   writeFileSync(join(scratch, 'resolve-task-question', 'SKILL.md'), '---\nname: resolve-task-question\ndescription: Mine.\n---\nKeep asking.\n');
   expect(managerSkillSources([BUNDLED_MANAGER_SKILLS_DIR, scratch]).get('resolve-task-question')).toBe(join(scratch, 'resolve-task-question'));
 });
+
+it('manage-project teaches a numbered request ID for another task on a step', () => {
+  expect(skill('manage-project').body).toContain('`<plan-id>.<step-id>.2`');
+});
