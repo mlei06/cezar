@@ -81,11 +81,11 @@ Run `cezar manager terminal open` in the registered project root with the local 
 
 If two local cockpits share your projects, **Open terminal in its cockpit** takes you to the one running the manager. If both screens open a new Codex manager at once, one starts the terminal and the other links to it. You can send the first chat messages from either cockpit while the terminal opens. Running `cezar manager terminal open` from the project folder joins the existing terminal directly, including when your shell points at the second cockpit.
 
-A new Codex manager starts with full access and no approval prompts, the same access Cezar gives its own Codex tasks. Pass your own `--sandbox`, `--ask-for-approval` or `--profile` option to keep Codex's permission settings instead. A resumed conversation keeps the permissions it started with. In a sandboxed manager, a project rule in `.codex/rules/cezar.rules` still lets the manager's Cezar commands reach the local cockpit. Review the project hook when Codex prompts. The hook restores the manager's role after `/clear`. With the local cockpit running, a message you send from manager chat reaches this terminal, and both surfaces show the reply.
+A new Codex manager starts with full access and no approval prompts, the same access Cezar gives its own Codex tasks. Pass your own `--sandbox`, `--ask-for-approval` or `--profile` option to keep Codex's permission settings instead. A resumed conversation keeps the permissions it started with. In a sandboxed manager, a project rule in `.codex/rules/cezar.rules` still lets the manager's Cezar commands reach the local cockpit. Codex asks you to review the project hooks the first time they appear. Approve them once (see [Plans, notes and questions in the terminal](#plans-notes-and-questions-in-the-terminal)). The session-start hook restores the manager's role after `/clear`. With the local cockpit running, a message you send from manager chat reaches this terminal, and both surfaces show the reply.
 
 Add `eval "$(cezar manager terminal shell)"` to your Bash or Zsh startup file. In the registered project root, start the configured agent by typing `codex`, `opencode` or `claude`. The first eligible launch becomes the project manager. A second ordinary launch opens an independent session. Use `cezar manager terminal open` when you want to join the first session.
 
-Codex prompts you to review its project hook and supports native model, profile, sandbox and approval options. Run `codex --no-alt-screen` to keep the conversation in your shell’s scrollback. The cockpit joins that same manager. OpenCode and Claude enroll when launched with no arguments and the local cockpit is running. Run `cezar manager terminal remove` in the root to opt that project out. Use `cezar manager terminal install` there to opt back in.
+Codex prompts you to review its project hooks and supports native model, profile, sandbox and approval options. Run `codex --no-alt-screen` to keep the conversation in your shell’s scrollback. The cockpit joins that same manager. OpenCode and Claude enroll when launched with no arguments and the local cockpit is running. Run `cezar manager terminal remove` in the root to opt that project out. Use `cezar manager terminal install` there to opt back in.
 
 ### Use manager chat from a shell
 
@@ -96,6 +96,29 @@ Use `/quit` or Ctrl+C to detach. The manager keeps following its tasks and runni
 ### Read the project brief
 
 Open **Project brief** in the project sidebar for the agreed plan and notes from your manager. An unread-note link in manager chat takes you to the same brief. Choose **Mark as read** to acknowledge a note. In the manager terminal or its cockpit chat, enter `Mark note <id> as read` using the ID from the project brief. Asking to see unread notes leaves them unread. Earlier notes and completed plans remain available there. Each task's **Handoff** holds technical details for the next person or agent working on that task.
+
+### Plans, notes and questions in the terminal
+
+In a project terminal, the manager works from plain markdown files in `.ai/cezar/`. Cezar reads them and never writes them. They are ignored by git, so they stay out of your commits.
+
+- **Plans** are `.ai/cezar/plans/<plan-id>.md`. The first line under the title is `Status: draft`, `approved`, `done` or `withdrawn`. The file holds the goal, prerequisites, checkbox steps and the final check. When the manager flips `draft` to `approved`, Cezar makes the plan active. Setting `withdrawn` cancels that plan's workers at the next sync. A plan file that is broken, or missing after approval, is named in the manager's session context, and the plan Cezar already stored stays as it was.
+- **Notes** are `.ai/cezar/notes/<note-id>.md`: a heading and a sentence or two on what changed for you. They appear in **Project brief** like any other note.
+- **Steps** are linked to tasks with `--request-id <plan-id>.<step-id>`. When a linked task finishes, its step shows as awaiting verification. Only the manager checking the box marks it done, after it has verified the result. Each worker's brief includes the plan's path.
+
+The manager always knows its mode. With no approved plan it is told "No plan is approved. You are planning with the client." While a plan is approved it is told it is delivering, and that new work from you goes through intake. It is told at session start, after `/clear` and after context compaction.
+
+Three skills shape this. `client-intake` turns what you bring into a plan, asks as many questions as it needs while you are there, and checks every prerequisite (credentials, access, accounts) before you leave. `escalate-to-client` decides what is worth asking you once you have gone. During delivery the manager is expected to resolve a blocker it can reach itself, and to leave you a note when that changes what you get. `manage-project`, `verify-task-result`, `recover-task` and `manage-harness` cover the rest.
+
+While a plan is approved, two checks push back once per turn. One catches a native question to you. The other catches a turn that ends waiting on you. The manager then gets a message telling it to resolve the blocker itself. If it asks the same thing again in that turn, it goes through. During planning nothing is checked. Every check allows when it cannot read its files or reach the cockpit.
+
+A question that passes the check appears as a card in manager chat and on a paired phone. Answer it in either place and the terminal continues. While a question waits, worker reports and cockpit messages wait too, and reach the session after the answer.
+
+Where the manager's skills come from depends on the agent:
+
+- **Claude Code**: a plugin that lasts only for the session, so they show as `cezar-manager:<name>` and nothing is written to your project. Questions are mirrored through a permission hook.
+- **Codex and OpenCode**: Cezar links them into `.agents/skills` in the project root when you enroll it, and keeps the links out of git. Removing the project's terminal hook removes them. Their descriptions begin "For this project's Cezar manager only", so an ordinary session in the same folder ignores them. An OpenCode worker has these skills hidden.
+
+> **Good to know**: Codex asks you to review the two new project hooks (the question check and the turn-end check) the first time it opens a project that has them. Until you approve them in Codex's hook review, they do not run and nothing is checked. A moved Cezar install changes the hook command and asks again. In Codex, a question reaches the cockpit and phone only in Plan mode. In Default mode Codex has no question tool for you. OpenCode checks questions and sends the manager one follow-up when a turn ends waiting on you, but it does not copy its questions to the cockpit.
 
 ## Where to find it
 

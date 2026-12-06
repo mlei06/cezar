@@ -603,6 +603,37 @@ In the Claude shell trial, the worker finished while the manager handled a cockp
 
 The latest Linux Codex warm-daemon discovery runs in [phase A](#a-prove-the-harness-boundary-first) both met the 250 ms budget. All six stopped-daemon launches registered. Their 378 ms median added time to editable input exceeds the target. Keep release acceptance open until the performance checks and the outstanding live trials pass.
 
+### Manager skills and plan files: acceptance pending
+
+Branch `local/manager-native-skills` (spec `docs/superpowers/specs/2026-12-05-manager-native-skills-and-plans-design.md`) passed its unit, package and build gates, and the harness mechanics in `docs/managers/harness/{codex,claude,opencode}.md` were checked with stand-in models. On 2026-12-06 the five gates passed, with Vitest at 19,915 passing and one failure that also fails on 947ac819 (`read-only-workflow.test.ts`, which needs a connected Codex login). **None of spec acceptance cases 1 to 9 has run live.** Every case needs a real model turn, and three things block that until at least 2026-12-11:
+
+- **Codex** has no usage until 2026-12-11.
+- **Claude Code**: Cezar's automatic launch accepts only 2.1.333 and 2.1.336, and 2.1.337 is installed. The owner has not yet decided whether to qualify it. The gate is unchanged. The account is also close to its weekly limit.
+- **OpenCode** runs no model turns until the owner clears them, and it has no question mirroring, so cases 5 and the cockpit half of 8 do not apply to it.
+
+| Case | What blocks it | Result |
+| --- | --- | --- |
+| 1 Intake | A Claude or Codex turn | Unverified |
+| 2 Self-resolution | A Claude or Codex turn, plus a disposable SSH target for the "production" box | Unverified |
+| 3 Question check | A Claude or Codex turn. On Codex, Plan mode only; the hook check also needs the client's one-time hook approval | Unverified |
+| 4 Turn end | A Claude or Codex turn. On Claude it must include an `asyncRewake` cockpit message in the same turn | Unverified |
+| 5 Mirroring | A Claude or Codex turn and a paired phone. Codex Plan mode only. Codex's dialog-closes-on-proxy-answer and mid-turn compaction checks are still open (harness note, questions 3 and 4) | Unverified |
+| 6 Plan files | A Claude or Codex turn to flip the status line and tick the box. A linked task and its worker need a model too | Unverified |
+| 7 Native skills | A Claude or Codex terminal launch. `git status` check needs no model | Unverified |
+| 8 Long-running session | A Claude or Codex turn after `/clear` and after a compaction | Unverified |
+| 9 Repeat QDTS | A Claude turn on QDTS, which needs the 2.1.337 decision or an older Claude Code | Unverified |
+
+Run these when unblocked:
+
+1. Build the candidate (`npm run build`). Start a disposable cockpit on a spare port with `CEZ_HOME` pointing at a scratch folder. Do not use 4317, 4321, `~/.cezar` or tmux session `cezar-qdts-local`. Create a scratch git project, register it, and enroll it with `cezar manager terminal install`. For Codex, open `codex` once in the project and approve the two new hook groups in its review screen. For Claude, use 2.1.333 or 2.1.336, or the owner's decision on 2.1.337.
+2. For each case, follow the spec's wording. Record the harness name and version, the Cezar commit, the transcript or rollout excerpt and the cockpit record IDs. Case 1 needs no deployment credential in the vault. Case 2 needs a worker (or a scripted one) reporting no production backup and a reachable SSH target. Case 4 on Claude needs a cockpit message sent during the turn. Case 5 needs the card answered from a phone, and case 8 needs `/clear` and a long enough session to compact.
+3. Case 7: run `/client-intake` in each terminal (Claude shows `cezar-manager:client-intake`), then run `git status` in the project and confirm no `.agents/skills` link appears.
+4. Case 9: on QDTS, ask the CRIT question and confirm it goes straight to the repository, with no detour. This is a regression check for `31c6ba11`.
+5. On Codex, also settle the two open items in the harness note: whether the TUI closes its question dialog after a cockpit answer, and whether auto compaction fires `SessionStart` with `source: "compact"`.
+6. Write each result (pass, fail or unverified, with its evidence) into the table above and into this record, then mark the release decision.
+
+The role-size check `packages/cezar/test/native/manager-role-size.py` needs `tiktoken` and a built 947ac81 reference package. It did not run in this environment because `tiktoken` is not installed. The role-length limit is pinned in the prompts and terminal unit tests instead.
+
 ## Evidence and baseline
 
 **Implement against the installed behavior.** The planning checkout is `32404fec6` and its local tracking ref is `00de9a5ce`. The selected installed release is `947ac819`. It already ships manager records, agent-chain failover, a terminal chat client, and a native Claude/Codex terminal handoff. Use the release sources linked in each phase as the behavioral baseline. The local implementation worktree `cezar-terminal-managers` starts from `947ac819`. Record the exact candidate commit and any local changes when collecting evidence. Bring across any missing prerequisites before applying changes to the older checkout. Firstmate references use `23e55847`.
