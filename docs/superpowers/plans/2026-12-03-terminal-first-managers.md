@@ -605,7 +605,7 @@ The latest Linux Codex warm-daemon discovery runs in [phase A](#a-prove-the-harn
 
 ### Manager skills and plan files: acceptance pending
 
-Branch `local/manager-native-skills` (spec `docs/superpowers/specs/2026-12-05-manager-native-skills-and-plans-design.md`) passed its unit, package and build gates, and the harness mechanics in `docs/managers/harness/{codex,claude,opencode}.md` were checked with stand-in models. On 2026-12-06 the five gates passed, with Vitest at 19,915 passing and one failure that also fails on 947ac819 (`read-only-workflow.test.ts`, which needs a connected Codex login). **None of spec acceptance cases 1 to 9 has run live.** Every case needs a real model turn, and three things block that until at least 2026-12-11:
+Branch `local/manager-native-skills` (spec `docs/superpowers/specs/2026-12-05-manager-native-skills-and-plans-design.md`) passed its unit, package and build gates, and the harness mechanics in `docs/managers/harness/{codex,claude,opencode}.md` were checked with stand-in models. On 2026-12-06 four gates passed and `npm test` has one environmental failure (19,915 passing; `read-only-workflow.test.ts` needs a connected Codex login and fails the same way on 947ac819). **None of spec acceptance cases 1 to 9 has run live.** Every case needs a real model turn, and three things block that until at least 2026-12-11:
 
 - **Codex** has no usage until 2026-12-11.
 - **Claude Code**: Cezar's automatic launch accepts only 2.1.333 and 2.1.336, and 2.1.337 is installed. The owner has not yet decided whether to qualify it. The gate is unchanged. The account is also close to its weekly limit.
