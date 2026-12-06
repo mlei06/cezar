@@ -19,6 +19,7 @@ import { claudeCheckpoint } from './claude-registration.ts';
 import { ClaudeTranscript } from './claude-transcript.ts';
 import { interruptClientDelivery } from './terminal-wake.ts';
 import { ClaudeWakeInbox } from './claude-wake.ts';
+import { projectManagerSkills, writeManagerSkillPlugin } from './manager-skills.ts';
 import type { ManagerStore } from './store.ts';
 
 const activeAgent = z.object({ kind: z.string(), pid: z.int(), sessionId: z.string(), cwd: z.string() });
@@ -77,6 +78,7 @@ export class ClaudeScreen {
   private get shim() { return join(this.project.dir, 'terminal', this.generation + '-cez-manager'); }
   private get tokenFile() { return join(this.project.dir, 'terminal', this.generation + '-claude-token'); }
   private get settings() { return join(this.project.dir, 'terminal', this.generation + '-claude-settings.json'); }
+  private get plugin() { return join(this.project.dir, 'terminal', 'claude-plugin'); }
 
   static async open(project: Project, profileEnv: Record<string, string>, origin: string, pid: () => number | undefined, lost: () => void, expectedSession?: string, onChange?: () => void) {
     const screen = new ClaudeScreen(project, profileEnv, pid, onChange);
@@ -104,6 +106,13 @@ export class ClaudeScreen {
       } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
       if (expectedSession && expectedSession !== resume) throw new Error('The saved Claude manager session or account changed before recovery.');
       const args = ['--settings', screen.settings];
+      try {
+        // Refreshed every launch, so a new bundle, an override or a HARNESS change reaches the next session.
+        writeManagerSkillPlugin(screen.plugin, projectManagerSkills(project.root));
+        args.push('--plugin-dir', screen.plugin);
+      } catch (error) {
+        console.warn(`[cezar] manager skills plugin: ${error instanceof Error ? error.message : String(error)}`);
+      }
       if (!agentModelsLocked(project.root)) {
         if (project.manager.model) args.push('--model', project.manager.model);
         if (project.manager.effort) args.push('--effort', project.manager.effort);

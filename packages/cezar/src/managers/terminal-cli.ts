@@ -20,7 +20,8 @@ import { withLifecycleFileLock } from '../worktree-lifecycle/store.ts';
 import { codexDaemonSocket } from './codex-terminal.ts';
 import { attachProjectTerminal } from './terminal-attach.ts';
 import { openCodexTerminalConnection } from './codex-terminal-launch.ts';
-import { managerSkillIndex, managerSkillSources } from './manager-skills.ts';
+import { managerSkillIndex, managerSkillSources, ownLink, projectManagerSkills, provisionManagerSkills, unlinkManagerSkills } from './manager-skills.ts';
+import { excludeFromGit, unexcludeFromGit } from '../skills-remote.ts';
 import { readPlanMode, modeLine } from './plan-mode.ts';
 import { managerSystemPrompt } from './prompts.ts';
 import { ProjectManagerRecords, boundedManagerRecords, managerRecordPointers } from './records.ts';
@@ -92,6 +93,10 @@ export async function configureTerminalHook(root: string, action: 'auto' | 'inst
   return withLifecycleFileLock(path + '.cezar.lock', async () => {
     if (action === 'auto' && existsSync(disabled)) return false;
     if (action === 'remove') atomicWriteJsonSync(disabled, { root });
+    // A blocked skills folder costs the manager its playbooks, not its enrollment.
+    await syncProjectSkills(root, install).catch((error: unknown) => {
+      console.warn(`[cezar] manager skills: ${error instanceof Error ? error.message : String(error)}`);
+    });
     let raw: string;
     try {
       if (!(await lstat(path)).isFile()) throw new Error('The project hooks.json must be a regular file');
@@ -120,9 +125,25 @@ export async function configureTerminalHook(root: string, action: 'auto' | 'inst
   });
 }
 
+// Only .agents/skills: Claude reads a project's .claude/skills even from a worker worktree, so Claude managers get a plugin.
+async function syncProjectSkills(root: string, install: boolean) {
+  const sources = projectManagerSkills(root);
+  if (install) provisionManagerSkills(root, sources, ['.agents/skills']);
+  else unlinkManagerSkills(root);
+  const probe = await promisify(execFile)('git', ['rev-parse', '--show-prefix'], { cwd: root }).catch(() => undefined);
+  if (!probe) return;
+  // info/exclude patterns are relative to the repository top, and the project may sit in a subfolder.
+  const prefix = probe.stdout.trim().replace(/[*?[\\]/g, '\\$&');
+  for (const name of managerSkillSources().keys()) {
+    const path = join(root, '.agents', 'skills', name);
+    const pattern = `/${prefix}.agents/skills/${name}`;
+    if (install && sources.has(name) && ownLink(path) === sources.get(name)) await excludeFromGit(root, pattern);
+    else await unexcludeFromGit(root, pattern);
+  }
+}
+
 export function terminalRole(project: NonNullable<Awaited<ReturnType<typeof terminalProject>>>, toolPath: string) {
-  const skills = managerSkillSources();
-  if (!existsSync(join(project.root, '.ai/cezar/HARNESS'))) skills.delete('manage-harness');
+  const skills = projectManagerSkills(project.root);
   const role = managerSystemPrompt(project.manager, [project.project], '', {
     full: true, terminalTool: shellQuote(toolPath), globalInstructions: project.config.systemPrompt, skillIndex: managerSkillIndex(skills),
   });

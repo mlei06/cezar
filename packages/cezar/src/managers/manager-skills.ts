@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseFrontmatter } from '../skills.ts';
 import { managersDir } from '../paths.ts';
+import { atomicWriteJsonSync } from '../workspace/config.ts';
 
 /**
  * Skills only managers see. Task agents read the machine's global skill folders, so a manager's
@@ -16,6 +17,8 @@ export const BUNDLED_MANAGER_SKILLS_DIR = fileURLToPath(new URL('../../manager-s
 export const userManagerSkillsDir = (): string => join(managersDir(), '..', 'manager-skills');
 
 const TARGETS = ['.claude/skills', '.agents/skills'] as const;
+/** Claude shows plugin skills as `cezar-manager:<name>`. */
+export const MANAGER_PLUGIN_NAME = 'cezar-manager';
 
 // These unmodified copies of release 947ac819 were installed into the user's override directory.
 const previousBundles = new Map([
@@ -61,22 +64,37 @@ export function managerSkillIndex(sources: ReadonlyMap<string, string>): string 
   return entries.join('\n');
 }
 
+/** The manager skills for one project: `manage-harness` only where the project keeps a harness. */
+export function projectManagerSkills(root: string): Map<string, string> {
+  const sources = managerSkillSources();
+  if (!existsSync(join(root, '.ai/cezar/HARNESS'))) sources.delete('manage-harness');
+  return sources;
+}
+
+/** Where a cezar-made skill link points, or undefined for anything else. @internal */
+export const ownLink = (path: string): string | undefined => {
+  try {
+    if (!lstatSync(path).isSymbolicLink()) return undefined;
+    const to = resolve(dirname(path), readlinkSync(path));
+    // Only a link into a manager-skills folder is ours to replace or drop.
+    return /manager-skills/.test(to) ? to : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
 /** Link every manager skill into `workdir`, replacing links cezar made that no longer match. */
-export function provisionManagerSkills(workdir: string, sources: Map<string, string> = managerSkillSources()): string[] {
+export function provisionManagerSkills(
+  workdir: string, sources: Map<string, string> = managerSkillSources(), targets: readonly string[] = TARGETS,
+): string[] {
   const linked: string[] = [];
-  for (const target of TARGETS) {
+  for (const target of targets) {
     const dir = join(workdir, target);
     mkdirSync(dir, { recursive: true });
     for (const name of readdirSync(dir)) {
       const path = join(dir, name);
-      try {
-        if (!lstatSync(path).isSymbolicLink()) continue;
-        const to = resolve(dir, readlinkSync(path));
-        // Only a link into a manager-skills folder is ours to replace or drop.
-        if (/manager-skills/.test(to) && sources.get(name) !== to) rmSync(path, { force: true });
-      } catch {
-        // gone meanwhile
-      }
+      const to = ownLink(path);
+      if (to !== undefined && sources.get(name) !== to) rmSync(path, { force: true });
     }
     for (const [name, source] of sources) {
       const path = join(dir, name);
@@ -90,4 +108,38 @@ export function provisionManagerSkills(workdir: string, sources: Map<string, str
     }
   }
   return linked;
+}
+
+/** Drop the manager skill links cezar made in `workdir`, leaving anything else. Returns their relative paths. */
+export function unlinkManagerSkills(workdir: string): string[] {
+  const removed: string[] = [];
+  for (const target of TARGETS) {
+    let names: string[];
+    try {
+      names = readdirSync(join(workdir, target));
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      const path = join(workdir, target, name);
+      if (ownLink(path) === undefined) continue;
+      rmSync(path, { force: true });
+      removed.push(`${target}/${name}`);
+    }
+  }
+  return removed;
+}
+
+/**
+ * A session-only Claude plugin (`claude --plugin-dir`) holding the manager skills. Claude loads a project's
+ * `.claude/skills` even from a worker worktree below it, so a Claude manager gets its skills this way instead.
+ */
+export function writeManagerSkillPlugin(dir: string, sources: ReadonlyMap<string, string>): void {
+  mkdirSync(join(dir, '.claude-plugin'), { recursive: true });
+  atomicWriteJsonSync(join(dir, '.claude-plugin', 'plugin.json'), { name: MANAGER_PLUGIN_NAME, description: 'Skills for this Cezar manager session.' });
+  const skills = join(dir, 'skills');
+  // Every entry here is ours, so a fresh set of links is simpler than reconciling the old one.
+  rmSync(skills, { recursive: true, force: true });
+  mkdirSync(skills);
+  for (const [name, source] of sources) symlinkSync(source, join(skills, name), process.platform === 'win32' ? 'junction' : 'dir');
 }

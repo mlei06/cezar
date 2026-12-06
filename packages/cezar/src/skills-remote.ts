@@ -503,6 +503,19 @@ export async function excludeFromGit(repoRoot: string, pattern: string): Promise
   }
 }
 
+/** Drop a pattern {@link excludeFromGit} added (non-fatal). */
+export async function unexcludeFromGit(repoRoot: string, pattern: string): Promise<void> {
+  try {
+    const excludePath = await gitExcludePath(repoRoot);
+    const prev = await readFile(excludePath, 'utf8');
+    const lines = prev.split('\n');
+    if (!lines.includes(pattern)) return;
+    await writeFile(excludePath, lines.filter((line) => line !== pattern).join('\n'), 'utf8');
+  } catch {
+    // no exclude file, or no repository
+  }
+}
+
 // ---- in-process cache ----------------------------------------------------------
 
 // Clone attempts are expensive when the network is down (git can hang on

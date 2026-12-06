@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -155,4 +155,50 @@ it('exempts only the manager command from the Codex sandbox and drops the rule w
   await configureTerminalHook(root, 'remove');
   expect(existsSync(codexToolRulesFile(root))).toBe(false);
   expect(() => codexToolRule('/tmp/a"]) , prefix_rule(pattern=["curl')).toThrow();
+});
+
+const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' });
+const isLink = (path: string) => { try { return lstatSync(path).isSymbolicLink(); } catch { return false; } };
+
+it('enrollment links the manager skills and keeps them out of git', async () => {
+  execFileSync('git', ['init', '-q', root]);
+  await configureTerminalHook(root, 'install');
+  expect(isLink(join(root, '.agents', 'skills', 'client-intake'))).toBe(true);
+  // Claude walks above a worker worktree into the project's .claude/skills, so managers get a plugin instead.
+  expect(existsSync(join(root, '.claude', 'skills', 'client-intake'))).toBe(false);
+  expect(existsSync(join(root, '.agents', 'skills', 'manage-harness'))).toBe(false);
+  expect(git(root, 'status', '--porcelain', '--untracked-files=all')).not.toContain('.agents');
+  const exclude = join(root, '.git', 'info', 'exclude');
+  expect(readFileSync(exclude, 'utf8').split('\n')).toContain('/.agents/skills/client-intake');
+
+  mkdirSync(join(root, '.ai', 'cezar'), { recursive: true });
+  writeFileSync(join(root, '.ai', 'cezar', 'HARNESS'), '');
+  await configureTerminalHook(root, 'auto');
+  expect(isLink(join(root, '.agents', 'skills', 'manage-harness'))).toBe(true);
+
+  await configureTerminalHook(root, 'remove');
+  expect(existsSync(join(root, '.agents', 'skills', 'client-intake'))).toBe(false);
+  expect(existsSync(join(root, '.agents', 'skills', 'manage-harness'))).toBe(false);
+  expect(readFileSync(exclude, 'utf8')).not.toContain('skills');
+});
+
+it('a project in a subfolder of a repository excludes its own path', async () => {
+  execFileSync('git', ['init', '-q', home]);
+  await configureTerminalHook(root, 'install');
+  expect(readFileSync(join(home, '.git', 'info', 'exclude'), 'utf8').split('\n')).toContain('/sales project/.agents/skills/client-intake');
+  expect(git(home, 'status', '--porcelain', '--untracked-files=all')).not.toContain('.agents');
+});
+
+it('a user skill with the same name is left alone', async () => {
+  execFileSync('git', ['init', '-q', root]);
+  const own = join(root, '.agents', 'skills', 'client-intake');
+  mkdirSync(own, { recursive: true });
+  writeFileSync(join(own, 'SKILL.md'), '---\nname: client-intake\ndescription: Ours.\n---\n');
+  await configureTerminalHook(root, 'install');
+  expect(isLink(own)).toBe(false);
+  expect(isLink(join(root, '.agents', 'skills', 'recover-task'))).toBe(true);
+  expect(git(root, 'status', '--porcelain', '--untracked-files=all')).toContain('.agents/skills/client-intake/SKILL.md');
+  await configureTerminalHook(root, 'remove');
+  expect(readFileSync(join(own, 'SKILL.md'), 'utf8')).toContain('Ours.');
+  expect(existsSync(join(root, '.agents', 'skills', 'recover-task'))).toBe(false);
 });

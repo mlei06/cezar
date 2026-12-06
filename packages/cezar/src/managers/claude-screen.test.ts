@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -44,6 +44,13 @@ it('requires the current Claude account, foreground session, launch capability a
   const { screen, program } = await ClaudeScreen.open(project, { CLAUDE_CONFIG_DIR: temp }, 'http://127.0.0.1:1', () => 19, () => {});
   active = screen;
   expect(program.args.slice(-4)).toEqual(['--model', 'sonnet', '--effort', 'high']);
+  // Claude walks above a worker worktree, so manager skills come from a session plugin, not the project root.
+  const plugin = program.args[program.args.indexOf('--plugin-dir') + 1]!;
+  expect(plugin).toBe(join(project.dir, 'terminal', 'claude-plugin'));
+  expect(JSON.parse(await readFile(join(plugin, '.claude-plugin', 'plugin.json'), 'utf8'))).toHaveProperty('name', 'cezar-manager');
+  expect((await lstat(join(plugin, 'skills', 'client-intake'))).isSymbolicLink()).toBe(true);
+  expect(await readFile(join(plugin, 'skills', 'client-intake', 'SKILL.md'), 'utf8')).toContain('name: client-intake');
+  await expect(lstat(join(plugin, 'skills', 'manage-harness'))).rejects.toThrow();
   const generation = screen.generation;
   const token = await readFile(join(project.dir, 'terminal', generation + '-claude-token'), 'utf8');
   const call = (input: ClaudeBridgeRequest, capability = token) => screen.handle(input, capability, store, m => { store.persistMessage(id, m); });
