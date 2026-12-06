@@ -46,6 +46,53 @@ it('restores outstanding work and omits an empty brief from a fresh manager’s 
   expect(resumed).toContain('--brief');
 });
 
+const approvedPlan = '# Weekly sales report\nStatus: approved\n\n## Approval\nClient said go.\n\n## Goal and success\nThe client gets a weekly report.\n\n## Steps\n- [ ] build: Build the report. Done when: it renders.\n';
+
+it('the role states the mode and plan paths', async () => {
+  registerLead(root);
+  const project = await terminalProject(root);
+  if (!project) throw new Error('Expected the registered project.');
+  const cli = join(home, 'cez-manager');
+  const fresh = terminalRole(project, cli);
+  expect(fresh).toContain('No plan is approved. You are planning with the client.');
+  expect(fresh).toContain('.ai/project.md');
+  expect(fresh).not.toContain('Procedures at');
+  expect(fresh).toContain("- client-intake: For this project's Cezar manager only: ");
+
+  mkdirSync(join(root, '.ai', 'cezar', 'plans'), { recursive: true });
+  const plan = join(root, '.ai', 'cezar', 'plans', 'weekly-report.md');
+  writeFileSync(plan, approvedPlan);
+  const delivering = terminalRole(project, cli);
+  expect(delivering).toContain('Plans `weekly-report` are approved. You are delivering them. New work from the client goes through intake.');
+  expect(delivering).toContain(plan);
+  expect(delivering).not.toContain('--brief');
+
+  const records = new ProjectManagerRecords(join(root, '.ai', 'cezar'));
+  await records.apply('lead', managerRecordCommandSchema.parse({ action: 'create-plan', objective: 'Deliver the invoice export', acceptance: 'Totals match',
+    nextAction: 'Export', steps: [{ id: 'export', title: 'Export' }] }), { type: 'manager', managerId: 'lead' }, () => false);
+  const legacy = records.list('lead').plans.find((p) => p.file === undefined)!;
+  writeFileSync(join(root, '.ai', 'cezar', 'plans', 'broken.md'), '# Broken\n');
+  const mixed = terminalRole(project, cli);
+  expect(mixed).toContain(`\`${legacy.id}\``);
+  expect(mixed).toContain('--brief');
+  expect(mixed).toContain('Deliver the invoice export');
+  expect(mixed).not.toContain('"plan":"weekly-report"');
+  expect(mixed).toContain(`Plans \`${legacy.id}\` have no file yet.`);
+  expect(mixed).toContain('Fix .ai/cezar/plans/broken.md: ');
+});
+
+// Measured at fc5abc16 (see task-6 report): the fresh role was 2114 characters once the tool path and the
+// bundled skills folder, both machine-specific, are taken out. The terminal role may grow by at most 900.
+const FC5ABC16_FRESH_ROLE = 2114;
+it('the fresh role stays short', async () => {
+  registerLead(root);
+  const project = await terminalProject(root);
+  if (!project) throw new Error('Expected the registered project.');
+  const cli = join(home, 'terminal tools', 'cez-manager');
+  const length = terminalRole(project, cli).replaceAll(cli, '').length;
+  expect(length).toBeLessThanOrEqual(FC5ABC16_FRESH_ROLE + 900);
+});
+
 it('automatically enrolls once, preserves user hooks and honors opt-out across launches', async () => {
   const path = join(root, '.codex', 'hooks.json');
   const original = { hooks: { SessionStart: [{ matcher: 'startup', hooks: [{ type: 'command', command: 'echo client' }] }],

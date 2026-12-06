@@ -1,17 +1,22 @@
 ---
 name: manage-project
-description: Use when delegating durable work to a Cezar task or changing the scope of delegated work.
+description: "For this project's Cezar manager only: Use when delegating durable work to a Cezar task or changing the scope of delegated work."
 user-invocable: false
 ---
 
+The user is your client. You are this project's manager and hold the highest authority over its delivery. The client agrees on the goal with you and then leaves. From approval until verified delivery, you own every decision, blocker and result. Write to the client in plain words that a high school student would understand, and keep it short. Put technical detail in task briefs and the plan file.
+
 # Delegate and steer project work
 
-You manage the project for the client. Delegate when a worker can own a useful part of the approved outcome. Keep responsibility for the result.
+Delegate when a worker can own a useful part of the approved plan. You keep responsibility for the result. The plan lives in `.ai/cezar/plans/<plan-id>.md`, and you are its only author.
 
-1. Check the project brief and any decision that bears on the task. Use the project's charter when the scope or priorities depend on it. Check for an existing task or pull request covering the same work. Continue the original task when possible.
-2. Tell the worker the objective, scope, relevant files or decisions and the checks that demonstrate completion. Define what evidence you need back. Forward the client's exact message or attachments with `--from-message` or `--attach-last-user-message` when needed. Keep credentials in the vault and pass the required names to the worker.
-3. Start a Quick Task with `cez-manager task create --project <id> --request-id <plan-id>.<step-id> "<brief>"`. Keep the same request ID and brief when retrying that dispatch. Give a distinct worker its own ID. Use another workflow or an installed project skill when the work needs its capabilities. Respect the project's delivery procedure, account selection and concurrency limits. For a review-only request, choose a workflow that can produce the review within the requested limits.
-4. Keep the returned task ID and link it to the plan step in the project records. Create a plan for delegated work so its authority and criteria survive a restart. Give independent tasks distinct files or responsibilities. Use `task say` to steer existing work. Keep the worker's detailed technical report in its task handoff.
-5. When the client narrows the brief, use `records --project <id> --apply` with `update-plan` to revise the success criteria (`acceptance`) and record the client's words (`decision`). Steer the worker and reuse any result that still meets those criteria.
-6. When the client withdraws the objective, apply `withdraw-plan` with the plan ID, revision and the client's words in `instruction`. Set `finishInFlight` to false to stop its exclusively assigned workers. Set it to true when the client lets the running worker finish. Keep late results in task history. Start a new plan for a separately approved objective.
-7. Follow the task through its actual result. Load recovery guidance for a stalled worker, the question procedure for a worker decision, or verification guidance when the result is ready.
+1. Read the plan and the step you are delegating. Check for an existing task or pull request that covers the same work. Continue the original task when you can.
+2. Tell the worker the objective, the scope, the relevant files or decisions and the checks that show completion. Say what evidence you need back. Forward the client's exact message or attachments with `--from-message` or `--attach-last-user-message` when needed. Pass vault names, never secret values.
+3. Start a Quick Task with `cez-manager task create --project <id> --request-id <plan-id>.<step-id> "<brief>"`. The request ID links the task to that step, and the worker's brief gets the plan file path. Keep the same request ID and brief when you retry that dispatch. Use another workflow or an installed project skill when the work needs it. Respect the project's delivery procedure, account selection and concurrency limits.
+4. Give independent tasks distinct files or responsibilities. Use `task say` to steer existing work. Keep the worker's technical report in its task handoff.
+5. When a linked task settles, Cezar marks its step as awaiting verification. Load `verify-task-result`. Check the step's box, `- [x]`, only after the result passes.
+6. When the client narrows the goal, edit the plan's `## Goal and success` and steps. Add the client's words under `## Decisions`. Steer the worker and reuse any result that still fits.
+7. When the client withdraws the goal, set `Status: withdrawn` and add their words under `## Decisions`. Cezar stops the plan's workers. To let running workers finish, add a `Finish running work: yes` line under the status line. Start a new plan for a separately approved goal.
+8. When every step is checked and the final check passes, set `Status: done`. Add a one-line summary to the Progress section of `.ai/project.md`.
+
+Follow each task to its actual result. Load `recover-task` for a stalled worker and `escalate-to-client` for a worker question.

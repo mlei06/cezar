@@ -21,6 +21,7 @@ import { codexDaemonSocket } from './codex-terminal.ts';
 import { attachProjectTerminal } from './terminal-attach.ts';
 import { openCodexTerminalConnection } from './codex-terminal-launch.ts';
 import { managerSkillIndex, managerSkillSources } from './manager-skills.ts';
+import { readPlanMode, modeLine } from './plan-mode.ts';
 import { managerSystemPrompt } from './prompts.ts';
 import { ProjectManagerRecords, boundedManagerRecords, managerRecordPointers } from './records.ts';
 import { ManagerStore } from './store.ts';
@@ -123,14 +124,24 @@ export function terminalRole(project: NonNullable<Awaited<ReturnType<typeof term
   const skills = managerSkillSources();
   if (!existsSync(join(project.root, '.ai/cezar/HARNESS'))) skills.delete('manage-harness');
   const role = managerSystemPrompt(project.manager, [project.project], '', {
-    full: true, terminalTool: shellQuote(toolPath), globalInstructions: project.config.systemPrompt, skillIndex: managerSkillIndex(skills, true),
+    full: true, terminalTool: shellQuote(toolPath), globalInstructions: project.config.systemPrompt, skillIndex: managerSkillIndex(skills),
   });
-  const records = new ProjectManagerRecords(join(project.root, '.ai', 'cezar')).list(project.manager.id);
-  const pointers = managerRecordPointers(project.project.id, records);
-  if (!pointers.length) return role;
+  const dataDir = join(project.root, '.ai', 'cezar');
+  const mode = readPlanMode(dataDir, project.manager.id);
+  const filed = mode.approved.filter((id) => !mode.jsonOnly.includes(id));
+  const session = ['The project charter is .ai/project.md.', modeLine(mode),
+    ...filed.map((id) => `Plan \`${id}\` is at ${join(dataDir, 'plans', `${id}.md`)}.`),
+    ...(mode.jsonOnly.length ? [`Plans ${mode.jsonOnly.map((id) => `\`${id}\``).join(', ')} have no file yet. Write each one to .ai/cezar/plans/<plan-id>.md.`] : []),
+    ...mode.problems.map((problem) => `Fix .ai/cezar/${problem.file}: ${problem.error}.`)].join('\n');
+  // File-backed records are read from their files; only JSON-only ones need the brief.
+  const records = new ProjectManagerRecords(dataDir).list(project.manager.id);
+  const pointers = managerRecordPointers(project.project.id, {
+    plans: records.plans.filter((plan) => plan.file === undefined), notes: records.notes.filter((note) => note.file === undefined),
+  });
+  if (!pointers.length) return `${role}\n\n${session}`;
   const brief = `To recover the commitments below, use records --project ${shellQuote(project.project.id)} --brief.`;
   const { included, omitted } = boundedManagerRecords(pointers);
-  return [role, brief, ...included, ...(omitted ? [`${omitted} more records in the project brief.`] : [])].join('\n');
+  return [`${role}\n\n${session}`, brief, ...included, ...(omitted ? [`${omitted} more records in the project brief.`] : [])].join('\n');
 }
 
 export async function writeTerminalTool(project: NonNullable<Awaited<ReturnType<typeof terminalProject>>>, generation: string) {
@@ -159,6 +170,8 @@ async function emitContext() {
   if (!project) return;
   const owner = liveTerminalOwner(project.dir);
   if (!owner || owner.root !== project.root || owner.threadId !== event.data.session_id) return;
+  // Bring records.json up to date with the plan files; a failed sync still leaves the files readable.
+  await new ProjectManagerRecords(join(project.root, '.ai', 'cezar')).syncFiles().catch(() => undefined);
   const additionalContext = terminalRole(project, join(project.dir, 'terminal', owner.generation + '-cez-manager'));
   process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext } }));
 }

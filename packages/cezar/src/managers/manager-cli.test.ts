@@ -106,6 +106,14 @@ describe('cez manager', () => {
     expect(calls).toEqual([]);
   });
 
+  it('opens the intake procedure and lists the procedures for an unknown name', async () => {
+    const { run, logs, errors } = harness();
+    expect(await run('guide', 'client-intake')).toBe(0);
+    expect(logs[0]).toContain('name: client-intake');
+    expect(await run('guide', 'resolve-task-question')).toBe(1);
+    expect(errors.join('\n')).toMatch(/unknown manager procedure: resolve-task-question\. Procedures: .*client-intake, escalate-to-client/);
+  });
+
   it('lists registered projects through the read-only manager endpoint', async () => {
     const { run, calls, logs } = harness();
     expect(await run('projects', '--all', '--json')).toBe(0);

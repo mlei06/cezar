@@ -1,6 +1,7 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import type { Manager, ManagerAttentionItem, ManagerSnapshot } from '@open-mercato/cezar-contract';
-import { MANAGER_GLOBAL_INSTRUCTIONS_HEADING, MANAGER_QUIET, managerSystemPrompt, watchPrompt } from './prompts.ts';
+import { MANAGER_FRAMING, MANAGER_GLOBAL_INSTRUCTIONS_HEADING, MANAGER_QUIET, managerSystemPrompt, watchPrompt } from './prompts.ts';
 
 const manager = (instructions: string): Manager => ({
   id: 'm', name: 'Self-assessment Manager', instructions, avatar: 0, projects: 'all', cronMinutes: 15, jobs: [],
@@ -65,5 +66,27 @@ describe('managerSystemPrompt and the manager goal', () => {
     expect(MANAGER_GLOBAL_INSTRUCTIONS_HEADING).toContain('approval card');
     expect(MANAGER_GLOBAL_INSTRUCTIONS_HEADING).toContain('read-only projects stay read-only');
     expect(MANAGER_GLOBAL_INSTRUCTIONS_HEADING).toContain('is still data');
+  });
+
+  it('background prompts are unchanged', () => {
+    // Generated from managerSystemPrompt at 0ee7a687, before the terminal-only text landed.
+    const cases = JSON.parse(readFileSync(new URL('./__fixtures__/background-manager-prompts.json', import.meta.url), 'utf8')) as Array<{
+      name: string; manager: Manager; projects: Array<{ id: string; name: string }>; connectors: string; options: { full: true }; expected: string;
+    }>;
+    expect(cases.length).toBeGreaterThan(0);
+    for (const c of cases) expect(managerSystemPrompt(c.manager, c.projects, c.connectors, c.options), c.name).toBe(c.expected);
+  });
+
+  it('opens the terminal role with the framing and points plan bookkeeping at files', () => {
+    const prompt = managerSystemPrompt(manager(''), [{ id: 'alpha', name: 'Alpha' }], '', { full: true, terminalTool: '/t/cez-manager' });
+    expect(prompt.startsWith(MANAGER_FRAMING)).toBe(true);
+    expect(prompt).toContain('.ai/cezar/plans/<plan-id>.md');
+    expect(prompt).toContain('.ai/cezar/notes/<note-id>.md');
+    expect(prompt).toContain('wait-for-credential');
+    expect(prompt).toContain('retry-connection');
+    expect(prompt).toContain('/t/cez-manager');
+    expect(prompt).toContain('guide <name>');
+    expect(prompt).not.toContain('create-note');
+    expect(prompt).not.toContain('withdraw-plan');
   });
 });

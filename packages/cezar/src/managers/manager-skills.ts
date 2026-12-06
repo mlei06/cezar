@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseFrontmatter } from '../skills.ts';
 import { managersDir } from '../paths.ts';
@@ -46,25 +46,17 @@ export function managerSkillSources(dirs: readonly string[] = [BUNDLED_MANAGER_S
 }
 
 /** Only the installed trigger reaches the standing instructions. The body is opened on demand. */
-export function managerSkillIndex(sources: ReadonlyMap<string, string>, includePaths = false): string {
-  const groups = new Map<string, string[]>();
+export function managerSkillIndex(sources: ReadonlyMap<string, string>): string {
+  const entries: string[] = [];
   for (const [name, dir] of sources) {
     try {
       const { frontmatter } = parseFrontmatter(readFileSync(join(dir, 'SKILL.md'), 'utf8'));
       const description = frontmatter.description;
       if (typeof description !== 'string' || !description.trim()) continue;
-      const parent = includePaths ? dirname(dir) : '';
-      const group = groups.get(parent) ?? [];
-      group.push(`- ${name}: ${description.trim().replace(/\s+/g, ' ')}`);
-      groups.set(parent, group);
+      entries.push(`- ${name}: ${description.trim().replace(/\s+/g, ' ')}`);
     } catch {
       // A missing override can be repaired without preventing the other skills from loading.
     }
-  }
-  const entries = [];
-  for (const [parent, skills] of groups) {
-    if (parent) entries.push(`Procedures at ${join(parent, '<name>', 'SKILL.md')}:`);
-    entries.push(...skills);
   }
   return entries.join('\n');
 }

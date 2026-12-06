@@ -1028,8 +1028,9 @@ export async function runManagerCommand(
         const { positionals } = parse('guide', rest, {}, true);
         if (positionals.length > 1) fail('usage: cez manager guide [name]');
         const name = positionals[0] ?? 'manage-project';
-        const guide = managerSkillSources().get(name);
-        if (!guide) fail(`unknown manager procedure: ${name}`);
+        const sources = managerSkillSources();
+        const guide = sources.get(name);
+        if (!guide) fail(`unknown manager procedure: ${name}. Procedures: ${[...sources.keys()].sort().join(', ')}`);
         io.log(await readFile(join(guide, 'SKILL.md'), 'utf8'));
         return 0;
       }
