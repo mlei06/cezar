@@ -10,13 +10,13 @@ A terminal manager runs in a real Claude, Codex or OpenCode terminal, but the co
 
 - **Chat | Terminal** tabs in the manager header. The selected tab fills the main column, full height, and the Watching panel stays on the right.
 - A docked bottom panel holding a **plain shell in the manager's project folder**, open under either tab, resizable and collapsible.
-- No pop-up for the manager terminal.
+- No pop-up for the manager terminal on desktop.
 
 ## Non-goals and anti-goals
 
 - No side-by-side split of chat and the manager terminal. Both show the same conversation, so a split shows everything twice in two cramped halves.
 - The docked shell is never the manager's own session. Typing there must never enter the manager's conversation.
-- No change on phones and in the Cezar shell: chat only, no tabs, no dock, as today.
+- No change on phones and in the Cezar shell: no tabs and no dock. They keep today's **Manager terminal** button, which opens the pop-up only when tapped.
 - No change to how messages reach the terminal, or to the chat-runner managers that have no terminal.
 
 ## Approaches considered
@@ -43,7 +43,7 @@ A terminal manager runs in a real Claude, Codex or OpenCode terminal, but the co
 - *My call:* the dock's open state and height are remembered per manager in local storage, and it starts closed.
 - The dock is hidden when the cockpit's terminal capability is off.
 
-**Removed.** The manager terminal dialog and its header icon button.
+**Removed on desktop.** The manager terminal pop-up and its header icon button. Phones keep both.
 
 ## Left to the builder
 
