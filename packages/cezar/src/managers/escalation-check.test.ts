@@ -184,6 +184,13 @@ describe('waitsOnClient', () => {
     ['Done. Let me know if you need further changes.', false],
     ['The parser now uses the `?`', false],
     ['Let me know whether to use eu-west-1 or us-east-1.', true],
+    // Live Claude run 2026-12-06: the question sat above the options and the last paragraph asked for a reply.
+    ['Should I use the offline or online migration for 2.3?\n\n- **Offline:** pauses 2 minutes.\n\nThe plan is approved. Production is still on 2.2. Reply "offline" or "online" and I\'ll run the upgrade and check it.', true],
+    ['Reply "yes" and I will deploy.', true],
+    ['Backup verified. Tell me which window to use.', true],
+    ['Answer with the region and I start.', true],
+    ['Tell me if you need anything else.', false],
+    ['The worker will reply when the build finishes.', false],
     ['', false],
     [undefined, false],
   ])('%j -> %s', (text, expected) => {

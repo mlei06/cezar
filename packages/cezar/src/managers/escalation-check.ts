@@ -81,6 +81,8 @@ const ASKS_CLIENT = /\b(please|could you|can you|would you|will you|need you to|
 const CLIENT_ACTION = /\b(provide|confirm|approve|choose|decide|pick|share|send)\b/i;
 // "Let me know if you want more" closes a finished delivery, so only a decision frame counts.
 const LET_ME_KNOW = /\blet me know (?:which|whether|what|where|when|how)\b/i;
+// A sentence that opens by asking for the client's reply ("Reply "offline" or "online" and I'll run it").
+const REPLY_TO_ME = /(?:^|[.!:]\s+)(?:just\s+|please\s+)?(?:reply|respond|answer\b|tell me (?:which|whether|what|where|when|how)\b)/i;
 
 /** True when the last paragraph asks the client something or asks them to act. */
 export function waitsOnClient(text: string | undefined): boolean {
@@ -89,5 +91,5 @@ export function waitsOnClient(text: string | undefined): boolean {
   if (last === undefined) return false;
   // Closing quotes, brackets and emphasis can follow the question mark; a backtick means a literal `?`.
   if (/\?[\s"')\]*_]*$/.test(last)) return true;
-  return LET_ME_KNOW.test(last) || (ASKS_CLIENT.test(last) && CLIENT_ACTION.test(last));
+  return LET_ME_KNOW.test(last) || REPLY_TO_ME.test(last) || (ASKS_CLIENT.test(last) && CLIENT_ACTION.test(last));
 }
