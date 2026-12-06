@@ -757,6 +757,8 @@ export class ManagerEngine {
   private discoverPlanWaits = true;
   private readonly syncingTerminals = new Set<string>();
   private readonly pendingTerminalChanges = new Set<string>();
+  private readonly runningPlanSyncs = new Map<string, Promise<void>>();
+  private readonly queuedPlanSyncs = new Map<string, Promise<void>>();
   private readonly codexTurnWatches = new Map<string, { generation: string; watcher: FSWatcher }>();
   /** Codex terminal questions mirrored as cards, per manager and native request ID. Lost on restart, like their cards. */
   private readonly terminalQuestions = new Map<string, Map<string, TerminalQuestion>>();
@@ -1700,9 +1702,32 @@ export class ManagerEngine {
     if (openCode) return { ...openCode, runner: 'opencode' as const };
   }
 
+  /** Sync this manager's plan files, ending a file-withdrawn plan's workers. A hook process syncs without cancelling,
+   *  so on an idle project the terminal's turn end is what stops them. Calls while one runs share one more pass. */
+  syncManagerPlans(id: string): Promise<void> {
+    const queued = this.queuedPlanSyncs.get(id);
+    if (queued) return queued;
+    const run: Promise<void> = (this.runningPlanSyncs.get(id) ?? Promise.resolve()).catch(() => undefined).then(async () => {
+      this.queuedPlanSyncs.delete(id);
+      this.runningPlanSyncs.set(id, run);
+      const manager = this.deps.store.get(id);
+      if (!manager || this.disposed) return;
+      for (const source of await this.sources(manager)) {
+        if (source.available) await this.syncPlanFiles(source.id, this.projectRecords(source), () => source.runs());
+      }
+    }).finally(() => { if (this.runningPlanSyncs.get(id) === run) this.runningPlanSyncs.delete(id); });
+    this.queuedPlanSyncs.set(id, run);
+    this.settling.add(run);
+    void run.catch(() => undefined).finally(() => this.settling.delete(run));
+    return run;
+  }
+
   /** A native turn changed. The regular sync still verifies the owner and projects durable messages. */
   terminalChanged(id: string): void {
     if (this.disposed) return;
+    void this.syncManagerPlans(id).catch((error: unknown) => {
+      console.warn(`[cezar] manager ${id} plan files: ${error instanceof Error ? error.message : String(error)}`);
+    });
     if (this.syncingTerminals.has(id)) {
       this.pendingTerminalChanges.add(id);
       return;

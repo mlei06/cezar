@@ -242,3 +242,18 @@ it('a file withdrawal stored by another writer still cancels at the next engine 
   await engine.changeRecord(id, 'alpha', managerRecordCommandSchema.parse({ action: 'create-note', title: 'Later', body: 'Another note.' }));
   expect(requests.filter((call) => call.path.endsWith('/cancel')).map((call) => call.path)).toEqual(['/api/v1/p/alpha/runs/new-run/cancel']);
 });
+
+it('a file withdrawal on an idle project cancels at the next terminal turn end', async () => {
+  writePlan('a', plan('approved'));
+  const engine = makeEngine();
+  const id = await lead(engine);
+  await engine.createTask(id, { projectId: 'alpha', requestId: 'a.s1', task: 'Build the report' });
+  runs = [worker(id)];
+  writePlan('a', plan('withdrawn', 'Finish running work: no\n'));
+  // A hook process syncs the files but cannot cancel; no task event follows on an idle project.
+  await new ProjectManagerRecords(dataDir).syncFiles();
+  expect(requests.filter((call) => call.path.endsWith('/cancel'))).toEqual([]);
+  engine.terminalChanged(id);
+  await vi.waitFor(() => expect(requests.filter((call) => call.path.endsWith('/cancel')).map((call) => call.path))
+    .toEqual(['/api/v1/p/alpha/runs/new-run/cancel']));
+});

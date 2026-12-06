@@ -10658,7 +10658,7 @@ export function createAppParts(deps: ServerDeps) {
       let pty: string | undefined;
       const { screen, program } = await ClaudeScreen.open(project, profile.env, origin,
         () => pty ? terminalSessions.livePid(pty) : undefined, () => { if (pty) terminalSessions.kill(pty); }, resume?.sessionId ?? previousClaude,
-        () => { if (pty) managerEngine.terminalChanged(id); });
+        () => { if (pty) managerEngine.terminalChanged(id); }, () => managerEngine.syncManagerPlans(id));
       try {
         const result = await terminalSessions.create({ runId, cwd: root, label: 'Project manager · Claude (experimental)', program,
           env: { ...profile.env, CLAUDECODE: '', CLAUDE_CODE_SESSION_ID: '', CEZ_MANAGER_ID: '', CEZ_TASK_ID: '', CEZ_RUN_ID: '' } });

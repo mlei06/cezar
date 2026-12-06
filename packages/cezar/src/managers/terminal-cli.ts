@@ -230,11 +230,13 @@ async function checkHook(kind: 'pretool' | 'stop'): Promise<HookReply> {
 
 type HookCheck = { kind: 'question'; turnKey: string } | { kind: 'turnEnd'; turnKey: string; lastMessage?: string; continued?: boolean };
 
-/** The question or turn-end check for a manager terminal, from local files. Every harness shares one budget per turn. */
-export async function managerHookCheck(project: { root: string; dir: string; manager: { id: string } }, check: HookCheck): Promise<CheckDecision> {
+/** The question or turn-end check for a manager terminal, from local files. Every harness shares one budget per turn.
+ *  Inside the cockpit, `syncPlans` is the engine's sync, which also stops a file-withdrawn plan's workers. */
+export async function managerHookCheck(project: { root: string; dir: string; manager: { id: string } }, check: HookCheck,
+  syncPlans?: () => Promise<unknown>): Promise<CheckDecision> {
   try {
     const dataDir = join(project.root, '.ai', 'cezar');
-    await new ProjectManagerRecords(dataDir).syncFiles().catch(() => undefined);
+    await (syncPlans ?? (() => new ProjectManagerRecords(dataDir).syncFiles()))().catch(() => undefined);
     const input = { dataDir, managerId: project.manager.id, stateDir: join(project.dir, 'terminal', 'escalation'), turnKey: check.turnKey };
     return check.kind === 'question' ? questionCheck(input) : turnEndCheck({ ...input, lastMessage: check.lastMessage, continued: check.continued });
   } catch {

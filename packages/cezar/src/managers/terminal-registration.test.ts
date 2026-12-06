@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { managerRecordCommandSchema } from '@open-mercato/cezar-contract';
 import { attachProjectTerminal } from './terminal-attach.ts';
-import { configureTerminalHook, terminalProject, terminalRole, writeCodexToolRule } from './terminal-cli.ts';
+import { configureTerminalHook, managerHookCheck, terminalProject, terminalRole, writeCodexToolRule } from './terminal-cli.ts';
 import { codexToolRule, codexToolRulesFile, hasTerminalHook } from './terminal-hook.ts';
 import { ProjectManagerRecords } from './records.ts';
 import { ManagerStore } from './store.ts';
@@ -201,4 +201,15 @@ it('a user skill with the same name is left alone', async () => {
   await configureTerminalHook(root, 'remove');
   expect(readFileSync(join(own, 'SKILL.md'), 'utf8')).toContain('Ours.');
   expect(existsSync(join(root, '.agents', 'skills', 'recover-task'))).toBe(false);
+});
+
+it("a turn-end check runs the cockpit's cancelling plan sync when it has one", async () => {
+  registerLead(root);
+  const project = await terminalProject(root);
+  if (!project) throw new Error('Fixture project was not registered');
+  const sync = vi.fn(async () => undefined);
+  expect(await managerHookCheck(project, { kind: 'turnEnd', turnKey: 'turn-1', lastMessage: 'Done.' }, sync)).toMatchObject({ allow: true });
+  expect(sync).toHaveBeenCalledTimes(1);
+  // A failed sync still leaves the check to run on the files.
+  expect(await managerHookCheck(project, { kind: 'turnEnd', turnKey: 'turn-2' }, async () => { throw new Error('busy'); })).toMatchObject({ allow: true });
 });

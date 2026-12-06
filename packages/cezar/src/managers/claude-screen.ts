@@ -103,7 +103,8 @@ export class ClaudeScreen {
   private release?: () => void;
   /** Open terminal questions by session and questions, so PermissionRequest and PostToolUse find the card PreToolUse passed. */
   private questions = new Map<string, string>();
-  private constructor(private project: Project, private profileEnv: Record<string, string>, private pid: () => number | undefined, private onChange?: () => void) {
+  private constructor(private project: Project, private profileEnv: Record<string, string>, private pid: () => number | undefined, private onChange?: () => void,
+    private syncPlans?: () => Promise<unknown>) {
     this.account = profileEnv.CLAUDE_CONFIG_DIR || process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude');
     this.binding = 'claude:' + createHash('sha256').update(JSON.stringify([
       project.project.id, project.root, project.manager.agentProfile ?? '',
@@ -118,8 +119,9 @@ export class ClaudeScreen {
   private get settings() { return join(this.project.dir, 'terminal', this.generation + '-claude-settings.json'); }
   private get plugin() { return join(this.project.dir, 'terminal', 'claude-plugin'); }
 
-  static async open(project: Project, profileEnv: Record<string, string>, origin: string, pid: () => number | undefined, lost: () => void, expectedSession?: string, onChange?: () => void) {
-    const screen = new ClaudeScreen(project, profileEnv, pid, onChange);
+  static async open(project: Project, profileEnv: Record<string, string>, origin: string, pid: () => number | undefined, lost: () => void, expectedSession?: string, onChange?: () => void,
+    syncPlans?: () => Promise<unknown>) {
+    const screen = new ClaudeScreen(project, profileEnv, pid, onChange, syncPlans);
     screen.release = takeManagerLease(project.dir, () => { lost(); void screen.close(); });
     try {
       await mkdir(join(project.dir, 'terminal'), { mode: 0o700, recursive: true });
@@ -352,7 +354,7 @@ export class ClaudeScreen {
     if (input.action === 'stop') {
       const same = () => current() && this.session === input.session;
       if (input.turnKey) {
-        const decision = await managerHookCheck(this.project, { kind: 'turnEnd', turnKey: input.turnKey, lastMessage: input.text });
+        const decision = await managerHookCheck(this.project, { kind: 'turnEnd', turnKey: input.turnKey, lastMessage: input.text }, this.syncPlans);
         if (!same()) return;
         // A pushed-back turn continues: its reply, wake and awaited answer stay open until the stop that ends it.
         if (!decision.allow) return { deny: decision.reason };
