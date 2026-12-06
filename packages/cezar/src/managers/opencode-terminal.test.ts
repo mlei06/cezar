@@ -227,6 +227,19 @@ if (op === 'session.create' || op === 'session.get') {
     } finally { await terminal.close(); vi.unstubAllEnvs(); }
   });
 
+  it('keeps admitting prompts when an OpenCode release lacks the question or idle hooks', async () => {
+    const registered: string[] = [];
+    const missing = async (name: string) => { throw new Error(`unknown hook ${name}`); };
+    await expect(managerSessionHook('/nonexistent/opencode-reset-socket.json').setup({
+      session: { hook: async (name: string) => { if (name !== 'prompt') return missing(name); registered.push(name); }, synthetic: vi.fn() },
+      tool: { hook: missing },
+    } as never)).resolves.toBeUndefined();
+    expect(registered).toEqual(['prompt']);
+    await expect(managerSessionHook('/nonexistent/opencode-reset-socket.json').setup({
+      session: { hook: async (name: string) => { registered.push(name); }, synthetic: vi.fn() },
+    } as never)).resolves.toBeUndefined();
+  });
+
   it('refuses an unrelated session returned on resume', async () => {
     await expect(prepareOpenCodeTerminal({ ...await fixture(), resume: 'ses_previous' })).rejects.toThrow('different saved session');
   });

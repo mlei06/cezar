@@ -55,18 +55,20 @@ export function managerSessionHook(pointer: string) {
         catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; }
         await notifyOpenCodeManager(address, sessionID, messageID);
       });
+      // The question and idle hooks are newer OpenCode events. Without them the manager loses only these checks, never prompt admission.
+      const optional = async (register: () => Promise<void>) => { try { await register(); } catch { /* not supported by this OpenCode */ } };
       // A throw here fails the tool call, and OpenCode hands the message to the model as the tool error.
-      await ctx.tool.hook('execute.before', async ({ tool, sessionID }) => {
+      await optional(() => ctx.tool.hook('execute.before', async ({ tool, sessionID }) => {
         if (tool !== 'question') return;
         const reason = await checkOpenCodeManager(pointer, sessionID, 'question');
         if (reason) throw new Error(reason);
-      });
+      }));
       // OpenCode cannot block a turn end. A synthetic message added while idle resumes the same execution instead.
-      await ctx.session.hook('experimental.idle', async ({ sessionID, background }) => {
+      await optional(() => ctx.session.hook('experimental.idle', async ({ sessionID, background }) => {
         if (background?.length) return;
         const reason = await checkOpenCodeManager(pointer, sessionID, 'idle');
         if (reason) await ctx.session.synthetic({ sessionID, text: reason }).catch(() => undefined);
-      });
+      }));
     },
   };
 }
