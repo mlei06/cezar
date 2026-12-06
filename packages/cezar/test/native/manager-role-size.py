@@ -44,5 +44,7 @@ if __name__ == '__main__':
         roles = json.loads(subprocess.check_output(command, env={**os.environ, 'CEZ_HOME': root, 'HOME': root}))
     counts = {name: len(encoding.encode_ordinary(role)) for name, role in roles.items()}
     print(json.dumps({'encoding': encoding.name, **counts}))
-    if counts['candidate'] > counts['reference']:
-        raise SystemExit('The default terminal manager added standing prompt tokens.')
+    # The manager-skills design (2026-12-05) lets the role grow by 900 characters for the shared framing
+    # and the skill index; o200k_base averages about four characters a token, so allow 225 tokens.
+    if counts['candidate'] > counts['reference'] + 225:
+        raise SystemExit('The default terminal manager grew past the 900-character allowance.')
