@@ -79,4 +79,5 @@ Either surface can answer, and the other closes: the card closes when the termin
 - The cockpit card lives in cockpit memory. After a cockpit restart the old screen is gone, the bridge's poll gets 409 and stops, and only the terminal can answer.
 - While a question is open, the `wait` hook offers no inbox ticket, so a worker report or cockpit message reaches the session after the answer.
 - Claude's `kind: "text"` and `kind: "number"` questions become cards with no options, answered with free text. A cockpit answer to a number question reaches Claude as text.
-- Cezar's automatic launch accepts Claude Code 2.1.333, 2.1.336 and 2.1.337. These hooks were checked on 2.1.337 outside the launcher; a launched run is still pending.
+- Cezar's automatic launch accepts Claude Code 2.1.333, 2.1.336 and 2.1.337. On 2026-12-06 a launched 2.1.337 manager passed spec cases 1 to 9 (results in `docs/superpowers/plans/2026-12-03-terminal-first-managers.md`). Automatic compaction and a paired-phone answer were not exercised.
+- The turn-end check reads the last paragraph with a word list. Live turns ended on `Reply "offline" or "online"…`, `When you've decided, reply…` and `as soon as you say…`, which the first list missed. A phrasing it still misses lets that turn end without a push back.
