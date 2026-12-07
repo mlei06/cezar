@@ -15,7 +15,8 @@ try {
   const connection = await (await connected).json();
   assert.equal(connection.created, false);
   assert.equal(connection.session.id, sessionId);
-  await page.getByRole('dialog', { name: 'Manager terminal' }).waitFor();
+  // A desktop shows the manager terminal as the selected Terminal tab, not a pop-up (spec 2026-12-06-manager-terminal-tabs-design.md).
+  await page.getByRole('tab', { name: 'Terminal', exact: true, selected: true }).waitFor();
 } finally {
   await browser.close();
 }
