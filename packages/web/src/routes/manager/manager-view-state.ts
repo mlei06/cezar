@@ -5,6 +5,8 @@
  * property of the window they are looking at. Keyed per manager so one manager's choice does not
  * leak into another's. Spec: docs/superpowers/specs/2026-12-06-manager-terminal-tabs-design.md.
  */
+import type { ManagerSummary } from '@open-mercato/cezar-api-client'
+
 import { clampDrawerHeight, DEFAULT_DRAWER_HEIGHT } from '../task-workspace/drawer-state'
 
 export type ManagerTab = 'chat' | 'terminal'
@@ -74,4 +76,16 @@ export function chooseManagerTab(input: {
   if (input.preferChat) return 'chat'
   if (input.stored !== undefined) return input.stored
   return input.terminalReady ? 'terminal' : 'chat'
+}
+
+/**
+ * The project whose shell the manager docks: its first project, which is also the folder a
+ * terminal manager runs in. Undefined when that project is `all` or not currently connected.
+ */
+export function managerShellProjectId(
+  manager: Pick<ManagerSummary, 'projects' | 'connectedProjectIds'>,
+): string | undefined {
+  if (!Array.isArray(manager.projects)) return undefined
+  const first = manager.projects[0]
+  return first !== undefined && manager.connectedProjectIds.includes(first) ? first : undefined
 }

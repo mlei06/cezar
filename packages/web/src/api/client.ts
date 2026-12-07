@@ -3415,58 +3415,58 @@ export function projectBrowserClient(projectId: string) {
   }
 }
 
-export async function getProjectTerminal(): Promise<TerminalState> {
-  return unwrap(await cez.api.v1.p[':projectId'].terminal.$get({ param: { projectId: queryScope() } }), '/terminal')
+export async function getProjectTerminal(projectId = queryScope()): Promise<TerminalState> {
+  return unwrap(await cez.api.v1.p[':projectId'].terminal.$get({ param: { projectId } }), '/terminal')
 }
 
-export async function createProjectTerminal(body: TerminalCreateInput): Promise<TerminalSession> {
+export async function createProjectTerminal(body: TerminalCreateInput, projectId = queryScope()): Promise<TerminalSession> {
   return unwrap(
-    await cez.api.v1.p[':projectId'].terminal.$post({ param: { projectId: queryScope() }, json: body }),
+    await cez.api.v1.p[':projectId'].terminal.$post({ param: { projectId }, json: body }),
     '/terminal',
   )
 }
 
-export async function readProjectTerminal(sessionId: string, cursor: number): Promise<TerminalOutput> {
+export async function readProjectTerminal(sessionId: string, cursor: number, projectId = queryScope()): Promise<TerminalOutput> {
   return unwrap(
     await cez.api.v1.p[':projectId'].terminal[':sessionId'].output.$get({
-      param: { projectId: queryScope(), sessionId },
+      param: { projectId, sessionId },
       query: { cursor: String(cursor) },
     }),
     `/terminal/${sessionId}/output`,
   )
 }
 
-export async function writeProjectTerminal(sessionId: string, data: string): Promise<void> {
+export async function writeProjectTerminal(sessionId: string, data: string, projectId = queryScope()): Promise<void> {
   await unwrap(
     await cez.api.v1.p[':projectId'].terminal[':sessionId'].input.$post({
-      param: { projectId: queryScope(), sessionId },
+      param: { projectId, sessionId },
       json: { data },
     }),
     `/terminal/${sessionId}/input`,
   )
 }
 
-export async function resizeProjectTerminal(sessionId: string, cols: number, rows: number): Promise<void> {
+export async function resizeProjectTerminal(sessionId: string, cols: number, rows: number, projectId = queryScope()): Promise<void> {
   await unwrap(
     await cez.api.v1.p[':projectId'].terminal[':sessionId'].resize.$post({
-      param: { projectId: queryScope(), sessionId },
+      param: { projectId, sessionId },
       json: { cols, rows },
     }),
     `/terminal/${sessionId}/resize`,
   )
 }
 
-export async function stopProjectTerminal(sessionId: string): Promise<void> {
+export async function stopProjectTerminal(sessionId: string, projectId = queryScope()): Promise<void> {
   await unwrap(
-    await cez.api.v1.p[':projectId'].terminal[':sessionId'].$delete({ param: { projectId: queryScope(), sessionId } }),
+    await cez.api.v1.p[':projectId'].terminal[':sessionId'].$delete({ param: { projectId, sessionId } }),
     `/terminal/${sessionId}`,
   )
 }
 
 /** Commands the project root defines, each with the file it came from. */
-export async function getProjectTerminalCommands(): Promise<DiscoveredCommandsResponse> {
+export async function getProjectTerminalCommands(projectId = queryScope()): Promise<DiscoveredCommandsResponse> {
   return unwrap(
-    await cez.api.v1.p[':projectId'].terminal.commands.$get({ param: { projectId: queryScope() } }),
+    await cez.api.v1.p[':projectId'].terminal.commands.$get({ param: { projectId } }),
     '/terminal/commands',
   )
 }

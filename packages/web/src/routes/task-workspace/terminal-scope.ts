@@ -58,21 +58,21 @@ export function taskTerminalScope(runId: string): TerminalScope {
   }
 }
 
-/** The active project's own terminal. `projectId` is identity only — the calls go to the scope
- *  the cockpit is in, which is the project the page was opened under. */
+/** A project's own terminal. `projectId` is where every call goes, so a manager page can dock
+ *  its project's shell while the page scope is the boot project (spec 2026-12-06-manager-terminal-tabs). */
 export function projectTerminalScope(projectId: string): TerminalScope {
   return {
     key: `project:${projectId}`,
     runId: null,
-    state: () => getProjectTerminal(),
-    create: (body) => createProjectTerminal(body),
-    stop: (sessionId) => stopProjectTerminal(sessionId),
-    write: (sessionId, data) => writeProjectTerminal(sessionId, data),
+    state: () => getProjectTerminal(projectId),
+    create: (body) => createProjectTerminal(body, projectId),
+    stop: (sessionId) => stopProjectTerminal(sessionId, projectId),
+    write: (sessionId, data) => writeProjectTerminal(sessionId, data, projectId),
     io: (sessionId) => ({
-      read: (cursor) => readProjectTerminal(sessionId, cursor),
-      write: (data) => writeProjectTerminal(sessionId, data),
-      resize: (cols, rows) => resizeProjectTerminal(sessionId, cols, rows),
+      read: (cursor) => readProjectTerminal(sessionId, cursor, projectId),
+      write: (data) => writeProjectTerminal(sessionId, data, projectId),
+      resize: (cols, rows) => resizeProjectTerminal(sessionId, cols, rows, projectId),
     }),
-    commands: () => getProjectTerminalCommands(),
+    commands: () => getProjectTerminalCommands(projectId),
   }
 }

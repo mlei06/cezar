@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { DEFAULT_DRAWER_HEIGHT, MIN_DRAWER_HEIGHT } from '../task-workspace/drawer-state'
 import {
   chooseManagerTab,
+  managerShellProjectId,
   managerViewStorageKey,
   readManagerView,
   writeManagerView,
@@ -48,5 +49,16 @@ describe('manager view state', () => {
     [{ preferChat: false, terminalReady: false }, 'chat'],
   ] as const)('chooseManagerTab(%o) is %s', (input, tab) => {
     expect(chooseManagerTab(input)).toBe(tab)
+  })
+})
+
+describe('managerShellProjectId', () => {
+  it.each<[Parameters<typeof managerShellProjectId>[0], string | undefined]>([
+    [{ projects: ['beta'], connectedProjectIds: ['beta'] }, 'beta'],
+    [{ projects: ['beta', 'alpha'], connectedProjectIds: ['alpha', 'beta'] }, 'beta'],
+    [{ projects: ['gone'], connectedProjectIds: [] }, undefined],
+    [{ projects: 'all', connectedProjectIds: ['alpha', 'beta'] }, undefined],
+  ])('managerShellProjectId(%o) is %s', (manager, id) => {
+    expect(managerShellProjectId(manager)).toBe(id)
   })
 })

@@ -72,7 +72,7 @@ describe('ProjectTerminalRoute', () => {
     render(<ProjectTerminalRoute />)
 
     expect((await screen.findByTestId('pane')).getAttribute('data-session')).toBe('p-1')
-    expect(project.createProjectTerminal).toHaveBeenCalledWith({})
+    expect(project.createProjectTerminal).toHaveBeenCalledWith({}, 'cezar')
     expect(task.getRunTerminal).not.toHaveBeenCalled()
     expect(task.createRunTerminal).not.toHaveBeenCalled()
     // Detected addresses open in a task's Preview; the project page has none.
@@ -86,7 +86,7 @@ describe('ProjectTerminalRoute', () => {
     await screen.findByTestId('pane')
     expect(project.createProjectTerminal).not.toHaveBeenCalled()
     fireEvent.click(screen.getByRole('button', { name: /^Stop$/ }))
-    expect(project.writeProjectTerminal).toHaveBeenCalledWith('p-1', '\x03')
+    expect(project.writeProjectTerminal).toHaveBeenCalledWith('p-1', '\x03', 'cezar')
     expect(task.writeRunTerminal).not.toHaveBeenCalled()
   })
 
