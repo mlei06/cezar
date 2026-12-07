@@ -122,6 +122,14 @@ describe('manager Chat and Terminal tabs', () => {
     expect(terminalCalls.at(-1)).toEqual({ id: 'm1', connect: true, poll: true })
   })
 
+  it('ties each tab to the region it shows', async () => {
+    renderAt('/manager/m1')
+    await screen.findByRole('textbox')
+    expect(tab('Chat').getAttribute('aria-controls')).toBe(screen.getByRole('tabpanel', { name: 'Chat' }).id)
+    pick(tab('Terminal'))
+    expect(tab('Terminal').getAttribute('aria-controls')).toBe(screen.getByRole('tabpanel', { name: 'Terminal' }).id)
+  })
+
   it('stays on chat when a decision is waiting, and badges the tab', async () => {
     terminal.ready = true
     server.managers = [managerFixture({ id: 'm1', autonomous: true, projects: ['beta'], pendingActions: 1, pendingQuestions: 1 })]

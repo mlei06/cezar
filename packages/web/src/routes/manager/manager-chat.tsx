@@ -1,7 +1,7 @@
 import { ManagerReturnCards } from './manager-records'
 import { useQueryClient } from '@tanstack/react-query'
 import { ArrowDownIcon, ArrowLeftIcon, BotIcon, ListChecksIcon, LoaderCircleIcon, PanelRightIcon, PauseIcon, PlayIcon, RefreshCwIcon, TerminalIcon } from 'lucide-react'
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { Link, Navigate, useLocation, useNavigate, useParams } from 'react-router'
 
 import {
@@ -672,6 +672,8 @@ function ManagerChat({ manager }: { manager: ManagerSummary }) {
     writeManagerView(id, { ...readManagerView(id), tab: next })
   }, [id])
   const terminalShown = tabbed && tab === 'terminal'
+  // The regions sit outside Radix's TabsContent, so the triggers point at them by these ids.
+  const tabIds = useId()
   const setTranscriptHidden = scroll.setHidden
   useLayoutEffect(() => setTranscriptHidden(terminalShown), [terminalShown, setTranscriptHidden])
 
@@ -831,7 +833,7 @@ function ManagerChat({ manager }: { manager: ManagerSummary }) {
         {tabbed ? (
           <Tabs value={tab} onValueChange={(value) => selectTab(value as ManagerTab)} className="shrink-0 gap-0">
             <TabsList data-slot="manager-view-tabs" aria-label="Manager view">
-              <TabsTrigger value="chat" aria-label={waiting > 0 ? `Chat, ${waiting} waiting` : undefined}>
+              <TabsTrigger value="chat" id={`${tabIds}-chat`} aria-controls={`${tabIds}-chat-panel`} aria-label={waiting > 0 ? `Chat, ${waiting} waiting` : undefined}>
                 Chat
                 {waiting > 0 ? (
                   <span aria-hidden="true" className="flex size-4 items-center justify-center rounded-full bg-primary text-micro font-semibold text-primary-foreground tabular-nums">
@@ -839,7 +841,7 @@ function ManagerChat({ manager }: { manager: ManagerSummary }) {
                   </span>
                 ) : null}
               </TabsTrigger>
-              <TabsTrigger value="terminal">Terminal</TabsTrigger>
+              <TabsTrigger value="terminal" id={`${tabIds}-terminal`} aria-controls={`${tabIds}-terminal-panel`}>Terminal</TabsTrigger>
             </TabsList>
           </Tabs>
         ) : null}
@@ -873,7 +875,12 @@ function ManagerChat({ manager }: { manager: ManagerSummary }) {
       ) : null}
 
       {/* Hidden, not unmounted, under the Terminal tab: the draft, scroll and cards survive a switch. */}
-      <div data-slot="manager-chat-tab" hidden={terminalShown} className="flex min-h-0 flex-1 flex-col">
+      <div
+        data-slot="manager-chat-tab"
+        hidden={terminalShown}
+        className="flex min-h-0 flex-1 flex-col"
+        {...(tabbed ? { role: 'tabpanel', id: `${tabIds}-chat-panel`, 'aria-labelledby': `${tabIds}-chat` } : {})}
+      >
       <ManagerReturnCards managerId={id} />
 
       {waiting > 0 ? (
@@ -1047,7 +1054,13 @@ function ManagerChat({ manager }: { manager: ManagerSummary }) {
       </div>
       </div>
       {terminalShown ? (
-        <div data-slot="manager-terminal-tab" className="flex min-h-0 flex-1 flex-col p-3 md:px-5">
+        <div
+          data-slot="manager-terminal-tab"
+          role="tabpanel"
+          id={`${tabIds}-terminal-panel`}
+          aria-labelledby={`${tabIds}-terminal`}
+          className="flex min-h-0 flex-1 flex-col p-3 md:px-5"
+        >
           <ManagerTerminalBody id={manager.id} terminal={terminal} fill />
         </div>
       ) : null}
