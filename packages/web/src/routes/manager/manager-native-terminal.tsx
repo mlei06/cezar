@@ -11,6 +11,8 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 
 const TerminalPane = lazy(() => import('../task-workspace/terminal-pane').then((module) => ({ default: module.TerminalPane })))
 
+const EXTERNAL_LINE = 'Connected to your project terminal. Messages here and in the terminal share one conversation.'
+
 type Connection = Awaited<ReturnType<typeof connectManagerTerminal>>
 
 export interface ManagerTerminal {
@@ -71,7 +73,10 @@ export function useManagerTerminal(id: string, { connect, poll }: { connect: boo
 export function ManagerTerminalBody({ id, terminal, fill }: { id: string; terminal: ManagerTerminal; fill?: boolean }) {
   const { connection, state, experiment, launch, fullAccess, setFullAccess, session, external } = terminal
   return (
-    <div className={fill ? 'flex h-full min-h-0 flex-col gap-4' : 'contents'}>
+    <div data-slot="manager-terminal-body" className={fill ? 'flex min-h-0 flex-1 flex-col gap-4' : 'contents'}>
+      {connection.isLoading && <p role="status" className="text-sm text-muted-foreground">Connecting…</p>}
+      {/* The tab has no pop-up description to say this (spec 2026-12-06-manager-terminal-tabs-design.md). */}
+      {fill && connection.data?.kind === 'external' && !('peer' in connection.data) && <p className="text-sm">{EXTERNAL_LINE}</p>}
       {connection.data?.kind === 'external' && 'peer' in connection.data && (
         <a className="underline" href={new URL(`/manager/${encodeURIComponent(id)}`, connection.data.peer.origin).href}>Open terminal in its cockpit</a>
       )}
@@ -135,7 +140,7 @@ export function ManagerNativeTerminal({ id, preferChat }: { id: string; preferCh
           <DialogHeader>
             <DialogTitle>Manager terminal</DialogTitle>
             <DialogDescription>
-              {external ? 'Connected to your project terminal. Messages here and in the terminal share one conversation.'
+              {external ? EXTERNAL_LINE
                 : 'Use the manager terminal for native skills, commands and project work.'}
             </DialogDescription>
           </DialogHeader>

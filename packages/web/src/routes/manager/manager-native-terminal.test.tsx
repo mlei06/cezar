@@ -80,4 +80,30 @@ it('fills its container with the connected session', async () => {
   render(<QueryClientProvider client={new QueryClient()}><Body fill /></QueryClientProvider>)
   const pane = await screen.findByText('Session native-session')
   expect(pane.closest('[data-slot="manager-terminal-pane"]')?.className).toContain('flex-1')
+  // A flex child, not a percentage height, so the pane never depends on its parent's height.
+  const body = pane.closest('[data-slot="manager-terminal-body"]')
+  expect(body?.className).toContain('flex-1')
+  expect(body?.className).not.toContain('h-full')
+})
+
+const EXTERNAL = 'Connected to your project terminal. Messages here and in the terminal share one conversation.'
+
+it('says the tab is connected to the project terminal when the manager runs in the user\'s own shell', async () => {
+  api.connectManagerTerminal.mockResolvedValue({ kind: 'external' })
+  render(<QueryClientProvider client={new QueryClient()}><Body fill /></QueryClientProvider>)
+  expect(await screen.findByText(EXTERNAL)).toBeTruthy()
+})
+
+it('keeps the pop-up to one copy of the external sentence', async () => {
+  api.connectManagerTerminal.mockResolvedValue({ kind: 'external' })
+  render(<QueryClientProvider client={new QueryClient()}><ManagerNativeTerminal id="sales" preferChat /></QueryClientProvider>)
+  fireEvent.click(screen.getByRole('button', { name: 'Manager terminal' }))
+  await waitFor(() => expect(screen.getByRole('dialog').textContent).toContain(EXTERNAL))
+  expect(screen.getAllByText(EXTERNAL)).toHaveLength(1)
+})
+
+it('says it is connecting until the connection answers', async () => {
+  api.connectManagerTerminal.mockImplementation(() => new Promise(() => {}))
+  render(<QueryClientProvider client={new QueryClient()}><Body fill /></QueryClientProvider>)
+  expect((await screen.findByRole('status')).textContent).toBe('Connecting…')
 })
