@@ -1,7 +1,7 @@
 import { ManagerReturnCards } from './manager-records'
 import { useQueryClient } from '@tanstack/react-query'
-import { ArrowDownIcon, ArrowLeftIcon, BotIcon, ListChecksIcon, LoaderCircleIcon, PanelRightIcon, PauseIcon, PlayIcon, RefreshCwIcon } from 'lucide-react'
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { ArrowDownIcon, ArrowLeftIcon, BotIcon, ListChecksIcon, LoaderCircleIcon, PanelRightIcon, PauseIcon, PlayIcon, RefreshCwIcon, TerminalIcon } from 'lucide-react'
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { Link, Navigate, useLocation, useNavigate, useParams } from 'react-router'
 
 import {
@@ -53,6 +53,7 @@ import { isCezarShell, isPhone } from '@/lib/phone-app'
 import { useMediaQuery } from '@/lib/use-media-query'
 import { useNow } from '@/lib/use-now'
 import { cn } from '@/lib/utils'
+import { isEditableTarget } from '@/lib/use-command-shortcut'
 import { trackManagerMessageSent, trackManagerQuestionAnswered, useManagerChatOpened } from '@/lib/manager-telemetry'
 import { isNearBottom } from '@/routes/task-thread/thread-scroll'
 import { managerAccessOf, supersededAskIds, type ManagerListResponse, type ManagerMessage, type ManagerSummary, type PlanUsageProvider } from '@open-mercato/cezar-api-client'
@@ -69,12 +70,18 @@ import { answersShownOnCard, ManagerChatActionsContext, ManagerMessageRow, PrTit
 import { useManagerMyMessages } from './use-manager-my-messages'
 import type { ManagerPatch } from './manager-pickers'
 import { ManagerNativeTerminal, ManagerTerminalBody, useManagerTerminal } from './manager-native-terminal'
-import { chooseManagerTab, readManagerView, writeManagerView, type ManagerTab } from './manager-view-state'
+import { chooseManagerTab, managerShellProjectId, readManagerView, writeManagerView, type ManagerTab, type ManagerViewState } from './manager-view-state'
+import { projectTerminalScope } from '../task-workspace/terminal-scope'
 import { ManagerSettings, useCheckNow, type ManagerSettingsHandle } from './manager-settings'
 import { ManagerListRail } from './manager-sidebar'
 import { startedTaskCount, WatchingPanel, WatchingSheet } from './manager-watching'
 import { ManagerLimitStrip, ManagerUsageChip, useManagerPlanUsage } from './manager-plan-usage'
 import { PLAN_LIMIT_RUNNERS } from '@/lib/plan-usage'
+
+/** Lazy: xterm is the heaviest thing a page can load, and most manager visits never open the shell. */
+const TerminalDrawer = lazy(() =>
+  import('../task-workspace/terminal-drawer').then((m) => ({ default: m.TerminalDrawer })),
+)
 
 /** Older history loads this far before the reader reaches the top. */
 const HISTORY_SLACK_PX = 400
@@ -651,6 +658,34 @@ function ManagerChat({ manager }: { manager: ManagerSummary }) {
   }, [id])
   const terminalShown = tabbed && tab === 'terminal'
 
+  // A plain shell in the manager's project folder, docked under either tab (spec: "Docked shell").
+  const shellProject = tabbed ? managerShellProjectId(manager) : undefined
+  const shellScope = useMemo(() => (shellProject === undefined ? undefined : projectTerminalScope(shellProject)), [shellProject])
+  const [dock, setDock] = useState(() => readManagerView(id).dock)
+  const dockRef = useRef(dock)
+  // Merges into the stored record, as `selectTab` does, so the tab and the dock never clobber each other.
+  const updateDock = useCallback((patch: Partial<ManagerViewState['dock']>) => {
+    const next = { ...dockRef.current, ...patch }
+    dockRef.current = next
+    setDock(next)
+    writeManagerView(id, { ...readManagerView(id), dock: next })
+  }, [id])
+  const toggleDock = useCallback(() => updateDock({ open: !dockRef.current.open }), [updateDock])
+  // The bare ` key, guarded as the task workspace's drawer shortcut is (task-workspace.tsx).
+  useEffect(() => {
+    if (shellProject === undefined) return
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== '`') return
+      if (event.metaKey || event.ctrlKey || event.altKey || event.repeat || event.defaultPrevented) return
+      if (isEditableTarget(event.target)) return
+      if (document.querySelector('[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]')) return
+      event.preventDefault()
+      toggleDock()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [shellProject, toggleDock])
+
   // What a card can ask of the chat: the gear, opened on the account picker.
   const confirmActivity = activity.confirmActivity
   const chatActions = useMemo<ManagerChatActions>(() => ({
@@ -785,7 +820,21 @@ function ManagerChat({ manager }: { manager: ManagerSummary }) {
               <TabsTrigger value="terminal">Terminal</TabsTrigger>
             </TabsList>
           </Tabs>
-        ) : manager.autonomous && !manager.inactive && <ManagerNativeTerminal id={manager.id} preferChat={preferChat} />}
+        ) : null}
+        {shellProject !== undefined ? (
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            aria-label="Project shell"
+            aria-pressed={dock.open}
+            title="Project shell (`)"
+            data-slot="manager-shell-toggle"
+            onClick={toggleDock}
+          >
+            <TerminalIcon aria-hidden="true" />
+          </Button>
+        ) : null}
+        {!tabbed && manager.autonomous && !manager.inactive && <ManagerNativeTerminal id={manager.id} preferChat={preferChat} />}
         <ManagerSettings ref={settings} manager={manager} onPatch={onPatch} />
       </header>
 
@@ -979,6 +1028,16 @@ function ManagerChat({ manager }: { manager: ManagerSummary }) {
         <div data-slot="manager-terminal-tab" className="flex min-h-0 flex-1 flex-col p-3 md:px-5">
           <ManagerTerminalBody id={manager.id} terminal={terminal} fill />
         </div>
+      ) : null}
+      {shellScope && dock.open ? (
+        <Suspense fallback={null}>
+          <TerminalDrawer
+            scope={shellScope}
+            height={dock.height}
+            onHeightChange={(height) => updateDock({ height })}
+            onClose={() => updateDock({ open: false })}
+          />
+        </Suspense>
       ) : null}
       <ReplyAnnouncer messages={chat.messages} name={manager.name} />
     </div>

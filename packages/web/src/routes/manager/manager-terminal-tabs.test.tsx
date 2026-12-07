@@ -22,6 +22,18 @@ vi.mock('./manager-native-terminal', () => ({
   ManagerTerminalBody: ({ id }: { id: string }) => <div>Terminal body {id}</div>,
   ManagerNativeTerminal: () => <button type="button">Manager terminal</button>,
 }))
+const dockProps = vi.hoisted(() => [] as Array<{ height: number }>)
+vi.mock('../task-workspace/terminal-drawer', () => ({
+  TerminalDrawer: ({ scope, height, onClose }: { scope: { key: string }; height: number; onClose?: () => void }) => {
+    dockProps.push({ height })
+    return (
+      <div>
+        <div data-testid="dock">{scope.key}</div>
+        <button type="button" onClick={onClose}>Close dock</button>
+      </div>
+    )
+  },
+}))
 vi.mock('@/lib/phone-app', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/phone-app')>()),
   isPhone: () => phone.value,
@@ -77,6 +89,7 @@ const pick = (element: HTMLElement) => fireEvent.mouseDown(element, { button: 0,
 beforeEach(() => {
   terminal.ready = false
   terminalCalls.length = 0
+  dockProps.length = 0
   phone.value = false
   server = {
     managers: [
@@ -94,6 +107,7 @@ beforeEach(() => {
 })
 afterEach(() => {
   cleanup()
+  document.querySelectorAll('[data-test-dialog]').forEach((element) => element.remove())
   forgetChatPlaces()
   vi.unstubAllGlobals()
 })
@@ -189,5 +203,73 @@ describe('manager Chat and Terminal tabs', () => {
     expect(screen.queryByText('Terminal body m1')).toBeNull()
     if (isPhoneValue) expect(screen.getByRole('button', { name: 'Manager terminal' })).toBeTruthy()
     else expect(screen.queryByRole('button', { name: 'Manager terminal' })).toBeNull()
+  })
+})
+
+describe('manager docked project shell', () => {
+  it("opens the project shell for the manager's own project and remembers it", async () => {
+    renderAt('/manager/m1')
+    fireEvent.click(await screen.findByRole('button', { name: 'Project shell' }))
+    expect((await screen.findByTestId('dock')).textContent).toBe('project:beta')
+    expect(screen.getByRole('button', { name: 'Project shell' }).getAttribute('aria-pressed')).toBe('true')
+    expect(readManagerView('m1').dock.open).toBe(true)
+    fireEvent.click(screen.getByRole('button', { name: 'Close dock' }))
+    await waitFor(() => expect(screen.queryByTestId('dock')).toBeNull())
+    expect(readManagerView('m1').dock.open).toBe(false)
+  })
+
+  it('toggles the dock with ` outside text fields, dialogs and menus only', async () => {
+    renderAt('/manager/m1')
+    await screen.findByRole('button', { name: 'Project shell' })
+    fireEvent.keyDown(document.body, { key: '`' })
+    expect(await screen.findByTestId('dock')).toBeTruthy()
+    fireEvent.keyDown(screen.getByRole('textbox'), { key: '`' })
+    expect(screen.getByTestId('dock')).toBeTruthy()
+    fireEvent.keyDown(document.body, { key: '`', ctrlKey: true })
+    expect(screen.getByTestId('dock')).toBeTruthy()
+    const dialog = document.createElement('div')
+    dialog.setAttribute('role', 'dialog')
+    dialog.setAttribute('data-test-dialog', '')
+    document.body.appendChild(dialog)
+    fireEvent.keyDown(document.body, { key: '`' })
+    expect(screen.getByTestId('dock')).toBeTruthy()
+    dialog.remove()
+    fireEvent.keyDown(document.body, { key: '`' })
+    await waitFor(() => expect(screen.queryByTestId('dock')).toBeNull())
+  })
+
+  it('shows the dock under the terminal tab too', async () => {
+    renderAt('/manager/m1')
+    fireEvent.click(await screen.findByRole('button', { name: 'Project shell' }))
+    await screen.findByTestId('dock')
+    pick(tab('Terminal'))
+    expect(screen.getByText('Terminal body m1')).toBeTruthy()
+    expect(screen.getByTestId('dock')).toBeTruthy()
+    // The tab choice and the dock share one stored record; neither write drops the other.
+    expect(readManagerView('m1')).toMatchObject({ tab: 'terminal', dock: { open: true } })
+  })
+
+  it.each<[string, ManagerSummary['projects']]>([
+    ['all projects', 'all'],
+    ['an unregistered project', ['gone']],
+  ])('has no shell for %s', async (_, projects) => {
+    server.managers = [managerFixture({ id: 'm1', name: 'One', autonomous: true, projects })]
+    renderAt('/manager/m1')
+    await screen.findByRole('tablist')
+    expect(screen.queryByRole('button', { name: 'Project shell' })).toBeNull()
+    fireEvent.keyDown(document.body, { key: '`' })
+    await act(async () => {})
+    expect(screen.queryByTestId('dock')).toBeNull()
+  })
+
+  it('starts closed and restores a stored height', async () => {
+    renderAt('/manager/m1')
+    await screen.findByRole('button', { name: 'Project shell' })
+    expect(screen.queryByTestId('dock')).toBeNull()
+    cleanup()
+    writeManagerView('m1', { dock: { open: true, height: 400 } })
+    renderAt('/manager/m1')
+    expect(await screen.findByTestId('dock')).toBeTruthy()
+    expect(dockProps.at(-1)?.height).toBe(400)
   })
 })
