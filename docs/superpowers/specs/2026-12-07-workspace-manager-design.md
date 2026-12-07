@@ -19,9 +19,9 @@ Cezar creates one manager per project automatically. The owner also wants one ma
 5. **Creates projects.** A new manager command creates a brand-new project the way the cockpit's **Add project → New project…** does: a fresh git repository in the projects folder (`projectsDir`, default `~/cezar/projects`), plus a private GitHub repository when `gh` is signed in and the manager asks for one. The existing `projects add <folder|URL>` stays.
 6. **Directs project managers (owner).** The workspace manager can list project managers, start one (create it if missing, open its terminal if closed), send it a message, and read its recent chat. Replies come back on their own.
 7. **Its messages carry the client's authority (owner).** A project manager treats a workspace manager's message as if the client said it: it may approve a plan and start delivery on it. The message is visibly marked as coming from the Workspace manager in the project manager's chat and terminal.
-9. **It can decide other managers' approval cards (owner).** A restricted project manager's merge or automation-enable card can be approved or rejected by the workspace manager, as well as by the client.
-10. **It replaces the workspace operator (owner).** The workspace manager takes over the role of `cezar operator` and its Settings card (`packages/cezar/src/workspace/operator.ts`, `workspace-operator-card.tsx`): one "all projects" terminal, not two.
-8. **Does work itself too (owner).** It keeps every existing manager power across all projects: task create, follow, merge, and the rest.
+8. **It can decide other managers' approval cards (owner).** A restricted project manager's merge or automation-enable card can be approved or rejected by the workspace manager, as well as by the client.
+9. **It replaces the workspace operator (owner).** The workspace manager takes over the role of `cezar operator` and its Settings card (`packages/cezar/src/workspace/operator.ts`, `workspace-operator-card.tsx`): one "all projects" terminal, not two.
+10. **Does work itself too (owner).** It keeps every existing manager power across all projects: task create, follow, merge, and the rest.
 
 ## Non-goals
 
