@@ -30,6 +30,7 @@ import { CenteredState } from '@/components/centered-state'
 import { StatusDot } from '@/components/status-dot'
 import { Composer } from '@/components/composer/composer'
 import { Button } from '@/components/ui/button'
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { toast } from '@/components/ui/toaster'
 import { ChatSkeleton, LoadingState } from '@/components/loading-state'
 import { Spinner } from '@/components/ui/spinner'
@@ -48,6 +49,7 @@ import {
   watchingLine,
 } from '@/lib/managers'
 import { useKeyboardInsetVar } from '@/lib/keyboard-inset'
+import { isCezarShell, isPhone } from '@/lib/phone-app'
 import { useMediaQuery } from '@/lib/use-media-query'
 import { useNow } from '@/lib/use-now'
 import { cn } from '@/lib/utils'
@@ -66,7 +68,8 @@ import { ReconnectSurfaceContext, type ReconnectSurface } from '@/components/rec
 import { answersShownOnCard, ManagerChatActionsContext, ManagerMessageRow, PrTitlesContext, usePrTitles, type ManagerChatActions } from './manager-message'
 import { useManagerMyMessages } from './use-manager-my-messages'
 import type { ManagerPatch } from './manager-pickers'
-import { ManagerNativeTerminal } from './manager-native-terminal'
+import { ManagerNativeTerminal, ManagerTerminalBody, useManagerTerminal } from './manager-native-terminal'
+import { chooseManagerTab, readManagerView, writeManagerView, type ManagerTab } from './manager-view-state'
 import { ManagerSettings, useCheckNow, type ManagerSettingsHandle } from './manager-settings'
 import { ManagerListRail } from './manager-sidebar'
 import { startedTaskCount, WatchingPanel, WatchingSheet } from './manager-watching'
@@ -627,6 +630,27 @@ function ManagerChat({ manager }: { manager: ManagerSummary }) {
     navigateChat({ pathname: location.pathname, search: location.search }, { replace: true, state: location.state })
   }, [wantsJump, needsYou.ready]) // once per arrival: the hash is cleared right after
 
+  // Desktop Chat | Terminal tabs replace the terminal pop-up (spec 2026-12-06-manager-terminal-tabs-design.md).
+  const caps = useHealth().data?.capabilities
+  const tabbed = manager.autonomous === true && !manager.inactive && caps?.terminal === true && !caps.singleProject && !(isPhone() || isCezarShell())
+  const preferChat = waiting > 0 || !!draft || focusComposer || !!location.hash || !!location.search || opensManagerSettings(location.state)
+  const [storedTab] = useState(() => readManagerView(id).tab)
+  const [tab, setTab] = useState<ManagerTab>(() => chooseManagerTab({ stored: storedTab, preferChat, terminalReady: false }))
+  const tabPicked = useRef(false)
+  // Once the composer has been focused or typed in, the page never jumps away from a draft.
+  const composerUsed = useRef(false)
+  const terminal = useManagerTerminal(id, { connect: tabbed, poll: tabbed && tab === 'terminal' })
+  useEffect(() => {
+    if (tabPicked.current || composerUsed.current) return
+    setTab(chooseManagerTab({ stored: storedTab, preferChat, terminalReady: terminal.ready && !composerUsed.current }))
+  }, [terminal.ready]) // re-evaluated only when the terminal comes or goes
+  const selectTab = useCallback((next: ManagerTab) => {
+    tabPicked.current = true
+    setTab(next)
+    writeManagerView(id, { ...readManagerView(id), tab: next })
+  }, [id])
+  const terminalShown = tabbed && tab === 'terminal'
+
   // What a card can ask of the chat: the gear, opened on the account picker.
   const confirmActivity = activity.confirmActivity
   const chatActions = useMemo<ManagerChatActions>(() => ({
@@ -747,8 +771,21 @@ function ManagerChat({ manager }: { manager: ManagerSummary }) {
             </span>
           ) : null}
         </Button>}
-        {manager.autonomous && !manager.inactive && <ManagerNativeTerminal id={manager.id}
-          preferChat={waiting > 0 || !!draft || focusComposer || !!location.hash || !!location.search || opensManagerSettings(location.state)} />}
+        {tabbed ? (
+          <Tabs value={tab} onValueChange={(value) => selectTab(value as ManagerTab)} className="shrink-0 gap-0">
+            <TabsList data-slot="manager-view-tabs" aria-label="Manager view">
+              <TabsTrigger value="chat" aria-label={waiting > 0 ? `Chat, ${waiting} waiting` : undefined}>
+                Chat
+                {waiting > 0 ? (
+                  <span aria-hidden="true" className="flex size-4 items-center justify-center rounded-full bg-primary text-micro font-semibold text-primary-foreground tabular-nums">
+                    {waiting}
+                  </span>
+                ) : null}
+              </TabsTrigger>
+              <TabsTrigger value="terminal">Terminal</TabsTrigger>
+            </TabsList>
+          </Tabs>
+        ) : manager.autonomous && !manager.inactive && <ManagerNativeTerminal id={manager.id} preferChat={preferChat} />}
         <ManagerSettings ref={settings} manager={manager} onPatch={onPatch} />
       </header>
 
@@ -764,6 +801,8 @@ function ManagerChat({ manager }: { manager: ManagerSummary }) {
         </div>
       ) : null}
 
+      {/* Hidden, not unmounted, under the Terminal tab: the draft, scroll and cards survive a switch. */}
+      <div data-slot="manager-chat-tab" hidden={terminalShown} className="flex min-h-0 flex-1 flex-col">
       <ManagerReturnCards managerId={id} />
 
       {waiting > 0 ? (
@@ -861,9 +900,11 @@ function ManagerChat({ manager }: { manager: ManagerSummary }) {
           </ManagerChatActionsContext.Provider>
         </div>
       </section>
-      <ReplyAnnouncer messages={chat.messages} name={manager.name} />
 
-      <div className="relative mx-auto w-full max-w-[860px] px-3 pb-2 md:px-6">
+      <div
+        className="relative mx-auto w-full max-w-[860px] px-3 pb-2 md:px-6"
+        onFocus={(event) => { if (event.target.closest('[data-slot="composer"]')) composerUsed.current = true }}
+      >
         <div ref={floating.ref} data-slot="manager-floating" className="pointer-events-none absolute inset-x-0 bottom-full flex justify-center gap-2 pb-2 *:pointer-events-auto empty:hidden">
           {scroll.away && myMessages.items.length > 0 ? <MyMessagesPill nav={myMessages} onLatest={scroll.jump} latestLabel="Scroll to bottom" latestSlot="manager-scroll-bottom" /> : null}
           {scroll.away && myMessages.items.length === 0 ? (
@@ -919,6 +960,7 @@ function ManagerChat({ manager }: { manager: ManagerSummary }) {
           autoFocus={focusComposer}
           value={draft}
           onValueChange={(text) => {
+            composerUsed.current = true
             setDraft(text)
             drafts.set(id, text)
           }}
@@ -932,6 +974,13 @@ function ManagerChat({ manager }: { manager: ManagerSummary }) {
           {...(working && manager.turnControl !== 'terminal' ? { stop: { label: 'Stop', onStop: stop } } : {})}
         />
       </div>
+      </div>
+      {terminalShown ? (
+        <div data-slot="manager-terminal-tab" className="flex min-h-0 flex-1 flex-col p-3 md:px-5">
+          <ManagerTerminalBody id={manager.id} terminal={terminal} fill />
+        </div>
+      ) : null}
+      <ReplyAnnouncer messages={chat.messages} name={manager.name} />
     </div>
     {activity.dialog}
     {watchingOpen && !barEverywhere ? (
