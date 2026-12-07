@@ -67,11 +67,17 @@ You are the client. Your project manager owns delivery. Agree on the outcome, ho
 
 ### Open the project manager’s terminal
 
-On a Linux cockpit host, opening an eligible Codex, OpenCode or Claude Code 2.1.333, 2.1.336 or 2.1.337 manager on desktop shows its running project terminal. On the first visit, Cezar starts the configured agent in the project folder. Opening two screens joins the same terminal. Closing either screen leaves the manager running. Close the terminal panel to use chat. A pending decision, chat draft or phone visit opens the conversation.
+On a Linux cockpit host, an eligible Codex, OpenCode or Claude Code 2.1.333, 2.1.336 or 2.1.337 manager has **Chat** and **Terminal** tabs on desktop. The **Terminal** tab shows the running project terminal, and the launch controls when none runs. On the first visit, Cezar starts the configured agent in the project folder. Opening two screens joins the same terminal. Closing either screen leaves the manager running.
+
+The page opens on **Terminal** once the terminal is connected. It opens on **Chat** instead when a decision waits, a draft exists, or a link points into the chat. After you pick a tab, the page opens on it the next time you visit that manager. The **Chat** tab shows how many items wait on you. On a phone, **Manager terminal** opens the terminal on tap, as before.
+
+**Project shell**, or the `` ` `` key, docks a plain shell in the manager’s project folder under either tab. It shares the shell on the project’s Terminal page, and your commands there never reach the manager. The button appears when the manager has one named, registered project, not all projects. The key does nothing while you type or when a dialog or menu is open.
+
+> **Good to know**: The tabs and the shell button need an active, autonomous manager and the cockpit’s terminal turned on. They do not appear in a single-project cockpit.
 
 While Claude Code (2.1.333, 2.1.336 or 2.1.337) or OpenCode 2.3.2 is answering, the manager screen shows **Working** and a pending cockpit restart waits. You can interrupt the turn in the terminal. As soon as the manager goes idle, the cockpit can restart even if the terminal is open. **Terminal status unavailable** means Cezar is waiting to confirm that session’s activity before restarting.
 
-Other Claude Code versions offer **Manager terminal → Open experimental Claude project terminal** for a first launch. Questions you submit in the Claude terminal and its replies also appear in manager chat. Drafts stay in the terminal until you send them. After Claude finishes its first turn, the cockpit can reopen the same conversation for a client message, worker report or scheduled job, even with the browser closed. If the cockpit stops after Claude reads a report, Cezar keeps that report pending when it cannot confirm the outcome.
+Other Claude Code versions offer **Open experimental Claude project terminal** in the **Terminal** tab for a first launch. On a phone, it sits under **Manager terminal**. Questions you submit in the Claude terminal and its replies also appear in manager chat. Drafts stay in the terminal until you send them. After Claude finishes its first turn, the cockpit can reopen the same conversation for a client message, worker report or scheduled job, even with the browser closed. If the cockpit stops after Claude reads a report, Cezar keeps that report pending when it cannot confirm the outcome.
 
 In OpenCode 2.3.2, use `/new` to start a fresh conversation in the same manager terminal. Your first input can be a message, a native skill or a custom slash command. The new conversation receives the project manager’s role before it answers. A command can also run without a model or delegate to a child agent. The parent conversation owns the project. Queued chat and later worker reports reach it even after you close the screen.
 
@@ -91,7 +97,7 @@ Codex prompts you to review its project hooks and supports native model, profile
 
 Run `cezar manager attach <name-or-id>` on the cockpit host. The terminal and cockpit share the same manager conversation. Type a message and press Enter. Use `/answer <id> <text>` for a question, or `/approve <id>` and `/reject <id>` for an action card. For a question with several fields, use `Header: answer` for each field and separate them with a literal `\n`.
 
-Use `/quit` or Ctrl+C to detach. The manager keeps following its tasks and running its watches and jobs. Use `/stop` to interrupt the current manager turn. From the cockpit, **Manager terminal** opens the coding agent itself.
+Use `/quit` or Ctrl+C to detach. The manager keeps following its tasks and running its watches and jobs. Use `/stop` to interrupt the current manager turn. From the cockpit, the **Terminal** tab (**Manager terminal** on a phone) opens the coding agent itself.
 
 ### Read the project brief
 
