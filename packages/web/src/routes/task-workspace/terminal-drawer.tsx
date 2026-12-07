@@ -60,6 +60,7 @@ export function TerminalDrawer({
   onMoveToColumn,
   onOpenInBrowser,
   fill = false,
+  autoFocus = true,
 }: {
   /** Whose shells these are — a task's (`taskTerminalScope`) or the project's (`projectTerminalScope`). */
   scope: TerminalScope
@@ -74,6 +75,9 @@ export function TerminalDrawer({
   /** Opens a detected address in a Browser column (spec §7). Returns false when the layout had
    *  no room, so the strip can say so. Absent where there is no Preview to open one in. */
   onOpenInBrowser?: (url: string) => boolean
+  /** False leaves the shells it reattaches on open unfocused; a tab added later still focuses
+   *  (spec 2026-12-06-manager-terminal-tabs-design.md, a restored manager dock). */
+  autoFocus?: boolean
 }) {
   // Read through a ref so a caller that rebuilds the scope each render does not reattach;
   // `scope.key` is what decides that.
@@ -137,6 +141,10 @@ export function TerminalDrawer({
       cancelled = true
     }
   }, [scopeKey])
+
+  // The panes mounted by the opening attach render while this is still false.
+  const [attached, setAttached] = useState(false)
+  useEffect(() => setAttached(!starting), [starting])
 
   // Keep labels and busy flags current. Deliberately a poll rather than a socket topic: this is
   // the strip's chrome, it changes at human speed, and it must work on a hosted cockpit, which
@@ -416,6 +424,7 @@ export function TerminalDrawer({
               session={session}
               active={session.id === activeId}
               io={scope.io(session.id)}
+              autoFocus={autoFocus || attached}
             />
           ))}
         </div>

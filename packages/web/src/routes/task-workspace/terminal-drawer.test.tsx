@@ -1,4 +1,5 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { useState } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { TerminalSession } from '@open-mercato/cezar-api-client'
@@ -36,9 +37,11 @@ vi.mock('@/api/queries', () => ({
 
 // The emulator is not what these cases are about, and mounting it would drag xterm in.
 vi.mock('./terminal-pane', () => ({
-  TerminalPane: ({ session }: { session: TerminalSession }) => (
-    <div data-testid="pane" data-session={session.id} />
-  ),
+  // The real pane reads `autoFocus` once, at mount; so does this stand-in.
+  TerminalPane: function Pane({ session, autoFocus }: { session: TerminalSession; autoFocus?: boolean }) {
+    const [atMount] = useState(autoFocus ?? true)
+    return <div data-testid="pane" data-session={session.id} data-autofocus={String(atMount)} />
+  },
 }))
 
 // Both read the server on their own schedule; neither is under test here.
@@ -114,6 +117,25 @@ describe('TerminalDrawer — opening', () => {
 
     await waitFor(() => expect(createRunTerminal).toHaveBeenCalledWith('r1', {}))
     expect(screen.getByTestId('pane').getAttribute('data-session')).toBe('s-new')
+  })
+})
+
+describe('TerminalDrawer — focus', () => {
+  it('opens its shells focused by default', async () => {
+    getRunTerminal.mockResolvedValue({ available: true, sessions: [session('s-1')] })
+    drawer()
+    await waitFor(() => expect(screen.getByTestId('pane').getAttribute('data-autofocus')).toBe('true'))
+  })
+
+  // A manager dock restored from storage must not take focus (spec 2026-12-06-manager-terminal-tabs-design.md).
+  it('leaves the shells it reattaches unfocused with autoFocus off, but focuses a tab added later', async () => {
+    getRunTerminal.mockResolvedValue({ available: true, sessions: [session('s-1')] })
+    createRunTerminal.mockResolvedValue(session('s-2'))
+    render(<TerminalDrawer scope={taskTerminalScope('r1')} height={320} onHeightChange={() => {}} autoFocus={false} />)
+    await waitFor(() => expect(screen.getByTestId('pane').getAttribute('data-autofocus')).toBe('false'))
+    fireEvent.click(screen.getByRole('button', { name: /new terminal/i }))
+    await waitFor(() => expect(screen.getAllByTestId('pane')).toHaveLength(2))
+    expect(screen.getAllByTestId('pane').map((pane) => pane.getAttribute('data-autofocus'))).toEqual(['false', 'true'])
   })
 })
 

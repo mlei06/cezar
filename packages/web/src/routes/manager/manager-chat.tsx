@@ -670,7 +670,12 @@ function ManagerChat({ manager }: { manager: ManagerSummary }) {
     setDock(next)
     writeManagerView(id, { ...readManagerView(id), dock: next })
   }, [id])
-  const toggleDock = useCallback(() => updateDock({ open: !dockRef.current.open }), [updateDock])
+  // Only a user's open focuses the shell; a dock restored open leaves the composer its focus.
+  const [dockFocus, setDockFocus] = useState(false)
+  const toggleDock = useCallback(() => {
+    setDockFocus(true)
+    updateDock({ open: !dockRef.current.open })
+  }, [updateDock])
   // The bare ` key, guarded as the task workspace's drawer shortcut is (task-workspace.tsx).
   useEffect(() => {
     if (shellProject === undefined) return
@@ -1034,6 +1039,7 @@ function ManagerChat({ manager }: { manager: ManagerSummary }) {
           <TerminalDrawer
             scope={shellScope}
             height={dock.height}
+            autoFocus={dockFocus}
             onHeightChange={(height) => updateDock({ height })}
             onClose={() => updateDock({ open: false })}
           />

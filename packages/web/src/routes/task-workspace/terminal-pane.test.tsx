@@ -60,7 +60,9 @@ class FakeTerminal {
   }
   loadAddon() {}
   open() {}
-  focus() {}
+  focus() {
+    focused.push(this)
+  }
   write() {}
   dispose() {}
 
@@ -74,6 +76,7 @@ class FakeTerminal {
 }
 
 let lastTerminal: FakeTerminal | null = null
+const focused: FakeTerminal[] = []
 
 vi.mock('@xterm/xterm', () => ({
   Terminal: class {
@@ -122,6 +125,7 @@ afterEach(() => {
   cleanup()
   vi.restoreAllMocks()
   lastTerminal = null
+  focused.length = 0
 })
 
 describe('TerminalPane — telling the PTY its real size', () => {
@@ -143,5 +147,22 @@ describe('TerminalPane — telling the PTY its real size', () => {
 
     await waitFor(() => expect(resizeRunTerminal).toHaveBeenCalled())
     expect(resizeRunTerminal).toHaveBeenCalledWith('r1', 's-1', 80, 24)
+  })
+})
+
+// A restored manager dock must not take focus from the composer (spec 2026-12-06-manager-terminal-tabs-design.md).
+describe('TerminalPane — focus', () => {
+  it('focuses itself when it first shows', async () => {
+    render(<TerminalPane runId="r1" session={SESSION} active />)
+    await waitFor(() => expect(focused).toHaveLength(1))
+  })
+
+  it('stays unfocused on mount with autoFocus off, and focuses once it is shown again', async () => {
+    const view = render(<TerminalPane runId="r1" session={SESSION} active autoFocus={false} />)
+    await waitFor(() => expect(resizeRunTerminal).toHaveBeenCalled())
+    expect(focused).toHaveLength(0)
+    view.rerender(<TerminalPane runId="r1" session={SESSION} active={false} autoFocus={false} />)
+    view.rerender(<TerminalPane runId="r1" session={SESSION} active autoFocus={false} />)
+    expect(focused).toHaveLength(1)
   })
 })

@@ -75,10 +75,14 @@ export function TerminalPane({
   session,
   active,
   io,
+  autoFocus = true,
 }: {
   runId: string
   session: TerminalPaneSession
   active: boolean
+  /** False skips only the focus on mount: a manager dock restored from storage must not take the
+   *  composer's focus (spec 2026-12-06-manager-terminal-tabs-design.md). Read once, at mount. */
+  autoFocus?: boolean
   /** Omit for a task's terminal. Must be stable for a given `session.id`. */
   io?: TerminalIo
 }) {
@@ -95,6 +99,7 @@ export function TerminalPane({
   const fitRef = useRef<(() => void) | null>(null)
   const focusRef = useRef<(() => void) | null>(null)
   const cursorRef = useRef(0)
+  const quietMount = useRef(!autoFocus)
 
   /**
    * The emulator is mounted and can be written to.
@@ -236,9 +241,13 @@ export function TerminalPane({
 
   // A pane that was hidden measured zero, so its size is stale the moment it is shown again.
   useEffect(() => {
-    if (!active || !screenReady) return
+    if (!screenReady) return
+    // Spent on the first ready screen, shown or not, so a later switch to this tab still focuses.
+    const quiet = quietMount.current
+    quietMount.current = false
+    if (!active) return
     fitRef.current?.()
-    focusRef.current?.()
+    if (!quiet) focusRef.current?.()
   }, [active, screenReady])
 
   // Pull output ------------------------------------------------------------------------------

@@ -22,10 +22,10 @@ vi.mock('./manager-native-terminal', () => ({
   ManagerTerminalBody: ({ id }: { id: string }) => <div>Terminal body {id}</div>,
   ManagerNativeTerminal: () => <button type="button">Manager terminal</button>,
 }))
-const dockProps = vi.hoisted(() => [] as Array<{ height: number }>)
+const dockProps = vi.hoisted(() => [] as Array<{ height: number; autoFocus?: boolean }>)
 vi.mock('../task-workspace/terminal-drawer', () => ({
-  TerminalDrawer: ({ scope, height, onClose }: { scope: { key: string }; height: number; onClose?: () => void }) => {
-    dockProps.push({ height })
+  TerminalDrawer: ({ scope, height, onClose, autoFocus }: { scope: { key: string }; height: number; onClose?: () => void; autoFocus?: boolean }) => {
+    dockProps.push({ height, autoFocus })
     return (
       <div>
         <div data-testid="dock">{scope.key}</div>
@@ -271,5 +271,25 @@ describe('manager docked project shell', () => {
     renderAt('/manager/m1')
     expect(await screen.findByTestId('dock')).toBeTruthy()
     expect(dockProps.at(-1)?.height).toBe(400)
+  })
+
+  it('leaves focus where it was when the dock is restored open, and focuses a dock the user opens', async () => {
+    writeManagerView('m1', { tab: 'chat', dock: { open: true, height: 256 } })
+    renderAt('/manager/m1')
+    await screen.findByTestId('dock')
+    expect(dockProps.every((props) => props.autoFocus === false)).toBe(true)
+    fireEvent.click(screen.getByRole('button', { name: 'Project shell' }))
+    await waitFor(() => expect(screen.queryByTestId('dock')).toBeNull())
+    fireEvent.click(screen.getByRole('button', { name: 'Project shell' }))
+    await screen.findByTestId('dock')
+    expect(dockProps.at(-1)?.autoFocus).toBe(true)
+  })
+
+  it('leaves the focus to the terminal tab when the dock is restored open beside it', async () => {
+    writeManagerView('m1', { tab: 'terminal', dock: { open: true, height: 256 } })
+    renderAt('/manager/m1')
+    expect(await screen.findByText('Terminal body m1')).toBeTruthy()
+    await screen.findByTestId('dock')
+    expect(dockProps.every((props) => props.autoFocus === false)).toBe(true)
   })
 })
