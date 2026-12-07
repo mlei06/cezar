@@ -143,6 +143,9 @@ function useChatScroll(id: string, messages: readonly ManagerMessage[], onNearTo
   const anchor = useRef<{ row: Element; offset: number } | null>(null)
   /** The last scroll position seen, to tell the reader's scroll from a resize. */
   const lastTop = useRef(0)
+  // Under the Terminal tab the box is not laid out: it reads 0 and its scrolls are not the reader's,
+  // so coming back restores the last real place (spec 2026-12-06-manager-terminal-tabs-design.md).
+  const parked = useRef(false)
 
   /** True when the anchor held the place; false leaves it to the caller's fallback. */
   const keepPlace = useCallback((box: HTMLElement) => {
@@ -183,6 +186,7 @@ function useChatScroll(id: string, messages: readonly ManagerMessage[], onNearTo
     const content = box?.firstElementChild
     if (!box || !content) return undefined
     const observer = new ResizeObserver(() => {
+      if (parked.current) return
       if (pinned.current) box.scrollTop = box.scrollHeight
       else keepPlace(box)
     })
@@ -215,9 +219,20 @@ function useChatScroll(id: string, messages: readonly ManagerMessage[], onNearTo
     // Rows arrive only as the count grows; a streamed delta adds none.
   }, [messages.length])
 
+  /** Called from a layout effect, so it runs before the shown box's first scroll event. */
+  const setHidden = useCallback((hidden: boolean) => {
+    const box = ref.current
+    const shown = parked.current && !hidden
+    parked.current = hidden
+    if (!shown || !box) return
+    box.scrollTop = pinned.current ? box.scrollHeight : lastTop.current
+    lastTop.current = box.scrollTop
+    anchor.current = pinned.current ? null : rowAtTop(box)
+  }, [])
+
   const onScroll = useCallback(() => {
     const box = ref.current
-    if (!box) return
+    if (!box || parked.current) return
     // Only the reader scrolls up. A pinned box a growing composer shrank reads far from the tail
     // without having moved up: a resize, not the reader leaving (#2038 walk, phone attachments).
     const up = box.scrollTop < lastTop.current - 1
@@ -273,7 +288,7 @@ function useChatScroll(id: string, messages: readonly ManagerMessage[], onNearTo
     setAway(true)
   }, [id])
 
-  return { ref, onScroll, jump, restick, reveal, revealAt, away }
+  return { ref, onScroll, jump, restick, reveal, revealAt, away, setHidden }
 }
 
 /**
@@ -657,6 +672,8 @@ function ManagerChat({ manager }: { manager: ManagerSummary }) {
     writeManagerView(id, { ...readManagerView(id), tab: next })
   }, [id])
   const terminalShown = tabbed && tab === 'terminal'
+  const setTranscriptHidden = scroll.setHidden
+  useLayoutEffect(() => setTranscriptHidden(terminalShown), [terminalShown, setTranscriptHidden])
 
   // A plain shell in the manager's project folder, docked under either tab (spec: "Docked shell").
   const shellProject = tabbed ? managerShellProjectId(manager) : undefined

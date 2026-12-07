@@ -153,6 +153,28 @@ describe('manager Chat and Terminal tabs', () => {
     fireEvent.change(screen.getByRole('textbox'), { target: { value: '' } })
   })
 
+  // A hidden box reads 0 and may fire a scroll; neither is the reader moving (spec 2026-12-06-manager-terminal-tabs-design.md).
+  it.each([
+    ['their place', 600, 600],
+    ['the tail', 1500, 2000],
+  ])('brings the transcript back to %s after a switch to terminal and back', async (_, top, expected) => {
+    renderAt('/manager/m1')
+    await screen.findByRole('textbox')
+    const box = document.querySelector<HTMLElement>('[data-slot="manager-transcript"]')!
+    Object.defineProperty(box, 'scrollHeight', { value: 2000, configurable: true })
+    Object.defineProperty(box, 'clientHeight', { value: 500, configurable: true })
+    box.scrollTop = 1500
+    fireEvent.scroll(box)
+    box.scrollTop = top
+    fireEvent.scroll(box)
+    pick(tab('Terminal'))
+    // What a browser does to a box it stops laying out.
+    box.scrollTop = 0
+    fireEvent.scroll(box)
+    pick(tab('Chat'))
+    expect(box.scrollTop).toBe(expected)
+  })
+
   it('does not move a focused composer to the terminal when it becomes ready', async () => {
     const client = renderAt('/manager/m1')
     fireEvent.focus(await screen.findByRole('textbox'))
