@@ -11,7 +11,9 @@ const execute = promisify(execFile);
 const metadata = z.object({
   id: z.string(), cwd: z.string(), createdAt: z.number(), originator: z.string().nullable(),
   threadSource: z.string().nullable(), parentThreadId: z.string().nullable(), forkedFromId: z.string().nullable(),
+  status: z.object({ type: z.string() }).passthrough().optional(),
 });
+export type CodexThread = z.infer<typeof metadata>;
 const loadedPage = z.object({ data: z.array(z.string()), nextCursor: z.string().nullable() });
 const receipt = z.object({ queuedSubmission: z.object({ id: z.string(), clientUserMessageId: z.string() }) });
 const userMessage = z.object({
@@ -85,6 +87,11 @@ export class CodexTerminal {
 
   /** The persisted thread list omits an empty terminal. Read live IDs and compare metadata only. */
   async projectSessions(projectRoot: string): Promise<string[]> {
+    return (await this.projectThreads(projectRoot)).map((thread) => thread.id);
+  }
+
+  /** The user's own TUI threads loaded in `projectRoot`, oldest first. */
+  async projectThreads(projectRoot: string): Promise<CodexThread[]> {
     const candidates = [];
     let cursor: string | null = null;
     do {
@@ -95,7 +102,7 @@ export class CodexTerminal {
       }
       cursor = page.nextCursor;
     } while (cursor);
-    return candidates.sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id)).map((thread) => thread.id);
+    return candidates.sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
   }
 
   /** The thread, when it is a user's own TUI conversation in `projectRoot`: not a fork, a subagent or a background session. */

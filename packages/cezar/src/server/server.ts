@@ -76,7 +76,7 @@ import { describeAction, ensureManagerShim, ManagerEngine, MANAGER_INACTIVE, typ
 import { ManagerRecordError, ProjectManagerRecords } from '../managers/records.ts';
 import { withLifecycleFileLock } from '../worktree-lifecycle/store.ts';
 import { claimTerminalOwner, managerLeaseHeld, processBirth, terminalRecoveryArgs } from '../managers/terminal-owner.ts';
-import { codexAdoptRequest, threadTui, type CodexAdoptInput, type CodexAdoptReply } from '../managers/codex-adopt.ts';
+import { ambiguousCopy, clearedByHolder, codexAdoptRequest, sessionTui, type CodexAdoptInput, type CodexAdoptReply } from '../managers/codex-adopt.ts';
 import { codexDaemonSocket, withCodexTerminal } from '../managers/codex-terminal.ts';
 import { ClaudeScreen, claudeBridgeRequest, type ClaudeAdoptRequest } from '../managers/claude-screen.ts';
 import { installFolderHooks } from '../managers/folder-hooks.ts';
@@ -10692,18 +10692,23 @@ export function createAppParts(deps: ServerDeps) {
     const lost = () => { codexClaims.delete(id); managerEngine.terminalChanged(id); };
     const profile = await handoffEnv('codex', manager.agentProfile);
     if ('error' in profile) return {};
-    /** The session is the user's own TUI conversation in the home, on the manager's own Codex account. */
-    const userThread = async (socket?: string) => {
+    /** The session is the user's own TUI conversation in the home, on the manager's own Codex account, with the home's others. */
+    const daemonView = async (socket: string | undefined, previous?: string) => {
       const endpoint = socket ?? await codexDaemonSocket('version', { ...process.env, ...profile.env }).catch(() => undefined);
-      const thread = endpoint && await withCodexTerminal(terminal => terminal.userThread(input.session, project.root), endpoint).catch(() => undefined);
-      return endpoint && thread ? { socket: endpoint, thread } : undefined;
+      const view = endpoint && await withCodexTerminal(async terminal => {
+        const thread = await terminal.userThread(input.session, project.root);
+        const before = previous ? await terminal.userThread(previous, project.root).catch(() => undefined) : undefined;
+        return thread && { thread, before, home: await terminal.projectThreads(project.root) };
+      }, endpoint).catch(() => undefined);
+      return endpoint && view ? { socket: endpoint, ...view } : undefined;
     };
     let generation: string;
     if (owner) {
       const ownsThread = owner.threadId === input.session;
-      // After /clear the same TUI starts a new thread; only an unambiguous process match proves that.
-      const ownsProcess = owner.plain && input.pids.length === 1 && input.pids[0] === owner.pid;
-      if (!ownsThread && !ownsProcess) {
+      // After /clear the holder's TUI opens a new thread; only that proven, never a session started elsewhere.
+      const cleared = !ownsThread && owner.plain && !input.readopt && await daemonView(owner.socket, owner.threadId)
+        .then(view => !!view && clearedByHolder(input, owner.pid, view.before, view.thread));
+      if (!ownsThread && !cleared) {
         if (input.readopt) return {};
         const tab = terminalSessions.listFor(managerTerminalOwner(id)).find(session => session.exitCode === null);
         return { notice: holderCopy(manager.name, !owner.plain && tab ? 'cockpit' : 'external', owner.plain || !tab ? owner.pid : terminalSessions.livePid(tab.id) ?? owner.pid) };
@@ -10722,14 +10727,14 @@ export function createAppParts(deps: ServerDeps) {
           }
           codexClaims.set(id, claim);
         }
-        if (!ownsThread && !await userThread(owner.socket)) return {};
         claim.bind(input.session);
       }
       generation = owner.generation;
     } else {
       if (input.readopt || !managerEngine.canOpenProjectTerminal(id)) return {};
-      const found = await userThread();
-      const pid = found && threadTui(input.pids, found.thread.createdAt);
+      const found = await daemonView(undefined);
+      const pid = found && sessionTui(input.pids, found.thread, found.home, input.source);
+      if (pid === 'ambiguous') return { notice: ambiguousCopy(manager.name) };
       const birth = pid && processBirth(pid);
       if (!found || !pid || !birth) return {};
       let claim: ReturnType<typeof claimTerminalOwner>;

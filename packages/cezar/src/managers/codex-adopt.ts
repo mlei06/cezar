@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
+import type { CodexThread } from './codex-terminal.ts';
 import { terminalProject } from './terminal-cli.ts';
 
 /**
@@ -18,7 +19,7 @@ export const codexAdoptRequest = z.discriminatedUnion('action', [
 ]);
 export type CodexAdoptRequest = z.infer<typeof codexAdoptRequest>;
 export type CodexAdoptInput = Extract<CodexAdoptRequest, { action: 'adopt' }>;
-export type CodexAdoptReply = { generation?: string; text?: string; ready?: false; notice?: string };
+export type CodexAdoptReply = { generation?: string; text?: string; ready?: boolean; notice?: string };
 
 const reply = z.object({ generation: z.uuid().optional(), text: z.string().optional(), ready: z.boolean().optional(), notice: z.string().optional() });
 const ADOPT_MS = 8000;
@@ -38,24 +39,46 @@ export function codexTuiPids(root: string): number[] {
   return pids;
 }
 
-/** When `pid` started, in epoch milliseconds. */
-function startedAt(pid: number): number | undefined {
+/** When `pid` started, in epoch seconds: Codex stamps a thread's `createdAt` to the second. */
+function startedSecond(pid: number): number | undefined {
   try {
     const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
     const ticks = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]);
-    const boot = Number(/^btime (\d+)$/m.exec(readFileSync('/proc/stat', 'utf8'))?.[1]);
-    return Number.isFinite(ticks) && boot ? boot * 1000 + ticks * 1000 / CLOCK_TICKS : undefined;
+    // Against the uptime read now, so a clock that moved since boot does not skew it.
+    const uptime = Number(readFileSync('/proc/uptime', 'utf8').split(' ')[0]);
+    return Number.isFinite(ticks) && Number.isFinite(uptime) ? Math.floor(Date.now() / 1000 - uptime + ticks / CLOCK_TICKS) : undefined;
   } catch { return undefined; }
 }
 
-/** The TUI that opened a thread created at `createdAt` (epoch seconds): the only one, else the latest started before it. */
-export function threadTui(pids: readonly number[], createdAt: number): number | undefined {
-  if (pids.length <= 1) return pids[0];
-  const before = pids.flatMap((pid) => {
-    const at = startedAt(pid);
-    return at !== undefined && at <= createdAt * 1000 + 1000 ? [{ pid, at }] : [];
+/** The not-the-manager copy when nothing proves which `codex` in the home holds the thread. */
+export const ambiguousCopy = (name: string) =>
+  `Cezar can't tell which codex here is the ${name} manager. Close the other codex sessions in this folder and start again.`;
+
+/**
+ * The TUI that holds `thread`, proven or not at all. A TUI makes its thread when it starts (and on /clear), before its first
+ * turn, so the thread's TUI started no later than the thread, and no other home conversation opened since that TUI started.
+ * A resumed thread is older than its TUI. `ambiguous`: several TUIs, or one that may own another conversation, as when a
+ * `codex -C <home>` started elsewhere is invisible here.
+ */
+export function sessionTui(pids: readonly number[], thread: CodexThread, home: readonly CodexThread[], source?: string): number | 'ambiguous' | undefined {
+  const started = pids.flatMap((pid) => {
+    const at = startedSecond(pid);
+    return at !== undefined && (source === 'resume' || at <= thread.createdAt) ? [{ pid, at }] : [];
   });
-  return before.sort((a, b) => b.at - a.at)[0]?.pid;
+  if (started.length > 1) return 'ambiguous';
+  const [only] = started;
+  if (!only) return undefined;
+  return home.some((other) => other.id !== thread.id && other.createdAt >= only.at) ? 'ambiguous' : only.pid;
+}
+
+/**
+ * `/clear` in the holder: its TUI, the only one in the home, opened `next` after itself and after the conversation it
+ * replaces, which is no longer mid-turn. A `codex -C <home>` started elsewhere is invisible here; it would have to /clear too.
+ */
+export function clearedByHolder(input: { source?: string; pids: readonly number[] }, holderPid: number, previous: CodexThread | undefined, next: CodexThread): boolean {
+  const started = startedSecond(holderPid);
+  return input.source === 'clear' && input.pids.length === 1 && input.pids[0] === holderPid && started !== undefined
+    && next.createdAt >= started && (!previous || (next.createdAt >= previous.createdAt && previous.status?.type !== 'active'));
 }
 
 async function post(origin: string, managerId: string, body: CodexAdoptRequest): Promise<z.infer<typeof reply> | undefined> {
@@ -94,8 +117,10 @@ export async function codexSessionStart(input: { session_id: string; cwd: string
     if (result.ready === false) continue;
     if (!result.text || !result.generation) return 0;
     sessionStart(result.text);
-    // Printed: its held items reached the session, and only this confirmation acknowledges them.
-    await post(origin, id, { action: 'recap', session: input.session_id, generation: result.generation }).catch(() => undefined);
+    // Printed: its held items reached the session, and only this confirmation acknowledges them. Asked twice, so a
+    // dropped reply rarely leaves them to be offered again as a wake.
+    const confirm = { action: 'recap' as const, session: input.session_id, generation: result.generation };
+    if (!await post(origin, id, confirm).catch(() => undefined)) await post(origin, id, confirm).catch(() => undefined);
     return 0;
   }
   console.error('Cezar could not verify the foreground Codex session.');
