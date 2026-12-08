@@ -10295,7 +10295,7 @@ export function createAppParts(deps: ServerDeps) {
     ...(deps.managerRunnerFor ? { runnerFor: deps.managerRunnerFor } : {}),
     ...(deps.semaphore ? { restartGate: deps.semaphore.restartGate } : {}),
     installedRunners: async () => (await detectEnvironment()).flatMap(check => check.available && (check.name === 'claude' || check.name === 'codex') ? [check.name] : []),
-    managerSession: { close: id => closeManagerSession(id), start: async id => { await joinManagerScreen(id, { fresh: true }); } },
+    managerSession: { close: id => closeManagerSession(id), start: id => startManagerSession(id) },
   });
   deps.onManagerEngine?.(managerEngine);
   const offReleaseHold = deps.semaphore?.onReleaseHoldEnded(() => managerEngine.resumeAfterReleaseHold());
@@ -10789,6 +10789,16 @@ export function createAppParts(deps: ServerDeps) {
     }
     managerEngine.terminalChanged(id);
     return 'closed';
+  }
+  /** Restart's Start: whether it opened a session, and why not in words the card can show. */
+  async function startManagerSession(id: string): Promise<{ opened: true } | { opened: false; reason: string }> {
+    const screen = await joinManagerScreen(id, { fresh: true });
+    switch (screen.kind) {
+      case 'terminal': return { opened: true };
+      case 'waiting': return { opened: false, reason: screen.reason };
+      case 'external': return { opened: false, reason: 'another terminal already holds the manager' };
+      default: return { opened: false, reason: 'experimentalClaude' in screen ? 'this Claude Code version needs the experimental terminal' : "terminals aren't available here" };
+    }
   }
   async function connectManagerScreen(id: string, { shell, experimentalClaude, fresh }: ScreenRequest) {
     if (operatorTerminalRefusal(undefined)) return { kind: 'ordinary' as const };

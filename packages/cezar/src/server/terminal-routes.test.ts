@@ -805,13 +805,25 @@ describe('the workspace terminal routes', () => {
       const claudeTab = (await screen.json() as { session: { id: string } }).session.id;
       const response = await restartOn(app, manager.id, { runner: 'codex' });
       expect(response.status).toBe(200);
-      expect(await response.json()).toMatchObject({ id: manager.id, runner: 'codex' });
+      expect(await response.json()).toMatchObject({ id: manager.id, runner: 'codex', opened: true });
       expect(sessions.get(claudeTab)).toBeNull();
       expect(commands).toHaveLength(2);
       expect(commands[1]?.args).toContain('--remote');
       expect(commands[1]?.args).not.toContain('resume');
       expect(engine.hasNativeChat(manager.id)).toBe(false);
       ptys[1]?.exit();
+    });
+
+    it('restart-on Claude on an unverified Claude Code switches the agent and says the session did not open', async () => {
+      const { app, engine } = await cockpit();
+      const manager = await engine.create({ instructions: 'Lead', projects: ['sales'], autonomous: true, runner: 'codex', cronMinutes: 0 });
+      if ('error' in manager) throw Error(manager.error);
+      // The fixture claude prints no version: not on the verified list, so Start needs the experimental terminal.
+      const response = await restartOn(app, manager.id, { runner: 'claude' });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ runner: 'claude', opened: false,
+        note: "Switched to Claude, but the session didn't open: this Claude Code version needs the experimental terminal. Open it from the Terminal tab." });
+      expect(commands).toHaveLength(0);
     });
 
     it('restart-on refuses while a plain session holds the manager in the owner\'s terminal', async () => {

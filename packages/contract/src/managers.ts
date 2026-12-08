@@ -1047,6 +1047,12 @@ export const managerRestartOnInputSchema = z.object({
   agentProfile: z.string().min(1).max(64).optional(),
 });
 export type ManagerRestartOnInput = z.infer<typeof managerRestartOnInputSchema>;
+/** The summary after the switch. `opened: false` with `note`: the agent switched but Start opened no session. */
+export const managerRestartOnResponseSchema = managerSummarySchema.extend({
+  opened: z.boolean().optional(),
+  note: z.string().optional(),
+});
+export type ManagerRestartOnResponse = z.infer<typeof managerRestartOnResponseSchema>;
 
 export const managerProposeActionInputSchema = z.object({
   action: managerActionRequestSchema,

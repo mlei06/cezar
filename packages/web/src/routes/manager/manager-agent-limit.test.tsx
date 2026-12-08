@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { MemoryRouter } from 'react-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ManagerMessage } from '@open-mercato/cezar-api-client'
+import { managerKeys } from '@/api/managers'
 import { ManagerMessageRow } from './manager-message'
 
 const origin = { id: 'sales', name: 'Sales' }
@@ -11,8 +12,9 @@ const card = (agentLimit: Extract<ManagerMessage, { kind: 'notice' }>['agentLimi
   kind: 'notice', id: 'agent-limit:claude:1', seq: 4, at: '2026-12-08T10:00:00Z', text: 'Claude is out of usage until 20:00', agentLimit,
 })
 
-function renderCard(message: ManagerMessage) {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+function renderCard(message: ManagerMessage, runner?: string) {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } })
+  client.setQueryData(managerKeys.list, { managers: [{ id: 'sales', ...(runner ? { runner } : {}) }] })
   const invalidate = vi.spyOn(client, 'invalidateQueries')
   render(
     <QueryClientProvider client={client}>
@@ -54,6 +56,19 @@ describe('the Restart on another agent card', () => {
     expect(init.method ?? (url as Request).method).toBe('POST')
     expect(JSON.parse(String(init.body))).toEqual({ runner: 'codex', agentProfile: 'work' })
     await waitFor(() => expect(invalidate).toHaveBeenCalledWith({ queryKey: ['manager', 'sales', 'connect-terminal'] }))
+  })
+
+  it('shows the note when the agent switched but no session opened', async () => {
+    renderCard(card({ runner: 'codex', reason: 'usage-limit', options: [{ runner: 'claude', label: 'Restart on Claude' }] }), 'codex')
+    const note = "Switched to Claude, but the session didn't open: this Claude Code version needs the experimental terminal. Open it from the Terminal tab."
+    vi.mocked(fetch).mockResolvedValueOnce(Response.json({ id: 'sales', runner: 'claude', opened: false, note }))
+    fireEvent.click(screen.getByRole('button', { name: 'Restart on Claude' }))
+    await waitFor(() => expect(screen.getByRole('status').textContent).toBe(note))
+  })
+
+  it('retires its buttons once the manager runs on another agent', () => {
+    renderCard(card({ runner: 'claude', reason: 'usage-limit', options: [{ runner: 'codex', label: 'Restart on Codex' }] }), 'codex')
+    expect((screen.getByRole('button', { name: 'Restart on Codex' }) as HTMLButtonElement).disabled).toBe(true)
   })
 
   it('asks for a new sign-in and, for a session in the owner\'s terminal, to close it first', () => {

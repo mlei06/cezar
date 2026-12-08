@@ -14,6 +14,7 @@ import {
   type ManagerMessage,
   type ManagerMessagesResponse,
   type ManagerRestartOnInput,
+  type ManagerRestartOnResponse,
   type ManagerSummary,
   type UpdateManagerInput,
 } from '@open-mercato/cezar-api-client'
@@ -55,7 +56,7 @@ export async function updateManager(id: string, patch: UpdateManagerInput): Prom
 }
 
 /** Restart on another agent (spec 2026-12-08-terminal-only-managers): a fresh session on that agent, through Start. */
-export async function restartManagerOn(id: string, input: ManagerRestartOnInput): Promise<ManagerSummary> {
+export async function restartManagerOn(id: string, input: ManagerRestartOnInput): Promise<ManagerRestartOnResponse> {
   return unwrap(await managers()[':id']['restart-on'].$post({ param: managerParam(id), json: input }), managerPath(id, '/restart-on'))
 }
 
@@ -641,7 +642,7 @@ export function useRestartManagerOn(id: string) {
   return useMutation({
     scope: { id: `manager-settings:${id}` },
     mutationFn: (input: ManagerRestartOnInput) => restartManagerOn(id, input),
-    onSuccess: (manager) => {
+    onSuccess: ({ opened: _opened, note: _note, ...manager }) => {
       queryClient.setQueryData<ManagerListResponse>(managerKeys.list, (list) => applyManagerChange(list, id, manager, false))
       void queryClient.invalidateQueries({ queryKey: ['manager', id, 'connect-terminal'] })
     },

@@ -49,6 +49,7 @@ import {
   type ManagerProjectsResponse,
   type ManagerSummary,
   type ManagerRestartOption,
+  type ManagerRestartOnResponse,
   type ManagerTaskDetail,
   type ManagerTaskAgent,
   type ManagerTaskBudgetInput,
@@ -228,7 +229,7 @@ export interface ManagerEngineDeps {
   installedRunners?: () => Promise<RunnerId[]>;
   /** The manager's session as the cockpit runs it (Restart on another agent). `close` ends a **Start** session and answers
    *  `external` for one in the owner's own terminal, which it cannot close; `start` opens one through **Start**. */
-  managerSession?: { close: (id: string) => Promise<'closed' | 'external'>; start: (id: string) => Promise<void> };
+  managerSession?: { close: (id: string) => Promise<'closed' | 'external'>; start: (id: string) => Promise<{ opened: true } | { opened: false; reason: string }> };
 }
 
 /** What `check`, a connector probe and the chat routes answer for a deactivated manager (spec 2026-11-19-manager-deactivate). */
@@ -997,6 +998,9 @@ export class ManagerEngine {
   async reportAgentLimit(id: string, event: AgentLimitEvent): Promise<void> {
     const messageId = `agent-limit:${event.runner}:` + (event.reason === 'usage-limit' && event.until !== undefined ? String(event.until) : `${event.reason}:${event.key}`);
     if (!this.deps.store.get(id) || this.deps.store.message(id, messageId) || this.postingLimits.has(messageId)) return;
+    // A limit already carded for this agent, whose reset has not come: the same window, read again ("try again in N minutes").
+    if (event.reason === 'usage-limit' && this.deps.store.messages(id).some(message => message.kind === 'notice'
+      && message.agentLimit?.runner === event.runner && message.agentLimit.until !== undefined && Date.parse(message.agentLimit.until) > this.now())) return;
     this.postingLimits.add(messageId);
     try {
       const options = await this.restartOptions(event.runner);
@@ -1031,20 +1035,24 @@ export class ManagerEngine {
    * session, makes `runner` (and `agentProfile`) the manager's agent, and opens a fresh session through **Start**, whose
    * first message is the recap. A session in the owner's own terminal is theirs to close first.
    */
-  async restartOn(id: string, runner: 'claude' | 'codex', agentProfile?: string): Promise<ManagerSummary | ManagerRefusal> {
+  async restartOn(id: string, runner: 'claude' | 'codex', agentProfile?: string): Promise<ManagerRestartOnResponse | ManagerRefusal> {
     const manager = this.deps.store.get(id);
     if (!manager) return { error: 'manager not found', status: 404 };
     if (manager.inactive) return { error: MANAGER_INACTIVE, status: 409 };
     const session = this.deps.managerSession;
     if (!session) return { error: 'Restart on another agent needs the local cockpit.', status: 409 };
-    const issue = await this.accountIssue(runner, agentProfile);
+    // The checks `update` makes for this change, before the session closes: a refused switch leaves it open.
+    const issue = await this.accountIssue(runner, agentProfile) ?? await this.backupsIssue(runner, agentProfile, manager.backups);
     if (issue) return issue;
     const from = await this.runnerOf(manager);
     if (await session.close(id) === 'external') return { error: `Close the ${RUNNER_LABEL[from]} session in your terminal first.`, status: 409 };
     const updated = await this.update(id, { runner, agentProfile: agentProfile ?? null });
     if ('error' in updated) return updated;
-    await session.start(id);
-    return await this.summary(id) ?? updated;
+    const started = await session.start(id);
+    const summary = await this.summary(id) ?? updated;
+    if (started.opened) return { ...summary, opened: true };
+    return { ...summary, opened: false,
+      note: `Switched to ${RUNNER_LABEL[runner]}, but the session didn't open: ${started.reason.replace(/\.$/, '')}. Open it from the Terminal tab.` };
   }
 
   private claudeQuestions(id: string, generation: string): ClaudeQuestionPort {

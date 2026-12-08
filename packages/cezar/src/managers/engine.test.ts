@@ -513,7 +513,7 @@ describe('ManagerEngine', () => {
     });
 
     it('nothing restarts without the POST', async () => {
-      const managerSession = { close: vi.fn(async () => 'closed' as const), start: vi.fn(async () => undefined) };
+      const managerSession = { close: vi.fn(async () => 'closed' as const), start: vi.fn(async () => ({ opened: true as const })) };
       const screen = claudeScreen([{ key: 'row-1', text: LIMIT }]);
       const engine = makeEngine({ claudeScreen: (() => screen) as never, installedRunners: async () => ['claude', 'codex'], managerSession });
       const id = await claudeManager(engine);
@@ -531,21 +531,53 @@ describe('ManagerEngine', () => {
       const order: string[] = [];
       const managerSession = {
         close: vi.fn(async () => { order.push('close'); return 'closed' as const; }),
-        start: vi.fn(async (id: string) => { order.push('start:' + store.get(id)?.runner); }),
+        start: vi.fn(async (id: string) => { order.push('start:' + store.get(id)?.runner); return { opened: true as const }; }),
       };
       const engine = makeEngine({ managerSession });
       const created = await engine.create({ instructions: 'Lead', projects: 'all', cronMinutes: 0, runner: 'claude', model: 'opus' });
       if ('error' in created) throw new Error(created.error);
       const restarted = await engine.restartOn(created.id, 'codex', 'work');
-      expect(restarted).not.toHaveProperty('error');
+      expect(restarted).toMatchObject({ runner: 'codex', opened: true });
+      expect(restarted).not.toHaveProperty('note');
       expect(order).toEqual(['close', 'start:codex']);
       expect(store.get(created.id)).toMatchObject({ runner: 'codex', agentProfile: 'work' });
       // A model the new agent cannot run is cleared, as on any agent change.
       expect(store.get(created.id)).not.toHaveProperty('model');
     });
 
+    it('restart-on that switched the agent but opened no session says so', async () => {
+      const managerSession = { close: vi.fn(async () => 'closed' as const),
+        start: vi.fn(async () => ({ opened: false as const, reason: 'The cockpit is preparing to restart. The terminal will connect when it is ready.' })) };
+      const engine = makeEngine({ managerSession });
+      const id = await claudeManager(engine);
+      expect(await engine.restartOn(id, 'codex')).toMatchObject({ runner: 'codex', opened: false,
+        note: "Switched to Codex, but the session didn't open: The cockpit is preparing to restart. The terminal will connect when it is ready. Open it from the Terminal tab." });
+    });
+
+    it('restart-on refuses a switch update would refuse before the session closes', async () => {
+      const managerSession = { close: vi.fn(async () => 'closed' as const), start: vi.fn(async () => ({ opened: true as const })) };
+      const engine = makeEngine({ managerSession });
+      const created = await engine.create({ instructions: 'Lead', projects: 'all', cronMinutes: 0, runner: 'claude', backups: [{ runner: 'codex' }] });
+      if ('error' in created) throw new Error(created.error);
+      // Codex is already the backup: the same agent and account twice in the chain.
+      expect(await engine.restartOn(created.id, 'codex')).toMatchObject({ status: 400 });
+      expect(managerSession.close).not.toHaveBeenCalled();
+      expect(store.get(created.id)).toMatchObject({ runner: 'claude' });
+    });
+
+    it('a limit read again inside its open window posts no second card', async () => {
+      const screen = claudeScreen([{ key: 'row-1', text: "You've hit your usage limit. Try again in 60 minutes." }]);
+      const engine = makeEngine({ claudeScreen: (() => screen) as never, installedRunners: async () => ['claude', 'codex'] });
+      const id = await claudeManager(engine);
+      await stop(engine, id);
+      await vi.waitFor(() => expect(cards(id)).toHaveLength(1));
+      // A minute later the relative reset reads a minute later, a different instant in the same window.
+      await engine.reportAgentLimit(id, { runner: 'claude', reason: 'usage-limit', until: Date.now() + 61 * 60_000, key: 'row-2' });
+      expect(cards(id)).toHaveLength(1);
+    });
+
     it('restart-on refuses while the session runs in the owner\'s terminal, changing nothing', async () => {
-      const managerSession = { close: vi.fn(async () => 'external' as const), start: vi.fn(async () => undefined) };
+      const managerSession = { close: vi.fn(async () => 'external' as const), start: vi.fn(async () => ({ opened: true as const })) };
       const engine = makeEngine({ managerSession });
       const id = await claudeManager(engine);
       expect(await engine.restartOn(id, 'codex')).toEqual({ error: 'Close the Claude session in your terminal first.', status: 409 });

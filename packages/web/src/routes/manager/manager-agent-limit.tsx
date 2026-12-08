@@ -1,6 +1,6 @@
 import { CircleAlertIcon, RotateCcwIcon } from 'lucide-react'
 import type { ManagerMessage, ManagerRestartOption } from '@open-mercato/cezar-api-client'
-import { useRestartManagerOn } from '@/api/managers'
+import { useManagers, useRestartManagerOn } from '@/api/managers'
 import { Button } from '@/components/ui/button'
 import { toast } from '@/components/ui/toaster'
 
@@ -21,6 +21,9 @@ export function AgentLimitNotice({ message, managerId }: { message: Extract<Mana
   const restart = useRestartManagerOn(managerId)
   const limit = message.agentLimit!
   const name = NAME[limit.runner]
+  // Retired once the manager runs on another agent: this card's restart is done.
+  const runner = useManagers().data?.managers.find((entry) => entry.id === managerId)?.runner
+  const retired = runner !== undefined && runner !== limit.runner
   const choose = (option: ManagerRestartOption) => restart.mutate(
     { runner: option.runner, ...(option.agentProfile ? { agentProfile: option.agentProfile } : {}) },
     { onError: (error) => toast(error.message, { tone: 'danger' }) },
@@ -36,13 +39,14 @@ export function AgentLimitNotice({ message, managerId }: { message: Extract<Mana
         {limit.options.length ? (
           <div className="flex flex-wrap gap-2">
             {limit.options.map((option) => (
-              <Button key={option.runner + (option.agentProfile ?? '')} size="sm" variant="outline" className="pointer-coarse:h-11" disabled={restart.isPending} onClick={() => choose(option)}>
+              <Button key={option.runner + (option.agentProfile ?? '')} size="sm" variant="outline" className="pointer-coarse:h-11" disabled={restart.isPending || retired} onClick={() => choose(option)}>
                 <RotateCcwIcon aria-hidden="true" />
                 {option.label}
               </Button>
             ))}
           </div>
         ) : null}
+        {restart.data?.note ? <p role="status" className="text-muted-foreground">{restart.data.note}</p> : null}
       </div>
     </div>
   )
