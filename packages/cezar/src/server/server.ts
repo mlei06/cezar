@@ -76,8 +76,8 @@ import { describeAction, ensureManagerShim, ManagerEngine, MANAGER_INACTIVE, typ
 import { ManagerRecordError, ProjectManagerRecords } from '../managers/records.ts';
 import { withLifecycleFileLock } from '../worktree-lifecycle/store.ts';
 import { terminalRecoveryArgs } from '../managers/terminal-owner.ts';
-import { registeredClaude } from '../managers/claude-registration.ts';
-import { ClaudeScreen, claudeBridgeRequest } from '../managers/claude-screen.ts';
+import { ClaudeScreen, claudeBridgeRequest, type ClaudeAdoptRequest } from '../managers/claude-screen.ts';
+import { installFolderHooks } from '../managers/folder-hooks.ts';
 import { OpenCodeScreens } from '../managers/opencode-screens.ts';
 import { eligibleTerminalOwner } from '../managers/terminal-delivery.ts';
 import { readColdRuns, type ManagerProjectSource } from '../managers/snapshot.ts';
@@ -10579,6 +10579,63 @@ export function createAppParts(deps: ServerDeps) {
     const root = home?.root;
     return { manager, root, extraRoots: home?.extraRoots ?? [], configured: manager.runner ?? (root && (await loadConfig(root)).defaultRunner) };
   }
+  /** The manager's Claude screen, unless its process has ended; an ended one gives up the lease. */
+  async function liveClaudeScreen(id: string): Promise<ClaudeScreen | undefined> {
+    const screen = claudeScreens.get(id);
+    if (!screen || screen.alive()) return screen;
+    claudeScreens.delete(id);
+    await screen.close();
+    managerEngine.terminalChanged(id);
+  }
+  const holderCopy = (name: string, where: 'cockpit' | 'external', pid: number | undefined) =>
+    `This session is not the ${name} manager: ${where === 'cockpit' ? 'the Terminal tab' : 'another terminal'} holds it (pid ${pid ?? 'unknown'}).`;
+  /**
+   * A folder hook's SessionStart (spec 2026-12-08-terminal-only-managers rules 4, 5a, 5b): a **Start** launch
+   * joins its own screen through its start token; any other session takes a free lease or learns who holds it.
+   */
+  const adopting = new Map<string, Promise<unknown>>();
+  /** One adoption at a time per manager, so two sessions started together cannot both take the lease. */
+  function adoptClaude(id: string, input: ClaudeAdoptRequest) {
+    const run = (adopting.get(id) ?? Promise.resolve()).catch(() => undefined).then(() => adoptClaudeNow(id, input));
+    adopting.set(id, run);
+    return run;
+  }
+  async function adoptClaudeNow(id: string, input: ClaudeAdoptRequest): Promise<{ generation?: string; text?: string; ready?: false; notice?: string }> {
+    const { terminalProject, terminalOptOutFile } = await import('../managers/terminal-cli.ts');
+    const project = await terminalProject(input.cwd).catch(() => undefined);
+    if (!project?.project || project.manager.id !== id || project.root !== input.cwd || existsSync(terminalOptOutFile(project.root))) return {};
+    const manager = project.manager;
+    let screen = await liveClaudeScreen(id);
+    let created: ClaudeScreen | undefined;
+    if (screen && !screen.owns(input)) return input.readopt ? {} : { notice: holderCopy(manager.name, screen.where, screen.location().pid) };
+    if (!screen) {
+      const codex = eligibleTerminalOwner(manager, managerStore.dir(id));
+      const tab = terminalSessions.listFor(managerTerminalOwner(id)).some(session => session.exitCode === null);
+      if (codex) return input.readopt ? {} : { notice: holderCopy(manager.name, tab ? 'cockpit' : 'external', codex.pid) };
+      const origin = await localCockpitOrigin(process.env);
+      if (!origin || !managerEngine.canOpenProjectTerminal(id)) return {};
+      try {
+        screen = created = await ClaudeScreen.adopt(project, input.configDir ? { CLAUDE_CONFIG_DIR: input.configDir } : {}, origin, input.pid,
+          () => { if (claudeScreens.get(id) === created) claudeScreens.delete(id); managerEngine.terminalChanged(id); },
+          { onChange: () => managerEngine.terminalChanged(id), syncPlans: () => managerEngine.syncManagerPlans(id) });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ELOCKED') return {};
+        throw error;
+      }
+      if (!screen) return {};
+      claudeScreens.set(id, screen);
+    }
+    const result = await managerEngine.adoptClaude(id, screen, input).catch(async (error: unknown) => {
+      if (created) { claudeScreens.delete(id); await created.close(); }
+      throw error;
+    });
+    // An unverified newcomer does not keep the lease; on `ready: false` the hook tries again.
+    if (created && !result?.generation) {
+      if (claudeScreens.get(id) === created) claudeScreens.delete(id);
+      await created.close();
+    }
+    return result ?? {};
+  }
   type ScreenRequest = {
     shell?: { runner: 'codex'; args: string[] } | { runner: 'opencode' | 'claude' };
     experimentalClaude?: true;
@@ -10600,8 +10657,11 @@ export function createAppParts(deps: ServerDeps) {
     const found = await terminalProject(root);
     const project = found?.project ? found : undefined;
     if (project?.manager.id !== id || existsSync(terminalOptOutFile(root))) return { kind: 'ordinary' as const };
-    const savedClaude = runner === 'claude' ? registeredClaude(manager, project.dir) : undefined;
-    const previousClaude = savedClaude?.root === root && savedClaude.resumable ? savedClaude.sessionId : undefined;
+    if (runner === 'claude') {
+      // A plain `claude` in the owner's own terminal already is this manager.
+      const held = await liveClaudeScreen(id);
+      if (held?.where === 'external') return { kind: 'waiting' as const, reason: `Running in your terminal (pid ${held.location().pid})` };
+    }
     if (!managerEngine.canOpenProjectTerminal(id)) {
       return { kind: 'waiting' as const, reason: 'Your manager is finishing its current work. The terminal will connect automatically.' };
     }
@@ -10611,18 +10671,20 @@ export function createAppParts(deps: ServerDeps) {
     const profile = await handoffEnv(runner, manager.agentProfile);
     if ('error' in profile) throw new Error(profile.error);
     if (runner === 'claude') {
-      if (shell?.runner !== 'claude' && !experimentalClaude && !previousClaude && !await ClaudeScreen.supportsAutomaticLaunch(root, profile.env)) {
+      if (shell?.runner !== 'claude' && !experimentalClaude && !await ClaudeScreen.supportsAutomaticLaunch(root, profile.env)) {
         return { kind: 'ordinary' as const, experimentalClaude: true as const };
       }
       const origin = await localCockpitOrigin(process.env);
       if (!origin) throw new Error('Cannot locate this local cockpit for the Claude inbox.');
+      // The launch gets its hooks from the home's folder file, like a plain one.
+      await installFolderHooks(project.home, 'claude', managerStore.dir(id));
       let pty: string | undefined;
-      const { screen, program } = await ClaudeScreen.open(project, profile.env, origin,
-        () => pty ? terminalSessions.livePid(pty) : undefined, () => { if (pty) terminalSessions.kill(pty); }, previousClaude,
-        () => { if (pty) managerEngine.terminalChanged(id); }, () => managerEngine.syncManagerPlans(id));
+      const { screen, program, env } = await ClaudeScreen.open(project, profile.env, origin,
+        () => pty ? terminalSessions.livePid(pty) : undefined, () => { if (pty) terminalSessions.kill(pty); },
+        { onChange: () => { if (pty) managerEngine.terminalChanged(id); }, syncPlans: () => managerEngine.syncManagerPlans(id) });
       try {
         const result = await terminalSessions.create({ runId, cwd: root, label: 'Project manager · Claude (experimental)', program,
-          env: { ...profile.env, CLAUDECODE: '', CLAUDE_CODE_SESSION_ID: '', CEZ_MANAGER_ID: '', CEZ_TASK_ID: '', CEZ_RUN_ID: '' } });
+          env: { ...profile.env, ...env, CLAUDECODE: '', CLAUDE_CODE_SESSION_ID: '', CEZ_MANAGER_ID: '', CEZ_TASK_ID: '', CEZ_RUN_ID: '' } });
         if (!result.ok) throw new Error(result.reason);
         pty = result.session.id;
         claudeScreens.set(id, screen);
@@ -10729,7 +10791,13 @@ export function createAppParts(deps: ServerDeps) {
     })
     .post('/workspace/managers/:id/claude-bridge', paramZodValidator(managerIdParamSchema), jsonZodValidator(claudeBridgeRequest), async c => {
       if (operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER))) return c.json({ error: 'Claude terminal unavailable' }, 409);
-      const result = await managerEngine.claudeBridge(c.req.valid('param').id, c.req.header('x-cezar-claude-screen'), c.req.valid('json'));
+      const input = c.req.valid('json');
+      if (input.action === 'adopt') {
+        if (!isLoopbackHostHeader(c.req.header('host'))) return c.json({ error: 'Claude terminal unavailable' }, 409);
+        return c.json(await adoptClaude(c.req.valid('param').id, input));
+      }
+      const result = await managerEngine.claudeBridge(c.req.valid('param').id, c.req.header('x-cezar-claude-screen'), input);
+      if (result === 'unknown') return c.json({ error: 'This Claude session is not adopted.' }, 410);
       return result ? c.json(result) : c.json({ error: 'The Claude terminal session or inbox ticket changed.' }, 409);
     })
     .get('/workspace/managers/:id/terminal-owner', paramZodValidator(managerIdParamSchema),

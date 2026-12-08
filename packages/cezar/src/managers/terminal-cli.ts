@@ -26,7 +26,7 @@ import { excludeFromGit, unexcludeFromGit } from '../skills-remote.ts';
 import { readPlanMode, modeLine } from './plan-mode.ts';
 import { questionCheck, turnEndCheck, type CheckDecision } from './escalation-check.ts';
 import { hookAdapter, type HookReply } from './harness-adapter.ts';
-import { managerRole } from './recap.ts';
+import { managerRole, type RoleOptions } from './recap.ts';
 import { ProjectManagerRecords, boundedManagerRecords, managerRecordPointers } from './records.ts';
 import { ManagerStore } from './store.ts';
 import { managerForHome, managerHome } from './home.ts';
@@ -169,10 +169,13 @@ async function syncProjectSkills(root: string, install: boolean) {
 }
 
 export function terminalRole(project: ProjectTerminal, toolPath: string) {
-  const skills = projectManagerSkills(project.root);
-  const role = managerRole(project.manager, project.config.projects, {
-    terminalTool: shellQuote(toolPath), globalInstructions: project.config.systemPrompt, skillIndex: managerSkillIndex(skills),
-  });
+  const { role, context } = terminalSession(project, toolPath);
+  return `${managerRole(project.manager, project.config.projects, role)}\n\n${context}`;
+}
+
+/** The terminal session's part of the role: its tool, skills and global instructions, then its plan and records lines. */
+export function terminalSession(project: ProjectTerminal, toolPath: string): { role: RoleOptions; context: string } {
+  const role = { terminalTool: shellQuote(toolPath), globalInstructions: project.config.systemPrompt, skillIndex: managerSkillIndex(projectManagerSkills(project.root)) };
   const dataDir = join(project.root, '.ai', 'cezar');
   const mode = readPlanMode(dataDir, project.manager.id);
   const filed = mode.approved.filter((id) => !mode.jsonOnly.includes(id));
@@ -185,10 +188,10 @@ export function terminalRole(project: ProjectTerminal, toolPath: string) {
   const pointers = managerRecordPointers(project.project.id, {
     plans: records.plans.filter((plan) => plan.file === undefined), notes: records.notes.filter((note) => note.file === undefined),
   });
-  if (!pointers.length) return `${role}\n\n${session}`;
+  if (!pointers.length) return { role, context: session };
   const brief = `To recover the commitments below, use records --project ${shellQuote(project.project.id)} --brief.`;
   const { included, omitted } = boundedManagerRecords(pointers);
-  return [`${role}\n\n${session}`, brief, ...included, ...(omitted ? [`${omitted} more records in the project brief.`] : [])].join('\n');
+  return { role, context: [session, brief, ...included, ...(omitted ? [`${omitted} more records in the project brief.`] : [])].join('\n') };
 }
 
 export async function writeTerminalTool(project: ProjectTerminal, generation: string) {

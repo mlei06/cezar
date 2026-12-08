@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { ManagerStore } from './store.ts';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -8,86 +10,230 @@ import { runManagerCommand } from './manager-cli.ts';
 import { managerHookCheck, terminalProject } from './terminal-cli.ts';
 import type { ClaudeBridgeRequest } from './claude-screen.ts';
 import { hookAdapter } from './harness-adapter.ts';
+import { localCockpitOrigin } from '../workspace/local-cockpit.ts';
 
 const reply = z.object({ text: z.string().optional(), ticket: z.uuid().optional(), ready: z.boolean().optional(), finished: z.boolean().optional(),
-  deny: z.string().optional(), answers: z.record(z.string(), z.string()).optional() });
-const hook = z.object({ session_id: z.uuid(), transcript_path: z.string().optional(), last_assistant_message: z.string().optional() });
-const toolHook = hook.extend({ cwd: z.string().optional(), tool_input: z.record(z.string(), z.unknown()).optional() });
+  deny: z.string().optional(), answers: z.record(z.string(), z.string()).optional(), generation: z.uuid().optional(), notice: z.string().optional() });
+type Reply = z.infer<typeof reply>;
+const hook = z.object({ session_id: z.uuid(), transcript_path: z.string().optional(), last_assistant_message: z.string().optional(),
+  cwd: z.string().optional(), source: z.string().optional() });
+const toolHook = hook.extend({ tool_input: z.record(z.string(), z.unknown()).optional() });
 const CHECKS = new Set(['pretool', 'stop', 'question', 'question-closed']);
+const sessionEntry = z.object({ generation: z.uuid(), root: z.string() });
 
-export async function runClaudeBridge(args: string[]): Promise<number> {
-  const [origin, managerId, generation, action, ...words] = args;
-  if (!origin || !managerId || !generation || !z.uuid().safeParse(managerId).success || !z.uuid().safeParse(generation).success) return 1;
-  const token = await readFile(join(new ManagerStore().dir(managerId), 'terminal', generation + '-claude-token'), 'utf8').catch((error: unknown) => {
-    if (CHECKS.has(action!)) return undefined;
-    throw error;
-  });
-  const url = new URL('/api/v1/workspace/managers/' + encodeURIComponent(managerId) + '/claude-bridge', origin);
-  if (url.protocol !== 'http:' || !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) return 1;
-  const call = async (body: ClaudeBridgeRequest, ms = 8000) => {
-    // A closed screen deletes its token: treat it as an unreachable cockpit, so the checks decide locally.
-    if (token === undefined) throw new Error('The Claude screen has closed.');
-    const res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', 'x-cezar-claude-screen': token }, body: JSON.stringify(body),
-      signal: AbortSignal.timeout(ms), redirect: 'error' });
-    return res.ok ? reply.parse(await res.json()) : undefined;
-  };
-  if (CHECKS.has(action!)) {
-    // These hooks fail open: anything unexpected lets Claude carry on as if no hook ran.
-    try { return await toolCheck(action!, managerId, generation, call, token); } catch { return 0; }
+type Body = ClaudeBridgeRequest extends infer R ? R extends { generation: string } ? Omit<R, 'generation'> : never : never;
+
+/** One cockpit generation as a hook process sees it. `adopt` replaces it after a cockpit restart. */
+class Link {
+  private token?: string;
+  private readopted = false;
+  constructor(readonly managerId: string, public generation: string, private origin: string | undefined,
+    private readonly readopt?: () => Promise<string | undefined>) {}
+
+  private get url() {
+    if (!this.origin) throw new Error('Cezar is not running.');
+    const url = new URL('/api/v1/workspace/managers/' + encodeURIComponent(this.managerId) + '/claude-bridge', this.origin);
+    if (url.protocol !== 'http:' || !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) throw new Error('Not a local cockpit.');
+    return url;
   }
-  if (action === 'tool') {
-    const session = process.env.CLAUDE_CODE_SESSION_ID;
-    if (!session || process.env.CEZ_TASK_ID || process.env.CEZ_RUN_ID) return 1;
-    if (words[0] === 'inbox') {
-      const [, op, ticket] = words;
-      if ((op !== 'read' && op !== 'ack') || !ticket || words.length !== 3) return 1;
-      const result = await call({ action: op, generation, session, ticket });
-      if (!result) return 1;
-      if (result.text) console.log(result.text);
-      return 0;
-    }
-    if (!(await call({ action: 'tool', generation, session }))?.ready) return 1;
-    return runManagerCommand(words, { ...process.env, CEZ_API_URL: url.origin, CEZ_MANAGER_ID: managerId, CEZ_MANAGER_TURN: 'chat' });
+
+  get apiOrigin() { return this.url.origin; }
+
+  async loadToken() {
+    this.token = await readFile(join(new ManagerStore().dir(this.managerId), 'terminal', this.generation + '-claude-token'), 'utf8').catch(() => undefined);
+    return this.token !== undefined;
   }
-  const chunks = [];
-  for await (const chunk of process.stdin) chunks.push(chunk);
-  const event = hook.parse(JSON.parse(Buffer.concat(chunks).toString('utf8')));
-  const base = { generation, session: event.session_id };
-  if (action === 'register') {
-    for (const wait of [0, 250, 750]) {
-      if (wait) await delay(wait);
-      const result = await call({ action, ...base, transcript: event.transcript_path });
-      if (result?.ready === false) continue;
-      if (result?.text) console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: result.text } }));
-      return 0;
-    }
-    console.error('Cezar could not verify the foreground Claude session.');
-    return 1;
-  } else if (action === 'wait') {
-    const watcher = randomUUID();
-    let start = true;
+
+  /** `undefined`: the cockpit refused. Throws when it is unreachable. */
+  async call(body: Body, ms = 8000): Promise<Reply | undefined> {
     for (;;) {
-      const result = await call({ action, ...base, watcher, start });
-      if (!result || result.finished) return 0;
-      start = false;
-      if (result.ticket) {
-        console.error('Cezar cockpit inbox ticket ' + result.ticket + '. Read and acknowledge this ticket using the manager tool in your project charter.');
-        return 2;
-      }
-      await delay(1000);
+      // A closed screen deletes its token, like a restarted cockpit that never issued it.
+      const res = this.token === undefined ? undefined : await fetch(this.url, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(ms),
+        headers: { 'content-type': 'application/json', 'x-cezar-claude-screen': this.token }, body: JSON.stringify({ ...body, generation: this.generation }) });
+      if (res?.ok) return reply.parse(await res.json());
+      if (res && res.status !== 410) return undefined;
+      // The cockpit restarted, or its screen closed: re-adopt this session once, without a new recap (spec rule 5b).
+      if (!this.readopt || this.readopted) throw new Error('The Claude screen has closed.');
+      this.readopted = true;
+      const generation = await this.readopt();
+      if (!generation) throw new Error('This session could not be re-adopted.');
+      this.generation = generation;
+      this.origin = await localCockpitOrigin(process.env);
+      await this.loadToken();
     }
   }
-  return 0;
 }
 
-type Call = (body: ClaudeBridgeRequest, ms?: number) => Promise<z.infer<typeof reply> | undefined>;
+/** `cezar manager terminal claude-bridge <origin> <manager> <generation> <action>`, the per-generation shim's entry. */
+export async function runClaudeBridge(args: string[]): Promise<number> {
+  const [origin, managerId, generation, action, ...words] = args;
+  if (!origin || !managerId || !generation || !action || !z.uuid().safeParse(managerId).success || !z.uuid().safeParse(generation).success) return 1;
+  const link = new Link(managerId, generation, origin);
+  if (!await link.loadToken() && !CHECKS.has(action)) return 1;
+  if (action === 'tool') return toolCommand(link, words);
+  return hookEvent(action, link, await readStdin());
+}
 
-async function toolCheck(action: string, managerId: string, generation: string, call: Call, token: string | undefined): Promise<number> {
+/**
+ * `cezar manager hook claude <event>`: the folder hooks in `<home>/.claude/settings.local.json`
+ * (spec 2026-12-08-terminal-only-managers § Folder hooks). `tool <manager> …` is the stable `cez-manager`.
+ */
+export async function runClaudeHook(args: string[], options: { pid?: () => number | undefined } = {}): Promise<number> {
+  const [event, ...rest] = args;
+  // A worker's session is never the manager.
+  if (process.env.CEZ_TASK_ID || process.env.CEZ_RUN_ID) return event === 'tool' ? 1 : 0;
+  if (event === 'tool') {
+    const [managerId, ...words] = rest;
+    const session = process.env.CLAUDE_CODE_SESSION_ID;
+    const link = managerId && session && z.uuid().safeParse(managerId).success ? await sessionLink(managerId, session, {}, options) : undefined;
+    return link ? toolCommand(link, words) : 1;
+  }
+  if (!event || !['adopt', 'wait', ...CHECKS].includes(event)) return 0;
+  const payload = await readStdin();
+  const parsed = toolHook.safeParse(payload);
+  if (!parsed.success) return 0;
+  const input = parsed.data;
+  if (event === 'adopt') return adopt(input, options);
+  // Every other event belongs to a session the cockpit adopted; a second session has no entry.
+  const managerId = new ManagerStore().list().find(manager => sessionFile(manager.id, input.session_id) !== undefined)?.id;
+  const link = managerId && await sessionLink(managerId, input.session_id, input, options);
+  return link ? hookEvent(event, link, payload) : 0;
+}
+
+function sessionFile(managerId: string, session: string) {
+  try {
+    return sessionEntry.parse(JSON.parse(readFileSync(join(new ManagerStore().dir(managerId), 'terminal', 'sessions', session + '.json'), 'utf8')));
+  } catch { return undefined; }
+}
+
+async function sessionLink(managerId: string, session: string, input: { transcript_path?: string }, options: { pid?: () => number | undefined }) {
+  const entry = sessionFile(managerId, session);
+  if (!entry) return;
+  const link = new Link(managerId, entry.generation, await localCockpitOrigin(process.env), async () => {
+    const result = await requestAdopt(managerId, { session, cwd: entry.root, transcript: input.transcript_path, readopt: true }, options);
+    return result?.generation;
+  });
+  await link.loadToken();
+  return link;
+}
+
+async function runningCockpit(): Promise<string | undefined> {
+  const origin = await localCockpitOrigin(process.env);
+  if (!origin) return;
+  const health = await fetch(new URL('/api/v1/health', origin), { signal: AbortSignal.timeout(1500), redirect: 'error' }).catch(() => undefined);
+  return health?.ok ? origin : undefined;
+}
+
+async function requestAdopt(managerId: string, fields: { session: string; cwd: string; transcript?: string; source?: string; readopt?: boolean },
+  options: { pid?: () => number | undefined }): Promise<Reply | undefined> {
+  const origin = await runningCockpit();
+  const pid = (options.pid ?? (() => claudePid(fields.session)))();
+  if (!origin || !pid) return;
+  const url = new URL('/api/v1/workspace/managers/' + encodeURIComponent(managerId) + '/claude-bridge', origin);
+  const body = { action: 'adopt', ...fields, pid, startToken: process.env.CEZ_START_TOKEN || undefined, configDir: process.env.CLAUDE_CONFIG_DIR || undefined };
+  const res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    signal: AbortSignal.timeout(8000), redirect: 'error' });
+  return res.ok ? reply.parse(await res.json()) : undefined;
+}
+
+function sessionStart(context: string, notice?: string) {
+  console.log(JSON.stringify({ ...(notice ? { systemMessage: notice } : {}), hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: context } }));
+}
+
+/** SessionStart in the home: this session becomes the manager, or learns why it is not (rules 4 and 5b). */
+async function adopt(input: z.infer<typeof toolHook>, options: { pid?: () => number | undefined }): Promise<number> {
+  const project = await terminalProject(input.cwd ?? process.cwd()).catch(() => undefined);
+  // A subfolder, a task worktree or another folder: nothing to do.
+  if (!project?.project) return 0;
+  const name = project.manager.name;
+  if (!await runningCockpit()) {
+    const notice = `Cezar isn't running, so this session is not the ${name} manager. Start Cezar and relaunch.`;
+    sessionStart(notice, notice);
+    return 0;
+  }
+  for (const wait of [0, 250, 750]) {
+    if (wait) await delay(wait);
+    const result = await requestAdopt(project.manager.id, { session: input.session_id, cwd: project.root, transcript: input.transcript_path, source: input.source }, options);
+    if (result?.notice) sessionStart(result.notice, result.notice);
+    if (!result || result.notice) return 0;
+    if (result.ready === false) continue;
+    if (result.text) sessionStart(result.text);
+    return 0;
+  }
+  console.error('Cezar could not verify the foreground Claude session.');
+  return 1;
+}
+
+/** The Claude process this hook runs under: the ancestor whose session record names `session`, else the nearest `claude`. */
+export function claudePid(session: string): number | undefined {
+  const account = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude');
+  const chain: number[] = [];
+  for (let pid = process.ppid; pid > 1 && chain.length < 12; pid = parentPid(pid) ?? 0) chain.push(pid);
+  const recorded = chain.find(pid => {
+    try { return JSON.parse(readFileSync(join(account, 'sessions', pid + '.json'), 'utf8')).sessionId === session; } catch { return false; }
+  });
+  return recorded ?? chain.find(pid => {
+    try {
+      if (readFileSync(`/proc/${pid}/comm`, 'utf8').trim() === 'claude') return true;
+      return readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').slice(0, 2).some(arg => /(^|\/)claude(\.js)?$|claude-code\/cli/.test(arg));
+    } catch { return false; }
+  });
+}
+
+function parentPid(pid: number): number | undefined {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    return Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]);
+  } catch { return undefined; }
+}
+
+async function readStdin(): Promise<unknown> {
   const chunks = [];
   for await (const chunk of process.stdin) chunks.push(chunk);
-  const payload: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+}
+
+async function toolCommand(link: Link, words: string[]): Promise<number> {
+  const session = process.env.CLAUDE_CODE_SESSION_ID;
+  if (!session || process.env.CEZ_TASK_ID || process.env.CEZ_RUN_ID) return 1;
+  if (words[0] === 'inbox') {
+    const [, op, ticket] = words;
+    if ((op !== 'read' && op !== 'ack') || !ticket || words.length !== 3) return 1;
+    const result = await link.call({ action: op, session, ticket });
+    if (!result) return 1;
+    if (result.text) console.log(result.text);
+    return 0;
+  }
+  if (!(await link.call({ action: 'tool', session }))?.ready) return 1;
+  return runManagerCommand(words, { ...process.env, CEZ_API_URL: link.apiOrigin, CEZ_MANAGER_ID: link.managerId, CEZ_MANAGER_TURN: 'chat' });
+}
+
+async function hookEvent(action: string, link: Link, payload: unknown): Promise<number> {
+  if (CHECKS.has(action)) {
+    // These hooks fail open: anything unexpected lets Claude carry on as if no hook ran.
+    try { return await toolCheck(action, link, payload); } catch { return 0; }
+  }
+  if (action !== 'wait') return 0;
+  const event = hook.parse(payload);
+  const watcher = randomUUID();
+  let start = true;
+  for (;;) {
+    const generation = link.generation;
+    const result = await link.call({ action, session: event.session_id, watcher, start });
+    if (!result || result.finished) return 0;
+    // A re-adopted generation knows no watcher yet.
+    start = link.generation !== generation;
+    if (result.ticket) {
+      console.error('Cezar cockpit inbox ticket ' + result.ticket + '. Read and acknowledge this ticket using the manager tool in your project charter.');
+      return 2;
+    }
+    await delay(1000);
+  }
+}
+
+async function toolCheck(action: string, link: Link, payload: unknown): Promise<number> {
   const event = toolHook.parse(payload);
-  const base = { generation, session: event.session_id };
+  const session = event.session_id;
   const questions = event.tool_input?.questions;
   const adapter = hookAdapter('claude');
   if (action === 'pretool' || action === 'stop') {
@@ -97,28 +243,27 @@ async function toolCheck(action: string, managerId: string, generation: string, 
     const text = event.last_assistant_message ?? '';
     let deny: string | undefined;
     try {
-      deny = (await call(action === 'pretool' ? { action, ...base, turnKey: turnKey!, questions } : { action, ...base, text, turnKey }))?.deny;
+      deny = (await link.call(action === 'pretool' ? { action, session, turnKey: turnKey!, questions } : { action, session, text, turnKey }))?.deny;
     } catch {
       // The cockpit is restarting: decide from the plan files, which the check reads anyway.
-      deny = turnKey && await localDecision(event.cwd, managerId, action === 'pretool' ? { kind: 'question', turnKey } : { kind: 'turnEnd', turnKey, lastMessage: text }) || undefined;
+      deny = turnKey && await localDecision(event.cwd, link.managerId, action === 'pretool' ? { kind: 'question', turnKey } : { kind: 'turnEnd', turnKey, lastMessage: text }) || undefined;
     }
     if (!deny) return 0;
     process.stderr.write(adapter.reply({ allow: false, reason: deny }).stderr ?? deny);
     return 2;
   }
-  if (token === undefined) return 0;
   if (action === 'question-closed') {
-    await call({ action, ...base, questions });
+    await link.call({ action, session, questions });
     return 0;
   }
   // PermissionRequest: Claude's dialog is open while this waits. Claude does not stop this hook when the
   // terminal answers (question-closed then closes the card), but it sends SIGTERM when the dialog is cancelled.
-  const cancelled = () => { void call({ action: 'question-closed', ...base, questions }, 2000).finally(() => process.exit(0)); };
+  const cancelled = () => { void link.call({ action: 'question-closed', session, questions }, 2000).catch(() => undefined).finally(() => process.exit(0)); };
   process.once('SIGTERM', cancelled);
   try {
     let failures = 0;
     for (let start = true; ;) {
-      const result = await call({ action: 'question', ...base, questions, start }, 30_000).catch(() => null);
+      const result = await link.call({ action: 'question', session, questions, start }, 30_000).catch(() => null);
       if (result === null) {
         // A cockpit that does not come back leaves the question to the terminal.
         if (++failures >= 3) return 0;

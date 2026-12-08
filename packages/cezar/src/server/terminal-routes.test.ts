@@ -1,11 +1,16 @@
+import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { once } from 'node:events';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Readable } from 'node:stream';
+import { serve, type ServerType } from '@hono/node-server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { ManagerEngine } from '../managers/engine.ts';
 import { hookCommand } from '../managers/terminal-hook.ts';
+import { runClaudeHook } from '../managers/claude-bridge.ts';
 import * as codexDaemon from '../managers/codex-terminal.ts';
 import * as codexConnection from '../managers/codex-terminal-launch.ts';
 import { claimTerminalOwner, liveTerminalOwner } from '../managers/terminal-owner.ts';
@@ -289,7 +294,7 @@ describe('the workspace terminal routes', () => {
     } finally { ptys[0]?.exit(); await engine.shutdown(); vi.unstubAllEnvs(); }
   });
 
-  it.runIf(process.platform === 'linux')('connect-terminal opens Claude for a multi-project manager in its main root', async () => {
+  it.runIf(process.platform === 'linux')('Start launches plain claude with --add-dir and no --settings', async () => {
     const home = join(repoRoot, 'home');
     vi.stubEnv('CEZ_HOME', home);
     vi.stubEnv('CEZ_API_URL', 'http://127.0.0.1:1');
@@ -306,6 +311,11 @@ describe('the workspace terminal routes', () => {
       expect(await screen.json()).toMatchObject({ kind: 'terminal', created: true });
       expect(spawned).toHaveLength(1);
       expect(spawned[0]?.cwd).toBe(repoRoot);
+      expect(commands[0]?.args).toEqual(['--add-dir', worktree]);
+      expect(spawned[0]?.env.CEZ_START_TOKEN).toMatch(/^[0-9a-f]{48}$/);
+      // Its hooks come from the home's folder file.
+      const settings = JSON.parse(readFileSync(join(repoRoot, '.claude', 'settings.local.json'), 'utf8'));
+      expect(settings.hooks.SessionStart[0].hooks[0].command).toMatch(/ manager hook claude adopt$/);
     } finally { ptys[0]?.exit(); await engine.shutdown(); vi.unstubAllEnvs(); }
   });
 
@@ -537,6 +547,145 @@ describe('the workspace terminal routes', () => {
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+
+  describe.runIf(process.platform === 'linux')('a plain claude in the home', () => {
+    let account: string;
+    let disposers: Array<() => void>;
+    let servers: ServerType[];
+    let children: ChildProcess[];
+    beforeEach(() => {
+      const home = join(repoRoot, 'home');
+      account = join(repoRoot, 'account');
+      mkdirSync(home);
+      mkdirSync(account);
+      writeFileSync(join(home, 'config.json'), JSON.stringify({ projects: [{ id: 'sales', name: 'Sales', root: repoRoot }] }));
+      const bin = join(repoRoot, 'claude');
+      writeFileSync(bin, '#!/bin/sh\n[ "$1" = agents ] && [ "$2" = --json ] && cat "$CLAUDE_CONFIG_DIR/endpoints.json"\n', { mode: 0o700 });
+      vi.stubEnv('CEZ_HOME', home);
+      vi.stubEnv('CEZ_CLAUDE_BIN', bin);
+      vi.stubEnv('CLAUDE_CONFIG_DIR', account);
+      disposers = [];
+      servers = [];
+      children = [];
+    });
+    afterEach(async () => {
+      for (const child of children) child.kill();
+      for (const dispose of disposers.splice(0)) dispose();
+      await Promise.all(servers.map(server => new Promise(resolve => server.close(resolve))));
+      vi.unstubAllEnvs();
+    });
+
+    /** `claude agents --json` lists these interactive sessions in the home. */
+    const foreground = (...rows: Array<[pid: number, session: string]>) => writeFileSync(join(account, 'endpoints.json'),
+      JSON.stringify(rows.map(([pid, sessionId]) => ({ kind: 'interactive', pid, sessionId, cwd: repoRoot }))));
+    const live = () => {
+      const child = spawn('sleep', ['60']);
+      children.push(child);
+      return child;
+    };
+    const cockpit = async () => {
+      let engine!: ManagerEngine;
+      const own: Array<() => void> = [];
+      const app = makeApp({ onManagerEngine: created => { engine = created; }, onDispose: dispose => { own.push(dispose); disposers.push(dispose); } });
+      const port = await new Promise<number>(resolve => { servers.push(serve({ fetch: app.fetch, port: 0, hostname: '127.0.0.1' }, info => resolve(info.port))); });
+      vi.stubEnv('CEZ_API_URL', `http://127.0.0.1:${port}`);
+      return { app, engine, stop: async () => { for (const dispose of own) dispose(); await engine.shutdown(); } };
+    };
+    const hook = async (event: string, payload: object, pid: number) => {
+      vi.spyOn(process, 'stdin', 'get').mockReturnValue(Readable.from([Buffer.from(JSON.stringify(payload))]) as typeof process.stdin);
+      let stdout = '';
+      const log = vi.spyOn(console, 'log').mockImplementation((text: string) => { stdout += text + '\n'; });
+      try {
+        const code = await runClaudeHook([event], { pid: () => pid });
+        return { code, context: stdout ? JSON.parse(stdout).hookSpecificOutput.additionalContext as string : undefined };
+      } finally { log.mockRestore(); }
+    };
+    const start = (session: string, pid: number, source = 'startup') => hook('adopt', { session_id: session, cwd: repoRoot, source }, pid);
+    const created = async (engine: ManagerEngine) => {
+      const manager = await engine.create({ instructions: 'Lead', projects: ['sales'], autonomous: true, runner: 'claude', cronMinutes: 0 });
+      if ('error' in manager) throw Error(manager.error);
+      return manager;
+    };
+
+    it('the second session gets the holder copy; after the holder pid dies, the next adopts', async () => {
+      const { engine } = await cockpit();
+      const manager = await created(engine);
+      const [first, second] = [live(), live()];
+      const [one, two] = [randomUUID(), randomUUID()];
+      foreground([first.pid!, one], [second.pid!, two]);
+      expect((await start(one, first.pid!)).context).toContain('You are "Manager"');
+      expect(engine.sessionLocation(manager.id)).toEqual({ where: 'external', pid: first.pid });
+      expect(await start(two, second.pid!)).toEqual({ code: 0,
+        context: `This session is not the Manager manager: another terminal holds it (pid ${first.pid}).` });
+      // The holder's hooks still reach the cockpit; the second session's go nowhere.
+      expect(await hook('stop', { session_id: two, cwd: repoRoot, last_assistant_message: 'Hi.' }, second.pid!)).toEqual({ code: 0, context: undefined });
+      first.kill('SIGKILL');
+      await once(first, 'exit');
+      expect((await start(two, second.pid!)).context).toContain('You are "Manager"');
+      expect(engine.sessionLocation(manager.id)).toEqual({ where: 'external', pid: second.pid });
+    });
+
+    it('adopt returns the recap; resume source omits history', async () => {
+      const { engine } = await cockpit();
+      const manager = await created(engine);
+      const records = new ManagerStore();
+      records.persistMessage(manager.id, { kind: 'assistant', id: randomUUID(), text: 'Shipped the weekly report.', at: new Date().toISOString(),
+        seq: records.nextSeq(manager.id), turn: 'chat', commands: [], streaming: false });
+      const claude = live();
+      const [fresh, resumed] = [randomUUID(), randomUUID()];
+      foreground([claude.pid!, fresh]);
+      const context = (await start(fresh, claude.pid!)).context!;
+      const tool = join(records.dir(manager.id), 'terminal', 'cez-manager');
+      expect(context).toContain('Recent chat, oldest first:\nManager: Shipped the weekly report.');
+      expect(context).toContain(`${tool}' inbox read <ticket>`);
+      expect(context).toContain('No plan is approved. You are planning with the client.');
+      // One role: the recap replaces the old SessionStart charter.
+      expect(context.split('You are "Manager"')).toHaveLength(2);
+      foreground([claude.pid!, resumed]);
+      const again = (await start(resumed, claude.pid!, 'resume')).context!;
+      expect(again).toContain('You are "Manager"');
+      expect(again).not.toContain('Recent chat');
+    });
+
+    it('re-adopt after restart delivers no held item twice', async () => {
+      const before = await cockpit();
+      const manager = await created(before.engine);
+      before.engine.holdForSession(manager.id, { kind: 'attention', text: 'CI failed on main', ledger: 'attention:ci' });
+      const claude = live();
+      const session = randomUUID();
+      foreground([claude.pid!, session]);
+      expect((await start(session, claude.pid!)).context).toContain('attention: CI failed on main');
+      const stop = () => hook('stop', { session_id: session, cwd: repoRoot, last_assistant_message: 'On it.' }, claude.pid!);
+      // The session's next call confirms the recap reached it.
+      expect(await stop()).toEqual({ code: 0, context: undefined });
+      expect(new ManagerStore().state(manager.id).held ?? []).toEqual([]);
+      await before.stop();
+
+      const after = await cockpit();
+      expect(after.engine.sessionLocation(manager.id)).toBeUndefined();
+      // The next hook event re-adopts the open session without a new recap.
+      expect(await stop()).toEqual({ code: 0, context: undefined });
+      expect(after.engine.sessionLocation(manager.id)).toEqual({ where: 'external', pid: claude.pid });
+      expect(new ManagerStore().state(manager.id).held ?? []).toEqual([]);
+      await after.stop();
+    });
+
+    it('Start binds its own launch through the start token', async () => {
+      const { app, engine } = await cockpit();
+      const manager = await created(engine);
+      const screen = await apiRequest(app, '/api/v1/workspace/managers/' + manager.id + '/connect-terminal', { method: 'POST',
+        headers: { 'content-type': 'application/json' }, body: JSON.stringify({ experimentalClaude: true }) });
+      expect(await screen.json()).toMatchObject({ kind: 'terminal', created: true });
+      const other = live();
+      const [launched, plain] = [randomUUID(), randomUUID()];
+      foreground([777, launched], [other.pid!, plain]);
+      expect((await start(plain, other.pid!)).context).toBe(`This session is not the Manager manager: the Terminal tab holds it (pid 777).`);
+      vi.stubEnv('CEZ_START_TOKEN', spawned[0]!.env.CEZ_START_TOKEN!);
+      expect((await start(launched, 777)).context).toContain('You are "Manager"');
+      expect(engine.sessionLocation(manager.id)).toEqual({ where: 'cockpit', pid: 777 });
+      ptys[0]?.exit();
+    });
   });
 
   /** A run with a worktree the terminal is allowed to open. */

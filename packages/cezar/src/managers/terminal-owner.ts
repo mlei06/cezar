@@ -27,7 +27,7 @@ const ownerSchema = z.object({
 export type TerminalOwner = z.infer<typeof ownerSchema>;
 
 // /proc starttime is monotonic within a boot. A reused PID or reboot cannot revive a claim.
-function processBirth(pid: number): string | undefined {
+export function processBirth(pid: number): string | undefined {
   try {
     const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
     const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');

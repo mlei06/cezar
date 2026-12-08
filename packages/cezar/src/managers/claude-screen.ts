@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { closeSync, constants, existsSync, fstatSync, openSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, rename, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { z } from 'zod';
@@ -13,20 +13,23 @@ import { resolveClaudeExecutable } from '../core/claude-cli-runner.ts';
 import { shellQuote } from '../core/shell-env.ts';
 import { atomicWriteJsonSync } from '../workspace/config.ts';
 import { commandPrefix } from './terminal-hook.ts';
-import { takeManagerLease } from './terminal-owner.ts';
-import { managerHookCheck, terminalOptOutFile, terminalRole, terminalProject, type ProjectTerminal } from './terminal-cli.ts';
-import { claudeCheckpoint } from './claude-registration.ts';
+import { processBirth, takeManagerLease } from './terminal-owner.ts';
+import { managerHookCheck, terminalOptOutFile, terminalProject, type ProjectTerminal } from './terminal-cli.ts';
 import { ClaudeTranscript } from './claude-transcript.ts';
 import { interruptClientDelivery } from './terminal-wake.ts';
 import { ClaudeWakeInbox } from './claude-wake.ts';
-import { projectManagerSkills, writeManagerSkillPlugin } from './manager-skills.ts';
 import type { ManagerStore } from './store.ts';
 import { mainProjectId } from './home.ts';
+import { claudeManagerTool } from './folder-hooks.ts';
+import { cezarHomeDir } from '../paths.ts';
 
 const activeAgent = z.object({ kind: z.string(), pid: z.int(), sessionId: z.string(), cwd: z.string() });
 const activityRecord = activeAgent.extend({ status: z.enum(['busy', 'idle']) });
 const actor = { generation: z.uuid(), session: z.uuid() };
 export const claudeBridgeRequest = z.discriminatedUnion('action', [
+  // A folder hook asks the cockpit to make this session the manager; the cockpit issues generation and token.
+  z.object({ action: z.literal('adopt'), session: z.uuid(), pid: z.int().positive(), cwd: z.string().max(4096), transcript: z.string().max(4096).optional(),
+    source: z.string().max(40).optional(), startToken: z.string().max(200).optional(), configDir: z.string().max(4096).optional(), readopt: z.boolean().optional() }),
   z.object({ action: z.literal('register'), ...actor, transcript: z.string().optional() }),
   z.object({ action: z.literal('wait'), ...actor, watcher: z.uuid(), start: z.boolean() }),
   z.object({ action: z.literal('tool'), ...actor }),
@@ -41,6 +44,11 @@ export type ClaudeBridgeRequest = z.infer<typeof claudeBridgeRequest>;
 type Project = ProjectTerminal;
 type User = Extract<ManagerMessage, { kind: 'user' }>;
 type Reply = { text?: string; ticket?: string; ready?: boolean; finished?: boolean; deny?: string; answers?: Record<string, string> };
+export type ClaudeAdoptRequest = Extract<ClaudeBridgeRequest, { action: 'adopt' }>;
+/** What an adopted session asks of its screen. */
+export type ClaudeScreenRequest = Exclude<ClaudeBridgeRequest, ClaudeAdoptRequest>;
+/** Where a manager session runs: a cockpit **Start** terminal, or a plain launch in the owner's own terminal. */
+export type ClaudeSessionLocation = { where: 'cockpit' | 'external'; pid?: number };
 type Publish = (message: ManagerMessage) => void;
 /** The engine's terminal question cards, as `openTerminalQuestion` and friends serve them. */
 export interface ClaudeQuestionPort {
@@ -102,10 +110,16 @@ export class ClaudeScreen {
   private resumable = false;
   private stopped = false;
   private release?: () => void;
+  /** Held items the adopted session's recap carries, acknowledged on that session's next bridge call. */
+  private recapHeld?: { session: string; ids: string[] };
+  /** A **Start** launch passes this to its process, so its folder hook adopts into this screen. */
+  readonly startToken?: string;
+  private birth?: string;
   /** Open terminal questions by session and questions, so PermissionRequest and PostToolUse find the card PreToolUse passed. */
   private questions = new Map<string, string>();
-  private constructor(private project: Project, private profileEnv: Record<string, string>, private pid: () => number | undefined, private onChange?: () => void,
-    private syncPlans?: () => Promise<unknown>) {
+  private constructor(readonly project: Project, private profileEnv: Record<string, string>, private pid: () => number | undefined, private onChange?: () => void,
+    private syncPlans?: () => Promise<unknown>, readonly where: ClaudeSessionLocation['where'] = 'cockpit') {
+    if (where === 'cockpit') this.startToken = randomBytes(24).toString('hex');
     this.account = profileEnv.CLAUDE_CONFIG_DIR || process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude');
     this.binding = 'claude:' + createHash('sha256').update(JSON.stringify([
       project.project.id, project.root, project.manager.agentProfile ?? '',
@@ -117,55 +131,98 @@ export class ClaudeScreen {
   private get checkpoint() { return join(this.project.dir, 'terminal/claude-session.json'); }
   private get shim() { return join(this.project.dir, 'terminal', this.generation + '-cez-manager'); }
   private get tokenFile() { return join(this.project.dir, 'terminal', this.generation + '-claude-token'); }
-  private get settings() { return join(this.project.dir, 'terminal', this.generation + '-claude-settings.json'); }
-  private get plugin() { return join(this.project.dir, 'terminal', 'claude-plugin'); }
+  /** The stable tool path the role names; it finds this generation through the session map. */
+  get toolPath() { return claudeManagerTool(this.project.dir); }
+  get capability() { return this.token; }
 
-  static async open(project: Project, profileEnv: Record<string, string>, origin: string, pid: () => number | undefined, lost: () => void, expectedSession?: string, onChange?: () => void,
-    syncPlans?: () => Promise<unknown>) {
-    const screen = new ClaudeScreen(project, profileEnv, pid, onChange, syncPlans);
+  /**
+   * **Start**: plain `claude` in the home. The folder hook adopts it into this screen through `startToken`;
+   * `--resume` only for **Continue last conversation** (spec 2026-12-08-terminal-only-managers rule 5a).
+   */
+  static async open(project: Project, profileEnv: Record<string, string>, origin: string, pid: () => number | undefined, lost: () => void,
+    options: { resume?: string; onChange?: () => void; syncPlans?: () => Promise<unknown> } = {}) {
+    const screen = new ClaudeScreen(project, profileEnv, pid, options.onChange, options.syncPlans);
     screen.release = takeManagerLease(project.dir, () => { lost(); void screen.close(); });
     try {
-      await mkdir(join(project.dir, 'terminal'), { mode: 0o700, recursive: true });
-      const prefix = [...commandPrefix(), 'manager', 'terminal', 'claude-bridge', origin, project.manager.id, screen.generation]
-        .map(shellQuote).join(' ');
-      await writeFile(screen.tokenFile, screen.token, { mode: 0o600, flag: 'wx' });
-      await writeFile(screen.shim, '#!/bin/sh\nexec ' + prefix + ' tool "$@"\n', { mode: 0o700, flag: 'wx' });
-      const hook = (action: string) => ({ type: 'command', command: prefix + ' ' + action });
-      const wake = { ...hook('wait'), asyncRewake: true, timeout: 86400 };
-      const inboxTools = ['read', 'ack'].map(action => 'Bash(' + screen.shim + ' inbox ' + action + ' *)');
-      atomicWriteJsonSync(screen.settings, { permissions: { allow: inboxTools }, hooks: {
-        SessionStart: [{ hooks: [hook('register'), wake] }], Stop: [{ hooks: [hook('stop'), wake] }],
-        PreToolUse: [{ matcher: 'AskUserQuestion', hooks: [hook('pretool')] }],
-        // Claude shows its question dialog while this hook waits, so the cockpit and the terminal race to answer.
-        PermissionRequest: [{ matcher: 'AskUserQuestion', hooks: [{ ...hook('question'), timeout: 86400 }] }],
-        PostToolUse: [{ matcher: 'AskUserQuestion', hooks: [hook('question-closed')] }],
-      } });
-      let resume: string | undefined;
-      try {
-        const prior = claudeCheckpoint.parse(JSON.parse(await readFile(screen.checkpoint, 'utf8')));
-        if (prior.binding === screen.binding && prior.resumable) {
-          resume = prior.session;
-          screen.session = resume;
-          screen.resumable = true;
-        }
-      } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-      if (expectedSession && expectedSession !== resume) throw new Error('The saved Claude manager session or account changed before recovery.');
-      const args = ['--settings', screen.settings];
-      try {
-        // Refreshed every launch, so a new bundle, an override or a HARNESS change reaches the next session.
-        writeManagerSkillPlugin(screen.plugin, projectManagerSkills(project.root));
-        args.push('--plugin-dir', screen.plugin);
-      } catch (error) {
-        console.warn(`[cezar] manager skills plugin: ${error instanceof Error ? error.message : String(error)}`);
-      }
+      await screen.issue(origin);
+      const args = project.home.extraRoots.flatMap(root => ['--add-dir', root]);
       if (!agentModelsLocked(project.root)) {
         if (project.manager.model) args.push('--model', project.manager.model);
         if (project.manager.effort) args.push('--effort', project.manager.effort);
       }
-      if (resume) args.push('--resume', resume);
+      if (options.resume) args.push('--resume', options.resume);
       const program = { file: resolveClaudeExecutable(), args };
-      return { screen, program };
+      return { screen, program, env: { CEZ_START_TOKEN: screen.startToken! } };
     } catch (error) { await screen.close(); throw error; }
+  }
+
+  /** A plain `claude` started in the home, in the owner's own terminal: tracked by its pid, with no pty. */
+  static async adopt(project: Project, profileEnv: Record<string, string>, origin: string, pid: number, lost: () => void,
+    options: { onChange?: () => void; syncPlans?: () => Promise<unknown> } = {}) {
+    const birth = processBirth(pid);
+    if (!birth) return;
+    const screen = new ClaudeScreen(project, profileEnv, () => pid, options.onChange, options.syncPlans, 'external');
+    screen.birth = birth;
+    screen.release = takeManagerLease(project.dir, () => { lost(); void screen.close(); });
+    try {
+      await screen.issue(origin);
+      return screen;
+    } catch (error) { await screen.close(); throw error; }
+  }
+
+  /** Token and tools for this generation; the hooks find the generation through `terminal/sessions/<session>.json`. */
+  private async issue(origin: string) {
+    await mkdir(join(this.project.dir, 'terminal', 'sessions'), { mode: 0o700, recursive: true });
+    const prefix = [...commandPrefix(), 'manager', 'terminal', 'claude-bridge', origin, this.project.manager.id, this.generation]
+      .map(shellQuote).join(' ');
+    await writeFile(this.tokenFile, this.token, { mode: 0o600, flag: 'wx' });
+    await writeFile(this.shim, '#!/bin/sh\nexec ' + prefix + ' tool "$@"\n', { mode: 0o700, flag: 'wx' });
+    const stable = [...commandPrefix(), 'manager', 'hook', 'claude', 'tool', this.project.manager.id].map(shellQuote).join(' ');
+    await writeFile(this.toolPath + '.tmp', `#!/bin/sh\nexport CEZ_HOME=${shellQuote(cezarHomeDir())}\nexec ${stable} "$@"\n`, { mode: 0o700 });
+    await rename(this.toolPath + '.tmp', this.toolPath);
+  }
+
+  /** Later hooks of `session` reach this generation. Only the current session stays listed. */
+  private async bindSession(session: string) {
+    const dir = join(this.project.dir, 'terminal', 'sessions');
+    for (const name of await readdir(dir).catch(() => [])) if (name !== session + '.json') await unlink(join(dir, name)).catch(() => undefined);
+    atomicWriteJsonSync(join(dir, session + '.json'), { generation: this.generation, root: this.project.root });
+  }
+
+  location(): ClaudeSessionLocation {
+    const pid = this.pid();
+    return pid === undefined ? { where: this.where } : { where: this.where, pid };
+  }
+
+  /** A Start screen lives while its pty does; an adopted one while its process does. */
+  alive(): boolean {
+    if (this.stopped) return false;
+    if (this.where === 'cockpit') return true;
+    const pid = this.pid();
+    return pid !== undefined && processBirth(pid) === this.birth;
+  }
+
+  /** Whether this adopt hook belongs to this screen's own process. */
+  owns(input: ClaudeAdoptRequest): boolean {
+    return (this.startToken !== undefined && input.startToken === this.startToken) || (this.pid() !== undefined && this.pid() === input.pid);
+  }
+
+  /** Verifies and registers an adopted session. A fresh conversation's recap acknowledges its held items later. */
+  async register(input: ClaudeAdoptRequest, store: ManagerStore, publish: Publish, prepareHistory?: () => Promise<void>, questions?: ClaudeQuestionPort) {
+    const reply = await this.handle({ action: 'register', generation: this.generation, session: input.session, transcript: input.transcript },
+      this.token, store, publish, () => true, prepareHistory, questions);
+    if (reply?.ready) await this.bindSession(input.session);
+    return reply;
+  }
+
+  recapIncludes(session: string, ids: string[]) { this.recapHeld = ids.length ? { session, ids } : undefined; }
+
+  /** The recap's held items, once the session that took them calls again. */
+  takeRecapHeld(session: string): string[] | undefined {
+    if (this.recapHeld?.session !== session || this.registeredSession !== session) return;
+    const { ids } = this.recapHeld;
+    this.recapHeld = undefined;
+    return ids;
   }
 
   private saveSession(session: string) {
@@ -183,7 +240,7 @@ export class ClaudeScreen {
     if (this.stopped) return;
     this.stopped = true;
     this.transcript?.close();
-    try { await Promise.all([this.shim, this.settings, this.tokenFile].map(p => unlink(p).catch(() => undefined))); }
+    try { await Promise.all([this.shim, this.tokenFile].map(p => unlink(p).catch(() => undefined))); }
     finally { try { this.release?.(); } catch { /* The compromised lease has a new owner. */ } }
   }
 
@@ -255,7 +312,7 @@ export class ClaudeScreen {
     }
   }
 
-  async handle(input: ClaudeBridgeRequest, token: string | undefined, store: ManagerStore, publish: Publish, mayStart = () => true,
+  async handle(input: ClaudeScreenRequest, token: string | undefined, store: ManagerStore, publish: Publish, mayStart = () => true,
     prepareHistory: () => Promise<void> = async () => {}, questions?: ClaudeQuestionPort): Promise<Reply | undefined> {
     const id = this.project.manager.id;
     const current = () => this.matches(store.get(id)) && input.generation === this.generation && !this.retired.has(input.session);
@@ -313,9 +370,7 @@ export class ClaudeScreen {
       this.wake.recover(store, this.binding);
       this.saveSession(input.session);
       this.registeredSession = input.session;
-      return { text: terminalRole(this.project, this.shim) + '\nWhen notified of a cockpit inbox ticket, read it with ' + shellQuote(this.shim)
-        + ' inbox read <ticket>. Carry out the request or follow-up, acknowledge the ticket after handling it with ' + shellQuote(this.shim)
-        + ' inbox ack <ticket> silently. In your terminal reply, tell the client the outcome and what it means for them.' };
+      return { ready: true };
     }
     if (this.session !== input.session) return;
     if (input.action === 'tool') return { ready: true };

@@ -33,11 +33,9 @@ function homeSection(manager: Manager, projects: readonly RecapProject[]): strin
 }
 
 /** The one source of a terminal manager's role: `terminalRole` and the recap both build it here. */
-export function managerRole(
-  manager: Manager,
-  projects: readonly RecapProject[],
-  options: { terminalTool?: string; skillIndex?: string; globalInstructions?: string } = {},
-): string {
+export type RoleOptions = { terminalTool?: string; skillIndex?: string; globalInstructions?: string };
+
+export function managerRole(manager: Manager, projects: readonly RecapProject[], options: RoleOptions = {}): string {
   return managerSystemPrompt(manager, connectedProjects(manager, projects), '', {
     full: true, terminalTool: options.terminalTool ?? 'cez-manager', skillIndex: options.skillIndex,
     globalInstructions: options.globalInstructions, homeSection: homeSection(manager, projects),
@@ -74,6 +72,8 @@ export function sessionRecap(manager: Manager, opts: {
   messages: ManagerMessage[];
   projects: readonly RecapProject[];
   planPaths: { plans: string; notes: string };
+  /** What the session's own launch adds to the role: its tool, skills and global instructions, and its plan and records lines. */
+  session?: { role: RoleOptions; context: string };
 }): { text: string; heldIds: string[] } {
   const held = [...opts.held].sort((a, b) => a.at.localeCompare(b.at));
   const waiting = held.length
@@ -83,7 +83,7 @@ export function sessionRecap(manager: Manager, opts: {
   const lines = opts.resumed ? [] : history(manager, opts.messages, new Set(held.flatMap((item) => item.messageId ?? [])));
   const chat = lines.length ? ['Recent chat, oldest first:', ...lines].join('\n') : undefined;
   return {
-    text: [managerRole(manager, opts.projects), authorityRules, waiting, files, chat].filter(Boolean).join('\n\n'),
+    text: [managerRole(manager, opts.projects, opts.session?.role), opts.session?.context, authorityRules, waiting, files, chat].filter(Boolean).join('\n\n'),
     heldIds: held.map((item) => item.id),
   };
 }

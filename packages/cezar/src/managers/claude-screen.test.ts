@@ -7,8 +7,8 @@ import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { afterEach, expect, it, vi } from 'vitest';
 import { ManagerStore } from './store.ts';
-import { terminalProject } from './terminal-cli.ts';
-import { ClaudeScreen, claudeBridgeRequest, type ClaudeBridgeRequest } from './claude-screen.ts';
+import { terminalProject, terminalSession } from './terminal-cli.ts';
+import { ClaudeScreen, claudeBridgeRequest, type ClaudeScreenRequest } from './claude-screen.ts';
 import { runClaudeBridge } from './claude-bridge.ts';
 import { ESCALATION_MESSAGE } from './escalation-check.ts';
 
@@ -48,17 +48,11 @@ it('requires the current Claude account, foreground session, launch capability a
   if (!project?.project) throw new Error('Fixture project was not registered');
   const { screen, program } = await ClaudeScreen.open(project, { CLAUDE_CONFIG_DIR: temp }, 'http://127.0.0.1:1', () => 19, () => {});
   active = screen;
-  expect(program.args.slice(-4)).toEqual(['--model', 'sonnet', '--effort', 'high']);
-  // Claude walks above a worker worktree, so manager skills come from a session plugin, not the project root.
-  const plugin = program.args[program.args.indexOf('--plugin-dir') + 1]!;
-  expect(plugin).toBe(join(project.dir, 'terminal', 'claude-plugin'));
-  expect(JSON.parse(await readFile(join(plugin, '.claude-plugin', 'plugin.json'), 'utf8'))).toHaveProperty('name', 'cezar-manager');
-  expect((await lstat(join(plugin, 'skills', 'client-intake'))).isSymbolicLink()).toBe(true);
-  expect(await readFile(join(plugin, 'skills', 'client-intake', 'SKILL.md'), 'utf8')).toContain('name: client-intake');
-  await expect(lstat(join(plugin, 'skills', 'manage-harness'))).rejects.toThrow();
+  // Plain claude: hooks come from the home's folder file and skills through the role's index.
+  expect(program.args).toEqual(['--model', 'sonnet', '--effort', 'high']);
   const generation = screen.generation;
   const token = await readFile(join(project.dir, 'terminal', generation + '-claude-token'), 'utf8');
-  const call = (input: ClaudeBridgeRequest, capability = token) => screen.handle(input, capability, store, m => { store.persistMessage(id, m); });
+  const call = (input: ClaudeScreenRequest, capability = token) => screen.handle(input, capability, store, m => { store.persistMessage(id, m); });
   const original = { session, generation };
   expect(await call({ action: 'register', ...original }, 'unrelated')).toBeUndefined();
   await rm(endpoint);
@@ -67,7 +61,7 @@ it('requires the current Claude account, foreground session, launch capability a
   await foreground(session, 42);
   expect(await call({ action: 'register', ...original })).toBeUndefined();
   await foreground(session);
-  expect(await call({ action: 'register', ...original })).toHaveProperty('text', expect.stringContaining('Check sales'));
+  expect(await call({ action: 'register', ...original })).toEqual({ ready: true });
   const sessionDir = join(temp, 'sessions');
   await mkdir(sessionDir, { recursive: true });
   const activityPath = join(sessionDir, '19.json');
@@ -91,7 +85,7 @@ it('requires the current Claude account, foreground session, launch capability a
   expect(await call({ action: 'ack', ...original, ticket: firstTicket })).toBeUndefined();
   await foreground(replacement);
   const next = { session: replacement, generation };
-  expect(await call({ action: 'register', ...next })).toHaveProperty('text');
+  expect(await call({ action: 'register', ...next })).toEqual({ ready: true });
   const second = await ring(replacement);
   const ticket = second!.ticket!;
   expect(ticket).not.toBe(firstTicket);
@@ -135,12 +129,12 @@ it('requires the current Claude account, foreground session, launch capability a
   expect(reopened.program.args).not.toContain('--effort');
   const nextGeneration = active.generation;
   const nextToken = await readFile(join(project.dir, 'terminal', nextGeneration + '-claude-token'), 'utf8');
-  const resumed = (input: ClaudeBridgeRequest) => reopened.screen.handle(input, nextToken, store, m => { store.persistMessage(id, m); });
+  const resumed = (input: ClaudeScreenRequest) => reopened.screen.handle(input, nextToken, store, m => { store.persistMessage(id, m); });
   // Claude's SessionStart watcher may poll before its registration hook finishes.
   expect(await resumed({ action: 'wait', generation: nextGeneration, session: fresh, watcher: randomUUID(), start: true }))
     .toEqual({ ready: false });
   expect(store.message(id, lastId)).toMatchObject({ terminalDelivery: { status: 'accepted', receiptId: lastTicket } });
-  expect(await resumed({ action: 'register', session: fresh, generation: nextGeneration })).toHaveProperty('text');
+  expect(await resumed({ action: 'register', session: fresh, generation: nextGeneration })).toEqual({ ready: true });
   expect(store.message(id, lastId)).toMatchObject({ terminalDelivery: { status: 'uncertain', receiptId: lastTicket } });
 
 });
@@ -187,7 +181,7 @@ async function bridgeFixture() {
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk as Buffer);
     const input = claudeBridgeRequest.safeParse(JSON.parse(Buffer.concat(chunks).toString('utf8')));
-    const result = input.success && await screen?.handle(input.data, req.headers['x-cezar-claude-screen'] as string | undefined, store,
+    const result = input.success && input.data.action !== 'adopt' && await screen?.handle(input.data, req.headers['x-cezar-claude-screen'] as string | undefined, store,
       m => { store.persistMessage(id, m); }, () => true, async () => {}, port);
     res.writeHead(result ? 200 : 409, { 'content-type': 'application/json' }).end(JSON.stringify(result || { error: 'changed' }));
   });
@@ -217,7 +211,8 @@ async function bridgeFixture() {
       '# Weekly sales report\nStatus: approved\n\n## Approval\nClient said go.\n\n## Goal and success\nThe client gets a weekly report.\n\n## Steps\n- [ ] build: Build the report. Done when: it renders.\n');
   };
   const hookPayload = (extra: object = {}) => ({ session_id: session, transcript_path: transcript, cwd: root, ...extra });
-  expect(await bridge('register', hookPayload({ source: 'startup' }))).toMatchObject({ code: 0 });
+  expect(await screen.handle({ action: 'register', generation: screen.generation, session, transcript }, screen.capability, store, m => { store.persistMessage(id, m); }))
+    .toEqual({ ready: true });
   return { root, project, store, id, screen: opened.screen, session, transcript, bridge, approvePlan, hookPayload, cards, port, foreground, origin };
 }
 
@@ -230,22 +225,6 @@ afterEach(async () => {
 const entry = (value: object) => JSON.stringify(value) + '\n';
 const userPrompt = (uuid: string, content: string, extra: object = {}) => entry({ type: 'user', uuid, isSidechain: false, message: { role: 'user', content }, ...extra });
 const reply = (uuid: string) => entry({ type: 'assistant', uuid, message: { role: 'assistant', content: [{ type: 'text', text: 'Working.' }] } });
-
-it('settings register PreToolUse for AskUserQuestion and the turn-end check in the Stop hook', async () => {
-  const { project, screen } = await bridgeFixture();
-  const settings = JSON.parse(await readFile(join(project.dir, 'terminal', screen.generation + '-claude-settings.json'), 'utf8'));
-  const command = (action: string) => expect.stringMatching(new RegExp(` ${action}$`));
-  expect(settings.hooks.PreToolUse).toEqual([{ matcher: 'AskUserQuestion', hooks: [{ type: 'command', command: command('pretool') }] }]);
-  expect(settings.hooks.Stop).toEqual([{ hooks: [
-    // Hooks in a group run in parallel, so the turn-end check lives in `stop` itself, ahead of finishing the turn.
-    { type: 'command', command: command('stop') },
-    { type: 'command', command: command('wait'), asyncRewake: true, timeout: 86400 },
-  ] }]);
-  // Claude shows its dialog while this hook runs, so the cockpit and the terminal race to answer.
-  expect(settings.hooks.PermissionRequest).toEqual([{ matcher: 'AskUserQuestion', hooks: [{ type: 'command', command: command('question'), timeout: 86400 }] }]);
-  expect(settings.hooks.PostToolUse).toEqual([{ matcher: 'AskUserQuestion', hooks: [{ type: 'command', command: command('question-closed') }] }]);
-  expect(settings.hooks.SessionStart[0].hooks.map((hook: { command: string }) => hook.command.split(' ').pop())).toEqual(['register', 'wait']);
-});
 
 it('stop pushes back once per turn even after an asyncRewake', async () => {
   const { bridge, approvePlan, hookPayload, transcript } = await bridgeFixture();
@@ -273,7 +252,7 @@ it('stop pushes back once per turn even after an asyncRewake', async () => {
 it('a pushed-back stop leaves the accepted wake ticket open until the turn really ends', async () => {
   const { bridge, approvePlan, hookPayload, transcript, screen, store, id, session, project, root } = await bridgeFixture();
   const token = await readFile(join(project.dir, 'terminal', screen.generation + '-claude-token'), 'utf8');
-  const call = (input: ClaudeBridgeRequest) => screen.handle(input, token, store, m => { store.persistMessage(id, m); });
+  const call = (input: ClaudeScreenRequest) => screen.handle(input, token, store, m => { store.persistMessage(id, m); });
   const ring = () => call({ action: 'wait', generation: screen.generation, session, watcher: randomUUID(), start: true });
   const activity = async (status: 'busy' | 'idle') => {
     await mkdir(join(temp!, 'sessions'), { recursive: true });
@@ -373,14 +352,12 @@ it('a passed question becomes a card and the chosen answer path resumes the sess
   expect(await cancelled).toEqual({ code: 0, stdout: '', stderr: '' });
 });
 
-it('register returns the role with the mode line for clear and compact sources', async () => {
-  const { bridge, approvePlan, hookPayload, foreground, transcript, root } = await bridgeFixture();
-  const context = (result: { stdout: string }) => JSON.parse(result.stdout).hookSpecificOutput.additionalContext as string;
-  expect(context(await bridge('register', hookPayload({ source: 'compact' })))).toContain('No plan is approved. You are planning with the client.');
+it('the session part of the role carries the plan mode line', async () => {
+  const { approvePlan, project } = await bridgeFixture();
+  const tool = join(project.dir, 'terminal', 'cez-manager');
+  expect(terminalSession(project, tool).context).toContain('No plan is approved. You are planning with the client.');
   await approvePlan();
-  expect(context(await bridge('register', hookPayload({ source: 'compact' })))).toContain('Plans `weekly-report` are approved. You are delivering them.');
-  const cleared = randomUUID();
-  await foreground(cleared);
-  expect(context(await bridge('register', { session_id: cleared, transcript_path: transcript, cwd: root, source: 'clear' })))
-    .toContain('Plans `weekly-report` are approved. You are delivering them.');
+  const { role, context } = terminalSession(project, tool);
+  expect(context).toContain('Plans `weekly-report` are approved. You are delivering them.');
+  expect(role.terminalTool).toBe(`'${tool}'`);
 });

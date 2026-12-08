@@ -5,8 +5,11 @@ import { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readF
 import { join, resolve, sep } from 'node:path';
 import { tmpdir } from 'node:os';
 import { eligibleTerminalOwner, nativeNoteRequest, requestsNoteAcknowledgement, scopedTerminalOwner, syncTerminalDelivery } from './terminal-delivery.ts';
-import { homeConflict, mainProjectId, managerHome } from './home.ts';
-import { sessionRecap } from './recap.ts';
+import { homeConflict, mainProjectId, managerHome, type ManagerHome } from './home.ts';
+import { sessionRecap, type RoleOptions } from './recap.ts';
+import type { ClaudeAdoptRequest, ClaudeScreenRequest, ClaudeQuestionPort, ClaudeScreen, ClaudeSessionLocation } from './claude-screen.ts';
+import { terminalSession } from './terminal-cli.ts';
+import { installFolderHooks, removeFolderHooks } from './folder-hooks.ts';
 import { terminalWakeEnabled } from './terminal-wake.ts';
 import { LifecycleConflictError, withLifecycleFileLock } from '../worktree-lifecycle/store.ts';
 import { MANAGER_LEASE_STALE_MS, takeManagerLease, terminalOwner } from './terminal-owner.ts';
@@ -595,6 +598,8 @@ export class ManagerEngine {
       this.autoTimer = setInterval(() => void this.ensureProjectManagers(), AUTO_PROJECT_MANAGERS_MS);
       this.autoTimer.unref?.();
     }
+    // Managers made before folder hooks get them too, so a plain launch in any home works.
+    void Promise.all(this.deps.store.list().map(async (manager) => this.moveFolderHooks(manager.id, undefined, await this.homeOf(manager))));
     // Events that happened while cezar was down: their cards, then the work still owed to a session.
     void this.checkPendingPlans();
     void this.reconcileFollows().catch((error) => console.warn(`[cezar] manager follows: ${error instanceof Error ? error.message : String(error)}`));
@@ -881,21 +886,71 @@ export class ManagerEngine {
     }
   }
 
-  async claudeBridge(id: string, token: string | undefined, input: import('./claude-screen.ts').ClaudeBridgeRequest) {
+  private async homeOf(manager: Manager): Promise<ManagerHome | undefined> {
+    const projects = await this.deps.projects().catch(() => []);
+    return managerHome(manager, projects.map((source) => ({ id: source.id, root: source.root, status: source.available ? undefined : 'missing' })));
+  }
+
+  /** The folder hooks follow the home (spec 2026-12-08-terminal-only-managers § Folder hooks). A failure costs plain launches, never the change. */
+  private async moveFolderHooks(id: string, from: ManagerHome | undefined, to: ManagerHome | undefined): Promise<void> {
+    const warn = (error: unknown) => console.warn(`[cezar] manager folder hooks: ${error instanceof Error ? error.message : String(error)}`);
+    if (from && from.root !== to?.root) await removeFolderHooks(from, 'claude').catch(warn);
+    if (to) await installFolderHooks(to, 'claude', this.deps.store.dir(id)).catch(warn);
+  }
+
+  /** `'unknown'`: no screen holds this token, as after a cockpit restart; the hook re-adopts its session. */
+  async claudeBridge(id: string, token: string | undefined, input: ClaudeScreenRequest) {
     const manager = this.deps.store.get(id);
     const screen = manager && this.deps.claudeScreen?.(manager);
-    if (!screen?.ownsCapability(token) || !manager) return;
+    if (!screen?.ownsCapability(token) || !manager) return 'unknown' as const;
     this.adoptStranded(id, manager, screen.deliveryGeneration);
+    // The adopted session called again, so its SessionStart recap reached it.
+    const recapped = screen.takeRecapHeld(input.session);
+    if (recapped) this.acknowledgeHeld(id, recapped);
     let prepared: Promise<void> | undefined;
     const prepare = () => prepared ??= this.sources(manager).then(sources => this.agentSecretEnv(sources)).then(() => {});
     if (input.action === 'stop' && input.text) await prepare();
-    const generation = screen.generation;
     return screen.handle(input, token, this.deps.store, message => this.publishTerminal(id, message),
-      () => !this.disposed && !this.deps.releaseHoldActive?.() && !this.deps.restartGate?.holding, prepare, {
-        open: (requestId, questions) => { this.openTerminalQuestion(id, { generation, requestId, questions }); },
-        wait: (requestId, ms) => this.waitTerminalAnswer(id, requestId, ms),
-        close: (requestId) => this.closeTerminalQuestion(id, requestId),
-      });
+      () => !this.disposed && !this.deps.releaseHoldActive?.() && !this.deps.restartGate?.holding, prepare, this.claudeQuestions(id, screen.generation));
+  }
+
+  private claudeQuestions(id: string, generation: string): ClaudeQuestionPort {
+    return {
+      open: (requestId, questions) => { this.openTerminalQuestion(id, { generation, requestId, questions }); },
+      wait: (requestId, ms) => this.waitTerminalAnswer(id, requestId, ms),
+      close: (requestId) => this.closeTerminalQuestion(id, requestId),
+    };
+  }
+
+  /**
+   * Makes a verified Claude session the manager (spec 2026-12-08-terminal-only-managers rules 4, 5a, 5b).
+   * A fresh adoption gets the recap; a re-adoption after a cockpit restart gets none, so nothing is delivered twice.
+   */
+  async adoptClaude(id: string, screen: ClaudeScreen, input: ClaudeAdoptRequest): Promise<{ generation?: string; text?: string; ready?: false } | undefined> {
+    const manager = this.deps.store.get(id);
+    if (!manager || !screen.matches(manager)) return;
+    this.adoptStranded(id, manager, screen.deliveryGeneration);
+    const prepare = () => this.sources(manager).then(sources => this.agentSecretEnv(sources)).then(() => {});
+    const reply = await screen.register(input, this.deps.store, message => this.publishTerminal(id, message), prepare,
+      this.claudeQuestions(id, screen.generation));
+    if (!reply?.ready) return reply?.ready === false ? { ready: false } : undefined;
+    this.emitChange(id);
+    if (input.readopt) return { generation: screen.generation };
+    const tool = shellQuote(screen.toolPath);
+    const { role, context } = terminalSession(screen.project, screen.toolPath);
+    const inbox = `When notified of a cockpit inbox ticket, read it with ${tool} inbox read <ticket>. Carry out the request or follow-up, acknowledge the ticket after handling it with ${tool} inbox ack <ticket> silently. In your terminal reply, tell the client the outcome and what it means for them.`;
+    // A recap no session confirmed, like one whose process died at once, goes into this one.
+    this.recapTaken.delete(id);
+    const recap = await this.recapFor(id, { resumed: input.source === 'resume', session: { role, context: `${context}\n${inbox}` } });
+    if (!recap) return;
+    screen.recapIncludes(input.session, recap.heldIds);
+    return { generation: screen.generation, text: recap.text };
+  }
+
+  /** Where the manager's Claude session runs, for the summary (Task 14). */
+  sessionLocation(id: string): ClaudeSessionLocation | undefined {
+    const manager = this.deps.store.get(id);
+    return manager ? this.deps.claudeScreen?.(manager)?.location() : undefined;
   }
 
   canOpenProjectTerminal(id: string): boolean {
@@ -1159,6 +1214,7 @@ export class ManagerEngine {
       updatedAt: at,
     };
     this.deps.store.mutate((managers) => [...managers, manager]);
+    await this.moveFolderHooks(id, undefined, await this.homeOf(manager));
     this.deps.telemetry?.track('manager_created', managerCreatedLabel(manager, first), ctx);
     this.reschedule();
     const generation = this.nextChange(id);
@@ -1259,6 +1315,7 @@ export class ManagerEngine {
     if (current.followUp !== updated.followUp) this.holdFollowups(id, false);
     for (const field of changedSettingFields(current, updated)) this.deps.telemetry?.track('manager_settings_changed', field, ctx);
     if (JSON.stringify(current.projects) !== JSON.stringify(updated.projects)) {
+      await this.moveFolderHooks(id, await this.homeOf(current), await this.homeOf(updated));
       const names = (await this.sources(updated)).map((source) => source.name);
       this.addNotice(id, names.length > 0 ? `Connected to ${names.join(', ')}` : 'No projects connected');
     }
@@ -1349,6 +1406,8 @@ export class ManagerEngine {
     this.terminalStates.delete(id);
     this.pushedAttention.delete(id);
     this.deps.emit('manager-change', { id, deleted: true });
+    // After the delete: nothing may wait on the project list first.
+    void this.homeOf(existing).then((home) => this.moveFolderHooks(id, home, undefined));
     this.deps.telemetry?.track('manager_deleted', managerAgeLabel(existing.createdAt, this.now()), ctx);
     this.reschedule();
     return true;
@@ -1733,7 +1792,7 @@ export class ManagerEngine {
   }
 
   /** A fresh session's first context. The held items it carries stay held until `acknowledgeHeld(heldIds)`. */
-  async recapFor(id: string, opts: { resumed: boolean }): Promise<{ text: string; heldIds: string[] } | undefined> {
+  async recapFor(id: string, opts: { resumed: boolean; session?: { role: RoleOptions; context: string } }): Promise<{ text: string; heldIds: string[] } | undefined> {
     const manager = this.deps.store.get(id);
     if (!manager) return;
     const projects = (await this.deps.projects()).map((source) => ({
@@ -1744,7 +1803,7 @@ export class ManagerEngine {
     const data = join(home.root, '.ai', 'cezar');
     return sessionRecap(manager, {
       resumed: opts.resumed, held: this.takeHeld(id), messages: this.deps.store.messages(id), projects,
-      planPaths: { plans: join(data, 'plans'), notes: join(data, 'notes') },
+      planPaths: { plans: join(data, 'plans'), notes: join(data, 'notes') }, session: opts.session,
     });
   }
 

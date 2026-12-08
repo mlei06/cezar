@@ -4,7 +4,6 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { fileURLToPath } from 'node:url';
 import { parseFrontmatter } from '../skills.ts';
 import { managersDir } from '../paths.ts';
-import { atomicWriteJsonSync } from '../workspace/config.ts';
 
 /**
  * Skills only managers see. Task agents read the machine's global skill folders, so a manager's
@@ -17,8 +16,6 @@ export const BUNDLED_MANAGER_SKILLS_DIR = fileURLToPath(new URL('../../manager-s
 export const userManagerSkillsDir = (): string => join(managersDir(), '..', 'manager-skills');
 
 const TARGETS = ['.claude/skills', '.agents/skills'] as const;
-/** Claude shows plugin skills as `cezar-manager:<name>`. */
-export const MANAGER_PLUGIN_NAME = 'cezar-manager';
 
 // These unmodified copies of release 947ac819 were installed into the user's override directory.
 const previousBundles = new Map([
@@ -136,18 +133,4 @@ export function unlinkManagerSkills(workdir: string): string[] {
     }
   }
   return removed;
-}
-
-/**
- * A session-only Claude plugin (`claude --plugin-dir`) holding the manager skills. Claude loads a project's
- * `.claude/skills` even from a worker worktree below it, so a Claude manager gets its skills this way instead.
- */
-export function writeManagerSkillPlugin(dir: string, sources: ReadonlyMap<string, string>): void {
-  mkdirSync(join(dir, '.claude-plugin'), { recursive: true });
-  atomicWriteJsonSync(join(dir, '.claude-plugin', 'plugin.json'), { name: MANAGER_PLUGIN_NAME, description: 'Skills for this Cezar manager session.' });
-  const skills = join(dir, 'skills');
-  // Every entry here is ours, so a fresh set of links is simpler than reconciling the old one.
-  rmSync(skills, { recursive: true, force: true });
-  mkdirSync(skills);
-  for (const [name, source] of sources) symlinkSync(source, join(skills, name), process.platform === 'win32' ? 'junction' : 'dir');
 }
