@@ -119,10 +119,15 @@ export class ClaudeScreen {
   /** A **Start** launch passes this to its process, so its folder hook adopts into this screen. */
   readonly startToken?: string;
   private birth?: string;
+  /** The manager's runner as the store holds it: a verified session on another agent writes this one. */
+  private runner: string | undefined;
+  /** Makes Claude the manager's agent once this session is verified (spec 2026-12-08-terminal-only-managers). */
+  private switching?: () => void;
   /** Open terminal questions by session and questions, so PermissionRequest and PostToolUse find the card PreToolUse passed. */
   private questions = new Map<string, string>();
   private constructor(readonly project: Project, private profileEnv: Record<string, string>, private pid: () => number | undefined, private onChange?: () => void,
     private syncPlans?: () => Promise<unknown>, readonly where: ClaudeSessionLocation['where'] = 'cockpit') {
+    this.runner = project.manager.runner;
     if (where === 'cockpit') this.startToken = randomBytes(24).toString('hex');
     this.account = profileEnv.CLAUDE_CONFIG_DIR || process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude');
     this.binding = 'claude:' + createHash('sha256').update(JSON.stringify([
@@ -162,11 +167,12 @@ export class ClaudeScreen {
 
   /** A plain `claude` started in the home, in the owner's own terminal: tracked by its pid, with no pty. */
   static async adopt(project: Project, profileEnv: Record<string, string>, origin: string, pid: number, lost: () => void,
-    options: { onChange?: () => void; syncPlans?: () => Promise<unknown> } = {}) {
+    options: { onChange?: () => void; syncPlans?: () => Promise<unknown>; switching?: () => void } = {}) {
     const birth = processBirth(pid);
     if (!birth) return;
     const screen = new ClaudeScreen(project, profileEnv, () => pid, options.onChange, options.syncPlans, 'external');
     screen.birth = birth;
+    screen.switching = options.switching;
     screen.release = takeManagerLease(project.dir, () => { lost(); void screen.close(); });
     try {
       await screen.issue(origin);
@@ -260,7 +266,7 @@ export class ClaudeScreen {
   matches(manager?: Manager) {
     return !this.stopped && !existsSync(terminalOptOutFile(this.project.root)) && !!manager && !manager.inactive && !!manager.autonomous
       && mainProjectId(manager) === this.project.project.id
-      && manager.runner === this.project.manager.runner && manager.agentProfile === this.project.manager.agentProfile && managerAccessOf(manager, this.project.project.id) === 'write';
+      && manager.runner === this.runner && manager.agentProfile === this.project.manager.agentProfile && managerAccessOf(manager, this.project.project.id) === 'write';
   }
 
   async close() {
@@ -298,7 +304,7 @@ export class ClaudeScreen {
     if (!inventory) return undefined;
     const registered = await terminalProject(this.project.root);
     if (registered?.manager.id !== this.project.manager.id || registered.project?.id !== this.project.project.id) return false;
-    if ((registered.manager.runner ?? (await loadConfig(this.project.root)).defaultRunner) !== 'claude') return false;
+    if (!this.switching && (registered.manager.runner ?? (await loadConfig(this.project.root)).defaultRunner) !== 'claude') return false;
     // Claude also lists background agents that have no terminal PID.
     const identity = z.object({ kind: z.literal('interactive'), pid: z.literal(pid) });
     const rows = z.array(z.unknown()).parse(JSON.parse(inventory.stdout)).filter(row => identity.safeParse(row).success);
@@ -368,6 +374,12 @@ export class ClaudeScreen {
     if (foreground === undefined && input.action === 'register') return { ready: false };
     if (!foreground) return;
     if (input.action === 'register') {
+      if (this.switching) {
+        const commit = this.switching;
+        this.switching = undefined;
+        this.runner = 'claude';
+        commit();
+      }
       if (this.session && this.session !== input.session) {
         // The replacement's verified SessionStart seals the previous transcript before releasing it.
         const previous = this.transcript;

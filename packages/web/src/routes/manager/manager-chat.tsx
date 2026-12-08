@@ -794,6 +794,12 @@ function ManagerChat({ manager }: { manager: ManagerSummary }) {
           </div>
           <p data-slot="manager-watching-line" className="truncate text-xs text-muted-foreground max-md:hidden">{inactive ? inactiveLine(manager) : subline}</p>
           {inactive ? <p className="text-xs text-muted-foreground md:hidden">Inactive</p> : null}
+          {manager.modelIssue ? (
+            <p role="alert" data-slot="manager-model-issue" className="flex min-w-0 flex-wrap items-center gap-x-2 text-xs text-warning">
+              <span className="min-w-0 truncate">{manager.modelIssue}</span>
+              <Button variant="outline" size="xs" disabled={update.isPending} onClick={() => onPatch({ model: null })}>Use default</Button>
+            </p>
+          ) : null}
           <CacheStatusChip queryKey={managerKeys.messages(id)} isFetching={chat.isFetching} isError={chat.isError} className="mt-0.5 max-w-full" />
         </div>
         {usageProps ? <ManagerUsageChip {...usageProps} /> : null}

@@ -628,6 +628,43 @@ describe('the workspace terminal routes', () => {
       expect(engine.sessionLocation(manager.id)).toEqual({ where: 'external', pid: second.pid });
     });
 
+    it('a claude session in a codex manager\'s home becomes its agent, and drops a model it cannot run', async () => {
+      const { engine } = await cockpit();
+      const manager = await engine.create({ instructions: 'Lead', projects: ['sales'], autonomous: true, runner: 'codex', model: 'gpt-6.2-sol', cronMinutes: 0 });
+      if ('error' in manager) throw Error(manager.error);
+      // Both agents' hooks are in the home whichever agent the manager runs.
+      expect(readFileSync(join(repoRoot, '.claude', 'settings.local.json'), 'utf8')).toContain('manager hook claude adopt');
+      expect(readFileSync(join(repoRoot, '.codex', 'hooks.json'), 'utf8')).toContain(hookCommand('context'));
+      const claude = live();
+      const session = randomUUID();
+      // Not yet proven in the foreground: the manager stays on Codex.
+      foreground();
+      expect((await start(session, claude.pid!)).context).toBeUndefined();
+      expect(new ManagerStore().get(manager.id)).toMatchObject({ runner: 'codex', model: 'gpt-6.2-sol' });
+      foreground([claude.pid!, session]);
+      expect((await start(session, claude.pid!)).context).toContain('You are "Manager"');
+      const stored = new ManagerStore();
+      expect(stored.get(manager.id)).toMatchObject({ runner: 'claude' });
+      expect(stored.get(manager.id)).not.toHaveProperty('model');
+      expect(stored.messages(manager.id).filter(message => message.kind === 'notice').map(message => 'text' in message && message.text))
+        .toContain(`Switched to Claude because a Claude session started in ${repoRoot}.`);
+      expect(engine.sessionLocation(manager.id)).toEqual({ where: 'external', pid: claude.pid });
+    });
+
+    it('a claude session never switches a manager another session holds', async () => {
+      const { engine } = await cockpit();
+      const manager = await engine.create({ instructions: 'Lead', projects: ['sales'], autonomous: true, runner: 'codex', cronMinutes: 0 });
+      if ('error' in manager) throw Error(manager.error);
+      const holder = claimTerminalOwner(new ManagerStore().dir(manager.id), 'sales', repoRoot, join(repoRoot, 'daemon.sock'), vi.fn());
+      try {
+        const claude = live();
+        const session = randomUUID();
+        foreground([claude.pid!, session]);
+        expect((await start(session, claude.pid!)).context).toBe(`This session is not the Manager manager: another terminal holds it (pid ${process.pid}).`);
+        expect(new ManagerStore().get(manager.id)).toMatchObject({ runner: 'codex' });
+      } finally { holder.close(); }
+    });
+
     it('adopt returns the recap; resume source omits history', async () => {
       const { engine } = await cockpit();
       const manager = await created(engine);
@@ -888,6 +925,38 @@ describe('the workspace terminal routes', () => {
       const again = (await start(codex.thread, [codex.pid], 'resume')).context!;
       expect(again).toContain('You are "Manager"');
       expect(again).not.toContain('Recent chat');
+    });
+
+    it('a plain codex in a claude manager\'s home becomes its agent; the model survives only if codex can run it', async () => {
+      const { engine } = await cockpit();
+      const make = async (model: string) => {
+        const manager = await engine.create({ instructions: 'Lead', projects: ['sales'], autonomous: true, runner: 'claude', model, cronMinutes: 0 });
+        if ('error' in manager) throw Error(manager.error);
+        return manager;
+      };
+      const manager = await make('opus');
+      const codex = tui();
+      expect((await start(codex.thread, [codex.pid])).context).toContain('You are "Manager"');
+      const stored = new ManagerStore();
+      expect(stored.get(manager.id)).toMatchObject({ runner: 'codex' });
+      expect(stored.get(manager.id)).not.toHaveProperty('model');
+      expect(stored.messages(manager.id).filter(message => message.kind === 'notice').map(message => 'text' in message && message.text))
+        .toContain(`Switched to Codex because a Codex session started in ${repoRoot}.`);
+      expect(engine.sessionLocation(manager.id)).toEqual({ where: 'external', pid: codex.pid });
+    });
+
+    it('a plain codex keeps a codex model on the switch, and never switches a manager another session holds', async () => {
+      const { engine } = await cockpit();
+      const manager = await engine.create({ instructions: 'Lead', projects: ['sales'], autonomous: true, runner: 'claude', model: 'gpt-6.2-sol', cronMinutes: 0 });
+      if ('error' in manager) throw Error(manager.error);
+      const holder = claimTerminalOwner(new ManagerStore().dir(manager.id), 'sales', repoRoot, join(repoRoot, 'daemon.sock'), vi.fn());
+      const plain = tui();
+      try {
+        expect((await start(plain.thread, [plain.pid])).context).toBe(`This session is not the Manager manager: another terminal holds it (pid ${process.pid}).`);
+        expect(new ManagerStore().get(manager.id)).toMatchObject({ runner: 'claude', model: 'gpt-6.2-sol' });
+      } finally { holder.close(); }
+      expect((await start(plain.thread, [plain.pid])).context).toContain('You are "Manager"');
+      expect(new ManagerStore().get(manager.id)).toMatchObject({ runner: 'codex', model: 'gpt-6.2-sol' });
     });
 
     it('a second codex gets the holder copy', async () => {

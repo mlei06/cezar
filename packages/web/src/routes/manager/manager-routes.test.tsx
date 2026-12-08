@@ -342,6 +342,21 @@ describe('/manager/:id', () => {
     server.messages = [userMessage(1), assistantMessage(2, { text: 'Reply body', commands: [{ id: 'c', tool: 'Bash', summary: 'gh pr list' }] })]
   }
 
+  it('Use default patches null', async () => {
+    seedChat({ runner: 'claude', model: 'gpt-6.2-sol', modelIssue: "Model gpt-6.2-sol isn't available on Claude" })
+    renderAt('/manager/global')
+    expect(await screen.findByText("Model gpt-6.2-sol isn't available on Claude")).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Use default' }))
+    await waitFor(() => expect(calls.find((call) => call.method === 'PATCH')?.body).toEqual({ model: null }))
+  })
+
+  it('shows no model line when the agent can run its model', async () => {
+    seedChat({ runner: 'claude', model: 'opus' })
+    renderAt('/manager/global')
+    await screen.findByRole('heading', { name: 'Global Manager' })
+    expect(document.querySelector('[data-slot="manager-model-issue"]')).toBeNull()
+  })
+
   it('shows the header, the transcript and the status line', async () => {
     seedChat({ nextCheckAt: new Date(Date.now() + 9 * 60_000).toISOString() })
     renderAt('/manager/global')

@@ -94,6 +94,8 @@ import { fiveHourUsedPercent } from '../workspace/usage-windows.ts';
 import {
   rowKey,
 } from './agent-chain.ts';
+import { modelConflictsWithRunner, pinSurvivesRunnerSwitch } from '../core/model-presets.ts';
+import { RUNNER_LABEL } from '../core/runner-model-catalog.ts';
 import { isRunnerId, type AgentEvent, type AgentRunner, type AgentSession, type RunnerId } from '../core/agent-runner.ts';
 import { supportsProfiles } from '../core/agent-profiles.ts';
 import { createRunner } from '../core/runner-factory.ts';
@@ -908,6 +910,37 @@ export class ManagerEngine {
     }
   }
 
+  /** The model and effort a manager keeps on moving from `current`'s agent to `to`; `input` may set either afresh. */
+  private async pinsClearedBy(current: Manager, to: string, input: { model?: string | null; effort?: string | null }): Promise<{ model?: true; effort?: true }> {
+    if (!isRunnerId(to)) return {};
+    const from = await this.runnerOf(current);
+    if (from === to) return {};
+    const model = input.model === undefined ? current.model : input.model ?? undefined;
+    const dropModel = input.model === undefined && !!model && !pinSurvivesRunnerSwitch(model, from, to);
+    const effort = input.effort === undefined ? current.effort : input.effort ?? undefined;
+    const kept = dropModel ? undefined : model;
+    const dropEffort = input.effort === undefined && !!effort && !!taskModelIssue({ runner: to, model: kept, effort });
+    return { ...(dropModel ? { model: true as const } : {}), ...(dropEffort ? { effort: true as const } : {}) };
+  }
+
+  /**
+   * The session that started in the home runs on `to`, so `to` becomes the manager's agent in one store write
+   * (spec 2026-12-08-terminal-only-managers). `from` is the agent the manager ran on while its `runner` was unset.
+   * Returns false when the manager is already on `to`.
+   */
+  switchAgent(id: string, to: 'claude' | 'codex', from: RunnerId, home: string): boolean {
+    const current = this.deps.store.get(id);
+    if (!current || current.runner === to) return false;
+    const was = current.runner !== undefined && isRunnerId(current.runner) ? current.runner : from;
+    this.deps.store.update(id, ({ model, effort, ...manager }) => {
+      const kept = model && pinSurvivesRunnerSwitch(model, was, to) ? model : undefined;
+      const level = effort && !taskModelIssue({ runner: to, model: kept, effort }) ? effort : undefined;
+      return { ...manager, runner: to, ...(kept ? { model: kept } : {}), ...(level ? { effort: level } : {}), updatedAt: this.iso() };
+    });
+    this.addNotice(id, `Switched to ${RUNNER_LABEL[to]} because a ${RUNNER_LABEL[to]} session started in ${home}.`);
+    return true;
+  }
+
   /** `'unknown'`: no screen holds this token, as after a cockpit restart; the hook re-adopts its session. */
   async claudeBridge(id: string, token: string | undefined, input: Exclude<ClaudeBridgeRequest, ClaudeAdoptRequest>) {
     const manager = this.deps.store.get(id);
@@ -975,10 +1008,11 @@ export class ManagerEngine {
    * Makes a verified Codex session the manager, a plain launch or a Start alike (spec 2026-12-08-terminal-only-managers
    * rules 4, 5a, 5b). The cockpit already recorded it as the terminal owner; a re-adoption gets no recap.
    */
-  async adoptCodex(id: string, input: { project: ProjectTerminal; generation: string; session: string; source?: string; readopt?: boolean }):
+  async adoptCodex(id: string, input: { project: ProjectTerminal; generation: string; session: string; source?: string; readopt?: boolean; switchFrom?: RunnerId }):
     Promise<{ generation: string; text?: string } | undefined> {
     const manager = this.deps.store.get(id);
     if (!manager) return;
+    if (input.switchFrom) this.switchAgent(id, 'codex', input.switchFrom, input.project.root);
     this.emitChange(id);
     if (input.readopt) {
       this.terminalChanged(id);
@@ -1133,8 +1167,10 @@ export class ManagerEngine {
     const important = messages.flatMap((message) =>
       message.kind === 'assistant' && message.important && !message.streaming && unseen(state, message) ? [message] : []);
     const superseded = supersededAskIds(messages);
+    const runner = manager.model ? await this.runnerOf(manager) : undefined;
     return {
       ...manager,
+      ...(manager.model && runner && modelConflictsWithRunner(manager.model, runner) ? { modelIssue: `Model ${manager.model} isn't available on ${RUNNER_LABEL[runner]}` } : {}),
       status: working ? 'working' : terminal === 'unknown' ? 'unknown' : lastAssistant?.kind === 'assistant' && lastAssistant.error ? 'error' : 'idle',
       ...(terminal === 'busy' ? { turnControl: 'terminal' as const } : {}),
       connectedProjectIds: (await this.sources(manager, projects)).map((source) => source.id),
@@ -1359,8 +1395,10 @@ export class ManagerEngine {
     if (issue) return issue;
     const mainRefusal = input.projects === undefined ? undefined : await this.mainProjectRefusal(current, input.projects);
     if (mainRefusal) return mainRefusal;
+    // A changed agent keeps only the model and effort it can run, unless this change sets them (Task 7).
+    const cleared = input.runner === undefined ? {} : await this.pinsClearedBy(current, input.runner === null ? await this.deps.defaultRunner() : input.runner, input);
     const optional = <K extends 'runner' | 'taskRunner' | 'taskAgents' | 'model' | 'effort' | 'agentProfile' | 'failback' | 'taskBusyAt' | 'taskLimitSwitch'>(key: K): Partial<Pick<Manager, K>> => {
-      const value = input[key];
+      const value = key in cleared ? null : input[key];
       if (value === null) return {};
       const kept = value ?? current[key];
       return kept === undefined ? {} : ({ [key]: kept } as Partial<Pick<Manager, K>>);

@@ -385,6 +385,71 @@ describe('ManagerEngine', () => {
     expect(store.get(id)?.avatar).toBe(0);
   });
 
+  describe('the manager\'s agent and its model (spec 2026-12-08-terminal-only-managers)', () => {
+    const made = async (engine: ManagerEngine, over: Partial<Parameters<ManagerEngine['create']>[0]>) => {
+      const created = await engine.create({ instructions: 'Watch', projects: 'all', cronMinutes: 0, ...over });
+      if ('error' in created) throw new Error(created.error);
+      return created.id;
+    };
+
+    it('summary reports modelIssue', async () => {
+      const engine = makeEngine();
+      const id = await made(engine, { runner: 'claude', model: 'gpt-6.2-sol' });
+      expect((await engine.summary(id))?.modelIssue).toBe("Model gpt-6.2-sol isn't available on Claude");
+      await engine.update(id, { runner: 'codex' });
+      expect((await engine.summary(id))?.modelIssue).toBeUndefined();
+      await engine.update(id, { runner: 'claude', model: 'opus' });
+      expect((await engine.summary(id))?.modelIssue).toBeUndefined();
+      // Cleared back to the default: nothing to flag.
+      const plain = await made(engine, { runner: 'claude' });
+      expect((await engine.summary(plain))?.modelIssue).toBeUndefined();
+    });
+
+    it('a runner change through update clears a model that cannot survive and an effort the new agent lacks', async () => {
+      const engine = makeEngine();
+      const stale = await made(engine, { runner: 'codex', model: 'gpt-6.2-sol', effort: 'high' });
+      await engine.update(stale, { runner: 'claude' });
+      expect(store.get(stale)).toMatchObject({ runner: 'claude' });
+      expect(store.get(stale)).not.toHaveProperty('model');
+      // `high` is valid on Claude too.
+      expect(store.get(stale)).toHaveProperty('effort', 'high');
+      const kept = await made(engine, { runner: 'claude', model: 'gpt-6.2-sol' });
+      await engine.update(kept, { runner: 'codex' });
+      expect(store.get(kept)).toMatchObject({ runner: 'codex', model: 'gpt-6.2-sol' });
+      // A model sent with the change is the user's choice, whatever it was.
+      const chosen = await made(engine, { runner: 'codex', model: 'gpt-6.2-sol' });
+      await engine.update(chosen, { runner: 'claude', model: 'opus' });
+      expect(store.get(chosen)).toMatchObject({ runner: 'claude', model: 'opus' });
+      // An effort the new agent has no setting for goes too.
+      const noEffort = await made(engine, { runner: 'claude', effort: 'high' });
+      await engine.update(noEffort, { runner: 'cursor' });
+      expect(store.get(noEffort)).toMatchObject({ runner: 'cursor' });
+      expect(store.get(noEffort)).not.toHaveProperty('effort');
+    });
+
+    it('adopting codex for a claude manager switches runner and clears gpt-6.2-sol only when it cannot survive', async () => {
+      const engine = makeEngine();
+      const keeps = await made(engine, { runner: 'claude', model: 'gpt-6.2-sol' });
+      const drops = await made(engine, { runner: 'claude', model: 'opus' });
+      const home = '/work/sales';
+      expect(engine.switchAgent(keeps, 'codex', 'claude', home)).toBe(true);
+      expect(engine.switchAgent(drops, 'codex', 'claude', home)).toBe(true);
+      expect(store.get(keeps)).toMatchObject({ runner: 'codex', model: 'gpt-6.2-sol' });
+      expect(store.get(drops)).toMatchObject({ runner: 'codex' });
+      expect(store.get(drops)).not.toHaveProperty('model');
+      expect(store.messages(keeps).at(-1)).toMatchObject({ kind: 'notice', text: 'Switched to Codex because a Codex session started in /work/sales.' });
+      // A second adopt of the same agent finds nothing to switch, and says nothing more.
+      expect(engine.switchAgent(keeps, 'codex', 'claude', home)).toBe(false);
+      expect(store.messages(keeps).filter(message => message.kind === 'notice')).toHaveLength(1);
+      // The reverse: a Codex manager left with the Codex model.
+      const reverse = await made(engine, { runner: 'codex', model: 'gpt-6.2-sol' });
+      expect(engine.switchAgent(reverse, 'claude', 'codex', home)).toBe(true);
+      expect(store.get(reverse)).toMatchObject({ runner: 'claude' });
+      expect(store.get(reverse)).not.toHaveProperty('model');
+      expect(store.messages(reverse).at(-1)).toMatchObject({ text: 'Switched to Claude because a Claude session started in /work/sales.' });
+    });
+  });
+
   describe('turns', () => {
     it('checks a native turn before restart and shows when its activity cannot be verified', async () => {
       const gate = new RestartGate();

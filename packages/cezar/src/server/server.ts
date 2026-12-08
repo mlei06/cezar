@@ -10617,13 +10617,17 @@ export function createAppParts(deps: ServerDeps) {
       if (codex) return input.readopt ? {} : { notice: holderCopy(manager.name, tab ? 'cockpit' : 'external', codex.pid) };
       const origin = await localCockpitOrigin(process.env);
       if (!origin || !managerEngine.canOpenProjectTerminal(id)) return {};
+      // A Claude session beside a manager on Codex becomes its agent once verified; any other agent stays ordinary (Task 7).
+      const configured = manager.runner ?? (await loadConfig(project.root)).defaultRunner;
+      if (configured !== 'claude' && (configured !== 'codex' || input.readopt)) return {};
       // The manager's own account, as Start uses it: the foreground check never trusts the caller's word.
       const profile = await handoffEnv('claude', manager.agentProfile);
       if ('error' in profile) return {};
       try {
         screen = created = await ClaudeScreen.adopt(project, profile.env, origin, input.pid,
           () => { if (claudeScreens.get(id) === created) claudeScreens.delete(id); managerEngine.terminalChanged(id); },
-          { onChange: () => managerEngine.terminalChanged(id), syncPlans: () => managerEngine.syncManagerPlans(id) });
+          { onChange: () => managerEngine.terminalChanged(id), syncPlans: () => managerEngine.syncManagerPlans(id),
+            ...(configured === 'claude' ? {} : { switching: () => { managerEngine.switchAgent(id, 'claude', configured, project.root); } }) });
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === 'ELOCKED') return {};
         throw error;
@@ -10682,8 +10686,10 @@ export function createAppParts(deps: ServerDeps) {
     const project = await terminalProject(input.cwd).catch(() => undefined);
     if (!project?.project || project.manager.id !== id || project.root !== input.cwd || existsSync(terminalOptOutFile(project.root))) return {};
     const manager = project.manager;
-    // A plain `codex` in a manager set to another agent stays ordinary until the agent switch (Task 7).
-    if ((manager.runner ?? (await loadConfig(project.root)).defaultRunner) !== 'codex') return {};
+    // A plain `codex` beside a manager on Claude becomes its agent, once nobody holds the manager; any other agent stays ordinary.
+    const configured = manager.runner ?? (await loadConfig(project.root)).defaultRunner;
+    if (configured !== 'codex' && (configured !== 'claude' || input.readopt)) return {};
+    const switchFrom = configured === 'codex' ? undefined : configured;
     releaseEndedCodex(id);
     const screen = await liveClaudeScreen(id);
     if (screen) return input.readopt ? {} : { notice: holderCopy(manager.name, screen.where, screen.location().pid) };
@@ -10752,7 +10758,7 @@ export function createAppParts(deps: ServerDeps) {
       codexClaims.set(id, claim);
       generation = claim.generation;
     }
-    return await managerEngine.adoptCodex(id, { project, generation, session: input.session, source: input.source, readopt: input.readopt }) ?? {};
+    return await managerEngine.adoptCodex(id, { project, generation, session: input.session, source: input.source, readopt: input.readopt, ...(switchFrom ? { switchFrom } : {}) }) ?? {};
   }
   type ScreenRequest = {
     shell?: { runner: 'codex'; args: string[] } | { runner: 'opencode' | 'claude' };

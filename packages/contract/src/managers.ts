@@ -331,6 +331,8 @@ export const managerSummarySchema = managerSchema.extend({
   pendingQuestions: z.number().int().min(0),
   /** Items held for the manager's session: delivered when one is open (spec 2026-12-08-terminal-only-managers). */
   waiting: z.number().int().optional(),
+  /** The pinned model its agent cannot run, e.g. `Model gpt-6.2-sol isn't available on Claude`. */
+  modelIssue: z.string().optional(),
   /** `GET /workspace/managers` only: its approvals and questions Now still lists, after dismissals, snoozes
    *  and Probably done; Notify off keeps them (spec 2026-11-23-needs-you-triage). The notch reads this. */
   needsYou: z.object({ approvals: z.number().int().min(0), questions: z.number().int().min(0) }).optional(),
