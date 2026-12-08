@@ -261,6 +261,8 @@ export const managerSchema = z.object({
   /** Absent on legacy managers, which retain their original avatar. */
   mascot: managerMascotSchema.optional(),
   projects: managerProjectsSchema,
+  /** The Workspace manager: its home is the workspace folder, not a project. Absent = a project manager. */
+  workspace: z.boolean().optional(),
   /** Every connected project's access unless `projectAccess` names it. Absent = write. */
   access: managerAccessSchema.optional(),
   projectAccess: managerProjectAccessSchema.optional(),

@@ -31,6 +31,11 @@ export function cezarHomeDir(env: NodeJS.ProcessEnv = process.env): string {
   return (env.CEZ_HOME || undefined) ?? join(homedir(), '.cezar');
 }
 
+/** The Workspace manager's folder: `CEZ_WORKSPACE_DIR`, else `~/cezar/workspace`. */
+export function workspaceDir(env: NodeJS.ProcessEnv = process.env): string {
+  return (env.CEZ_WORKSPACE_DIR || undefined) ?? join(homedir(), 'cezar', 'workspace');
+}
+
 /**
  * The last line of defence for the developer's own `~/.cezar` while the suite
  * runs. Every workspace test pins `CEZ_HOME` to a temp dir, but the pin lives
