@@ -81,7 +81,7 @@ import type { AnswerOptions, QuestionResult } from '../questions/types.ts';
 import { DEFAULT_AGENT_ACCOUNT_ID } from '../workspace/agent-accounts.ts';
 import { taskAgentSelection } from '../runs/agent-selection.ts';
 import { loadConfig } from '../config.ts';
-import { atomicWriteJsonSync, loadWorkspaceConfig } from '../workspace/config.ts';
+import { atomicWriteJsonSync, loadWorkspaceConfig, readWorkspaceConfigSync } from '../workspace/config.ts';
 import { agentModelsLocked } from '../core/agent-model-policy.ts';
 import { parseAskCloseMarkers, stripAskCloseMarkers, type AskCloseMarker } from '../core/ask.ts';
 import { userInputAnswers } from '../core/codex-app-server-runner.ts';
@@ -211,6 +211,7 @@ import type { RestartGate } from '../workspace/restart-gate.ts';
 type RetriedTaskAgent = { runner?: string; agentProfile?: string; allowed: boolean };
 
 export type ManagerRefusal = { error: string; status: 400 | 403 | 404 | 409 | 502 };
+const homeConflictError = (project: string, other: string) => `${project} is already the main project of ${other}.`;
 
 type LoopbackRequest = (path: string, init?: RequestInit) => Response | Promise<Response>;
 
@@ -2629,6 +2630,13 @@ export class ManagerEngine {
     // An answer is a chat turn: an inactive manager takes one only when the user confirmed reactivating it.
     if (this.inactive(id)) {
       if (!reactivate) return { ok: false, status: 409, error: MANAGER_INACTIVE };
+      // Rule 8, checked synchronously here: the registry supplies the project's name.
+      const manager = this.deps.store.get(id);
+      const conflict = manager && this.homeConflictOf(id, manager.projects);
+      if (conflict) {
+        const name = readWorkspaceConfigSync()?.projects.find((project) => project.id === conflict.mainId)?.name || conflict.mainId;
+        return { ok: false, status: 409, error: homeConflictError(name, conflict.other.name) };
+      }
       this.applyActivity(id, true);
     }
     this.send(id, text, [], messageId);
@@ -5393,9 +5401,14 @@ export class ManagerEngine {
 
   /** Spec 2026-12-08-terminal-only-managers rule 8: no two active managers share a main project. */
   private async homeConflictRefusal(managerId: string, projects: Manager['projects']): Promise<ManagerRefusal | undefined> {
+    const conflict = this.homeConflictOf(managerId, projects);
+    if (conflict) return { error: homeConflictError(await this.projectLabel(conflict.mainId), conflict.other.name), status: 409 };
+  }
+
+  private homeConflictOf(managerId: string, projects: Manager['projects']): { mainId: string; other: Manager } | undefined {
     const mainId = projects === 'all' ? undefined : projects[0];
     const other = mainId === undefined ? undefined : homeConflict(managerId, mainId, this.deps.store.list());
-    if (other && mainId) return { error: `${await this.projectLabel(mainId)} is already the main project of ${other.name}.`, status: 409 };
+    return other && mainId ? { mainId, other } : undefined;
   }
 
   private async projectLabel(projectId: string): Promise<string> {

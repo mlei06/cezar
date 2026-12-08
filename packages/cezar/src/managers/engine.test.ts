@@ -6671,6 +6671,25 @@ describe('ManagerEngine', () => {
       expect(store.get(id)?.inactive).toBeUndefined();
     });
 
+    it('Answer and reactivate is refused when another manager took its main project meanwhile', async () => {
+      const ask = `CEZ:ASK ${JSON.stringify({ questions: [{ header: 'Shell', question: 'Which?', options: [{ label: 'A' }, { label: 'B' }] }] })}`;
+      const engine = makeEngine();
+      const manager = await engine.create({ name: 'First', instructions: '', projects: ['alpha'], cronMinutes: 0 });
+      if ('error' in manager) throw manager;
+      backend.scripts.push(say(ask));
+      engine.send(manager.id, 'hi');
+      await settled(engine);
+      const [card] = assistants(manager.id);
+      await engine.update(manager.id, { active: false });
+      const other = await engine.create({ name: 'Second', instructions: '', projects: ['alpha'], cronMinutes: 0 });
+      if ('error' in other) throw other;
+      expect(engine.answerAsk(manager.id, card!.id, 'Shell: A', true))
+        .toEqual({ ok: false, status: 409, error: 'alpha is already the main project of Second.' });
+      await settled(engine);
+      expect(backend.specs).toHaveLength(1);
+      expect(store.get(manager.id)?.inactive).toBeDefined();
+    });
+
     it('a connector approval waits while inactive; other approvals still decide', async () => {
       const engine = makeEngine();
       const id = await create(engine, 0);
