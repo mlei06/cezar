@@ -8,6 +8,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { claudeManagerTool, installFolderHooks, removeFolderHooks } from './folder-hooks.ts';
 import { runClaudeHook } from './claude-bridge.ts';
 import { ManagerStore } from './store.ts';
+import { hookCommand } from './terminal-hook.ts';
 
 let temp: string;
 let root: string;
@@ -83,6 +84,35 @@ it('entries are git-excluded', async () => {
   await mkdir(plain);
   await installFolderHooks({ root: plain, extraRoots: [] }, 'claude', managerDir());
   await expect(stat(join(plain, '.git'))).rejects.toThrow();
+});
+
+it('Codex: install merges into an existing hooks.json, git-excludes it, and removal restores it byte-for-byte', async () => {
+  vi.stubEnv('GIT_CONFIG_GLOBAL', '/dev/null');
+  vi.stubEnv('XDG_CONFIG_HOME', temp);
+  execFileSync('git', ['init', '-q'], { cwd: root });
+  const path = join(root, '.codex', 'hooks.json');
+  const owner = '{"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "say done"}]}]}}';
+  await mkdir(join(root, '.codex'));
+  await writeFile(path, owner);
+  const home = { root, projectId: 'sales', extraRoots: [] };
+  await installFolderHooks(home, 'codex', managerDir());
+  await installFolderHooks(home, 'codex', managerDir());
+  // The groups Codex enrollment always wrote, so a hook the owner already trusted stays trusted.
+  const merged = JSON.parse(await readFile(path, 'utf8'));
+  expect(merged.hooks).toEqual({
+    Stop: [{ hooks: [{ type: 'command', command: 'say done' }] }, { hooks: [{ type: 'command', command: hookCommand('stop') }] }],
+    SessionStart: [{ hooks: [{ type: 'command', command: hookCommand('context') }] }],
+    PreToolUse: [{ matcher: 'request_user_input', hooks: [{ type: 'command', command: hookCommand('pretool') }] }],
+  });
+  expect((await readFile(join(root, '.git', 'info', 'exclude'), 'utf8')).split('\n')).toContain('/.codex/hooks.json');
+  expect(execFileSync('git', ['status', '--porcelain'], { cwd: root, encoding: 'utf8' })).toBe('');
+  // An adopted session's sandbox exemption for the manager tool leaves with the hooks.
+  await mkdir(join(root, '.codex', 'rules'));
+  await writeFile(join(root, '.codex', 'rules', 'cezar.rules'), 'prefix_rule()\n');
+  await removeFolderHooks(home, 'codex');
+  expect(await readFile(path, 'utf8')).toBe(owner);
+  await expect(stat(join(root, '.codex', 'rules'))).rejects.toThrow();
+  expect((await readFile(join(root, '.git', 'info', 'exclude'), 'utf8')).split('\n')).not.toContain('/.codex/hooks.json');
 });
 
 async function hook(event: string, payload: object) {

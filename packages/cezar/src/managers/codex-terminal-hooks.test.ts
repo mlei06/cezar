@@ -108,19 +108,20 @@ linux('pretool denies the first delivery question; stop pushes back once and all
   } finally { owner.close(); }
 });
 
-linux('session-start context contains the mode line', async () => {
+linux('with Cezar down, SessionStart in the home says the session is not the manager', async () => {
   registerLead();
-  approvePlan();
-  const owner = claimTerminalOwner(new ManagerStore().dir('lead'), 'sales', root, '/unused', vi.fn());
-  try {
-    const session = randomUUID();
-    owner.bind(session);
-    const { exitCode, stdout } = await hook('context', { hook_event_name: 'SessionStart', session_id: session, cwd: root, source: 'compact',
-      model: 'gpt', permission_mode: 'default', transcript_path: null });
-    expect(exitCode).toBe(0);
-    const context = JSON.parse(stdout).hookSpecificOutput.additionalContext as string;
-    expect(context).toContain('Plans `weekly-report` are approved. You are delivering them. New work from the client goes through intake.');
-  } finally { owner.close(); }
+  vi.stubEnv('CEZ_API_URL', 'http://127.0.0.1:9');
+  const lines: string[] = [];
+  const log = vi.spyOn(console, 'log').mockImplementation((line: string) => { lines.push(line); });
+  const payload = { hook_event_name: 'SessionStart', session_id: randomUUID(), source: 'startup', model: 'gpt', permission_mode: 'default', transcript_path: null };
+  expect((await hook('context', { ...payload, cwd: root })).exitCode).toBe(0);
+  const notice = 'Cezar isn\'t running, so this session is not the Lead manager. Start Cezar and relaunch.';
+  expect(lines.map(line => JSON.parse(line))).toEqual([{ systemMessage: notice, hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: notice } }]);
+  // A subfolder is not the home: nothing at all.
+  mkdirSync(join(root, 'docs'));
+  expect((await hook('context', { ...payload, cwd: join(root, 'docs') })).exitCode).toBe(0);
+  expect(lines).toHaveLength(1);
+  log.mockRestore();
 });
 
 /** A stand-in for the cockpit's three terminal-question routes. */

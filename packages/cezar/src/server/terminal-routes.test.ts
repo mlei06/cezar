@@ -13,7 +13,9 @@ import { hookCommand } from '../managers/terminal-hook.ts';
 import { runClaudeHook } from '../managers/claude-bridge.ts';
 import * as codexDaemon from '../managers/codex-terminal.ts';
 import * as codexConnection from '../managers/codex-terminal-launch.ts';
-import { claimTerminalOwner, liveTerminalOwner } from '../managers/terminal-owner.ts';
+import { claimTerminalOwner, liveTerminalOwner, managerLeaseHeld } from '../managers/terminal-owner.ts';
+import { codexSessionStart } from '../managers/codex-adopt.ts';
+import { runTerminalCommand } from '../managers/terminal-cli.ts';
 import { ManagerStore } from '../managers/store.ts';
 import { RunStore } from '../runs/store.ts';
 import type { RunManager } from '../workflows/run.ts';
@@ -749,6 +751,229 @@ describe('the workspace terminal routes', () => {
       expect((await start(launched, 777)).context).toContain('You are "Manager"');
       expect(engine.sessionLocation(manager.id)).toEqual({ where: 'cockpit', pid: 777 });
       ptys[0]?.exit();
+    });
+  });
+
+  describe.runIf(process.platform === 'linux')('a plain codex in the home', () => {
+    let disposers: Array<() => void>;
+    let servers: ServerType[];
+    let children: ChildProcess[];
+    let daemon: { close: () => Promise<void>; threads: Map<string, string>; added: Array<{ threadId: string; clientUserMessageId: string; text: string }> };
+    beforeEach(async () => {
+      const home = join(repoRoot, 'home');
+      mkdirSync(home);
+      writeFileSync(join(home, 'config.json'), JSON.stringify({ projects: [{ id: 'sales', name: 'Sales', root: repoRoot }] }));
+      vi.stubEnv('CEZ_HOME', home);
+      disposers = [];
+      servers = [];
+      children = [];
+      daemon = await codexDaemonFixture(join(repoRoot, 'daemon.sock'));
+    });
+    afterEach(async () => {
+      for (const child of children) child.kill();
+      for (const dispose of disposers.splice(0)) dispose();
+      await Promise.all(servers.map(server => new Promise(resolve => server.close(resolve))));
+      await daemon.close();
+      vi.unstubAllEnvs();
+    });
+
+    /** Codex's shared daemon: it knows the TUI threads, takes queued input and lists no turns. */
+    async function codexDaemonFixture(path: string) {
+      const threads = new Map<string, string>();
+      const added: Array<{ threadId: string; clientUserMessageId: string; text: string }> = [];
+      const queued: Array<{ id: string; clientUserMessageId: string }> = [];
+      const http = (await import('node:http')).createServer();
+      const { WebSocketServer } = await import('ws');
+      const wss = new WebSocketServer({ server: http });
+      wss.on('connection', ws => ws.on('message', bytes => {
+        const { id, method, params } = JSON.parse(bytes.toString());
+        if (id === undefined) return;
+        let result: unknown;
+        if (method === 'initialize') result = {};
+        else if (method === 'thread/read') {
+          const cwd = threads.get(params.threadId);
+          if (!cwd) { ws.send(JSON.stringify({ id, error: { message: 'thread not loaded' } })); return; }
+          result = { thread: { id: params.threadId, cwd, createdAt: Math.floor(Date.now() / 1000), originator: 'codex-tui', threadSource: 'user', parentThreadId: null, forkedFromId: null } };
+        } else if (method === 'thread/turns/list') result = { data: [], nextCursor: null };
+        else if (method === 'thread/queue/list') result = { data: queued, nextCursor: null };
+        else if (method === 'thread/queue/add') {
+          const receipt = { id: randomUUID(), clientUserMessageId: params.clientUserMessageId };
+          queued.push(receipt);
+          added.push({ threadId: params.threadId, clientUserMessageId: params.clientUserMessageId, text: params.input[0].text });
+          result = { queuedSubmission: receipt };
+        } else { ws.send(JSON.stringify({ id, error: { message: 'unexpected ' + method } })); return; }
+        ws.send(JSON.stringify({ id, result }));
+      }));
+      http.listen(path);
+      await once(http, 'listening');
+      return { threads, added, close: async () => {
+        for (const ws of wss.clients) ws.terminate();
+        wss.close();
+        await new Promise<void>(resolve => http.close(() => resolve()));
+      } };
+    }
+
+    const live = () => {
+      const child = spawn('sleep', ['60']);
+      children.push(child);
+      return child;
+    };
+    /** A plain `codex` TUI: its process, and its thread in the shared daemon. */
+    const tui = () => {
+      const thread = randomUUID();
+      daemon.threads.set(thread, repoRoot);
+      return { pid: live().pid!, thread };
+    };
+    const cockpit = async () => {
+      let engine!: ManagerEngine;
+      const own: Array<() => void> = [];
+      const app = makeApp({ onManagerEngine: created => { engine = created; }, onDispose: dispose => { own.push(dispose); disposers.push(dispose); } });
+      const port = await new Promise<number>(resolve => { servers.push(serve({ fetch: app.fetch, port: 0, hostname: '127.0.0.1' }, info => resolve(info.port))); });
+      vi.stubEnv('CEZ_API_URL', `http://127.0.0.1:${port}`);
+      return { app, engine, stop: async () => { for (const dispose of own) dispose(); await engine.shutdown(); } };
+    };
+    /** Codex runs the SessionStart hook at the thread's first turn; `pids` are the TUIs working in the home. */
+    const start = async (thread: string, pids: number[], source = 'startup') => {
+      let stdout = '';
+      const log = vi.spyOn(console, 'log').mockImplementation((text: string) => { stdout += text + '\n'; });
+      try {
+        const code = await codexSessionStart({ session_id: thread, cwd: repoRoot, source }, { pids: () => pids });
+        return { code, context: stdout ? JSON.parse(stdout).hookSpecificOutput.additionalContext as string : undefined };
+      } finally { log.mockRestore(); }
+    };
+    const created = async (engine: ManagerEngine) => {
+      const manager = await engine.create({ instructions: 'Lead', projects: ['sales'], autonomous: true, runner: 'codex', cronMinutes: 0 });
+      if ('error' in manager) throw Error(manager.error);
+      return manager;
+    };
+
+    it('SessionStart in the home with no wrapper record adopts and returns the recap', async () => {
+      const { app, engine } = await cockpit();
+      const manager = await created(engine);
+      const records = new ManagerStore();
+      records.persistMessage(manager.id, { kind: 'assistant', id: randomUUID(), text: 'Shipped the weekly report.', at: new Date().toISOString(),
+        seq: records.nextSeq(manager.id), turn: 'chat', commands: [], streaming: false });
+      engine.holdForSession(manager.id, { kind: 'attention', text: 'CI failed on main', ledger: 'attention:ci' });
+      // The home carries Codex's folder hooks from the moment the manager exists.
+      expect(readFileSync(join(repoRoot, '.codex', 'hooks.json'), 'utf8')).toContain(hookCommand('context'));
+      const codex = tui();
+      const context = (await start(codex.thread, [codex.pid])).context!;
+      expect(context).toContain('You are "Manager"');
+      expect(context.split('You are "Manager"')).toHaveLength(2);
+      expect(context).toContain('No plan is approved. You are planning with the client.');
+      expect(context).toContain('attention: CI failed on main');
+      expect(context).toContain('Recent chat, oldest first:\nManager: Shipped the weekly report.');
+      const owner = liveTerminalOwner(records.dir(manager.id))!;
+      expect(owner).toMatchObject({ plain: true, pid: codex.pid, threadId: codex.thread, socket: join(repoRoot, 'daemon.sock') });
+      expect(context).toContain(join(records.dir(manager.id), 'terminal', owner.generation + '-cez-manager'));
+      // Printed and confirmed: the item left, exactly once, and no wake repeats it.
+      expect(new ManagerStore().state(manager.id).held ?? []).toEqual([]);
+      expect(new ManagerStore().state(manager.id).terminalWake).toBeUndefined();
+      expect(engine.sessionLocation(manager.id)).toEqual({ where: 'external', pid: codex.pid });
+      // Start says where the session runs instead of opening a second one.
+      const screen = await apiRequest(app, '/api/v1/workspace/managers/' + manager.id + '/connect-terminal', { method: 'POST',
+        headers: { 'content-type': 'application/json' }, body: '{}' });
+      expect(await screen.json()).toEqual({ kind: 'waiting', reason: `Running in your terminal (pid ${codex.pid})` });
+      expect(commands).toHaveLength(0);
+      // A resumed conversation is the manager too, without the chat replay.
+      const again = (await start(codex.thread, [codex.pid], 'resume')).context!;
+      expect(again).toContain('You are "Manager"');
+      expect(again).not.toContain('Recent chat');
+    });
+
+    it('a second codex gets the holder copy', async () => {
+      const { engine } = await cockpit();
+      const manager = await created(engine);
+      const [first, second] = [tui(), tui()];
+      expect((await start(first.thread, [first.pid])).context).toContain('You are "Manager"');
+      expect(await start(second.thread, [first.pid, second.pid])).toEqual({ code: 0,
+        context: `This session is not the Manager manager: another terminal holds it (pid ${first.pid}).` });
+      // /clear in the holder: the same TUI's new thread stays the manager.
+      const cleared = randomUUID();
+      daemon.threads.set(cleared, repoRoot);
+      expect((await start(cleared, [first.pid], 'clear')).context).toContain('You are "Manager"');
+      expect(liveTerminalOwner(new ManagerStore().dir(manager.id))).toMatchObject({ pid: first.pid, threadId: cleared });
+      // When the holder's process ends, the next launch becomes the manager.
+      const holder = children[0]!;
+      holder.kill('SIGKILL');
+      await once(holder, 'exit');
+      expect((await start(second.thread, [second.pid])).context).toContain('You are "Manager"');
+      expect(liveTerminalOwner(new ManagerStore().dir(manager.id))).toMatchObject({ pid: second.pid, threadId: second.thread });
+    });
+
+    it('a cockpit message reaches the adopted thread through the daemon with its id', async () => {
+      const { engine } = await cockpit();
+      const manager = await created(engine);
+      const codex = tui();
+      await start(codex.thread, [codex.pid]);
+      const messageId = randomUUID();
+      expect(engine.send(manager.id, 'Please review the brief', [], undefined, messageId)).toBe(true);
+      await vi.waitFor(() => expect(daemon.added).toEqual([{ threadId: codex.thread, clientUserMessageId: messageId, text: 'Please review the brief' }]));
+      await vi.waitFor(() => expect(new ManagerStore().message(manager.id, messageId)).toMatchObject({ terminalDelivery: { status: 'accepted', threadId: codex.thread } }));
+    });
+
+    it('a cockpit restart re-adopts the open session at its next Stop, with no recap twice', async () => {
+      const before = await cockpit();
+      const manager = await created(before.engine);
+      const dir = new ManagerStore().dir(manager.id);
+      const codex = tui();
+      await start(codex.thread, [codex.pid]);
+      const { generation } = liveTerminalOwner(dir)!;
+      await before.stop();
+      expect(managerLeaseHeld(dir)).toBe(false);
+
+      const after = await cockpit();
+      after.engine.holdForSession(manager.id, { kind: 'attention', text: 'A PR needs review', ledger: 'attention:pr' });
+      vi.spyOn(process, 'stdin', 'get').mockReturnValue(Readable.from([Buffer.from(JSON.stringify({ hook_event_name: 'Stop', session_id: codex.thread,
+        cwd: repoRoot, turn_id: 'turn-1', stop_hook_active: true, last_assistant_message: 'On it.' }))]) as typeof process.stdin);
+      expect(await runTerminalCommand(['stop'])).toBe(0);
+      expect(managerLeaseHeld(dir)).toBe(true);
+      expect(liveTerminalOwner(dir)).toMatchObject({ generation, plain: true, pid: codex.pid, threadId: codex.thread });
+      // The held item goes to the open session as one wake through the daemon.
+      await vi.waitFor(() => expect(daemon.added.map(entry => entry.text).join('\n')).toContain('A PR needs review'));
+      await after.stop();
+    });
+
+    it('a recap left unconfirmed by a restart is neither repeated as a wake nor lost', async () => {
+      const before = await cockpit();
+      const manager = await created(before.engine);
+      before.engine.holdForSession(manager.id, { kind: 'attention', text: 'CI failed on main', ledger: 'attention:ci' });
+      const codex = tui();
+      const route = (app: Awaited<ReturnType<typeof cockpit>>['app'], body: object) => apiRequest(app, `/api/v1/workspace/managers/${manager.id}/codex-adopt`,
+        { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+      // The cockpit adopted the session and built the recap, but the hook never confirmed printing it.
+      const adopted = await (await route(before.app, { action: 'adopt', session: codex.thread, cwd: repoRoot, pids: [codex.pid], source: 'startup' })).json() as { generation: string; text: string };
+      expect(adopted.text).toContain('CI failed on main');
+      const [first] = new ManagerStore().state(manager.id).held!;
+      await before.stop();
+
+      const after = await cockpit();
+      after.engine.holdForSession(manager.id, { kind: 'attention', text: 'A PR needs review', ledger: 'attention:pr' });
+      await vi.waitFor(() => expect(daemon.added.map(entry => entry.text).join('\n')).toContain('A PR needs review'));
+      // The wake carries only the new item; the recap's stays with its confirmation.
+      expect(daemon.added.map(entry => entry.text).join('\n')).not.toContain('CI failed on main');
+      expect((await route(after.app, { action: 'recap', session: codex.thread, generation: adopted.generation })).status).toBe(200);
+      expect(new ManagerStore().state(manager.id).held?.map(item => item.id)).not.toContain(first!.id);
+      expect((await route(after.app, { action: 'recap', session: codex.thread, generation: adopted.generation })).status).toBe(409);
+      await after.stop();
+    });
+
+    it('a Start launch goes through the same adopt and gets the recap', async () => {
+      const { engine } = await cockpit();
+      const manager = await created(engine);
+      engine.holdForSession(manager.id, { kind: 'attention', text: 'CI failed on main', ledger: 'attention:ci' });
+      const owner = claimTerminalOwner(new ManagerStore().dir(manager.id), 'sales', repoRoot, join(repoRoot, 'daemon.sock'), vi.fn());
+      try {
+        const launched = randomUUID();
+        owner.bind(launched);
+        const context = (await start(launched, [])).context!;
+        expect(context).toContain('You are "Manager"');
+        expect(context).toContain('attention: CI failed on main');
+        expect(new ManagerStore().state(manager.id).held ?? []).toEqual([]);
+        // A plain codex beside it is an ordinary session.
+        const plain = tui();
+        expect((await start(plain.thread, [plain.pid])).context).toBe(`This session is not the Manager manager: another terminal holds it (pid ${process.pid}).`);
+      } finally { owner.close(); }
     });
   });
 

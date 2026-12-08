@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -8,7 +9,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { WebSocketServer } from 'ws';
 import type { ManagerMessage } from '@open-mercato/cezar-contract';
 import { ManagerStore } from './store.ts';
-import { claimTerminalOwner, liveTerminalOwner, terminalOwner, terminalRecoveryArgs } from './terminal-owner.ts';
+import { claimTerminalOwner, liveTerminalOwner, processBirth, terminalOwner, terminalRecoveryArgs } from './terminal-owner.ts';
 import { managerCodexPermissions } from './terminal-options.ts';
 import { rollbackTerminal } from './terminal-rollback.ts';
 import { nativeNoteRequest, scopedTerminalOwner, syncTerminalDelivery } from './terminal-delivery.ts';
@@ -121,6 +122,30 @@ linux('shows one quiet conversation boundary after clear, including after a cock
   await sync();
   await syncTerminalDelivery(new ManagerStore(), id, message => store.persistMessage(id, message));
   expect(store.messages(id)).toMatchObject([{ kind: 'notice', id: `terminal-context:${cleared}` }]);
+});
+
+linux('delivery to an adopted plain session uses the daemon thread', async () => {
+  owner.close();
+  // A plain `codex` the cockpit adopted: the owner is its TUI process, the socket Codex's own daemon.
+  const tui = spawn('sleep', ['60']);
+  try {
+    const plain = claimTerminalOwner(store.dir(id), id, home, join(home, 'daemon.sock'), vi.fn(), undefined, undefined,
+      { pid: tui.pid!, birth: processBirth(tui.pid!)! });
+    owner = plain;
+    await plain.ready;
+    plain.bind(threadId);
+    const clientId = chat('Check the report.');
+    await sync();
+    expect(queued.map(item => item.clientUserMessageId)).toEqual([clientId]);
+    expect(store.message(id, clientId)).toMatchObject({ terminalDelivery: { status: 'accepted', generation: plain.generation, threadId } });
+    // Its TUI ended: the thread is no longer the manager's, and nothing more goes to it.
+    tui.kill('SIGKILL');
+    await once(tui, 'exit');
+    expect(liveTerminalOwner(store.dir(id))).toBeUndefined();
+    chat('Anything else?');
+    await sync();
+    expect(queued).toHaveLength(1);
+  } finally { tui.kill(); }
 });
 
 linux('scopedTerminalOwner and resolvePlanFileOwner accept the main project of a multi-project manager', () => {

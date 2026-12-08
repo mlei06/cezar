@@ -75,7 +75,9 @@ import {
 import { describeAction, ensureManagerShim, ManagerEngine, MANAGER_INACTIVE, type ManagerEngineDeps } from '../managers/engine.ts';
 import { ManagerRecordError, ProjectManagerRecords } from '../managers/records.ts';
 import { withLifecycleFileLock } from '../worktree-lifecycle/store.ts';
-import { terminalRecoveryArgs } from '../managers/terminal-owner.ts';
+import { claimTerminalOwner, managerLeaseHeld, processBirth, terminalRecoveryArgs } from '../managers/terminal-owner.ts';
+import { codexAdoptRequest, threadTui, type CodexAdoptInput, type CodexAdoptReply } from '../managers/codex-adopt.ts';
+import { codexDaemonSocket, withCodexTerminal } from '../managers/codex-terminal.ts';
 import { ClaudeScreen, claudeBridgeRequest, type ClaudeAdoptRequest } from '../managers/claude-screen.ts';
 import { installFolderHooks } from '../managers/folder-hooks.ts';
 import { OpenCodeScreens } from '../managers/opencode-screens.ts';
@@ -10602,6 +10604,7 @@ export function createAppParts(deps: ServerDeps) {
   }
   async function adoptClaudeNow(id: string, input: ClaudeAdoptRequest): Promise<{ generation?: string; text?: string; ready?: false; notice?: string }> {
     const { terminalProject, terminalOptOutFile } = await import('../managers/terminal-cli.ts');
+    releaseEndedCodex(id);
     const project = await terminalProject(input.cwd).catch(() => undefined);
     if (!project?.project || project.manager.id !== id || project.root !== input.cwd || existsSync(terminalOptOutFile(project.root))) return {};
     const manager = project.manager;
@@ -10639,6 +10642,113 @@ export function createAppParts(deps: ServerDeps) {
     }
     return result ?? {};
   }
+  /** The leases this cockpit holds for the plain Codex sessions it adopted, by manager. */
+  const codexClaims = new Map<string, ReturnType<typeof claimTerminalOwner>>();
+  /** A plain Codex session whose TUI ended gives up its lease, so the next launch can become the manager. */
+  function releaseEndedCodex(id: string) {
+    const claim = codexClaims.get(id);
+    const manager = managerStore.get(id);
+    if (!claim || (manager && eligibleTerminalOwner(manager, managerStore.dir(id))?.generation === claim.generation)) return;
+    codexClaims.delete(id);
+    claim.close();
+    managerEngine.terminalChanged(id);
+  }
+  const codexSweep = setInterval(() => {
+    for (const id of [...codexClaims.keys()]) releaseEndedCodex(id);
+    // A restarted cockpit re-adopts a plain session still open, even before its next turn hook (rule 5b).
+    for (const manager of managerStore.list()) {
+      const dir = managerStore.dir(manager.id);
+      const owner = codexClaims.has(manager.id) ? undefined : eligibleTerminalOwner(manager, dir);
+      if (owner?.plain && owner.threadId && !managerLeaseHeld(dir)) {
+        void adoptCodex(manager.id, { action: 'adopt', session: owner.threadId, cwd: owner.root, pids: [], readopt: true }).catch(() => undefined);
+      }
+    }
+  }, 5_000);
+  codexSweep.unref();
+  // A stopping cockpit only lets go: the open session stays the manager, and the next cockpit re-adopts it.
+  deps.onDispose?.(() => { clearInterval(codexSweep); for (const claim of codexClaims.values()) claim.detach(); codexClaims.clear(); });
+  function adoptCodex(id: string, input: CodexAdoptInput) {
+    const run = (adopting.get(id) ?? Promise.resolve()).catch(() => undefined).then(() => adoptCodexNow(id, input));
+    adopting.set(id, run);
+    return run;
+  }
+  /**
+   * Codex's SessionStart in the home (spec 2026-12-08-terminal-only-managers rules 4, 5a, 5b; § Folder hooks): a Start
+   * or wrapper launch is already the owner by its thread; a plain `codex` takes a free lease, found through Codex's own
+   * daemon, or learns who holds it. Either way the session gets the same recap.
+   */
+  async function adoptCodexNow(id: string, input: CodexAdoptInput): Promise<CodexAdoptReply> {
+    const { terminalProject, terminalOptOutFile, writeTerminalTool, writeCodexToolRule } = await import('../managers/terminal-cli.ts');
+    const project = await terminalProject(input.cwd).catch(() => undefined);
+    if (!project?.project || project.manager.id !== id || project.root !== input.cwd || existsSync(terminalOptOutFile(project.root))) return {};
+    const manager = project.manager;
+    // A plain `codex` in a manager set to another agent stays ordinary until the agent switch (Task 7).
+    if ((manager.runner ?? (await loadConfig(project.root)).defaultRunner) !== 'codex') return {};
+    releaseEndedCodex(id);
+    const screen = await liveClaudeScreen(id);
+    if (screen) return input.readopt ? {} : { notice: holderCopy(manager.name, screen.where, screen.location().pid) };
+    const dir = managerStore.dir(id);
+    const owner = eligibleTerminalOwner(manager, dir);
+    const lost = () => { codexClaims.delete(id); managerEngine.terminalChanged(id); };
+    const profile = await handoffEnv('codex', manager.agentProfile);
+    if ('error' in profile) return {};
+    /** The session is the user's own TUI conversation in the home, on the manager's own Codex account. */
+    const userThread = async (socket?: string) => {
+      const endpoint = socket ?? await codexDaemonSocket('version', { ...process.env, ...profile.env }).catch(() => undefined);
+      const thread = endpoint && await withCodexTerminal(terminal => terminal.userThread(input.session, project.root), endpoint).catch(() => undefined);
+      return endpoint && thread ? { socket: endpoint, thread } : undefined;
+    };
+    let generation: string;
+    if (owner) {
+      const ownsThread = owner.threadId === input.session;
+      // After /clear the same TUI starts a new thread; only an unambiguous process match proves that.
+      const ownsProcess = owner.plain && input.pids.length === 1 && input.pids[0] === owner.pid;
+      if (!ownsThread && !ownsProcess) {
+        if (input.readopt) return {};
+        const tab = terminalSessions.listFor(managerTerminalOwner(id)).find(session => session.exitCode === null);
+        return { notice: holderCopy(manager.name, !owner.plain && tab ? 'cockpit' : 'external', owner.plain || !tab ? owner.pid : terminalSessions.livePid(tab.id) ?? owner.pid) };
+      }
+      if (owner.plain) {
+        let claim = codexClaims.get(id);
+        if (claim?.generation !== owner.generation) {
+          // A restarted cockpit takes the open session's lease back, keeping its generation.
+          try {
+            claim = claimTerminalOwner(dir, owner.projectId, owner.root, owner.socket, lost, undefined, owner.generation,
+              { pid: owner.pid, birth: owner.processBirth, generation: owner.generation, threads: owner.threads });
+            await claim.ready;
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === 'ELOCKED') return {};
+            throw error;
+          }
+          codexClaims.set(id, claim);
+        }
+        if (!ownsThread && !await userThread(owner.socket)) return {};
+        claim.bind(input.session);
+      }
+      generation = owner.generation;
+    } else {
+      if (input.readopt || !managerEngine.canOpenProjectTerminal(id)) return {};
+      const found = await userThread();
+      const pid = found && threadTui(input.pids, found.thread.createdAt);
+      const birth = pid && processBirth(pid);
+      if (!found || !pid || !birth) return {};
+      let claim: ReturnType<typeof claimTerminalOwner>;
+      try {
+        claim = claimTerminalOwner(dir, project.project.id, project.root, found.socket, lost, undefined, undefined, { pid, birth });
+        await claim.ready;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ELOCKED') return {};
+        throw error;
+      }
+      try {
+        claim.bind(input.session);
+        await writeCodexToolRule(project.root, await writeTerminalTool(project, claim.generation));
+      } catch (error) { claim.close(); throw error; }
+      codexClaims.set(id, claim);
+      generation = claim.generation;
+    }
+    return await managerEngine.adoptCodex(id, { project, generation, session: input.session, source: input.source, readopt: input.readopt }) ?? {};
+  }
   type ScreenRequest = {
     shell?: { runner: 'codex'; args: string[] } | { runner: 'opencode' | 'claude' };
     experimentalClaude?: true;
@@ -10652,7 +10762,10 @@ export function createAppParts(deps: ServerDeps) {
     const runId = managerTerminalOwner(id);
     const active = terminalSessions.listFor(runId).find(session => session.exitCode === null);
     if (active) return { kind: 'terminal' as const, session: withTopic(active), created: false };
+    releaseEndedCodex(id);
     const live = eligibleTerminalOwner(manager, managerStore.dir(id));
+    // A plain `codex` in the owner's own terminal already is this manager.
+    if (live?.plain) return { kind: 'waiting' as const, reason: `Running in your terminal (pid ${live.pid})` };
     if (live) return { kind: 'external' as const, generation: live.generation };
     const runner = configured;
     if (!root || process.platform !== 'linux' || (runner !== 'codex' && runner !== 'opencode' && runner !== 'claude')) return { kind: 'ordinary' as const };
@@ -10802,6 +10915,13 @@ export function createAppParts(deps: ServerDeps) {
       const result = await managerEngine.claudeBridge(c.req.valid('param').id, c.req.header('x-cezar-claude-screen'), input);
       if (result === 'unknown') return c.json({ error: 'This Claude session is not adopted.' }, 410);
       return result ? c.json(result) : c.json({ error: 'The Claude terminal session or inbox ticket changed.' }, 409);
+    })
+    .post('/workspace/managers/:id/codex-adopt', paramZodValidator(managerIdParamSchema), jsonZodValidator(codexAdoptRequest), async c => {
+      if (!isLoopbackHostHeader(c.req.header('host')) || operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER))) return c.json({ error: 'Codex terminal unavailable' }, 409);
+      const { id } = c.req.valid('param');
+      const input = c.req.valid('json');
+      if (input.action === 'adopt') return c.json(await adoptCodex(id, input));
+      return managerEngine.confirmCodexRecap(id, input.generation, input.session) ? c.json({ ready: true }) : c.json({ error: 'This Codex session has no recap to confirm.' }, 409);
     })
     .get('/workspace/managers/:id/terminal-owner', paramZodValidator(managerIdParamSchema),
       queryZodValidator(z.object({ generation: z.string().uuid(), threadId: z.union([z.string().uuid(), z.string().regex(/^ses_[a-zA-Z0-9_-]+$/)]), projectId: z.string() })), async (c) => {

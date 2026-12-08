@@ -1,14 +1,15 @@
 import { withTaskRequest } from './task-request.ts';
 import { readRunIndexDiagnostic } from '../runs/run-index.ts';
 import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, watch, writeFileSync, type FSWatcher } from 'node:fs';
+import { z } from 'zod';
+import { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, rmSync, watch, writeFileSync, type FSWatcher } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { tmpdir } from 'node:os';
 import { eligibleTerminalOwner, nativeNoteRequest, requestsNoteAcknowledgement, scopedTerminalOwner, syncTerminalDelivery } from './terminal-delivery.ts';
 import { homeConflict, mainProjectId, managerHome, type ManagerHome } from './home.ts';
 import { sessionRecap, type RoleOptions } from './recap.ts';
 import type { ClaudeAdoptRequest, ClaudeBridgeRequest, ClaudeQuestionPort, ClaudeScreen, ClaudeSessionLocation } from './claude-screen.ts';
-import { terminalSession } from './terminal-cli.ts';
+import { terminalSession, type ProjectTerminal } from './terminal-cli.ts';
 import { installFolderHooks, removeFolderHooks } from './folder-hooks.ts';
 import { terminalWakeEnabled } from './terminal-wake.ts';
 import { LifecycleConflictError, withLifecycleFileLock } from '../worktree-lifecycle/store.ts';
@@ -248,6 +249,10 @@ const REPORT_REASON_LIMIT = 300;
 const TASK_REPORT_TEXT_LIMIT = 8_000;
 /** Events closer than this share one follow-up turn: a tree settling, a burst of finishes. */
 const FOLLOWUP_COALESCE_MS = 2_000;
+/** An adopt hook confirms its recap within seconds; after this its items go to the session as a wake instead. */
+const CODEX_RECAP_CONFIRM_MS = 60_000;
+const codexRecapSchema = z.object({ generation: z.string(), session: z.string(), ids: z.array(z.string()), at: z.number() });
+type CodexRecap = z.infer<typeof codexRecapSchema>;
 /** The oldest follow goes first past this; a manager rarely follows more than a handful. */
 const FOLLOW_LIMIT = 200;
 /** Its history of created tasks; only the oldest goes past this. */
@@ -521,6 +526,9 @@ export class ManagerEngine {
   private readonly stagingWakes = new Set<string>();
   /** Held items a fresh session's recap took (`takeHeld`), not yet acknowledged: no wake carries them too. */
   private readonly recapTaken = new Map<string, Set<string>>();
+  /** The held items an adopted Codex session's recap carries, until its hook confirms printing them. */
+  private readonly codexRecaps = new Map<string, CodexRecap>();
+  private readonly codexRecapsRestored = new Set<string>();
   /** Managers whose attention check is running in this process. */
   private readonly checking = new Set<string>();
   private started = false;
@@ -894,8 +902,10 @@ export class ManagerEngine {
   /** The folder hooks follow the home (spec 2026-12-08-terminal-only-managers § Folder hooks). A failure costs plain launches, never the change. */
   private async moveFolderHooks(id: string, from: ManagerHome | undefined, to: ManagerHome | undefined): Promise<void> {
     const warn = (error: unknown) => console.warn(`[cezar] manager folder hooks: ${error instanceof Error ? error.message : String(error)}`);
-    if (from && from.root !== to?.root) await removeFolderHooks(from, 'claude').catch(warn);
-    if (to) await installFolderHooks(to, 'claude', this.deps.store.dir(id)).catch(warn);
+    for (const agent of ['claude', 'codex'] as const) {
+      if (from && from.root !== to?.root) await removeFolderHooks(from, agent).catch(warn);
+      if (to) await installFolderHooks(to, agent, this.deps.store.dir(id)).catch(warn);
+    }
   }
 
   /** `'unknown'`: no screen holds this token, as after a cockpit restart; the hook re-adopts its session. */
@@ -961,6 +971,73 @@ export class ManagerEngine {
     return { generation: screen.generation, text: recap.text };
   }
 
+  /**
+   * Makes a verified Codex session the manager, a plain launch or a Start alike (spec 2026-12-08-terminal-only-managers
+   * rules 4, 5a, 5b). The cockpit already recorded it as the terminal owner; a re-adoption gets no recap.
+   */
+  async adoptCodex(id: string, input: { project: ProjectTerminal; generation: string; session: string; source?: string; readopt?: boolean }):
+    Promise<{ generation: string; text?: string } | undefined> {
+    const manager = this.deps.store.get(id);
+    if (!manager) return;
+    this.emitChange(id);
+    if (input.readopt) {
+      this.terminalChanged(id);
+      return { generation: input.generation };
+    }
+    const toolPath = join(this.deps.store.dir(id), 'terminal', input.generation + '-cez-manager');
+    const { role, context } = terminalSession(input.project, toolPath);
+    // A recap no session confirmed, like one whose process died at once, goes into this one.
+    this.recapTaken.delete(id);
+    const recap = await this.recapFor(id, { resumed: input.source === 'resume' || input.source === 'compact', session: { role, context } });
+    if (!recap) return;
+    this.setCodexRecap(id, recap.heldIds.length ? { generation: input.generation, session: input.session, ids: recap.heldIds, at: this.now() } : undefined);
+    // Delivery starts once the recap holds its items, so no wake stages them first.
+    this.terminalChanged(id);
+    return { generation: input.generation, text: recap.text };
+  }
+
+  /** The Codex hook printed its recap: exactly once, only this acknowledges the items it carried. */
+  confirmCodexRecap(id: string, generation: string, session: string): boolean {
+    const pending = this.codexRecaps.get(id);
+    if (pending?.generation !== generation || pending.session !== session) return false;
+    this.setCodexRecap(id, undefined);
+    this.acknowledgeHeld(id, pending.ids);
+    return true;
+  }
+
+  private codexRecapFile(id: string) { return join(this.deps.store.dir(id), 'terminal', 'codex-recap.json'); }
+
+  /** Kept on disk, so a restarted cockpit neither repeats an unconfirmed recap as a wake nor loses it. */
+  private setCodexRecap(id: string, recap: CodexRecap | undefined): void {
+    if (recap) {
+      this.codexRecaps.set(id, recap);
+      mkdirSync(join(this.deps.store.dir(id), 'terminal'), { recursive: true, mode: 0o700 });
+      atomicWriteJsonSync(this.codexRecapFile(id), recap);
+    } else {
+      this.codexRecaps.delete(id);
+      rmSync(this.codexRecapFile(id), { force: true });
+    }
+  }
+
+  /** Once per manager, before anything can stage a wake: an unconfirmed Codex recap from before a restart stays out of wakes. */
+  private restoreCodexRecap(id: string): void {
+    if (this.codexRecapsRestored.has(id)) return;
+    this.codexRecapsRestored.add(id);
+    try {
+      const recap = codexRecapSchema.parse(JSON.parse(readFileSync(this.codexRecapFile(id), 'utf8')));
+      this.codexRecaps.set(id, recap);
+      this.recapTaken.set(id, new Set([...(this.recapTaken.get(id) ?? []), ...recap.ids]));
+    } catch { /* none */ }
+  }
+
+  /** A recap nobody confirmed in time (its hook died), or one for an ended session, goes to the session as a wake. */
+  private expireCodexRecap(id: string, generation: string | undefined): void {
+    const pending = this.codexRecaps.get(id);
+    if (!pending || (pending.generation === generation && this.now() - pending.at < CODEX_RECAP_CONFIRM_MS)) return;
+    this.setCodexRecap(id, undefined);
+    this.releaseRecap(id, pending.ids);
+  }
+
   /** Recap items no session confirmed are held again for the next wake or recap. */
   private releaseRecap(id: string, ids: string[]): void {
     const taken = this.recapTaken.get(id);
@@ -968,10 +1045,14 @@ export class ManagerEngine {
     if (ids.length) this.emitChange(id);
   }
 
-  /** Where the manager's Claude session runs, for the summary (Task 14). */
+  /** Where the manager's session runs, for the summary (Task 14). */
   sessionLocation(id: string): ClaudeSessionLocation | undefined {
     const manager = this.deps.store.get(id);
-    return manager ? this.deps.claudeScreen?.(manager)?.location() : undefined;
+    if (!manager) return;
+    const claude = this.deps.claudeScreen?.(manager)?.location();
+    if (claude) return claude;
+    const codex = eligibleTerminalOwner(manager, this.deps.store.dir(id));
+    return codex?.plain ? { where: 'external', pid: codex.pid } : undefined;
   }
 
   canOpenProjectTerminal(id: string): boolean {
@@ -1422,6 +1503,7 @@ export class ManagerEngine {
     this.leases.get(id)?.();
     this.deps.store.removeFiles(id);
     this.recapTaken.delete(id);
+    this.codexRecaps.delete(id);
     // A summary still in flight must not bring the row back.
     this.changes.delete(id);
     this.terminalStates.delete(id);
@@ -1526,6 +1608,8 @@ export class ManagerEngine {
   private syncTerminal(manager: Manager): void {
     const id = manager.id;
     if (this.disposed || this.syncingTerminals.has(id)) return;
+    this.restoreCodexRecap(id);
+    if (this.codexRecaps.has(id)) this.expireCodexRecap(id, eligibleTerminalOwner(manager, this.deps.store.dir(id))?.generation);
     if (!manager.inactive) {
       this.holdFollowups(id, false);
       this.adoptHeldMessages(manager);

@@ -122,7 +122,7 @@ async function sessionLink(managerId: string, session: string, input: { transcri
   return link;
 }
 
-async function runningCockpit(): Promise<string | undefined> {
+export async function runningCockpit(): Promise<string | undefined> {
   const origin = await localCockpitOrigin(process.env);
   if (!origin) return;
   const health = await fetch(new URL('/api/v1/health', origin), { signal: AbortSignal.timeout(1500), redirect: 'error' }).catch(() => undefined);
@@ -141,7 +141,7 @@ async function requestAdopt(managerId: string, fields: { session: string; cwd: s
   return res.ok ? reply.parse(await res.json()) : undefined;
 }
 
-function sessionStart(context: string, notice?: string) {
+export function sessionStart(context: string, notice?: string) {
   console.log(JSON.stringify({ ...(notice ? { systemMessage: notice } : {}), hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: context } }));
 }
 

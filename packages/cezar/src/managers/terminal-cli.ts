@@ -30,7 +30,7 @@ import { managerRole, type RoleOptions } from './recap.ts';
 import { ProjectManagerRecords, boundedManagerRecords, managerRecordPointers } from './records.ts';
 import { ManagerStore } from './store.ts';
 import { managerForHome, managerHome } from './home.ts';
-import { claimTerminalOwner, liveTerminalOwner, terminalOwner, terminalRecoveryArgs } from './terminal-owner.ts';
+import { claimTerminalOwner, liveTerminalOwner, managerLeaseHeld, terminalOwner, terminalRecoveryArgs } from './terminal-owner.ts';
 
 const help = [
   'cezar manager terminal open [Codex options]   Open or join the project manager from its registered root.',
@@ -40,7 +40,7 @@ const help = [
 ].join('\n');
 const hookSettings = z.object({ hooks: z.record(z.string(), z.unknown()).optional() }).passthrough();
 const hookGroup = z.object({ hooks: z.array(z.unknown()) }).passthrough();
-const sessionEvent = z.object({ hook_event_name: z.literal('SessionStart'), session_id: z.string().uuid(), cwd: z.string() });
+const sessionEvent = z.object({ hook_event_name: z.literal('SessionStart'), session_id: z.string().uuid(), cwd: z.string(), source: z.string().max(40).optional() });
 /** The manager whose home is `cwd` (spec 2026-12-08-terminal-only-managers, Home folder). */
 export async function terminalProject(cwd: string, mode?: 'rollback') {
   const root = await realpath(cwd);
@@ -229,6 +229,10 @@ async function checkHook(kind: 'pretool' | 'stop'): Promise<HookReply> {
     // A second Codex session in the same root is an ordinary session, not the manager.
     const owner = liveTerminalOwner(project.dir);
     if (!owner || owner.root !== project.root || owner.threadId !== event.data.session_id) return allow;
+    // A restarted cockpit takes back the lease of the plain session it adopted (spec rule 5b).
+    if (owner.plain && !managerLeaseHeld(project.dir)) {
+      await (await import('./codex-adopt.ts')).readoptCodexSession(project.manager.id, event.data.session_id, project.root);
+    }
     const adapter = hookAdapter('codex');
     if (kind === 'pretool') {
       const turnKey = adapter.questionTurnKey(payload);
@@ -257,17 +261,14 @@ export async function managerHookCheck(project: { root: string; dir: string; man
   }
 }
 
-async function emitContext() {
+/** SessionStart: any Codex session in the home, a plain launch or a Start, asks the cockpit to adopt it. */
+async function emitContext(): Promise<number> {
   const event = sessionEvent.safeParse(JSON.parse(await readStdin()));
-  if (!event.success) return;
-  const project = await terminalProject(event.data.cwd);
-  if (!project?.project) return;
-  const owner = liveTerminalOwner(project.dir);
-  if (!owner || owner.root !== project.root || owner.threadId !== event.data.session_id) return;
+  if (!event.success) return 0;
+  const project = await terminalProject(event.data.cwd).catch(() => undefined);
   // Bring records.json up to date with the plan files; a failed sync still leaves the files readable.
-  await new ProjectManagerRecords(join(project.root, '.ai', 'cezar')).syncFiles().catch(() => undefined);
-  const additionalContext = terminalRole(project, join(project.dir, 'terminal', owner.generation + '-cez-manager'));
-  process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext } }));
+  if (project?.project) await new ProjectManagerRecords(join(project.root, '.ai', 'cezar')).syncFiles().catch(() => undefined);
+  return (await import('./codex-adopt.ts')).codexSessionStart(event.data);
 }
 
 const terminalExecutables = {
@@ -287,7 +288,7 @@ export async function runTerminalCommand(args: string[]): Promise<number> {
   const [command, ...rest] = args;
   if (command === 'ordinary-codex') return runHarness('codex', rest);
   if (command === 'claude-bridge') return (await import('./claude-bridge.ts')).runClaudeBridge(rest);
-  if (command === 'context') { await emitContext(); return 0; }
+  if (command === 'context') return emitContext();
   if (command === 'pretool' || command === 'stop') {
     const reply = await checkHook(command);
     if (reply.stdout) process.stdout.write(reply.stdout);

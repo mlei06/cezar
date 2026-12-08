@@ -90,14 +90,20 @@ export class CodexTerminal {
     do {
       const page = loadedPage.parse(await this.rpc.request('thread/loaded/list', { cursor, limit: 100 }));
       for (const id of page.data) {
-        const info = await this.rpc.request('thread/read', { threadId: id, includeTurns: false });
-        const thread = metadata.parse(info.thread);
-        if (thread.cwd === projectRoot && thread.originator === 'codex-tui' && thread.threadSource === 'user'
-          && thread.parentThreadId === null && thread.forkedFromId === null) candidates.push(thread);
+        const thread = await this.userThread(id, projectRoot);
+        if (thread) candidates.push(thread);
       }
       cursor = page.nextCursor;
     } while (cursor);
     return candidates.sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id)).map((thread) => thread.id);
+  }
+
+  /** The thread, when it is a user's own TUI conversation in `projectRoot`: not a fork, a subagent or a background session. */
+  async userThread(threadId: string, projectRoot: string) {
+    const info = await this.rpc.request('thread/read', { threadId, includeTurns: false });
+    const thread = metadata.parse(info.thread);
+    return thread.cwd === projectRoot && thread.originator === 'codex-tui' && thread.threadSource === 'user'
+      && thread.parentThreadId === null && thread.forkedFromId === null ? thread : undefined;
   }
 
   async enqueue(threadId: string, clientId: string, text: string): Promise<string> {
