@@ -1,196 +1,213 @@
-# Main projects, the workspace manager, and messages between managers
+# Terminal-only managers: main projects, the workspace manager, and messages between managers
 
-Design, 2026-12-07. Owner decisions are marked **(owner)**. The author's calls are marked *(call)*; the owner may change them.
+Design, 2026-12-07, revised 2026-12-08. Owner decisions are marked **(owner)**. The author's calls are marked *(call)*; the owner may change them.
+
+## One way to run Cezar (owner)
+
+This design targets exactly one setup. Cases outside it are not designed for. They keep whatever behaviour falls out, and they get no new code.
+
+- Every manager is autonomous and has write access to its projects. That is the most autonomy and access Cezar offers.
+- Every manager is a Claude or Codex terminal session. There are no background manager turns. Worker tasks are unchanged.
+- The owner usually leaves a manager's session open, often with the agent's own remote control or phone pairing on.
+- The cockpit is local, with terminals enabled.
 
 ## Why
 
-The terminal manager setup assumes one manager, one project, and that project's folder. The assumption appears in `terminal-cli.ts:47-55`, `claude-screen.ts:177`, `terminal-delivery.ts:32`, `plan-files.ts:27-31`, `opencode-screens.ts:62,92`, `claude-registration.ts:23` and `engine.ts:1932`. The owner needs three things it rules out:
+- **No manager without a terminal.** Today a manager whose terminal is not open is run by Cezar in the background, as a headless turn with a fenced shell. Multi-project managers such as `open-webui` never get a terminal at all. Their Terminal tab ends at "Start a Codex or Claude manager conversation before opening its native terminal."
+- **Typing `claude` in a project folder does nothing special.** A plain launch only becomes the manager if `eval "$(cezar manager terminal shell)"` is in the shell startup file. The owner's isn't.
+- **The owner wants it to work like Firstmate (owner).** Any supported agent started in the manager's folder becomes that manager. On top of Firstmate's terminal, Cezar adds the cockpit chat. On top of Firstmate's single first mate, Cezar has one Workspace manager over everything plus a manager per project.
+- **Managers can't talk to each other.**
+- **A stale model breaks managers.** Several managers run Claude with `gpt-6.2-sol`, a Codex model left over from an agent switch, and every turn fails.
 
-1. **Multi-repo managers.** The owner regularly works across repos, for example open-webui with qdts and tms-mcp. Their `open-webui` manager already covers four projects, so it gets no terminal at all. Its cockpit Terminal tab falls back to a native-session handoff that cannot work without a saved chat conversation.
-2. **A workspace manager.** One always-present manager over every project, opened from a first-class button. It creates projects, coordinates the other managers, and runs exactly like a project manager. It replaces the workspace operator, which is removed.
-3. **Managers that talk to each other.** No manager can start or message another today.
+## How a manager runs (owner)
 
-A related bug is in scope. Several of the owner's managers run Claude with a Codex model, `gpt-6.2-sol`, apparently left behind when the agent was switched. Every turn fails, so no conversation is ever saved.
+1. **Each manager has a home folder.**
+   - A project manager's home is its main project, the first entry in its project list.
+   - The Workspace manager's home is `~/cezar/workspace`.
+   - The manager's other projects are reachable from its session as extra folders.
+2. **There are three ways to start a manager's session, and they are equivalent.** Each one becomes the same manager, with the same role, skills, hooks and cockpit connection.
+   - Type `claude` or `codex` in the home folder, in any terminal.
+   - Press **Start** in the manager's cockpit chat. The session opens in its Terminal tab, in a terminal the cockpit server owns, so it keeps running when the browser closes.
+   - Another manager runs `cez manager start` on it. It opens like **Start**.
+3. **The session doesn't depend on the cockpit.** A session started in the owner's own terminal is still the manager. Cockpit chat delivers to it and mirrors its replies.
+4. **One manager session per home, Firstmate's lock rule (owner).** The first live session holds the manager. A second session in the same folder is an ordinary session, and its SessionStart hook prints which session holds the manager. When the holder's process ends, the next launch becomes the manager.
+5a. **Every session starts a fresh conversation with a recap (owner).** Like Firstmate, a new manager session's first context is:
+   - its role;
+   - the items waiting for it;
+   - its plan and note file paths;
+   - the manager's last 20 chat messages.
+
+   **Start** does the same. Continuing a previous conversation is the owner's explicit choice, either `claude --resume` / `codex resume` in the home, or **Continue last conversation** under **Start**. A resumed session is the manager too, and gets the waiting items.
+5b. **Cezar must be running (owner).**
+   - A launch while the cockpit server is down is an ordinary session. Its SessionStart hook prints `Cezar isn't running, so this session is not the <name> manager. Start Cezar and relaunch.`
+   - When the cockpit restarts while a manager session is open, it re-adopts that session, at its next hook event or delivery attempt, instead of dropping it.
+   - Hooks find the running cockpit through the server state file (`serverStatePath`), so the hook files hold nothing session-specific.
+5. **Whichever agent you start is the manager's agent** *(call)*. Starting `codex` in the home of a manager set to Claude makes the session the manager and switches the manager's agent to Codex. A model the new agent can't use is cleared.
+6. **Cezar never starts a manager session on its own (owner).** Everything that needs the manager goes into its open session. That includes a worker finishing, getting stuck or asking; a message from the client, the phone or another manager; and a new attention item. If no session is open, it waits. The chat then shows **Start** and a count of waiting items, and the items are delivered in order when a session starts.
 
 ## Goals
 
-1. **Every manager has a main project (owner).**
-   - The main project is the first entry of its project list. The terminal starts in its folder.
-   - Hooks, skills, plan and note files, role restore, and the question and turn-end checks all live there.
-   - Typing `claude` or `codex` in that folder, or running `cezar manager terminal open` there, joins it.
-   - The manager's other projects are access only. It can start tasks in them, read them, and reach them from its shell.
-   - A manager with one project behaves exactly as today.
-2. **Its terminal reaches its other projects.** At launch the terminal of a manager with named projects gets every other connected, available project root as an extra working folder: Claude `--add-dir`, Codex `--add-dir`, and the OpenCode equivalent if one exists. A project attached after launch is included at the next launch. Until then it is reachable from the shell.
-3. **The main project is chosen explicitly.** Manager settings gain a **Main project** choice. The picker never reorders the list silently.
-4. **One terminal manager per main project** *(call)*.
-   - When two active managers share a main project, only one owns its terminal: the one that already owns it, otherwise the older one. The other one's Terminal tab says which manager owns the folder.
-   - Automatic per-project creation skips a project that is already some active manager's main project.
-5. **The workspace manager (owner).**
-   - Cezar creates one on boot when none exists. It is named **Workspace**, covers `projects: 'all'` with write access, is autonomous, and has its home in `~/cezar/workspace` **(owner)**.
-   - It cannot be deleted, only paused. If it goes missing it is recreated.
-   - It has the same terminal setup as any manager, with its home folder instead of a project.
-   - It replaces the workspace operator, which is removed **(owner)**.
-6. **A first-class Workspace button (owner).** A **Workspace** entry is pinned at the top of the managers list. A button in the main navigation, on desktop and phone, opens its page directly.
-7. **Any manager can talk to any other (owner).** Every manager can list managers, start one, message one, and read its recent chat. Replies come back to the sender on their own.
-8. **Authority of a message (owner).**
-   - From the **workspace manager**: the receiving manager treats it as the client's own word.
-   - From **any other manager**: the receiving manager knows it comes from a separate manager, not the client. It still acts on it without the client's go-ahead. It may plan, approve its own plan and deliver.
-   - Either way, secrets, logins and payments still go to the client through a question card.
-9. **The workspace manager can decide other managers' approval cards (owner).** Another manager's merge or automation-enable card can be approved or rejected by the workspace manager, as well as by the client.
-10. **The workspace manager creates projects.** It can make a brand-new project the way **Add project → New project…** does, in addition to today's `projects add <folder|URL>`.
-11. **Bug fixes.**
-    - Switching a manager's agent clears a model the new agent cannot use. An existing mismatch is reported in the manager's header with a one-click fix.
-    - The Terminal tab offers **Open native session** only when there is a conversation to reopen. Otherwise it says why it cannot open.
+1. **Folder hooks make a plain launch the manager.** This is new behaviour for both agents, not a move of existing hooks. Today only a Cezar-launched session can be the manager: Claude through a `ClaudeScreen` hosted in the cockpit with per-session settings (`claude-screen.ts:124-152`), and Codex through `openCodexManager`'s owner record and socket (`terminal-cli.ts:398`, `terminal-delivery.ts:44`). The shell wrapper only attaches the user's terminal to a cockpit-hosted session (`terminal-cli.ts:320-326`).
+   - When a manager exists, its home folder gets the agent hook files that turn any Claude or Codex session started there into the manager. Like Firstmate, this needs no shell setup:
+     - Claude: `.claude/settings.local.json`;
+     - Codex: `.codex/hooks.json` (today's hooks, now installed automatically).
+   - The files are excluded from git, merged with existing content rather than overwriting it, and removed when the manager is removed.
+   - The hooks do nothing outside the exact home folder: in subfolders, task worktrees, or a second session.
+2. **Remove background manager turns.**
+   - The `chat`, `watch`, `job`, `followup` and `resume` queue items in `engine.ts` stop running headless turns.
+   - Messages and events are held for the session (rule 6).
+   - The fenced manager shell (`bash-policy.ts`) and the manager agent chain's automatic retries go with them.
+3. **Remove scheduled jobs (owner).** That includes the weekly factory report job. A stored `jobs` list keeps parsing and is ignored. The job routes and commands are removed.
+4. **The attention check stays, and costs nothing** *(call)*. Every `cronMinutes` (default 15), Cezar builds the snapshot without a model call. A new attention key, such as a new PR, failing CI or a waiting card, is delivered into the open session as one wake. With no session, it waits like any other item.
+5. **Backup agents.**
+   - For workers, the manager switches a task's agent itself with the existing `task-switch` tool (owner).
+   - When the manager's own agent hits a usage limit or loses its login, Cezar shows **Restart on <agent>** in chat for each other agent the owner has set up (owner).
+   - One click starts a new session for that manager on that agent. Its first message is a handoff written by Cezar: the manager's last 20 chat messages, open cards and questions, and its plan files' paths *(call)*.
+   - Nothing restarts without the click.
+6. **Multi-repo managers get a terminal** in their main project. Their other projects are passed as Claude `--add-dir` and Codex `--add-dir` when Cezar launches the session. A plain launch reaches them by path, because the role lists every project's path.
+7. **Main project setting.** Manager settings get a **Main project** choice. The main project can't be detached or unticked; the owner changes the main project first.
+8. **One manager per home.** Automatic per-project creation skips a project that is already some manager's main project. Two managers can never share a home *(call)*: setting a main project that another manager already uses is refused with that manager's name.
+9. **The Workspace manager (owner).**
+   - It always exists. It is named **Workspace**, covers `projects: 'all'`, and its home is `~/cezar/workspace`.
+   - It can't be deleted.
+   - It replaces the workspace operator, which is removed.
+   - Only it can decide another manager's approval cards, create projects, and start another manager's session without being asked.
+10. **A first-class Workspace button (owner).** It is pinned first in the managers list, and there is a button in the main navigation on desktop and phone.
+11. **Any manager can talk to any other (owner).**
+    - Commands: list managers, read one's recent chat, and message one. Messages are delivered into the recipient's session, or wait for it. Replies come back to the sender's session.
+    - A Workspace message carries the client's authority.
+    - Any other manager's message is marked as coming from that manager, not the client. The recipient still acts on it without the client's go-ahead.
+    - Secrets, logins and payments always go to the client.
+    - Identity is trusted from the `cez manager` tool (owner).
+12. **The stale model is fixed.**
+    - Switching agent clears a model the new agent can't use.
+    - The header shows a mismatch with **Use default**.
 
 ## Non-goals
 
-- No change to project managers that have one project, beyond the shared plumbing.
-- No terminal for a manager whose list is `'all'`, except the workspace manager.
-- `~/cezar/workspace` is never registered as a project.
-- Managers do not get new access. Cross-project reach is still exactly the manager's project list and per-project access.
+- Non-autonomous managers, read-only managers, hosted cockpits, cockpits without terminals, and managers covering `'all'` other than Workspace. None of these is designed for. The autonomy switch is removed from the cockpit, and every manager behaves as autonomous *(call)*.
+- OpenCode. It keeps whatever works today and gets no new work.
+- Waking a manager whose session is closed. Nothing does.
 
 ## Anti-goals
 
-- Never write project-level agent config into the user's home folder. `~/.claude` and `~/.codex` are global config, and Cezar never edits `~/.claude/settings.json`.
-- No message loops between managers. Unattended model turns stay bounded.
-- No surprise unattended spend. The workspace manager has no watch cadence by default (`cronMinutes: 0`) *(call)*.
+- Never write into `~/.claude` or `~/.codex`. Never edit `~/.claude/settings.json`.
+- Never start a manager session without the owner, a manager command, or the owner's click.
+- No message loops between managers.
+- A hook must never turn a worker's session, or the owner's second session, into the manager.
 
 ## Constraints
 
-- **Zero config (`AGENTS.md` § Zero config).** This change adds a default-on manager, a folder Cezar writes outside `~/.cezar`, manager-initiated model turns in other managers, and a manager approving merges. It therefore needs:
-  - an opt-out, `CEZ_WORKSPACE_MANAGER=0`, in `.env.example` and `docs/reference.md`. `CEZ_MANAGERS=0` also disables it.
-  - an "Owner-approved (2026-12-07)" entry in `AGENTS.md`, stating three costs. An idle workspace manager makes no calls. A manager message buys at most one turn in the receiving manager per hop. The workspace manager can approve merges and enables.
-- `~/cezar/workspace` is created on demand and is not a git repository. The terminal code must not require `.git` there. Deleting the folder is harmless, because Cezar recreates it. A `CEZ_WORKSPACE_DIR` override may be added for tests and documented.
-- Supported Claude Code versions (2.1.333, 2.1.336, 2.1.337) and the terminal rules in `docs/managers/harness/*.md` still apply.
-- HTTP invariants (`AGENTS.md`): zod contract first, chained routes, middleware validation, `/api/v1`. The operator routes are a recorded compatibility surface (`BACKWARD_COMPATIBILITY.md`, factory D14); their removal is recorded there.
+- **Zero config (`AGENTS.md`).** This needs new and updated owner-approved entries:
+  - the Workspace manager is default-on, with `CEZ_WORKSPACE_MANAGER=0` to opt out;
+  - hook files are written into project folders, git-excluded;
+  - a Workspace manager can approve merges and enables;
+  - the managers entry is rewritten. Manager model calls now happen only inside a session the owner or a manager started. The cadence check makes no model call.
+  - The 2026-11-25 manager agent chain entry and the 2026-11-16 `cez-manager` sandbox exclusion entry are retired with the background turns they describe.
+- The supported Claude Code versions (2.1.333, 2.1.336, 2.1.337) and the Codex rules in `docs/managers/harness/*.md` still apply.
+- HTTP invariants: zod first, chained routes, middleware validation, `/api/v1`. Every removed or added route is recorded in `BACKWARD_COMPATIBILITY.md` §2.
+- `~/cezar/workspace` is created on demand, is not a git repository, and is never registered as a project.
 
 ## Approaches considered
 
-- **A. Managers get a home folder (chosen by the owner).** A manager's terminal folder becomes its home: the main project's root, or `~/cezar/workspace` for the workspace manager. The one-project checks become home checks. About eight sites change. The concept is clean afterwards and covers both multi-repo managers and the workspace manager.
-- **B. Register `~/cezar/workspace` as a hidden project (rejected).** It would leak into every project surface, and it does nothing for multi-repo managers.
+- **A. Firstmate-style folder hooks plus a session lock (chosen).** The agent's own project-level hook file makes any launch in the folder the manager, and the existing first-owner rule keeps it to one. It needs no shell setup and works from any terminal.
+- **B. Shell integration (rejected).** Cezar's existing `eval "$(cezar manager terminal shell)"` wraps `claude` and `codex`. It requires editing the owner's shell startup file, and it doesn't work from terminals that skip it.
+- **C. Keep background turns as a fallback (rejected by the owner).** It is the source of the two-mode complexity.
 
 ## Design
 
 ### Home folder
 
-- **One helper.** `managerHome(manager)` returns `{ root, projectId? }`:
-  - the workspace folder for the workspace manager;
-  - the main project's root and id when the manager has write access to it;
-  - `undefined` otherwise.
-- **Every one-project site routes through it:**
-  - launch and reopen for Claude, Codex and OpenCode;
-  - saved Claude and OpenCode registrations;
-  - terminal delivery eligibility;
-  - plan and note file location, and the hook-side mode readers (`readPlanMode`, the escalation and turn-end checks);
-  - `terminalProject(cwd)`, which becomes "the manager whose home is this folder";
-  - hook install and remove;
-  - skill links;
-  - `managerShellProjectId` (web).
-- **The workspace manager has no project id.**
-  - It gets no project-scoped secrets, the same as a multi-project chat manager today *(call)*.
-  - It has write access.
-  - Its Project shell opens through a manager-scoped shell route limited to that manager's home *(call)*.
-- **Records.** For a project home, plan and note records stay where they are today (`<project dataDir>/manager-records`). For the workspace home they are stored under `~/.cezar/managers/<id>/`, with a workspace-level read route, and shown on the manager's own page *(call)*.
-- **Codex trust.** The first Codex launch in a new home gets the usual one-time hook review.
-- **Role text.** It names the main project, the other projects with their ids and paths, and points to `cez manager projects` for the current list.
+- **One helper.** `managerHome(manager)` returns `{ root, projectId?, extraRoots }`:
+  - for the Workspace manager: `~/cezar/workspace`;
+  - for others: the main project's root and its other available projects' roots.
+- **Every one-project site routes through it:** `terminal-cli.ts` `terminalProject`, `plan-files.ts`, `terminal-delivery.ts`, `claude-registration.ts`, `claude-screen.ts`, `engine.ts` (`send` and the owner lookups), and `server.ts` `screenProject`.
+- **Records.** For the Workspace manager, plan and note records live under `~/.cezar/managers/<id>/records`, read through a manager-level route.
+- **Project shell.** Its dock opens in its home through a manager-scoped shell route.
+- **Role text.** It names the home and lists every project the manager covers, with id and path.
 
-### Main project in the cockpit
+### Folder hooks
 
-- The manager settings gain a **Main project** select listing the manager's named projects. Changing it moves that project to the front of `projects`.
-- A running terminal keeps its folder until it next starts. The settings say so.
-- The `open-webui` case: its main project is open-webui, and its terminal opens in `~/dev/open-webui` with the other three projects as extra folders.
+- **Claude.** `<home>/.claude/settings.local.json` gets static hooks that call one command, `cezar manager hook claude <event>`, for SessionStart, Stop and the wake hook (`asyncRewake`, as today). It also grants the stable `cez-manager` tool path. The command resolves the cockpit from `serverStatePath` and the manager from `cwd`, then asks the cockpit to register this session. Lease, generation and token are issued by the cockpit at registration, not baked into files. The file is merged by key, git-excluded through `.git/info/exclude`, and removed with the manager.
+  - The command first checks that `cwd` is exactly the home. In a subfolder or worktree it exits silently. In a second session, or with Cezar down, it prints the notice from rules 4 and 5b and stays ordinary.
+  - The session runs in whatever terminal started it. The cockpit tracks it by the Claude session id and the process id the hook reports, not by a pty it owns. Only **Start** sessions also appear in the Terminal tab. For a session in the owner's own terminal, the Terminal tab says `Running in your terminal (pid <n>)`.
+  - A **Start** launch uses the same file and adds only `--add-dir` and the model and effort flags.
+  - The manager skills are delivered the way a plain launch can receive them. The builder verifies whether a project-level skill directory leaks into task worktrees under `.ai/cezar/worktrees`. If it does, skills come through the role's skill index instead of `--plugin-dir`.
+- **Codex.** `configureTerminalHook(root, 'install')` runs when a manager is created or its home changes. Today's hooks only act for a session Cezar's wrapper launched (`terminal-cli.ts:217-218,250-252`), and delivery needs the owner socket that only that launch creates. A plain `codex` must therefore be found and addressed through Codex's own local daemon (`thread/loaded/list`, `thread/queue/add`, as in the native probe `test/native/codex-terminal.mts`) *(call)*. The build starts with a live probe proving that on the supported Codex version. If the probe fails, the builder stops and reports back instead of shipping a weaker Codex. A plain `codex` still gets the one-time hook review Codex requires for a project.
+- **Workspace home.** Its hook files are written in `~/cezar/workspace`. They are not git-excluded, because the folder is not a repository.
+- **Shell integration.** `cezar manager terminal shell` stays for anyone who already uses it, but nothing needs it.
 
-### The workspace manager record
+### Holding work for the session
 
-- **Marker.** An optional `workspace: true` field marks it *(call)*. It must be optional so old records still parse.
-- **Boot.** A boot step beside `ensureProjectManagers` (`engine.ts:849`) makes sure it exists. It is gated on `CEZ_WORKSPACE_MANAGER !== '0'` and skipped on a single-project cockpit.
-- **Defaults.**
-  - name **Workspace**, the next free avatar;
-  - `projects: 'all'` with write access;
-  - `autonomous: true`, `cronMinutes: 0`, `followUp: true`;
-  - instructions covering coordination, project creation and cross-project work.
-- **Lifecycle.** Delete is refused (409) with a pointer to Pause. The project picker is locked to **All projects**.
-- **Hosted and phone** *(call)*. On a hosted cockpit it exists with chat, and its terminal follows the terminal opt-in. A paired phone gets the button and its chat.
+- `send` no longer enqueues a `chat` item. It publishes the user message as `terminalDelivery: { status: 'queued' }` with no generation, and it is delivered by `syncTerminal` when a session registers.
+- Follow-ups, attention wakes and manager messages are held in manager state, not tied to a session. Today `stageTerminalWake` (`engine.ts:3187-3196`) stages nothing without a session and binds each wake to one session id, and `scheduleFollowup` (`engine.ts:3169-3173`) falls back to a background turn. Both are reworked. Held items are keyed to the manager, and the session that registers next takes them: in its SessionStart recap for a fresh session, or as one wake for a running one.
+- The chat header shows **Start** whenever no session holds the manager, with `<n> waiting` when items are held.
+- The engine's queue and `runTurn` remain only if something still needs them. The builder removes the headless paths and their tests, following `AGENTS.md` § Changing a mechanism that already works. Every state whose exit was a background turn must now exit through a session or the owner.
+
+### Usage limit on the manager's own agent
+
+- The session's turn-end hook (or Codex's equivalent) reports a usage-limit or login failure. The chat posts a card: `<agent> is out of usage until <time>` or `<agent> needs you to sign in again`. The card has a **Restart on <other agent>** button for each other configured agent and account.
+- A click ends the current session and starts a new one on that agent, through the **Start** path. The first message is the handoff described in goal 5. The manager's agent setting switches to it.
 
 ### Messages between managers
 
-- **New `cez manager` commands, available to every manager:**
-  - `managers [--json]`: every manager with its main project, other projects, status, current work, whether its terminal is open, and pending cards;
-  - `manager start <manager|--project id>`: start a project's manager, or open or join a manager's terminal on the cockpit host. If the project has no manager, one is created with automatic-creation defaults, even when `CEZ_AUTO_PROJECT_MANAGERS=0`, because the request is explicit. A paused manager is refused and never unpaused;
-  - `manager say <manager|--project id> "<text>" [--file path]`;
+- **Commands for every manager:**
+  - `cez manager managers [--json]` lists each manager with its home, main and other projects, whether a session is open, the waiting count, and pending cards.
+  - `manager say <manager|--project id> "<text>" [--file path]`.
   - `manager messages <manager|--project id> [--limit n]`.
-- **Choosing the target** *(call)*. A `--project` target means the project's terminal owner: the active manager whose main project it is. If there is none, it means its single active, write-access manager. With several candidates the command refuses and lists them.
-- **Delivery.**
-  - A `say` goes through the existing client-message path (`send`), so terminal delivery, queueing while a question is open, and the wake rules apply unchanged.
-  - The message carries an optional origin, `from: { managerId, name, workspace: boolean, hop: number }` *(call: the shape)*.
-  - In chat it renders as "From <name>". In the terminal it is prefixed with either "From the Workspace manager, acting for the client:" or "From the <name> manager (not the client):".
-  - The role text states the authority rules from goal 8.
-- **Replies.** When the receiving manager's reply to a manager message settles, Cezar delivers it to the sender as a follow-up event, like a followed task's settle. The text is clipped and points to `manager messages`. Only replies to manager-originated messages are routed back.
+  - `manager start <manager|--project id>` is Workspace-only. It opens the session like **Start**, creating a project's manager first if none exists.
+- **Origin.** A message carries `from: { managerId, name, workspace, hop }`. The terminal prefix is either "From the Workspace manager, acting for the client:" or "From the <name> manager (not the client):". The chat chip reads "From <name>".
+- **Replies.** The recipient's next settled reply to that message is delivered to the sender's session as a follow-up. It is clipped, and points to `manager messages`.
 - **Loop bounds** *(call)*.
-  - A sender has at most one outstanding message per recipient. Further ones queue behind it.
-  - A message sent during a turn that is answering a manager message carries `hop + 1`. At hop 3 the command refuses and tells the manager to ask the client.
-  - A routed reply never starts a new conversation on its own. Only the receiving manager's own turn can send.
-  - A manager cannot message itself.
-- **Opening another manager's terminal.** Any manager may do this, through a new manager tool route that works only on the local cockpit host *(call)*.
-- **Caller identity: trust the tool (owner).** A manager is identified by the manager id its `cez manager` tool sends (`CEZ_MANAGER_ID`, the URL path in `manager-cli.ts`). There is no per-manager secret. The engine enforces the rules from that id: workspace-only commands, the authority labels, the hop and queue limits. This guards against a manager using its tool wrongly, not against a manager that bypasses the tool and calls the cockpit directly. Terminal managers already have full shell access, so that limit is accepted and documented in the harness notes.
+  - A sender has one unanswered message per recipient; more are queued behind it.
+  - A chain is limited to 3 hops, after which the sender is told to ask the client.
+  - A routed reply never starts anything by itself.
+  - A manager can't message itself.
 
-### Approval cards on other managers (workspace manager only)
+### Workspace-only powers
 
-- `cez manager decide <manager> --action <id> approve|reject [--reason "…"]` goes through the existing `decision` route, which remains the single place a merge or an enable is performed. The route accepts the workspace manager's tool identity in addition to the client.
-- The card records "Approved by Workspace" in both chats.
-- Other managers get a refusal that tells them to message the workspace manager or the client.
+- `cez manager decide <manager> --action <id> approve|reject [--reason]` goes through the existing `decision` route. The card records "Approved by Workspace" or "Rejected by Workspace".
+- `cez manager projects create <name> [--github <owner>]` uses the **New project…** server path, so any GitHub repository it creates is private. The project's manager is created automatically, with its hook files.
 
-### Creating projects (workspace manager)
+### Removing the workspace operator
 
-- `cez manager projects create <name> [--github <owner>] [--template <repo>]` uses the same server path as **New project…**, so a GitHub repository it creates is private.
-- Afterwards the project's own manager is created automatically and the charter task starts, as with `projects add` *(call)*.
-
-### Removing the workspace operator (owner)
-
-- The operator is removed, not kept as a fallback: `packages/cezar/src/workspace/operator.ts`, the `cezar operator` command, the Settings card (`workspace-operator-card.tsx`), its routes (`/api/v1/workspace/operator/open`, `/api/v1/workspace/operator/terminal…`) and the `operatorFullAccess` config key's handling.
-- A cockpit without a workspace manager (opted out, single-project, or `CEZ_MANAGERS=0`) has no all-projects terminal. That is accepted.
-- `cezar operator` prints that it was replaced by the Workspace manager and exits non-zero.
-- The removal is recorded in `BACKWARD_COMPATIBILITY.md` (factory D14 entries marked removed, with the date), and `bc-route-inventory.test.ts` is updated. A config file that still has `operatorFullAccess` keeps parsing (passthrough) and the key is ignored.
-- What the operator could do and the workspace manager does differently:
-  - Its terminal runs the manager's agent with the usual terminal-manager access, a full shell, so configuring harnesses, skills, MCP servers and settings still works from it.
-  - Its background turns stay fenced like every manager's (`bash-policy.ts`).
-  - The operator's launch flags map to the manager's own agent settings (agent, account, model, effort).
-  - It gets no `--add-dir`, because it covers every project. Its role text lists each project's id and path instead *(call)*.
+The operator is removed: `operator.ts`, `cezar operator`, its routes, the Settings card and `operatorFullAccess`. `cezar operator` prints that the Workspace manager replaced it and exits 1. The guard the manager terminal routes share is kept under a new name. An old config with `operatorFullAccess` keeps parsing.
 
 ### Cockpit
 
-- **Navigation.** A **Workspace** button opens `/manager/<workspace id>` *(call)*. It sits first in the sidebar's managers area and in the phone bottom bar, as an icon with a label.
-- **Managers list.** The workspace manager is pinned first and offers Pause instead of Delete.
-- **Message chips.** Manager-originated messages carry a "From <name>" chip.
-- **Header.** The manager header names the home folder.
-
-### Bug fixes
-
-- **Agent switch.** Changing a manager's runner, or its first agent in the chain, drops a `model` the new runner does not list. It uses the runner's known models; an unknown model is dropped. The header shows "Model <x> isn't available on <agent>" with **Use default** for records that already mismatch.
-- **Native session button.** `connect-terminal` returns, for an `ordinary` manager, whether a reopenable conversation exists. The body shows **Open native session** only then. Otherwise it explains that the manager has no saved conversation yet and suggests sending it a message first.
+- **Navigation.** A Workspace button sits in the sidebar and the phone bar. The Workspace manager is pinned first and has no Delete.
+- **Chat with no session.** **Start**, the waiting count, and the agent picker for Start.
+- **Usage limits.** The **Restart on <agent>** card.
+- **Messages.** A "From <name>" chip.
+- **Header.** It shows the home folder.
+- **Removed:** the autonomy switch, the cadence and jobs editors other than one "Attention check every N minutes" field, the backup-chain editor for manager turns, and the "Open native session" path.
 
 ### Docs
 
-- `managers.mdx`: main project and extra projects; the Workspace manager (button, folder, terminal, creating projects, approvals, cost, turning it off); messages between managers and their authority.
-- `docs/managers/harness/*.md`: the home folder and `--add-dir`.
-- `AGENTS.md`, `.env.example` and `docs/reference.md` as in Constraints. Remove the operator's docs and record its removal in `BACKWARD_COMPATIBILITY.md`.
+- `managers.mdx` is rewritten around the one way to run: home folder, the three ways to start, the lock rule, waiting items, Restart on another agent, the Workspace manager, and messages between managers.
+- `docs/managers/harness/*.md`: folder hooks and `--add-dir`.
+- `AGENTS.md`, `.env.example` and `docs/reference.md` as in Constraints.
 
 ## Left to the builder
 
-- Exact field, contract and route names, and the refactor order. Start with `managerHome` and the eight sites, which gives multi-repo terminals. Then the workspace manager. Then messaging, then cards and project creation, then the operator removal and cockpit polish.
-- How reply routing detects that the reply to a manager message has settled.
-- Phone bottom-bar layout.
-- Tests that pin:
-  - home resolution, for one project, a main project with extras, the workspace manager, and a read-only main project;
-  - each launcher using the home, and the `--add-dir` lists;
-  - single terminal ownership per main project, and automatic creation skipping;
-  - the workspace manager: boot, opt-out, recreate, refused delete, single-project skip;
-  - each messaging command: target resolution, authority prefixes, reply routing, one-outstanding queue, hop limit, no self-message, paused-target refusal;
-  - `decide` limited to the workspace manager, through the `decision` route;
-  - `projects create`;
-  - the model-mismatch fix and the native-session gating.
-- Live checks, like the terminal-first acceptance cases:
-  - `open-webui` gets a terminal in its folder that can read qdts;
-  - the Workspace button opens a terminal in `~/cezar/workspace`;
-  - the workspace manager creates a scratch project, starts its manager and messages it. That manager acts without asking the client, and its reply comes back;
-  - a peer message from `open-webui` to QDTS is labelled "not the client" and is acted on.
+- Exact names, shapes and routes, and how each removed background path is retired.
+- How a Claude hook in `settings.local.json` proves it is in the holding session. Reuse today's registration and foreground checks.
+- How the usage-limit signal reaches Cezar from each agent's session.
+- Tests for:
+  - home resolution;
+  - hook file install, merge and removal, and their no-op outside the home;
+  - the lock rule with a second session;
+  - held delivery and flush on registration;
+  - no headless turn from any path, including send, follow-up, attention, reconnect and usage limit;
+  - agent switch on launch;
+  - Restart on another agent;
+  - the messaging commands, origin, replies and loop bounds;
+  - the Workspace-only commands;
+  - operator removal.
+- Live checks on Claude:
+  - a plain `claude` in `~/dev/open-webui` becomes the `open-webui` manager and can read qdts;
+  - a cockpit message sent while it is closed waits and arrives on the next start;
+  - a second `claude` there stays ordinary;
+  - the Workspace button opens `~/cezar/workspace`;
+  - Workspace creates a scratch project, starts its manager and messages it, and the reply arrives;
+  - a worker finishing wakes the open session.
