@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { ManagerMessage } from '@open-mercato/cezar-contract';
 import type { ManagerStore } from './store.ts';
-import { finishTerminalWake, obsoletePlanWake, recordTerminalJobStart, terminalWakeEnabled } from './terminal-wake.ts';
+import { finishTerminalWake, obsoletePlanWake, terminalWakeEnabled } from './terminal-wake.ts';
 
 /** One ticket can be presented to a foreground Claude session at a time. Only a read exposes the work. */
 export class ClaudeWakeInbox {
@@ -54,7 +54,6 @@ export class ClaudeWakeInbox {
         return;
       }
       store.updateState(this.id, next => ({ ...next, terminalWake: { ...wake, status: 'accepted' } }));
-      recordTerminalJobStart(store, this.id, wake, Date.now());
     } else if (wake.status !== 'accepted') return;
     return { text: JSON.stringify({ id: wake.id, kind: wake.job ? 'scheduled-job' : 'worker-follow-up', text: wake.text }) };
   }

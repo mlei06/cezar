@@ -10,7 +10,7 @@ import { withCodexTerminal, type CodexTerminal, type CodexTerminalMessage } from
 import { hasTerminalHook } from './terminal-hook.ts';
 import { mainProjectId } from './home.ts';
 import { liveTerminalOwner, terminalOwner, type TerminalOwner } from './terminal-owner.ts';
-import { finishTerminalWake, interruptClientDelivery, obsoletePlanWake, recordTerminalJobStart, terminalWakeEnabled } from './terminal-wake.ts';
+import { finishTerminalWake, interruptClientDelivery, obsoletePlanWake, terminalWakeEnabled } from './terminal-wake.ts';
 import type { ManagerStore } from './store.ts';
 
 type User = Extract<ManagerMessage, { kind: 'user' }>;
@@ -173,7 +173,7 @@ export async function syncTerminalDelivery(
       const pendingWake = store.state(id).terminalWake;
       if (pendingWake?.threadId) threads.add(pendingWake.threadId);
       for (const message of store.messages(id)) {
-        if (message.kind === 'user' && message.terminalDelivery?.threadId && !message.terminalDelivery.generation.startsWith('claude:') && !message.terminalDelivery.threadId.startsWith('ses_') && message.terminalDelivery.status !== 'delivered') {
+        if (message.kind === 'user' && message.terminalDelivery?.threadId && !message.terminalDelivery.generation?.startsWith('claude:') && !message.terminalDelivery.threadId.startsWith('ses_') && message.terminalDelivery.status !== 'delivered') {
           threads.add(message.terminalDelivery.threadId);
         }
       }
@@ -192,7 +192,8 @@ export async function syncTerminalDelivery(
       for (const message of store.messages(id)) {
         if (message.kind !== 'user' || !message.terminalDelivery) continue;
         const delivery = message.terminalDelivery;
-        if (delivery.status === 'delivered' || delivery.generation.startsWith('claude:') || delivery.threadId?.startsWith('ses_')) continue;
+        // Held for a session that has not opened yet: not this terminal's.
+        if (!delivery.generation || delivery.status === 'delivered' || delivery.generation.startsWith('claude:') || delivery.threadId?.startsWith('ses_')) continue;
         if (paused && delivery.status !== 'queued' && delivery.threadId) {
           const receiptId = await terminal.queuedReceipt(delivery.threadId, message.id);
           verifyOwner();
@@ -279,7 +280,6 @@ export async function syncTerminalDelivery(
         if (!maySubmit() || (resume && Date.parse(resume.at) > now())) return;
         const job = wake.job;
         // The durable wake precedes the run clock. A restart between these writes finds the same input ID.
-        recordTerminalJobStart(store, id, wake, now());
         atomicWriteJsonSync(wakeFile(wake.id), { ledgers: wake.ledgers, jobName: job?.name, generation: owner.generation, threadId });
         updateWake({ status: 'submitting', generation: owner.generation, threadId });
         const receiptId = await terminal.enqueue(threadId, wake.id, wake.text);

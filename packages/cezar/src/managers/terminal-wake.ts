@@ -5,8 +5,10 @@ export type TerminalWake = NonNullable<ManagerState['terminalWake']>;
 
 export function terminalWakeEnabled(manager: Manager | undefined, wake: TerminalWake): boolean {
   if (!manager || manager.inactive) return false;
-  const saved = wake.job;
-  return saved ? manager.jobs.some(job => job.id === saved.id && job.enabled) : manager.followUp !== false;
+  // Scheduled jobs were removed (spec 2026-12-08-terminal-only-managers): an older release's job wake is dropped.
+  if (wake.job) return false;
+  // Follow-ups off: a wake carrying none (an attention check, a message) still goes.
+  return manager.followUp !== false || wake.ledgers.length === 0;
 }
 
 /** Persist the inspection before recording an ambiguous delivery. Recovery never resends the client input. */
@@ -29,16 +31,12 @@ export function obsoletePlanWake(state: ManagerState): boolean {
     && !state.followups.some(entry => entry.ledger === ledger)) ?? false;
 }
 
+/** The session acknowledged the wake: its held items and their follow-up events are done. */
 export function finishTerminalWake(store: ManagerStore, id: string, wake: TerminalWake) {
   const heard = new Set(wake.ledgers);
+  const delivered = new Set(wake.held ?? []);
   store.updateState(id, state => state.terminalWake?.id === wake.id ? {
     ...state, terminalWake: undefined, followups: state.followups.filter(entry => !heard.has(entry.ledger)),
+    held: state.held?.filter(item => !delivered.has(item.id)),
   } : state);
-}
-
-export function recordTerminalJobStart(store: ManagerStore, id: string, wake: TerminalWake, now: number) {
-  const job = wake.job;
-  if (job) store.update(id, manager => ({ ...manager, jobs: manager.jobs.map(saved =>
-    saved.id === job.id && (!saved.lastRunAt || saved.lastRunAt < job.runAt)
-      ? { ...saved, lastRunAt: new Date(Math.max(Date.parse(job.runAt), now)).toISOString() } : saved) }));
 }

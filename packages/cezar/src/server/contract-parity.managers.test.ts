@@ -77,7 +77,6 @@ describe('src/contract/managers.ts matches the managers routes exactly', () => {
     Assert<Mutual<z.infer<typeof managerCreateTaskResponseSchema>, InferResponseType<One['task-switch']['$post'], 200>>>,
     Assert<Mutual<z.infer<typeof managerCreateTaskResponseSchema>, InferResponseType<One['task-retry']['$post'], 201>>>,
     Assert<Mutual<z.infer<typeof managerProposeActionResponseSchema>, InferResponseType<One['actions']['$post'], 201>>>,
-    Assert<Mutual<Ok, InferResponseType<One['jobs'][':jobId']['$delete'], 200>>>,
     Assert<Mutual<z.infer<typeof managerActivityResponseSchema>, InferResponseType<Managers['activity']['$post'], 200>>>,
     Assert<Mutual<z.infer<typeof managerTerminalQuestionResponseSchema>, InferResponseType<One['terminal-questions']['$post'], 200>>>,
     Assert<Mutual<z.infer<typeof managerTerminalAnswerResponseSchema>, InferResponseType<One['terminal-questions'][':requestId']['answer']['$get'], 200>>>,

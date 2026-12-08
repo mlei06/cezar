@@ -49,7 +49,6 @@ import {
   managerIdParamSchema,
   managerMemoryParamSchema,
   putManagerMemoryInputSchema,
-  managerJobParamSchema,
   managerMessagesQuerySchema,
   managerProposeActionInputSchema,
   managerTaskDetailQuerySchema,
@@ -346,8 +345,7 @@ import { benchmarkAddInputSchema, benchmarkAddResponseSchema, benchmarkHistoryRe
 import { addBenchmarkTask, loadBenchmarkSuites } from '../benchmarks/suites.ts';
 import { benchmarkResults, readBenchmarkBatches, runBenchmarkSuite } from '../benchmarks/run-suite.ts';
 import { checkFactory } from '../factory/check.ts';
-import { factoryReportsDir, writeFactoryReport } from '../factory/report.ts';
-import { projectCharterProgress } from '../managers/project-charter.ts';
+import { factoryReportsDir } from '../factory/report.ts';
 import { harnessImprovementRecordsPath, projectImprovementRecordsPath, readImprovementRecords } from '../improvement/bookkeeping.ts';
 import { ensureCredentialHealthAutomation, watchCredentialHealth } from '../factory/credential-health.ts';
 import { ensureFixCiAutomation } from '../factory/ci-trigger.ts';
@@ -10260,26 +10258,6 @@ export function createAppParts(deps: ServerDeps) {
     secrets: secretStore,
     emit: (event, data) => workspaceEvents.emit(event, data),
     projects: workspaceProjectSources,
-    factoryWeeklyReport: async (project, now) => {
-      const config = await loadWorkspaceConfig();
-      const dataDir = join(project.root, '.ai/cezar');
-      const forge = await mergeForge(project.root);
-      return writeFactoryReport({
-        dataDir, project: project.id, name: project.name, now, runs: project.runs(),
-        harness: detectHarnessProject(config.projects, config.factory?.harnessProject) === project.id,
-        charter: await projectCharterProgress(project.root),
-        isMerged: async (number, url) => {
-          const result = await forge?.prMergeState?.(number);
-          return result?.available && result.mergeState.url === url ? result.mergeState.state === 'merged' : undefined;
-        },
-        humanTouchpoints: (runId) => {
-          const path = join(dataDir, 'runs', `${runId}.ndjson`);
-          if (!existsSync(path)) return undefined;
-          return readRunEvents(path).filter((event) => event.type === 'user-message' && typeof event.text === 'string' &&
-            !event.text.startsWith('Sent automatically by cezar:')).length;
-        },
-      });
-    },
     github: {
       list: (root) => fetchGithub(root, false, 30),
       refStatus: (root, prs) => fetchGithubRefStatus(root, { prs: prs.slice(0, GH_REF_STATUS_MAX), issues: [] }),
@@ -10300,7 +10278,6 @@ export function createAppParts(deps: ServerDeps) {
     },
     answerTaskQuestion: (key, text, options) => taskQuestions.answer(key, text, options),
     costVisible: () => capabilities().costMetrics,
-    autoResume: () => deps.semaphore?.autoResumeOnUsageLimit() ?? true,
     releaseHoldActive: () => deps.semaphore?.releaseHold?.current() !== undefined,
     notifySystem: (title, body) => {
       if (capabilities().managerSystemNotifications) sendSystemNotification(title, body);
@@ -10316,22 +10293,10 @@ export function createAppParts(deps: ServerDeps) {
     onActivityChange: () => refreshQuestions(),
     ...(deps.managerRunnerFor ? { runnerFor: deps.managerRunnerFor } : {}),
     ...(deps.semaphore ? { restartGate: deps.semaphore.restartGate } : {}),
-    onAccountHoldsChanged: () => {
-      deps.semaphore?.notifyAccountHoldsChanged();
-      void deps.semaphore?.release();
-    },
   });
   deps.onManagerEngine?.(managerEngine);
   const offReleaseHold = deps.semaphore?.onReleaseHoldEnded(() => managerEngine.resumeAfterReleaseHold());
   if (offReleaseHold) deps.onDispose?.(offReleaseHold);
-  // A manager's agent chain shares the usage limits it hits with the task queues (spec 2026-11-25-manager-agent-chain).
-  const unregisterManagerHolds = deps.semaphore?.register({
-    busySlots: () => 0,
-    pump: () => undefined,
-    oldestQueuedAt: () => null,
-    accountHolds: () => managerEngine.accountHolds(),
-  });
-  if (unregisterManagerHolds) deps.onDispose?.(unregisterManagerHolds);
   // A signed-in-again account resumes what was blocked on it (spec 2026-11-18-inline-account-reconnect).
   deps.onDispose?.(registerAuthResume({
     contexts,
@@ -10984,13 +10949,9 @@ export function createAppParts(deps: ServerDeps) {
           if ('error' in reactivated) return c.json({ error: reactivated.error }, reactivated.status);
         }
         if (deps.semaphore?.releaseHold?.current()) return c.json({ error: 'Wait for the harness release before sending a manager message.' }, 409);
-        let connection = connectingScreens.get(id)?.ready;
-        if (!connection && !askId && manager.autonomous && mainProjectId(manager) !== undefined
-          && !operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER)) && managerEngine.canOpenProjectTerminal(id)
-          && !managerStore.state(id).sessionId && !managerStore.messages(id).some(message => message.kind === 'user')) {
-          // A first chat can arrive before the desktop's connect request. Both use the same launch.
-          connection = joinManagerScreen(id, {});
-        }
+        // Cezar never opens a session for a message (spec 2026-12-08-terminal-only-managers rule 6): with
+        // none open it is held. One the user is opening right now takes it once it is there.
+        const connection = connectingScreens.get(id)?.ready;
         if (connection) {
           try {
             const target = await connection;
@@ -10998,11 +10959,9 @@ export function createAppParts(deps: ServerDeps) {
               return c.json({ error: target.reason }, 409);
             }
           } catch (error) {
+            // Another cockpit is opening it: the message is held and goes to that session once it registers.
             if (!(error instanceof Error && 'code' in error && error.code === 'ELOCKED')) {
               return c.json({ error: error instanceof Error ? error.message : 'The manager terminal could not open.' }, 409);
-            }
-            if (!await managerEngine.waitForOpeningTerminal(id)) {
-              return c.json({ error: 'The other manager session has not finished opening. Retry this message.' }, 409);
             }
           }
         }
@@ -11018,9 +10977,7 @@ export function createAppParts(deps: ServerDeps) {
             const refusal = questionRefusal(id, askId);
             if (refusal) return c.json({ error: refusal.error }, refusal.status);
           }
-          const pty = screenTerminals.get(id);
-          const opening = pty && terminalSessions.get(pty)?.exitCode === null ? pty : undefined;
-          if (!managerEngine.send(id, text, attachments, askId, opening, messageId)) return c.json(MANAGER_NOT_FOUND, 404);
+          if (!managerEngine.send(id, text, attachments, askId, messageId)) return c.json(MANAGER_NOT_FOUND, 404);
           return c.json((answered = { ok: true as const, attachments: attachments.length }));
         });
       } finally {
@@ -11151,11 +11108,6 @@ export function createAppParts(deps: ServerDeps) {
     .post('/workspace/managers/:id/actions', paramZodValidator(managerIdParamSchema), jsonZodValidator(managerProposeActionInputSchema), async (c) => {
       const proposed = await managerEngine.propose(c.req.valid('param').id, c.req.valid('json'));
       return 'error' in proposed ? c.json({ error: proposed.error }, proposed.status) : c.json(proposed, 201);
-    })
-    .delete('/workspace/managers/:id/jobs/:jobId', paramZodValidator(managerJobParamSchema), async (c) => {
-      const { id, jobId } = c.req.valid('param');
-      const removed = await managerEngine.removeJob(id, jobId);
-      return 'error' in removed ? c.json({ error: removed.error }, removed.status) : c.json(removed);
     });
 
   // ---- chained family: phones (workspace-level, spec 2026-11-01-relay-qr-pairing) ----

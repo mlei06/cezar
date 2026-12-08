@@ -260,7 +260,7 @@ export class ClaudeScreen {
     const id = this.project.manager.id;
     const current = () => this.matches(store.get(id)) && input.generation === this.generation && !this.retired.has(input.session);
     if (!current() || !this.ownsCapability(token)) return;
-    const ours = (m: ManagerMessage): m is User => m.kind === 'user' && !!m.terminalDelivery?.generation.startsWith(this.binding);
+    const ours = (m: ManagerMessage): m is User => m.kind === 'user' && !!m.terminalDelivery?.generation?.startsWith(this.binding);
     const pending = () => store.messages(id).find((m): m is User => ours(m)
       && (m.terminalDelivery?.status === 'queued' || m.terminalDelivery?.status === 'accepted'));
     if (input.action === 'wait') {

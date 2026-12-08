@@ -8,7 +8,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { BrokeredShell } from './agent-runner.ts';
 import { compileCodexRestrictedPolicy } from './codex-restricted-policy.ts';
 import { CodexReadBroker, killLiveStages, killStage, liveStageCount, onStageExit, PIPELINE_REFUSED, resolveProgram, runPipeline, stageKillPending, stageKillPlan, taskkillPath, wholeUtf8, type PipelineOptions } from './codex-restricted-tools.ts';
-import { managerShellPlan } from '../managers/bash-policy.ts';
 
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
@@ -331,7 +330,8 @@ describe.skipIf(process.platform === 'win32')('the broker running a manager shel
     const shell: BrokeredShell = {
       describe: 'x',
       env: { PATH: `${stubs}${delimiter}${process.env.PATH}` },
-      verify: (command) => managerShellPlan(command, ['gh label list']),
+      // A plain `a b | c d` pipeline; the manager allowlist that once built these plans is gone.
+      verify: (command) => ({ ok: true, pipeline: command.split('|').map((stage) => stage.trim().split(/\s+/)) }),
       offlinePrograms: ['cez-manager', 'jq', 'grep', 'head'],
     };
     const offline = brokerFor(shell, false);

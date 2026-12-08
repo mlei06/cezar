@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import type { Manager, ManagerAttentionItem, ManagerSnapshot } from '@open-mercato/cezar-contract';
-import { MANAGER_FRAMING, MANAGER_GLOBAL_INSTRUCTIONS_HEADING, MANAGER_QUIET, managerSystemPrompt, watchPrompt } from './prompts.ts';
+import { attentionLine, heldWakePrompt, MANAGER_FRAMING, MANAGER_GLOBAL_INSTRUCTIONS_HEADING, managerSystemPrompt } from './prompts.ts';
 
 const manager = (instructions: string): Manager => ({
   id: 'm', name: 'Self-assessment Manager', instructions, avatar: 0, projects: 'all', cronMinutes: 15, jobs: [],
@@ -11,25 +11,15 @@ const pr: ManagerAttentionItem = { key: 'pr:alpha/7', kind: 'task-review', proje
 const snapshot: ManagerSnapshot = { generatedAt: '2026-11-20T00:00:00.000Z', projects: [], attention: [pr] };
 const GOAL = 'Analyze my work for my self-assessment.';
 
-describe('watchPrompt and the manager goal', () => {
-  it('carries the goal, its precedence over the default role, and the quiet reply when nothing serves it', () => {
-    const prompt = watchPrompt(snapshot, [pr], '', [], `  ${GOAL}\n`);
-    expect(prompt).toContain(`The client gave you this goal. Use it to decide what to watch.\n${GOAL}\n`);
-    expect(prompt).toContain('Raise only what serves that goal.');
-    expect(prompt).toContain('Anything in the snapshot that does not serve it, open pull requests and failing tasks included, is not your concern on this check');
-    expect(prompt).toContain('never ask whether to merge or review it unless the goal asks for that');
-    expect(prompt).toContain('If nothing in the snapshot serves the goal, give the quiet reply described below.');
-    expect(prompt).toContain(`reply with exactly ${MANAGER_QUIET} and nothing else, after any CEZ:ASK-CLOSE lines`);
-  });
-
-  it('without a goal keeps the default check, with no goal section', () => {
-    for (const goal of [undefined, '', '   ']) {
-      const prompt = watchPrompt(snapshot, [pr], '', [], goal);
-      expect(prompt).not.toContain('takes precedence');
-      expect(prompt).not.toContain('Raise only what serves');
-      expect(prompt).toMatch(/SNAPSHOT-[0-9a-f]{12}\n\nTell the client what needs their attention and why/);
-      expect(prompt).toContain(`If nothing deserves them, reply with exactly ${MANAGER_QUIET}`);
-    }
+describe('held work for the session', () => {
+  it('names an attention item by its PR or task, and wakes the session with every held item in one prompt', () => {
+    expect(attentionLine(pr)).toBe('task-review [[pr:alpha/7]] "Open PR"');
+    const prompt = heldWakePrompt([
+      { id: 'a', at: snapshot.generatedAt, kind: 'attention', text: attentionLine(pr), ledger: 'attention:pr:alpha/7' },
+      { id: 'f', at: snapshot.generatedAt, kind: 'followup', text: '[[task:alpha/run-1]] finished', ledger: 'alpha:run-1:done' },
+    ]);
+    expect(prompt).toContain('Your attention check found: task-review [[pr:alpha/7]] "Open PR"');
+    expect(prompt).toContain('[[task:alpha/run-1]] finished');
   });
 });
 

@@ -91,22 +91,25 @@ describe('a manager hears about its tasks', () => {
     rmSync(home, { recursive: true, force: true });
   });
 
-  it('posts the card of a task it started within seconds, then its own follow-up, with no user message', async () => {
+  it('posts the card of a task it started within seconds, and holds the follow-up for the session, with no model call', async () => {
     const { id, projectId } = await createManager();
     const created = await request(`/workspace/managers/${id}/tasks`, { method: 'POST', body: { projectId, task: 'Assess the impact of PR 22153' } });
     expect(created.status).toBe(201);
     const { runId } = (await created.json()) as { runId: string };
     settle(runId, 'done', '## Impact\nLow risk.\nCEZ:DONE');
-    // Settled replies only: the follow-up shows as a streaming placeholder first.
-    await vi.waitFor(async () => expect((await chat(id)).filter((message) => !message.streaming)).toHaveLength(2), { timeout: 8_000 });
-    const [card, followUp] = await chat(id);
+    await vi.waitFor(async () => expect(await chat(id)).toHaveLength(1), { timeout: 8_000 });
+    const [card] = await chat(id);
     expect(card).toMatchObject({
       text: `[[task:${projectId}/${runId}]]\n\n**Finished.**\n\n## Impact\nLow risk.`,
       taskReport: { projectId, runId, state: 'done' },
     });
-    expect(followUp).toMatchObject({ turn: 'chat', text: 'Read the result: low risk. Next I open the fix task.' });
-    expect(prompts).toHaveLength(1);
-    expect(prompts[0]).toContain(`[[task:${projectId}/${runId}]]`);
+    // No session is open: the follow-up waits for one (spec 2026-12-08-terminal-only-managers).
+    await vi.waitFor(async () => {
+      const summary = (await (await request(`/workspace/managers/${id}`)).json()) as ManagerSummary;
+      expect(summary.waiting).toBe(1);
+    }, { timeout: 8_000 });
+    expect(prompts).toEqual([]);
+    expect(await chat(id)).toHaveLength(1);
     expect(await chat(id).then((messages) => messages.some((message) => message.important))).toBe(false);
   });
 

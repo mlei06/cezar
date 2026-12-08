@@ -52,6 +52,18 @@ const sessionMetaSchema = z
   .optional()
   .catch(undefined);
 
+const heldItemSchema = z.object({
+  id: z.string(),
+  at: z.string(),
+  kind: z.enum(['message', 'followup', 'attention', 'manager-message']),
+  text: z.string(),
+  /** The event's identity: one event is held once. */
+  ledger: z.string().optional(),
+  /** A `message` item's chat message. */
+  messageId: z.string().optional(),
+});
+export type HeldItem = z.infer<typeof heldItemSchema>;
+
 const stateSchema = z
   .object({
     sessionId: z.string().optional().catch(undefined),
@@ -94,9 +106,14 @@ const stateSchema = z
     /** Most recently queued credential-wait ID per project plan, committed with its follow-up. */
     connectionRetryReceipts: z.record(z.string(), z.string()).default({}),
     credentialReceipts: z.record(z.string(), z.string()).default({}),
+    /** Work waiting for the manager's session, oldest first (spec 2026-12-08-terminal-only-managers § Holding work
+     *  for the session). An item leaves only when a session acknowledges it. */
+    held: z.array(heldItemSchema).optional().catch(undefined),
     /** A submitted batch remains owed until its native turn finishes. Other arrivals retain their own ledger. */
     terminalWake: z.object({
       id: z.string().uuid(), ledgers: z.array(z.string()), text: z.string(), generation: z.string(),
+      /** The held items this wake carries; its acknowledgement removes them. */
+      held: z.array(z.string()).optional(),
       job: z.object({ id: z.string(), name: z.string(), runAt: z.string() }).optional(),
       status: z.enum(['queued', 'submitting', 'accepted', 'uncertain']), threadId: z.string().optional(),
       receiptId: z.string().optional(), turnId: z.string().optional(), retryAt: z.number().finite().positive().optional(),

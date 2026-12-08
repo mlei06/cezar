@@ -52,7 +52,6 @@ const makeEngine = () => {
     accountError: async () => null,
     costVisible: () => true,
     runnerFor: () => runner,
-    retryDelayMs: 0,
     request: async (path, init) => {
       requests.push({ path, ...(typeof init?.body === 'string' ? { body: JSON.parse(init.body) } : {}) });
       if (path.startsWith('/api/v1/models?')) return Response.json({ models: [] });

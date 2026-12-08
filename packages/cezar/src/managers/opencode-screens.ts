@@ -13,7 +13,7 @@ import { hookAdapter } from './harness-adapter.ts';
 import { OpenCodeForegroundError, openCodeInputId, prepareOpenCodeTerminal, type OpenCodeHookCheck, type OpenCodeTerminal } from './opencode-terminal.ts';
 import { managerHookCheck, syncOpenCodeManagerSkills, terminalOptOutFile, terminalRole, writeTerminalTool, terminalProject, type ProjectTerminal } from './terminal-cli.ts';
 import { takeManagerLease } from './terminal-owner.ts';
-import { finishTerminalWake, interruptClientDelivery, obsoletePlanWake, recordTerminalJobStart, terminalWakeEnabled } from './terminal-wake.ts';
+import { finishTerminalWake, interruptClientDelivery, obsoletePlanWake, terminalWakeEnabled } from './terminal-wake.ts';
 import type { ManagerStore } from './store.ts';
 
 // Only queued work is known never to have reached the old conversation.
@@ -312,7 +312,6 @@ export class OpenCodeScreens {
       const latest = store.state(id);
       if (!current() || !maySubmit() || terminal.activity() !== 'idle' || latest.terminalWake?.id !== wake.id || obsoletePlanWake(latest)
         || !terminalWakeEnabled(store.get(id), wake) || (latest.resume && Date.parse(latest.resume.at) > now)) return;
-      recordTerminalJobStart(store, id, wake, now);
       atomicWriteJsonSync(wakeFile(nativeId), { threadId: sessionId, jobName: wake.job?.name });
       update('submitting');
       try {

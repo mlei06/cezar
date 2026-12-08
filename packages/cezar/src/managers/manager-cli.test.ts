@@ -318,11 +318,10 @@ describe('cez manager', () => {
     expect(await run('automation', '--project', 'alpha', 'list')).toBe(0);
   });
 
-  it('job add only proposes', async () => {
-    const { run, calls, logs } = harness();
-    expect(await run('job', 'add', '--name', 'Digest', '--every', '60', 'Summarize')).toBe(0);
-    expect(calls.at(-1)).toMatchObject({ method: 'POST', body: { action: { type: 'add-job', name: 'Digest', everyMinutes: 60, prompt: 'Summarize' } } });
-    expect(logs.join()).toContain('approval');
+  it('has no job command: scheduled jobs were removed', async () => {
+    const { run, calls } = harness();
+    expect(await run('job', 'add', '--name', 'Digest', '--every', '60', 'Summarize')).toBe(2);
+    expect(calls.filter((call) => call.method === 'POST')).toEqual([]);
   });
 
   it('task create --skill attaches the skill as the composer does, with a leading /name', async () => {
@@ -563,8 +562,6 @@ describe('cez manager', () => {
       const { run, calls, errors } = harness();
       expect(await run('task', 'foo')).toBe(1);
       expect(errors.at(-1)).toContain("unknown subcommand 'foo' for 'task'. Valid: create, say, answer, finish, switch, cancel, retry, budget, follow, unfollow, or a run id");
-      expect(await run('job', 'frob')).toBe(1);
-      expect(errors.at(-1)).toContain("unknown subcommand 'frob' for 'job'. Valid: add, list, remove");
       expect(calls).toEqual([]);
     });
 
@@ -585,7 +582,7 @@ describe('cez manager', () => {
 
     it('--help works on every command and subcommand, without a cockpit', async () => {
       const io = { fetch: vi.fn() as unknown as typeof fetch, log: vi.fn(), error: vi.fn() };
-      for (const args of [['status', '--help'], ['task', '--help'], ['task', 'cancel', '-h'], ['task', 'say', '--help'], ['task', 'switch', '--help'], ['task', 'retry', '--help'], ['workflows', '--help'], ['merge', '--help'], ['job', 'add', '--help'], ['rename', '--help'], ['automation', '--help'], ['help', 'task', 'cancel']]) {
+      for (const args of [['status', '--help'], ['task', '--help'], ['task', 'cancel', '-h'], ['task', 'say', '--help'], ['task', 'switch', '--help'], ['task', 'retry', '--help'], ['workflows', '--help'], ['merge', '--help'], ['rename', '--help'], ['automation', '--help'], ['help', 'task', 'cancel']]) {
         io.log.mockClear();
         expect(await runManagerCommand(args, {}, io)).toBe(0);
         expect(String(io.log.mock.calls[0]?.[0])).toContain(`cez manager ${args[0] === 'help' ? 'task cancel' : args[0]}`);

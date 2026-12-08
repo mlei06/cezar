@@ -1,8 +1,8 @@
 import { withTaskRequest } from './task-request.ts';
 import { readRunIndexDiagnostic } from '../runs/run-index.ts';
 import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, watch, writeFileSync, type FSWatcher } from 'node:fs';
-import { delimiter, dirname, join, resolve, sep } from 'node:path';
+import { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, watch, writeFileSync, type FSWatcher } from 'node:fs';
+import { join, resolve, sep } from 'node:path';
 import { tmpdir } from 'node:os';
 import { eligibleTerminalOwner, nativeNoteRequest, requestsNoteAcknowledgement, scopedTerminalOwner, syncTerminalDelivery } from './terminal-delivery.ts';
 import { pendingClaude, registeredClaude } from './claude-registration.ts';
@@ -11,7 +11,6 @@ import { terminalWakeEnabled } from './terminal-wake.ts';
 import { LifecycleConflictError, withLifecycleFileLock } from '../worktree-lifecycle/store.ts';
 import { MANAGER_LEASE_STALE_MS, takeManagerLease, terminalOwner, type TerminalOwner } from './terminal-owner.ts';
 import {
-  isImageMediaType,
   managerAccessOf,
   managerProjectsResponseSchema,
   projectsResponseSchema,
@@ -19,12 +18,12 @@ import {
   managerConnectorToolMode,
   MAX_ATTACHMENTS_PER_MESSAGE,
   MAX_ATTACHMENTS_TOTAL_BASE64,
-  runnerSupportsReasoningEffort,
   MANAGER_DEFAULT_CRON_MINUTES,
   MODEL_DISCOVERY_RUNNERS,
   QUESTIONS_OLDER_DEFAULT_DAYS,
   type CreateManagerInput,
   type Manager,
+  type ManagerJob,
   type AttachmentInput,
   type ManagerActionRequest,
   type ManagerActionStatus,
@@ -32,12 +31,10 @@ import {
   type ManagerCancelTaskInput,
   type ManagerFinishTaskInput,
   type ManagerCancelTaskResponse,
-  type ManagerCommand,
   type ManagerConnectorsResponse,
   type ManagerCreateTaskInput,
   type ManagerCreateTaskResponse,
   type ManagerForwarded,
-  type ManagerJob,
   type ManagerMessage,
   type ManagerTaskSource,
   type ManagerMessagesResponse,
@@ -55,8 +52,6 @@ import {
   type ManagerScoresQuery,
   type ScoresResponse,
   type RunBudgetResponse,
-  type ManagerAgentRef,
-  type ManagerAgentSwitchReason,
   type ManagerBackupAgent,
   type ManagerAccountState,
   type ManagerAgentsResponse,
@@ -75,7 +70,7 @@ import {
   questionCardPartlyReasked,
   questionCardSharedHeaders,
 } from '@open-mercato/cezar-contract';
-import type { AttentionKind, AutomationDefinition, AutomationReportMode, ManagerAsk, ManagerBashDenial, ManagerTerminalAnswers } from '@open-mercato/cezar-contract';
+import type { AttentionKind, AutomationDefinition, AutomationReportMode, ManagerAsk, ManagerTerminalAnswers } from '@open-mercato/cezar-contract';
 import { questionKey } from '@open-mercato/cezar-contract';
 import type { AnswerOptions, QuestionResult } from '../questions/types.ts';
 import { DEFAULT_AGENT_ACCOUNT_ID } from '../workspace/agent-accounts.ts';
@@ -83,9 +78,9 @@ import { taskAgentSelection } from '../runs/agent-selection.ts';
 import { loadConfig } from '../config.ts';
 import { atomicWriteJsonSync, loadWorkspaceConfig, readWorkspaceConfigSync } from '../workspace/config.ts';
 import { agentModelsLocked } from '../core/agent-model-policy.ts';
-import { parseAskCloseMarkers, stripAskCloseMarkers, type AskCloseMarker } from '../core/ask.ts';
+import { type AskCloseMarker } from '../core/ask.ts';
 import { userInputAnswers } from '../core/codex-app-server-runner.ts';
-import { HEADLINE_LIMIT, judged, judgedFields, nativeReply, type Judged } from './native-reply.ts';
+import { HEADLINE_LIMIT, nativeReply, type Judged } from './native-reply.ts';
 import type { RunRecord } from '../runs/store.ts';
 import { isIdleParked, readRunEvents } from '../runs/store.ts';
 import { summarizeRunMetrics } from '../runs/task-metrics.ts';
@@ -93,82 +88,47 @@ import { accountUsageAbove, chooseTaskAgent, type AccountOption, type RoleRoutin
 import { loadWorkflows, modelAlias } from '../workflows/load.ts';
 import { fiveHourUsedPercent } from '../workspace/usage-windows.ts';
 import {
-  chainChanged,
-  chainOf,
-  cutOffNote,
-  earliestRelease,
-  failoverReason,
-  hasChain,
-  holdFor,
-  nextRow,
-  pickRow,
-  refName,
   rowKey,
-  switchNoticeText,
-  withRow,
-  type ChainHold,
-  type ChainRow,
 } from './agent-chain.ts';
-import { isRunnerId, type AgentEvent, type AgentRunner, type AgentRunSpec, type AgentSession, type ContentBlock, type RunnerId } from '../core/agent-runner.ts';
+import { isRunnerId, type AgentEvent, type AgentRunner, type AgentSession, type RunnerId } from '../core/agent-runner.ts';
 import { supportsProfiles } from '../core/agent-profiles.ts';
-import { readOnlyEnv } from '../core/read-only-env.ts';
-import { canEnforceReadOnly, createRunner } from '../core/runner-factory.ts';
+import { createRunner } from '../core/runner-factory.ts';
 import { noCompatibleRunnerRefusal, readOnlyWorkflowRefusal, workflowSupportsBackend } from '../workflows/capabilities.ts';
-import { parseUsageLimit } from '../core/usage-limit.ts';
-import type { UiEvent } from '../core/ui-events.ts';
-import { assertCezarHomeWriteIsSandboxed, expandTilde, isAbsolutePath, managersDir } from '../paths.ts';
+import { assertCezarHomeWriteIsSandboxed, isAbsolutePath, managersDir } from '../paths.ts';
 import { SecretsError, withoutAgentLogins, type SecretStore } from '../workspace/secrets.ts';
-import { managerSkillIndex, managerSkillSources, provisionManagerSkills } from './manager-skills.ts';
 import { checkoutRef } from '../server/checkout.ts';
-import { hasCommittedCharter, projectCharterPrompt } from './project-charter.ts';
+import { hasCommittedCharter } from './project-charter.ts';
 import { resolveProfileEnvForRoot } from '../workspace/agent-profiles.ts';
 import {
   changedSettingFields,
   managerActionLabel,
   managerAgeLabel,
   managerCreatedLabel,
-  MANAGER_TURN_TRIGGER,
   managerWorkflowLabel,
   type ManagerTelemetry,
   type ManagerTelemetryContext,
 } from './telemetry.ts';
-import {
-  isManagerBashAllowed,
-  MANAGER_BASH_ALLOW_ENV,
-  MANAGER_BASH_ALLOWLIST,
-  managerBashHookCommand,
-  managerBashPatternIssue,
-  managerBashSuggestion,
-  managerShellPlan,
-  MANAGER_SHELL_DESCRIPTION,
-  MANAGER_BASH_FILTERS,
-} from './bash-policy.ts';
-import { classifyManagerFailure, failureCause, managerFailureMessage, retryPlan, type ManagerFailureKind } from './failure.ts';
 import { placeholderIn, placeholderRefusal, withForwarded } from './forward.ts';
 import {
   canonicalJson,
   CONNECTOR_UNAVAILABLE,
-  connectorAllowRules,
   connectorCallFence,
   connectorCallPrompt,
   connectorDisplayName,
   connectorInfos,
-  connectorPromptSection,
   connectorToolName,
-  hasConnectorGrant,
   observeConnectors,
   type ObservedConnectors,
 } from './connectors.ts';
 import { taskModelIssue, type TaskModelCatalog } from './task-model.ts';
 import { closestAntigravityEffort, isAntigravityModel, resolveAntigravityEffort } from '../core/antigravity-effort.ts';
 import { readAgentModelSettings } from '../agent-config/models.ts';
-import { TurnStatsCollector } from './turn-stats.ts';
 import { activeTaskRequestId } from '../runs/task-asks.ts';
-import { ManagerRecordError, ProjectManagerRecords, boundedManagerRecords, managerRecordPointers, planStepOf } from './records.ts';
+import { ManagerRecordError, ProjectManagerRecords, planStepOf } from './records.ts';
 import { discoverSteeringSkills } from '../skills.ts';
 import type { ManagerPlan, ManagerRecordCommand } from '@open-mercato/cezar-contract';
-import { chatPrompt, followupPrompt, jobPrompt, managerSystemPrompt, MANAGER_QUIET, sessionPreamble, turnMarker, watchAttention, watchPrompt } from './prompts.ts';
-import { claudeAutoMemory, memoryBytes, readMemory, removeMemoryEntry, renderMemory, setMemoryEntry, writeMemory, type MemoryFile } from './memory.ts';
+import { attentionLine, heldWakePrompt, turnMarker } from './prompts.ts';
+import { claudeAutoMemory, memoryBytes, readMemory, removeMemoryEntry, setMemoryEntry, writeMemory, type MemoryFile } from './memory.ts';
 import { buildSnapshot, findRun, gateAttention, openTaskAskId, prTie, taskDetailRows, taskBudgetEvents, taskEventOf, type ManagerGithubFacts, type ManagerProjectSource, type TaskEvent } from './snapshot.ts';
 import {
   ageLabel,
@@ -179,8 +139,6 @@ import {
   namesWork,
   openAsk,
   openCardsBlock,
-  openCardsDigest,
-  openCardsUnchanged,
   aboutPrProjects,
   prRefs,
   replaces,
@@ -193,13 +151,10 @@ import {
   type PrRef,
 } from './questions.ts';
 import { finalAssistantText, resumeLabel } from './automation-reports.ts';
-import type { ManagerState, ManagerStore } from './store.ts';
+import type { HeldItem, ManagerState, ManagerStore } from './store.ts';
 import { outsideRelayScope } from '../relay/scope.ts';
-import { PlanUsageTracker, recordUsageObservation, type LedgerAccountRef } from '../usage-ledger/recorder.ts';
 import { ledgerAccountRef } from '../usage-ledger/identity.ts';
 import { readLedger } from '../usage-ledger/store.ts';
-import { managerConsumerId } from '../usage-ledger/report.ts';
-import { FACTORY_REPORT_JOB } from '../factory/report.ts';
 import { automationRunResponseSchema, FACTORY_IMPROVEMENT_AUTOMATION_ID, type AutomationRunResponse } from '@open-mercato/cezar-contract';
 import type { RestartGate } from '../workspace/restart-gate.ts';
 
@@ -238,17 +193,15 @@ export interface ManagerEngineDeps {
   request: LoopbackRequest;
   answerTaskQuestion?: (key: string, text: string, options: AnswerOptions) => Promise<QuestionResult>;
   costVisible: () => boolean;
-  /** Settings → Resources' auto-resume switch; off keeps a usage limit a plain failure. Absent = on. */
-  autoResume?: () => boolean;
   releaseHoldActive?: () => boolean;
   reopenTerminal?: (manager: Manager, owner: TerminalOwner) => Promise<void>;
   reopenScreen?: (managerId: string, owner: ManagedScreenResume) => Promise<void>;
-  factoryWeeklyReport?: (project: ManagerProjectSource, now: Date) => Promise<{ name: string; text: string }>;
   /** Raises the OS notification; absent where there is nobody at the machine. */
   notifySystem?: (title: string, body: string) => void;
   /** Wakes a sleeping phone (spec relay R5). The manager's id and the kind, which each phone's
    *  settings filter on (spec 2026-11-20-phone-notifications-inbox); no text reaches a push. */
   pushSignal?: (managerId: string, kind: AttentionKind) => void;
+  /** Connector probes and approved connector calls only: no manager work runs through it. */
   runnerFor?: (runner: RunnerId) => AgentRunner;
   /** Usage telemetry (docs/telemetry.md); absent sends nothing. Consent is the sender's to check. */
   telemetry?: ManagerTelemetry;
@@ -256,52 +209,16 @@ export interface ManagerEngineDeps {
   /** Workspace ui-state `questions.olderAfterDays`: an open card older than this stops counting
    *  (Questions inbox spec). Absent, or `undefined` from it, is `QUESTIONS_OLDER_DEFAULT_DAYS`; 0 is off. */
   olderAfterDays?: () => number | undefined | Promise<number | undefined>;
-  /** Test seam for `TURN_LIMIT_MS`. */
-  turnLimitMs?: number;
   /** The secret store autonomous turns read `agents` secrets from. Absent: none are handed over. */
   secrets?: SecretStore;
   /** New managers start autonomous unless created with `autonomous: false`. Absent = off. */
   autonomousDefault?: boolean;
   /** Every registered project with no manager of its own gets one, once (a deleted one stays gone). */
   autoProjectManagers?: boolean;
-  /** Test seam for `RETRY_BACKOFF_MS`. */
-  retryDelayMs?: number;
   /** A manager was deactivated or reactivated: the Questions count leaves its cards out while inactive. */
   onActivityChange?: (managerId: string) => void;
-  /** "Restart when idle": a turn in flight blocks it, and while it is pending only the user's own
-   *  chat starts a turn — watches, jobs and follow-ups wait (the restart re-arms them). */
+  /** "Restart when idle": a session mid-turn blocks it, and while it is pending nothing is delivered. */
   restartGate?: RestartGate;
-  /** A chain row's usage limit was recorded or released: the task queues re-read `accountHolds()`. */
-  onAccountHoldsChanged?: () => void;
-}
-
-/** What `driveChain` ran and how it ended (spec 2026-11-25-manager-agent-chain). */
-interface ChainOutcome {
-  result: DriveResult;
-  /** The manager as the last row ran it: its account names a rejected login. */
-  ran: Manager;
-  /** Absent for a manager with no backups: its messages stay as they always were. */
-  ref?: ManagerAgentRef;
-  /** Every row is out of usage limits: the turn waits until the first of them resets. */
-  exhaustedUntil?: Date;
-}
-
-/** A row's identity for holds and the chat; resolved once per turn. */
-interface RowInfo {
-  row: ChainRow;
-  ref: ManagerAgentRef;
-  /** `runner|account`: the hold key. */
-  key: string;
-  /** `runner:account`: the queue's key, for the workspace hold. */
-  accountKey: string;
-  /** A workspace hold on this account (a task hit its limit), epoch ms. */
-  workspaceUntil?: number;
-}
-
-interface ChainPlan {
-  rows: ChainRow[];
-  infos: RowInfo[];
-  row: ChainRow;
 }
 
 /** What `check`, a connector probe and the chat routes answer for a deactivated manager (spec 2026-11-19-manager-deactivate). */
@@ -341,8 +258,6 @@ const FOLLOWUP_EXCERPT_LIMIT = 4_000;
 const FINAL_MESSAGE_MARK = '\nIts final message:\n';
 const BUDGET_REPORT_MARK = '\nIts budget metrics:\n';
 const followupHeadline = (entry: string): string => entry.split(FINAL_MESSAGE_MARK)[0]?.split(BUDGET_REPORT_MARK)[0] ?? entry;
-/** A follow-up another cockpit's long turn kept waiting tries again this much later. */
-const FOLLOWUP_LEASE_RETRY_MS = 60_000;
 
 /** A message straight from the server, no model turn: automation reports and task cards. */
 interface DirectPost {
@@ -413,7 +328,7 @@ function pendingTerminalLaunch(messages: ManagerMessage[]): string | undefined {
   for (const message of messages) {
     if (message.kind !== 'user') continue;
     const delivery = message.terminalDelivery;
-    if (delivery?.status === 'queued' && !delivery.threadId) return delivery.generation;
+    if (delivery?.status === 'queued' && !delivery.threadId && delivery.generation) return delivery.generation;
   }
 }
 
@@ -443,18 +358,7 @@ const connectedTo = (manager: Manager, projectId: string): boolean =>
 const floorAt = (manager: Manager, iso: string | undefined): number =>
   Math.max(msOf(iso ?? manager.createdAt), manager.activeSince ? msOf(manager.activeSince) : 0);
 
-const jobDueAt = (manager: Manager, job: ManagerJob): number => floorAt(manager, job.lastRunAt) + job.everyMinutes * 60_000;
-
 const plural = (count: number, one: string, many = `${one}s`): string => `${count} ${count === 1 ? one : many}`;
-
-type QueueItem =
-  | { kind: 'chat'; text: string; images: ContentBlock[]; paths: string[]; messageIds: string[] }
-  | { kind: 'watch'; forced: boolean }
-  | { kind: 'job'; jobId: string }
-  /** Acts on followed-task events; reads them from state under the lease, so they coalesce. */
-  | { kind: 'followup' }
-  /** The chat a usage limit cut off; read from state under the lease, so only one cockpit replays it. */
-  | { kind: 'resume' };
 
 interface TerminalQuestion {
   generation: string;
@@ -465,63 +369,6 @@ interface TerminalQuestion {
   waiting: Set<() => void>;
 }
 
-interface ActiveTurn {
-  sourceTasks?: ReturnType<typeof taskSources>;
-  kind: ManagerTurnKind;
-  /** Screenshots the user sent with this message, for the model to see. */
-  images?: ContentBlock[];
-  /** The user messages this chat turn answers, oldest first: `fromMessage: 'last'` is the newest. */
-  messageIds?: string[];
-  /** False while a watch check is still deciding whether a model call is needed at all. */
-  started: boolean;
-  observingTerminal?: boolean;
-  stopped: boolean;
-  session?: AgentSession;
-  nativeQuestion?: { requestId: string; card: AskMessage };
-  stopTimer?: NodeJS.Timeout;
-  limit?: NodeJS.Timeout;
-  yieldToChat?: NodeJS.Timeout;
-  /** Interrupted by `TURN_LIMIT_MS`, not by the user. */
-  timedOut?: boolean;
-  /** The whole turn, gate and setup included: a delete waits for it before removing the files. */
-  settled?: Promise<unknown>;
-  /** Plan-usage ledger: the reply this turn writes and the account it runs on (design rev 3). */
-  ledgerMessageId?: string;
-  planAccount?: LedgerAccountRef & { provider: 'claude' | 'codex' };
-  /** The open cards this chat turn shows (`openCards`): `ids` stands in for `full` only in a resumed session. */
-  cards?: { digest: string; full: string; ids?: string };
-}
-
-interface Runtime {
-  queue: QueueItem[];
-  active?: ActiveTurn;
-  retry?: NodeJS.Timeout;
-  retries: number;
-  deleted?: boolean;
-}
-
-type Progress = () => { text: string; commands: ManagerCommand[] };
-
-interface DriveResult {
-  text: string;
-  commands: ManagerCommand[];
-  costUsd: number;
-  error?: string;
-  /** Absent when the turn failed before a runner was picked. */
-  runner?: RunnerId;
-}
-
-const STREAM_THROTTLE_MS = 100;
-/** A full frame whenever the reply doubles past this, so the wire stays linear and a lost delta heals. */
-const KEYFRAME_FLOOR = 4_096;
-const STOP_GRACE_MS = 5_000;
-const CHAT_WAIT_MS = 15_000;
-/** A hung agent must not hold a manager forever: watch and job turns have nobody to press Stop. */
-const TURN_LIMIT_MS = 30 * 60_000;
-const TURN_LIMIT_ERROR = 'Stopped: this turn ran for 30 minutes without finishing.';
-
-const LEASE_RETRY_MS = 5_000;
-const LEASE_RETRY_LIMIT = 24;
 const TICK_FLOOR_MS = 5_000;
 const AUTO_PROJECT_MANAGERS_MS = 60_000;
 
@@ -547,56 +394,8 @@ function previousProjectManagerGoal(project: string): string {
 }
 const MAX_TIMER_MS = 2 ** 31 - 1;
 const MAX_WATCH_BACKOFF = 4;
-/** The pause before the one retry a passing failure (network, busy servers) earns. */
-const RETRY_BACKOFF_MS = 5_000;
-/** A chat resumes its transcript only while the prompt cache is warm (1 h), the context is small and
- *  the session young; otherwise it starts over from memory and live state (spec 2026-11-21 § 2.2). */
-export const SESSION_IDLE_MS = 55 * 60_000;
-export const SESSION_CONTEXT_MAX = 100_000;
-export const SESSION_AGE_MS = 12 * 60 * 60_000;
-/** Followed tasks a new session is told about. */
-const PREAMBLE_TASKS = 15;
-/** Failed watch checks in a row before the chat hears about them; fewer are logged quietly. */
-const WATCH_NOTICE_AFTER = 3;
-const OUTPUT_LIMIT = 4_000;
-const DENIAL_COMMAND_LIMIT = 300;
-const DENIALS_KEPT = 20;
-/** The hook's deny, and Claude's own `dontAsk` refusal of a command no rule allows. */
-const BASH_DENIED = /cezar manager policy:|Permission to use Bash has been denied/;
-
-/** Denials a pattern the user since allowed now covers are gone; each carries its suggestion. */
-function denialsOf(manager: Manager, denials: ManagerState['bashDenials']): { bashDenials?: ManagerBashDenial[] } {
-  const shown = denials.flatMap((denial): ManagerBashDenial[] => {
-    const suggestion = managerBashSuggestion(denial.command);
-    if (suggestion && manager.bashAllow?.includes(suggestion)) return [];
-    return [{ ...denial, ...(suggestion ? { suggestion } : {}) }];
-  });
-  return shown.length > 0 ? { bashDenials: shown } : {};
-}
 const TAIL_BYTES = 256 * 1024;
 const PREVIEW_LIMIT = 120;
-
-export const MANAGER_ALLOWED_TOOLS = ['Read', 'Grep', 'Glob', 'Bash'];
-/** An autonomous manager's chat turns: what the user's own coding agent has. */
-export const MANAGER_FULL_TOOLS = ['Read', 'Edit', 'Write', 'Grep', 'Glob', 'Bash', 'WebFetch', 'WebSearch', 'Skill', 'TodoWrite', 'NotebookEdit'];
-/** Claude's wildcard spelling: `cez-manager` alone or with arguments, nothing else. */
-export const MANAGER_SANDBOX_EXCLUDED = ['cez-manager *'] as const;
-/** Claude's absolute-path rule spelling: `//abs/path`, a Windows drive as `//c/…`. */
-const claudeAbsolutePath = (path: string): string =>
-  `/${path.replace(/\\/g, '/').replace(/^([A-Za-z]):/, (_, drive: string) => `/${drive.toLowerCase()}`)}`;
-
-/** Write and Edit inside `files/` only: the workdir itself holds `.claude/`, which would widen the fence. */
-export function managerWriteRules(filesDir: string): string[] {
-  const scope = `${claudeAbsolutePath(filesDir)}/**`;
-  return [`Write(${scope})`, `Edit(${scope})`];
-}
-
-export { MANAGER_BASH_ALLOWLIST } from './bash-policy.ts';
-
-/** Backends that keep the manager to `MANAGER_BASH_ALLOWLIST` (Pi drops `Bash` instead). */
-// Claude fences Bash with its hook, Codex through cezar's broker
-// running `managerShellPlan` in an isolated session (#2330).
-const ALLOWLIST_FENCED: ReadonlySet<RunnerId> = new Set<RunnerId>(['claude', 'pi']).add('codex');
 
 /** `attachmentInputSchema`'s per-file bound, and the task text bound of `POST /runs`. */
 const ATTACHMENT_BASE64_LIMIT = 7_000_000;
@@ -608,16 +407,6 @@ interface Forward {
   forwarded: ManagerForwarded;
 }
 
-/** Where a user turn starts, shared by its retries (spec 2026-11-21 § 2.3). */
-interface TurnOrigin {
-  startedAt: number;
-  /** The session record before this turn, when it resumes one. */
-  prior?: NonNullable<ManagerState['sessions']['chat']>;
-  recordsDigest?: string;
-}
-
-const SESSION_FIELD = { chat: 'sessionId', watch: 'watchSessionId', job: 'jobSessionId' } as const;
-
 const CONNECTORS_CLAUDE_ONLY = 'Only a Claude Code manager can use connectors: Codex, OpenCode and the others keep their own MCP configuration.';
 /** A probe needs only Claude's `system/init`; an approved call gets one tool call's worth of time. */
 const CONNECTOR_PROBE_LIMIT_MS = 60_000;
@@ -625,24 +414,7 @@ const CONNECTOR_CALL_LIMIT_MS = 5 * 60_000;
 
 type ConnectorCall = Extract<ManagerActionRequest, { type: 'connector-call' }>;
 
-const MEMORY_DURING_WATCH = 'Memory cannot change while a background check runs (it is read-only). Try again in a moment.';
-const WATCH_REFUSAL = 'A watch check is read-only. Report the finding and the action the project manager should take.';
-
 const shellQuote = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
-
-/**
- * A Codex manager's Bash: the policy Claude's hook applies, run by cezar's broker. Unlike a Claude
- * manager's `gh`, which stays inside the user's Claude Bash sandbox (only `cez-manager` is excluded),
- * these commands run directly on the host with the engine's environment, so a sandbox network
- * allowlist does not apply to them. They are still only the vetted read-only set.
- */
-function codexManagerShell(bashAllow: readonly string[] | undefined, env: Record<string, string | undefined>): NonNullable<AgentRunSpec['brokeredShell']> {
-  return {
-    verify: (command) => managerShellPlan(command, bashAllow ?? []), env, describe: MANAGER_SHELL_DESCRIPTION,
-    // The cockpit is loopback and the filters read only their pipe; every `gh`, user patterns included, is network.
-    offlinePrograms: ['cez-manager', ...MANAGER_BASH_FILTERS],
-  };
-}
 
 /** `cez-manager` on the turn's PATH, so `bashAllowlist` can name one word. */
 export function ensureManagerShim(): string {
@@ -667,21 +439,10 @@ export function ensureManagerShim(): string {
   return dir;
 }
 
-function commandSummary(input: unknown): string {
-  if (typeof input === 'object' && input !== null) {
-    for (const key of ['command', 'pattern', 'file_path', 'path', 'query']) {
-      const value = (input as Record<string, unknown>)[key];
-      if (typeof value === 'string' && value) return value.slice(0, 300);
-    }
-  }
-  return '';
-}
-
 const onePlainLine = (text: string): string =>
   text.replace(/\[\[task:[^\]]*\]\]/g, 'a task').replace(/\[\[pr:[^\]]*\/(\d+)\]\]/g, 'PR $1')
     .replace(/[`*_#>]/g, '').replace(/\s+/g, ' ').trim().slice(0, PREVIEW_LIMIT);
 
-const QUIET_LINE = new RegExp(`(^|\\n)\\s*${MANAGER_QUIET}\\s*$`);
 /** Long enough for an open tab to mark the message read, so nobody is told what they are reading. */
 const SYSTEM_NOTIFY_DELAY_MS = 3_000;
 const READ_STREAMING_LIMIT = 20;
@@ -692,16 +453,6 @@ const unseen = (state: ManagerState, message: { id: string; seq: number }): bool
 
 /** A hand-edited date reads as long past: one early check, then a real stamp. Never `NaN`. */
 const msOf = (iso: string): number => Date.parse(iso) || 0;
-
-/** Claude prints its limit as the reply and exits 1: only a short, tool-free reply is read as one. */
-const LIMIT_REPLY_MAX = 500;
-
-type TurnOutcome = 'heard' | 'failed' | 'limited';
-
-const turnFailure = (cause: unknown): DriveResult => ({ text: '', commands: [], costUsd: 0, error: cause instanceof Error ? cause.message : String(cause) });
-
-/** A half-streamed `CEZ:ASK` line is not text yet: parsing it waits for the final frame. */
-const STREAMING_ASK = /^[ \t]*CEZ:ASK\b[\s\S]*$/m;
 
 /** A task report's push kind; any other headline is an important message. */
 const reportKind = (fields: unknown): AttentionKind => {
@@ -743,8 +494,9 @@ function lastAssistantText(root: string, runId: string): string | undefined {
   }
 }
 
+const JOBS_REMOVED = 'Scheduled jobs were removed: a manager works only in its session.';
+
 export class ManagerEngine {
-  private readonly runtimes = new Map<string, Runtime>();
   private readonly charterStarts = new Set<string>();
   private readonly leases = new Map<string, () => void>();
   private readonly nativeChats = new Set<string>();
@@ -766,8 +518,12 @@ export class ManagerEngine {
   private readonly terminalQuestions = new Map<string, Map<string, TerminalQuestion>>();
   private readonly terminalStates = new Map<string, 'busy' | 'unknown'>();
   private readonly terminalRetryAt = new Map<string, number>();
-  /** Managers `recover` could not lease: swept by whichever lease this process takes first. */
-  private readonly unrecovered = new Set<string>();
+  /** Managers whose held work is being staged as a wake, so a sync does not stage it twice. */
+  private readonly stagingWakes = new Set<string>();
+  /** Held items a fresh session's recap took (`takeHeld`), not yet acknowledged: no wake carries them too. */
+  private readonly recapTaken = new Map<string, Set<string>>();
+  /** Managers whose attention check is running in this process. */
+  private readonly checking = new Set<string>();
   private started = false;
   private disposed = false;
 
@@ -788,9 +544,8 @@ export class ManagerEngine {
     if (gate) {
       this.offRestartGate.push(
         gate.addSource(() => [{ kind: 'manager', names: this.turnsInFlight() }]),
-        gate.onRelease(() => {
-          for (const id of this.runtimes.keys()) this.pump(id);
-        }),
+        // Messages held through the restart window go to their sessions now.
+        gate.onRelease(() => this.resumeAfterReleaseHold()),
       );
     }
   }
@@ -800,10 +555,9 @@ export class ManagerEngine {
       ?? (eligibleTerminalOwner(manager, this.deps.store.dir(manager.id))?.activeTurnId ? 'busy' : 'idle');
   }
 
-  /** Names of the managers mid-turn, for the restart gate. */
+  /** Names of the managers whose session is mid-turn, for the restart gate. */
   private turnsInFlight(): string[] {
-    return this.deps.store.list().filter(manager => this.runtimes.get(manager.id)?.active
-      || this.terminalActivity(manager) !== 'idle').map(manager => manager.name);
+    return this.deps.store.list().filter(manager => this.terminalActivity(manager) !== 'idle').map(manager => manager.name);
   }
 
   private now(): number {
@@ -812,15 +566,6 @@ export class ManagerEngine {
 
   private iso(): string {
     return new Date(this.now()).toISOString();
-  }
-
-  private runtime(id: string): Runtime {
-    let runtime = this.runtimes.get(id);
-    if (!runtime) {
-      runtime = { queue: [], retries: 0 };
-      this.runtimes.set(id, runtime);
-    }
-    return runtime;
   }
 
   // ---- lifecycle ---------------------------------------------------------------------------
@@ -854,10 +599,11 @@ export class ManagerEngine {
       this.autoTimer = setInterval(() => void this.ensureProjectManagers(), AUTO_PROJECT_MANAGERS_MS);
       this.autoTimer.unref?.();
     }
-    // Events that happened while cezar was down: their cards, then the turns still owed.
+    // Events that happened while cezar was down: their cards, then the work still owed to a session.
     void this.checkPendingPlans();
     void this.reconcileFollows().catch((error) => console.warn(`[cezar] manager follows: ${error instanceof Error ? error.message : String(error)}`));
     for (const manager of this.deps.store.list()) {
+      this.holdLegacyChats(manager.id);
       if (!manager.inactive && this.deps.store.state(manager.id).followups.length > 0) this.scheduleFollowup(manager.id);
     }
   }
@@ -989,21 +735,6 @@ export class ManagerEngine {
       delete created[projectId];
       changed = true;
     }
-    if (this.deps.factoryWeeklyReport) {
-      for (const source of sources) {
-        if (!source.available || isScratchRoot(source.root)) continue;
-        const manager = this.deps.store.list().find((entry) => mainProjectId(entry) === source.id);
-        if (!manager || manager.jobs.length >= 32 || manager.jobs.some((job) => job.id === FACTORY_REPORT_JOB)) continue;
-        const job: ManagerJob = {
-          id: FACTORY_REPORT_JOB, name: 'Weekly factory report',
-          prompt: 'Summarize stored scores, project progress, causes and improvements.',
-          enabled: true, everyMinutes: 10_080, lastRunAt: this.iso(),
-        };
-        this.deps.store.update(manager.id, (entry) => ({ ...entry, jobs: [...entry.jobs, job] }));
-        this.emitChange(manager.id);
-      }
-      this.reschedule();
-    }
     if (changed) {
       atomicWriteJsonSync(path, { projects: [...known].sort(), created, recordDirs });
     }
@@ -1055,27 +786,21 @@ export class ManagerEngine {
       || (!!this.deps.reopenScreen && !!registeredClaude(manager, this.deps.store.dir(manager.id), true)));
   }
 
-  /** A `streaming` message at boot is a turn that died with its process — unless a second cockpit
-   *  still holds that manager's lease, in which case the turn is alive over there. False when a
-   *  lease kept it from looking at every manager. */
+  /** A `streaming` message at boot is a turn an older release ran in the background and that died with its
+   *  process — unless a second cockpit still holds that manager's lease. False when a lease kept it from
+   *  looking at every manager. */
   recover(): boolean {
     let complete = true;
     for (const manager of this.deps.store.list()) {
-      // Our own lease is a turn alive in this process, not one to recover.
-      if (this.leases.has(manager.id)) continue;
-      // Swept by the first turn after it is reactivated.
-      if (manager.inactive) {
-        this.unrecovered.add(manager.id);
-        continue;
-      }
+      // Our own lease is a native chat alive in this process, not one to recover.
+      if (this.leases.has(manager.id) || manager.inactive) continue;
       const release = this.tryLease(manager.id);
       if (!release) {
-        this.unrecovered.add(manager.id);
         complete = false;
         continue;
       }
       try {
-        this.sweep(manager.id, false);
+        this.sweep(manager.id);
       } finally {
         release();
       }
@@ -1083,9 +808,8 @@ export class ManagerEngine {
     return complete;
   }
 
-  /** Under the lease. `answering`: the last user message is the one this turn takes up. */
-  private sweep(id: string, answering: boolean): void {
-    this.unrecovered.delete(id);
+  /** Under the lease. */
+  private sweep(id: string): void {
     const messages = this.deps.store.messages(id);
     for (const message of messages) {
       if (message.kind === 'assistant' && message.streaming) {
@@ -1098,7 +822,9 @@ export class ManagerEngine {
       }
     }
     const last = messages.at(-1);
-    if (!answering && last?.kind === 'user' && !last.terminalDelivery && !last.id.startsWith('terminal:')) {
+    // A message an older release answered in the background, unless it is held for the session.
+    if (last?.kind === 'user' && !last.terminalDelivery && !last.id.startsWith('terminal:')
+      && !this.deps.store.state(id).held?.some((item) => item.messageId === last.id)) {
       this.addNotice(id, 'cezar restarted before answering this. Send it again if you still need it.');
     }
     this.collapseDuplicateCards(id);
@@ -1121,40 +847,18 @@ export class ManagerEngine {
     this.alerts.clear();
     for (const timer of this.followupTimers.values()) clearTimeout(timer);
     this.followupTimers.clear();
-    for (const timer of this.chainHoldTimers.values()) clearTimeout(timer);
-    this.chainHoldTimers.clear();
     this.timer = undefined;
-    for (const runtime of this.runtimes.values()) {
-      if (runtime.retry) clearTimeout(runtime.retry);
-      runtime.queue = [];
-      this.interrupt(runtime);
-    }
   }
 
-  /** `dispose`, then wait for the in-flight turns to write their final message. */
+  /** `dispose`, then wait for the in-flight syncs and checks to settle. */
   async shutdown(): Promise<void> {
     this.dispose();
     await Promise.allSettled([...this.settling]);
   }
 
-  /** Turns and checks in flight, the silent gate phase included. */
+  /** Terminal syncs, staged wakes and attention checks in flight. */
   inFlight(): number {
     return this.settling.size;
-  }
-
-  private interrupt(runtime: Runtime): void {
-    const turn = runtime.active;
-    if (!turn || turn.stopped) return;
-    turn.stopped = true;
-    if (!turn.session) return;
-    try {
-      turn.session.interrupt();
-    } catch {
-      // already tearing down
-    }
-    const session = turn.session;
-    turn.stopTimer = setTimeout(() => (session.hardStop ? session.hardStop() : session.end()), STOP_GRACE_MS);
-    turn.stopTimer.unref?.();
   }
 
   // ---- lease -------------------------------------------------------------------------------
@@ -1201,21 +905,8 @@ export class ManagerEngine {
       });
   }
 
-  /** A competing cockpit can reserve the terminal before its harness writes the shared registration. */
-  async waitForOpeningTerminal(id: string): Promise<boolean> {
-    const until = Date.now() + 5_000;
-    do {
-      const manager = this.deps.store.get(id);
-      if (!manager || manager.inactive) return false;
-      if (this.supervisionOwner(manager) || pendingTerminalLaunch(this.deps.store.messages(id))) return true;
-      await new Promise(resolve => setTimeout(resolve, 100));
-    } while (Date.now() < until);
-    return false;
-  }
-
   canOpenProjectTerminal(id: string): boolean {
-    const runtime = this.runtimes.get(id);
-    return !runtime?.active && !runtime?.queue.length && !this.nativeChats.has(id) && !this.deps.store.state(id).resume;
+    return !this.nativeChats.has(id);
   }
 
   hasNativeChat(id: string): boolean {
@@ -1252,7 +943,6 @@ export class ManagerEngine {
       });
       releaseLease();
       this.emitChange(id);
-      outsideRelayScope(() => this.pump(id));
     };
     const { sessionId, sessionKey } = this.deps.store.state(id);
     const [runner, profile] = sessionKey?.split('|') ?? [];
@@ -1277,7 +967,6 @@ export class ManagerEngine {
   }
 
   private async summarize(manager: Manager, projects?: ManagerProjectSource[]): Promise<ManagerSummary> {
-    const runtime = this.runtimes.get(manager.id);
     const state = this.deps.store.state(manager.id);
     const messages = this.deps.store.messages(manager.id);
     const last = messages.at(-1);
@@ -1285,7 +974,7 @@ export class ManagerEngine {
     const lastTalk = newestFirst.find((message) => message.kind !== 'action' && (message.kind !== 'assistant' || message.text));
     const lastAssistant = newestFirst.find((message) => message.kind === 'assistant');
     const terminal = this.terminalActivity(manager);
-    const working = runtime?.active?.started === true || (runtime?.queue.length ?? 0) > 0 || terminal === 'busy';
+    const working = terminal === 'busy';
     const preview = lastTalk && 'text' in lastTalk
       ? onePlainLine(lastTalk.text) || (lastTalk.kind === 'user' ? 'Sent attachments' : '')
       : '';
@@ -1297,7 +986,7 @@ export class ManagerEngine {
     return {
       ...manager,
       status: working ? 'working' : terminal === 'unknown' ? 'unknown' : lastAssistant?.kind === 'assistant' && lastAssistant.error ? 'error' : 'idle',
-      ...(terminal === 'busy' && !runtime?.active ? { turnControl: 'terminal' as const } : {}),
+      ...(terminal === 'busy' ? { turnControl: 'terminal' as const } : {}),
       connectedProjectIds: (await this.sources(manager, projects)).map((source) => source.id),
       ...(last ? { lastActivityAt: last.at } : {}),
       ...(preview ? { preview } : {}),
@@ -1306,12 +995,11 @@ export class ManagerEngine {
       ...(important.at(-1)?.headline ? { headline: important.at(-1)!.headline } : {}),
       pendingActions: messages.filter(pendingAction).length,
       pendingQuestions: messages.filter((message) => openAsk(message) && !superseded.has(message.id) && !isOlder(message.at, this.now(), olderDays)).length,
+      waiting: state.held?.length ?? 0,
       ...(state.lastCheckAt ? { lastCheckAt: state.lastCheckAt } : {}),
       ...(manager.cronMinutes > 0 && !manager.inactive ? { nextCheckAt: new Date(Math.max(dueAt, this.now())).toISOString() } : {}),
       costUsd: this.deps.costVisible() ? state.costUsd + this.deps.store.terminalCostUsd(manager.id) : 0,
       followedTasks: followedTasks(state),
-      ...denialsOf(manager, state.bashDenials),
-      ...await this.activeAgentOf(manager, state).then((activeAgent) => (activeAgent ? { activeAgent } : {}), () => ({})),
     };
   }
 
@@ -1520,8 +1208,6 @@ export class ManagerEngine {
     if (issue) return issue;
     const mainRefusal = input.projects === undefined ? undefined : await this.mainProjectRefusal(current, input.projects);
     if (mainRefusal) return mainRefusal;
-    const badPattern = input.bashAllow?.map(managerBashPatternIssue).find(Boolean);
-    if (badPattern) return { error: badPattern, status: 400 };
     const optional = <K extends 'runner' | 'taskRunner' | 'taskAgents' | 'model' | 'effort' | 'agentProfile' | 'failback' | 'taskBusyAt' | 'taskLimitSwitch'>(key: K): Partial<Pick<Manager, K>> => {
       const value = input[key];
       if (value === null) return {};
@@ -1553,14 +1239,9 @@ export class ManagerEngine {
       ...(input.cancelAnyTask !== undefined ? { cancelAnyTask: input.cancelAnyTask } : {}),
       ...(input.autonomous !== undefined ? { autonomous: input.autonomous } : {}),
       ...(bashAllow?.length ? { bashAllow } : {}),
+      // Still saved as edited, and still never run (spec 2026-12-08-terminal-only-managers).
       ...(input.jobs
-        ? {
-            jobs: input.jobs.map((job): ManagerJob => {
-              const jobId = job.id ?? randomUUID();
-              // Counted from the save, as an approved job is: a new one must not fire on the next tick.
-              return { ...job, id: jobId, lastRunAt: previousJobs.get(jobId)?.lastRunAt ?? this.iso() };
-            }),
-          }
+        ? { jobs: input.jobs.map((job): ManagerJob => ({ ...job, id: job.id ?? randomUUID(), lastRunAt: previousJobs.get(job.id ?? '')?.lastRunAt ?? this.iso() })) }
         : {}),
       ...optional('runner'),
       ...optional('taskRunner'),
@@ -1577,12 +1258,9 @@ export class ManagerEngine {
     let updated = this.deps.store.update(id, () => next);
     if (!updated) return { error: 'manager not found', status: 404 };
     if (input.clearBashDenials) this.deps.store.updateState(id, (state) => ({ ...state, bashDenials: [] }));
-    // Editing the chain, or "Switch back now", answers with #1 from the next turn.
-    if (input.switchToPrimary || chainChanged(current, updated)) this.resetChain(id, updated, input.switchToPrimary === true);
     if (input.active !== undefined && this.applyActivity(id, input.active, input.catchUp === true)) updated = this.deps.store.get(id) ?? updated;
     if (input.active === false) await this.retractPausedInputs(id);
-    // "Use another account" (spec 2026-11-18-inline-account-reconnect): the chat turn the old login
-    // failed re-runs on the new one, in a fresh session (the session key follows the account).
+    // "Use another account" (spec 2026-11-18-inline-account-reconnect): the chat the old login failed waits for the session.
     if ((current.agentProfile !== updated.agentProfile || current.runner !== updated.runner) && !updated.inactive) this.retryAuthFailedChat(id);
     for (const field of changedSettingFields(current, updated)) this.deps.telemetry?.track('manager_settings_changed', field, ctx);
     if (JSON.stringify(current.projects) !== JSON.stringify(updated.projects)) {
@@ -1619,22 +1297,16 @@ export class ManagerEngine {
     const at = this.iso();
     if (!active) {
       store.update(id, (manager) => ({ ...manager, inactive: { since: at }, updatedAt: at }));
-      const runtime = this.runtime(id);
-      runtime.queue = [];
-      if (runtime.retry) clearTimeout(runtime.retry);
-      runtime.retry = undefined;
-      runtime.retries = 0;
       const followup = this.followupTimers.get(id);
       if (followup) clearTimeout(followup);
       this.followupTimers.delete(id);
-      this.interrupt(runtime);
-      // Legacy managers summarize missed work. A registered terminal keeps the batch and its retry window.
+      // Without a session the task events become notes. A registered terminal keeps the batch and its retry window.
       if (!this.supervisionOwner(current)) {
-        this.clearResume(id, false);
         store.updateState(id, (state) => (state.followups.length === 0 ? state : {
           ...state,
           notes: [...state.notes, ...state.followups.map((entry) => followupHeadline(entry.line))].slice(-20),
           followups: [],
+          held: state.held?.filter((item) => item.kind !== 'followup'),
         }));
       }
       this.pushedAttention.delete(id);
@@ -1648,7 +1320,7 @@ export class ManagerEngine {
       const automationReports = missed.filter((message) => message.kind === 'assistant' && message.automationReport).length;
       const span = Math.max(0, this.now() - after);
       const checksSkipped = current.cronMinutes > 0 ? Math.floor(span / (current.cronMinutes * 60_000)) : 0;
-      const jobRunsSkipped = current.jobs.filter((job) => job.enabled).reduce((sum, job) => sum + Math.floor(span / (job.everyMinutes * 60_000)), 0);
+      const jobRunsSkipped = 0;
       const heard = [taskUpdates > 0 ? plural(taskUpdates, 'task update') : '', automationReports > 0 ? plural(automationReports, 'automation report') : ''].filter(Boolean);
       const skipped = [checksSkipped > 0 ? plural(checksSkipped, 'check') : '', jobRunsSkipped > 0 ? plural(jobRunsSkipped, 'job run') : ''].filter(Boolean);
       const meanwhile = [heard.join(', '), skipped.length > 0 ? `${skipped.join(' and ')} skipped` : ''].filter(Boolean).join('; ');
@@ -1656,7 +1328,7 @@ export class ManagerEngine {
         change: 'reactivated', since, taskUpdates, automationReports, checksSkipped, jobRunsSkipped, catchUp,
       });
       if (store.state(id).followups.length > 0) this.scheduleFollowup(id);
-      if (catchUp) this.enqueue(id, { kind: 'watch', forced: true });
+      if (catchUp) this.trackTerminalTimer(this.attentionCheck(id, true));
     }
     this.reschedule();
     this.deps.onActivityChange?.(id);
@@ -1671,23 +1343,14 @@ export class ManagerEngine {
   async remove(id: string, ctx: ManagerTelemetryContext = {}): Promise<boolean> {
     const existing = this.deps.store.get(id);
     if (!existing) return false;
-    const runtime = this.runtime(id);
-    runtime.deleted = true;
-    runtime.queue = [];
-    if (runtime.retry) clearTimeout(runtime.retry);
     const followup = this.followupTimers.get(id);
     if (followup) clearTimeout(followup);
     this.followupTimers.delete(id);
     this.watchCodexOwner(id);
-    this.interrupt(runtime);
     this.deps.store.mutate((managers) => managers.filter((manager) => manager.id !== id));
-    this.unrecovered.delete(id);
-    // The whole turn, not just its session: one still in its watch gate or setup writes state after.
-    const pending = runtime.active?.settled;
-    if (pending) await Promise.race([pending, new Promise((resolve) => setTimeout(resolve, STOP_GRACE_MS * 2).unref?.())]);
     this.leases.get(id)?.();
     this.deps.store.removeFiles(id);
-    this.runtimes.delete(id);
+    this.recapTaken.delete(id);
     // A summary still in flight must not bring the row back.
     this.changes.delete(id);
     this.terminalStates.delete(id);
@@ -1798,6 +1461,10 @@ export class ManagerEngine {
   private syncTerminal(manager: Manager): void {
     const id = manager.id;
     if (this.disposed || this.syncingTerminals.has(id)) return;
+    if (!manager.inactive) {
+      this.adoptHeldMessages(manager);
+      this.offerHeld(manager);
+    }
     const claude = this.deps.claudeScreen?.(manager);
     if (claude) {
       this.watchCodexOwner(id);
@@ -1892,7 +1559,8 @@ export class ManagerEngine {
     });
   }
 
-  send(id: string, text: string, attachments: AttachmentInput[] = [], askId?: string, openingTerminal?: string, messageId: string = randomUUID()): boolean {
+  /** No session open: the message is held for the next one (spec 2026-12-08-terminal-only-managers rule 6). */
+  send(id: string, text: string, attachments: AttachmentInput[] = [], askId?: string, messageId: string = randomUUID()): boolean {
     if (!this.deps.store.get(id)) return false;
     const messages = this.deps.store.messages(id);
     // A second answer to one card is a double submit: the first already woke the manager (#2293).
@@ -1913,13 +1581,9 @@ export class ManagerEngine {
       mirrored.answers = userInputAnswers(mirrored.card.ask.questions, text);
       this.settleTerminalQuestion(mirrored);
     } else if (native) {
-      const turn = this.runtime(id).active;
-      const request = turn?.nativeQuestion;
-      if (request?.card.id !== native.id || !turn?.session?.answerNativeQuestion?.(request.requestId, text)) {
-        this.expireNativeQuestion(id, native);
-        return true;
-      }
-      delete turn.nativeQuestion;
+      // Asked by a background turn of an older release: nothing is waiting for its answer.
+      this.expireNativeQuestion(id, native);
+      return true;
     }
     for (const message of answered) {
       const written = this.publish(id, { ...message, askAnswer: text || 'Sent attachments' }, true);
@@ -1937,22 +1601,11 @@ export class ManagerEngine {
     const seq = this.deps.store.nextSeq(id);
     const files = attachments.map((attachment) => this.deps.store.saveAttachment(id, attachment, seq));
     const manager = this.deps.store.get(id)!;
-    // A closed Codex terminal only takes the message while Codex is still this manager's agent; a live one always does.
-    const closedCodex = !manager.runner || manager.runner === 'codex' ? 'registered' as const : undefined;
-    const terminal = !native && eligibleTerminalOwner(manager, this.deps.store.dir(id), closedCodex);
-    const pendingLaunch = openingTerminal ?? pendingTerminalLaunch(messages);
-    const mainId = mainProjectId(manager);
-    const launching = manager.autonomous && !manager.inactive && mainId !== undefined
-      && managerAccessOf(manager, mainId) === 'write' && (openingTerminal || pendingLaunch !== this.strandedCodexGeneration(manager)) ? pendingLaunch : undefined;
     const claude = this.deps.claudeScreen?.(manager);
     if (claude) this.adoptStranded(id, manager, claude.deliveryGeneration);
-    const screens = this.deps.openCodeScreens;
-    const preferCodex = !screens?.get(manager) && (openingTerminal || eligibleTerminalOwner(manager, this.deps.store.dir(id)));
-    const openCode = preferCodex ? undefined : screens?.registered(manager, this.deps.store.dir(id));
-    const savedClaude = !claude && !preferCodex && !screens?.get(manager) && this.deps.reopenScreen ? registeredClaude(manager, this.deps.store.dir(id)) : undefined;
-    const generation = !native && (claude?.deliveryGeneration ?? savedClaude?.generation ?? openCode?.generation ?? (terminal ? terminal.generation : launching));
+    const destination = native ? undefined : this.deliveryTarget(manager, messages);
     this.publish(id, {
-      ...(generation ? { terminalDelivery: { status: 'queued' as const, generation, ...(!claude && openCode ? { threadId: openCode.sessionId } : {}) } } : {}),
+      ...(native ? {} : { terminalDelivery: { status: 'queued' as const, ...(destination ? { generation: destination.generation, ...(destination.threadId ? { threadId: destination.threadId } : {}) } : {}) } }),
       id: messageId,
       seq,
       at: this.iso(),
@@ -1962,39 +1615,40 @@ export class ManagerEngine {
       ...(files.length > 0 ? { attachments: files.map((file) => file.saved) } : {}),
     }, true);
     if (native) return true;
-    if (generation) { if (!claude) this.syncTerminal(manager); return true; }
-    const images: ContentBlock[] = attachments.flatMap((attachment) => (isImageMediaType(attachment.mediaType)
-      ? [{ type: 'image' as const, source: { type: 'base64' as const, media_type: attachment.mediaType, data: attachment.data } }]
-      : []));
-    const item: QueueItem = { kind: 'chat', text, images, paths: files.map((file) => file.path), messageIds: [messageId] };
-    // A message typed while a limit holds carries the one waiting for it, and runs now.
-    const pending = this.deps.store.state(id).resume?.chat;
-    if (pending) {
-      this.clearResume(id, true);
-      item.text = [pending.text, text].filter(Boolean).join('\n\n');
-      item.paths = [...pending.paths, ...item.paths];
-      item.messageIds = [...pending.messageIds, ...item.messageIds];
+    if (destination) {
+      if (!claude) this.syncTerminal(manager);
+      return true;
     }
-    this.enqueue(id, item);
+    this.holdForSession(id, { kind: 'message', text, messageId });
     return true;
   }
 
-  /** Interrupts the running turn. A message queued behind it still runs: it was never stopped. */
+  /** Where a message goes now: the open or registered session's delivery generation. None: it is held. */
+  private deliveryTarget(manager: Manager, messages = this.deps.store.messages(manager.id)): { generation: string; threadId?: string } | undefined {
+    const dir = this.deps.store.dir(manager.id);
+    // A closed Codex terminal only takes the message while Codex is still this manager's agent; a live one always does.
+    const closedCodex = !manager.runner || manager.runner === 'codex' ? 'registered' as const : undefined;
+    const terminal = eligibleTerminalOwner(manager, dir, closedCodex);
+    const pendingLaunch = pendingTerminalLaunch(messages);
+    const mainId = mainProjectId(manager);
+    const launching = manager.autonomous && !manager.inactive && mainId !== undefined
+      && managerAccessOf(manager, mainId) === 'write' && pendingLaunch !== this.strandedCodexGeneration(manager) ? pendingLaunch : undefined;
+    const claude = this.deps.claudeScreen?.(manager);
+    const screens = this.deps.openCodeScreens;
+    const preferCodex = !screens?.get(manager) && eligibleTerminalOwner(manager, dir);
+    const openCode = preferCodex ? undefined : screens?.registered(manager, dir);
+    const savedClaude = !claude && !preferCodex && !screens?.get(manager) && this.deps.reopenScreen ? registeredClaude(manager, dir) : undefined;
+    const generation = claude?.deliveryGeneration ?? savedClaude?.generation ?? openCode?.generation ?? (terminal ? terminal.generation : launching);
+    if (!generation) return undefined;
+    return { generation, ...(!claude && openCode ? { threadId: openCode.sessionId } : {}) };
+  }
+
+  /** Nothing runs in the background any more (spec 2026-12-08-terminal-only-managers): a session stops itself. */
   stop(id: string): boolean {
-    if (!this.deps.store.get(id)) return false;
-    const runtime = this.runtime(id);
-    this.interrupt(runtime);
-    // Also "Don't resume": the limit still holds, but nothing replays when it lifts.
-    this.clearResume(id, true);
-    return true;
+    return this.deps.store.get(id) !== undefined;
   }
 
-  /**
-   * An agent account is signed in again (spec 2026-11-18-inline-account-reconnect): every manager
-   * whose latest chat turn failed on that login re-runs it, once. Watch and job turns wait for
-   * their next tick.
-   */
-  /** Does any manager's latest chat turn wait on this login? */
+  /** Does any manager's latest chat turn, run by an older release, wait on this login? */
   hasAuthFailed(provider: string, profileId: string): boolean {
     return this.deps.store.list().some((manager) => {
       if (manager.inactive) return false;
@@ -2005,10 +1659,8 @@ export class ManagerEngine {
 
   resumeAuthFailed(provider: string, profileId: string): Array<{ managerId: string; title: string }> {
     const resumed: Array<{ managerId: string; title: string }> = [];
-    // A chain row waiting on this login is open again.
-    this.releaseAuthHolds(provider, profileId);
     for (const manager of this.deps.store.list()) {
-      // A replay is a model call: an inactive manager keeps its reconnect card instead.
+      // An inactive manager keeps its reconnect card.
       if (manager.inactive) continue;
       const failed = this.latestAuthFailedChat(manager.id);
       if (!failed?.authFailure || failed.authFailure.provider !== provider || failed.authFailure.profileId !== profileId) continue;
@@ -2022,56 +1674,43 @@ export class ManagerEngine {
     return latest?.kind === 'assistant' && latest.authFailure && !latest.streaming ? latest : undefined;
   }
 
-  /** Drops the card and replays the cut-off chat. Cleared before the enqueue, so a repeat finds nothing. */
+  /** Drops the card; the chat it cut off is held for the session. Cleared first, so a repeat finds nothing. */
   private retryAuthFailedChat(id: string): boolean {
     const { store } = this.deps;
     const failed = this.latestAuthFailedChat(id);
-    if (!failed || this.runtime(id).deleted) return false;
+    if (!failed || !store.get(id)) return false;
     const { authFailure, ...rest } = failed;
     this.publish(id, { ...rest, reconnectedAt: this.iso(), ...(authFailure ? { reconnectedFrom: authFailure } : {}) }, true);
     const retry = store.state(id).authRetry;
     store.updateState(id, (state) => ({ ...state, authRetry: undefined }));
-    // A follow-up's events already moved to the notes: the next chat hears them.
+    // A follow-up's events already moved to the notes.
     if (retry?.messageId !== failed.id) return true;
-    this.enqueue(id, { kind: 'chat', ...retry.chat, images: [] });
+    this.holdChat(id, retry.chat.messageIds, retry.chat.text);
     return true;
   }
 
-  /** Drops the hints; `keepWindow` keeps watches and jobs waiting out the limit. */
-  private clearResume(id: string, keepWindow: boolean): void {
+  /** A chat an older release kept for a background replay: its messages wait for the session instead. */
+  private holdChat(id: string, messageIds: string[], text: string): void {
+    const messages = messageIds.flatMap((messageId) => {
+      const message = this.deps.store.message(id, messageId);
+      return message?.kind === 'user' ? [message] : [];
+    });
+    for (const message of messages) this.holdForSession(id, { kind: 'message', text: message.text, messageId: message.id });
+    if (messages.length === 0 && text) this.holdForSession(id, { kind: 'message', text });
+  }
+
+  /** A chat an older release parked on a usage limit is held, and its "resumes at" hints go. */
+  private holdLegacyChats(id: string): void {
     const { store } = this.deps;
-    const resume = store.state(id).resume;
+    const resume = store.get(id) ? store.state(id).resume : undefined;
     if (!resume) return;
-    store.updateState(id, (state) => ({ ...state, resume: keepWindow ? { at: resume.at, messageIds: [] } : undefined }));
+    store.updateState(id, (state) => ({ ...state, resume: undefined }));
     for (const message of store.messages(id)) {
       if (message.kind !== 'assistant' || !resume.messageIds.includes(message.id) || !message.resumeAt) continue;
       const { resumeAt: _resumeAt, ...rest } = message;
       this.publish(id, rest, true);
     }
-  }
-
-  /** The reset of a usage limit that ended this turn, when the provider named one (spec 2026-08-03-auto-resume-after-usage-limit). */
-  private usageLimit(result: DriveResult, turn: ActiveTurn): Date | undefined {
-    if (!result.error || turn.stopped || turn.timedOut || this.deps.autoResume?.() === false) return undefined;
-    const now = this.now();
-    const quiet = result.commands.length === 0 && result.text.length <= LIMIT_REPLY_MAX;
-    return (parseUsageLimit(result.error, now) ?? (quiet ? parseUsageLimit(result.text, now) : null))?.resetAt;
-  }
-
-  /** Holds every turn until `resetAt`, then replays the chat the limit cut off. */
-  private armResume(id: string, resetAt: Date, messageId: string, chat?: Extract<QueueItem, { kind: 'chat' }>): void {
-    this.deps.store.updateState(id, (state) => {
-      const prior = state.resume;
-      const at = prior && msOf(prior.at) > resetAt.getTime() ? prior.at : resetAt.toISOString();
-      const merged = chat
-        ? {
-            text: [prior?.chat?.text, chat.text].filter(Boolean).join('\n\n'),
-            paths: [...(prior?.chat?.paths ?? []), ...chat.paths],
-            messageIds: [...(prior?.chat?.messageIds ?? []), ...chat.messageIds],
-          }
-        : prior?.chat;
-      return { ...state, resume: { at, messageIds: [...new Set([...(prior?.messageIds ?? []), messageId])], ...(merged ? { chat: merged } : {}) } };
-    });
+    if (resume.chat) this.holdChat(id, resume.chat.messageIds, resume.chat.text);
   }
 
   read(id: string): boolean {
@@ -2087,402 +1726,157 @@ export class ManagerEngine {
     return true;
   }
 
-  /** `Check now`: ignores the key gate, and queues behind a running turn rather than being lost. */
+  /** `Check now`: the attention check at once, whatever its schedule. */
   check(id: string): { ok: true } | ManagerRefusal {
     const manager = this.deps.store.get(id);
     if (!manager) return { error: 'manager not found', status: 404 };
     if (manager.inactive) return { error: MANAGER_INACTIVE, status: 409 };
-    const runtime = this.runtime(id);
-    if (!runtime.queue.some((item) => item.kind === 'watch' && item.forced)) this.enqueue(id, { kind: 'watch', forced: true });
+    this.trackTerminalTimer(this.attentionCheck(id, true));
     return { ok: true };
-  }
-
-  /**
-   * A turn outlives the request that asked for it, so it reads the unscoped value. THE gate of
-   * spec 2026-11-19-manager-deactivate: an inactive manager takes no turn, so it makes no model call.
-   */
-  private enqueue(id: string, item: QueueItem): void {
-    if (this.inactive(id)) return;
-    const runtime = this.runtime(id);
-    runtime.queue.push(item);
-    const active = runtime.active;
-    if (item.kind === 'chat' && active && !active.stopped && !active.yieldToChat) {
-      // Let a short turn finish, then give queued owner messages the existing Stop-and-drain path.
-      active.yieldToChat = setTimeout(() => {
-        if (runtime.active === active) this.interrupt(runtime);
-      }, CHAT_WAIT_MS).unref?.();
-    }
-    this.emitChange(id);
-    outsideRelayScope(() => this.pump(id));
-  }
-
-  /** Chat outranks timers, and everything the user typed meanwhile folds into one turn. */
-  private takeNext(runtime: Runtime): QueueItem | undefined {
-    const chats = runtime.queue.filter((item): item is Extract<QueueItem, { kind: 'chat' }> => item.kind === 'chat');
-    if (chats.length > 0) {
-      runtime.queue = runtime.queue.filter((item) => item.kind !== 'chat');
-      return {
-        kind: 'chat',
-        text: chats.map((item) => item.text).filter(Boolean).join('\n\n'),
-        images: chats.flatMap((item) => item.images),
-        paths: chats.flatMap((item) => item.paths),
-        messageIds: chats.flatMap((item) => item.messageIds),
-      };
-    }
-    return runtime.queue.shift();
   }
 
   activeTurnCount(): number {
     return this.turnsInFlight().length;
   }
 
+  /** Messages held through a release hold or a pending restart go to their sessions now. */
   resumeAfterReleaseHold(): void {
     outsideRelayScope(() => {
-      for (const id of this.runtimes.keys()) this.pump(id);
+      for (const manager of this.deps.store.list()) this.syncTerminal(manager);
     });
   }
 
-  private pump(id: string): void {
-    const runtime = this.runtime(id);
-    if (this.disposed || runtime.deleted || runtime.active || this.nativeChats.has(id) || runtime.queue.length === 0 || this.deps.releaseHoldActive?.()) return;
-    // A pending restart: only what the user just typed starts a turn (and the restart waits for it).
-    if (this.deps.restartGate?.holding && !runtime.queue.some((item) => item.kind === 'chat')) return;
-    // Queued before it was deactivated, by a path that skipped the gate's sweep (a lease retry).
-    if (this.inactive(id)) {
-      runtime.queue = [];
-      return;
-    }
-    const observingTerminal = runtime.queue.every(item => item.kind === 'watch')
-      && !!this.supervisionOwner(this.deps.store.get(id));
-    let release;
-    if (observingTerminal) {
-      // Only a fenced observation uses this independent lock. The interactive owner keeps the manager lease.
-      try { release = takeManagerLease(join(this.deps.store.dir(id), 'terminal', 'watch'), () => this.interrupt(runtime)); }
-      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ELOCKED') throw error; }
-    } else release = this.tryLease(id);
-    if (!release) {
-      // A timed watch is the other cockpit's to fire; a message or a Check now the user asked for here waits.
-      // So does a follow-up: its events wait in state, and only a process holding the lease takes them.
-      runtime.queue = runtime.queue.filter((item) => item.kind === 'chat' || item.kind === 'followup' || (item.kind === 'watch' && item.forced));
-      if (runtime.retry || runtime.queue.length === 0) return;
-      if (runtime.retries >= LEASE_RETRY_LIMIT) {
-        const sent = runtime.queue.some((item) => item.kind === 'chat');
-        const asked = sent || runtime.queue.some((item) => item.kind === 'watch');
-        const followup = runtime.queue.some((item) => item.kind === 'followup');
-        runtime.queue = [];
-        runtime.retries = 0;
-        // The user asked for nothing here: its events wait in state, and it tries again later.
-        if (followup) this.scheduleFollowup(id, FOLLOWUP_LEASE_RETRY_MS);
-        if (asked) this.addNotice(id, `Another cezar on this machine kept this manager busy. ${sent ? 'Send that again.' : 'Check again later.'}`);
-        return;
-      }
-      runtime.retries += 1;
-      runtime.retry = setTimeout(() => {
-        runtime.retry = undefined;
-        this.pump(id);
-      }, LEASE_RETRY_MS);
-      runtime.retry.unref?.();
-      return;
-    }
-    runtime.retries = 0;
-    const item = this.takeNext(runtime);
-    if (!item) {
-      release();
-      return;
-    }
-    // A turn that died with its process holds no lease: a fresh one here finds its reply still streaming.
-    if (!observingTerminal && this.unrecovered.has(id)) this.sweep(id, item.kind === 'chat' || item.kind === 'resume');
-    const turn: ActiveTurn = {
-      observingTerminal,
-      // A follow-up acts like a chat turn, in the chat's session: it may start and steer tasks.
-      kind: item.kind === 'resume' || item.kind === 'followup' ? 'chat' : item.kind,
-      started: false,
-      stopped: false,
-      ...(item.kind === 'chat' && item.images.length > 0 ? { images: item.images } : {}),
-      ...(item.kind === 'chat' ? { messageIds: item.messageIds } : {}),
-    };
-    runtime.active = turn;
-    turn.limit = setTimeout(() => {
-      turn.timedOut = true;
-      if (runtime.active === turn) this.interrupt(runtime);
-    }, this.deps.turnLimitMs ?? TURN_LIMIT_MS);
-    turn.limit.unref?.();
-    const running = this.runTurn(id, item, turn)
-      .catch((error) => console.warn(`[cezar] manager ${id}: ${error instanceof Error ? error.message : String(error)}`))
-      .finally(() => {
-        if (turn.stopTimer) clearTimeout(turn.stopTimer);
-        clearTimeout(turn.yieldToChat);
-        clearTimeout(turn.limit);
-        release();
-        if (runtime.active === turn) runtime.active = undefined;
-        this.settling.delete(running);
-        if (runtime.deleted) return;
-        this.emitChange(id);
-        this.pump(id);
-        this.reschedule();
-      });
-    turn.settled = running;
-    this.settling.add(running);
-  }
+  // ---- work held for the session (spec 2026-12-08-terminal-only-managers § Holding work for the session) ----
 
-  // ---- one turn ----------------------------------------------------------------------------
-
-  private async runTurn(id: string, item: QueueItem, turn: ActiveTurn): Promise<void> {
-    const manager = this.deps.store.get(id);
-    if (!manager) return;
+  /** Holds one item, once per ledger or message, then offers it to a session that is open. */
+  holdForSession(managerId: string, item: Omit<HeldItem, 'id' | 'at'>): void {
     const { store } = this.deps;
-    if (item.kind === 'resume') {
-      const resume = store.state(id).resume;
-      if (!resume || msOf(resume.at) > this.now()) return;
-      this.clearResume(id, false);
-      if (!resume.chat) return;
-      // Pasted images are not kept as blocks; their saved paths still reach the prompt.
-      item = { kind: 'chat', ...resume.chat, images: [] };
-      turn.messageIds = item.messageIds;
-    }
-    if (item.kind === 'watch') {
-      if (turn.observingTerminal && !item.forced && this.checkDueAt(manager, store.state(id)) > this.now()) return;
-      // Stamped first: a snapshot that throws must wait for the next tick, not retry in a loop.
-      store.updateState(id, (state) => ({ ...state, lastCheckAt: this.iso() }));
-      const snapshot = await this.snapshot(id);
-      // Deleted meanwhile: writing the gate's state would bring the directory back.
-      if (!snapshot || !store.get(id)) return;
-      this.collapseDuplicateCards(id);
-      await this.dismissStaleMerges(id, snapshot);
-      await this.dismissStaleEnables(id, snapshot);
-      const { fresh, kept } = gateAttention(snapshot, store.state(id).reported);
-      if (!turn.observingTerminal) this.pushWaitingTasks(id, fresh);
-      // Keys a failed turn could not report stay fresh, so none left means the failure is over.
-      store.updateState(id, (state) => ({ ...state, reported: kept, ...(fresh.length === 0 ? { watchFailures: 0 } : {}) }));
-      // The brake that makes a 15-minute default affordable: a quiet repository costs nothing.
-      if (fresh.length === 0 && !item.forced) {
-        this.emitChange(id);
-        return;
-      }
-      await this.watchTurn(id, manager, snapshot, fresh, item.forced, turn);
-      return;
-    }
-    if (item.kind === 'chat') {
-      // Only the session the user talks to needs them, and only a turn that landed has heard them.
-      // Task events still owed a follow-up ride along: the user asking first answers them too.
-      const { notes, followups: pending } = store.state(id);
-      const followups = pending.slice(0, FOLLOWUP_BATCH_SIZE);
-      turn.sourceTasks = [...item.messageIds.flatMap((messageId) => store.message(id, messageId)?.sourceTasks ?? []), ...taskSources([item.text, ...notes, ...followups.map((entry) => entry.line)].join('\n'))];
-      const heard = (await this.visibleTurn(id, manager, chatPrompt(item.text, notes, item.paths, item.messageIds, followups.map((entry) => entry.line), this.openCards(id, turn)), 'chat', turn, undefined, item)) === 'heard';
-      if (heard) this.consumeNotes(id, notes, followups);
-      return;
-    }
-    if (item.kind === 'followup') {
-      const { notes, followups: pending, resume } = store.state(id);
-      const followups = pending.slice(0, FOLLOWUP_BATCH_SIZE);
-      // Nothing left (a chat took them up), or a usage limit holds: `tick` brings it back after.
-      if (followups.length === 0 || (resume && msOf(resume.at) > this.now())) return;
-      turn.sourceTasks = taskSources(followups.map((entry) => entry.line).join('\n'));
-      const outcome = await this.visibleTurn(id, manager, followupPrompt(followups.map((entry) => entry.line), notes, this.openCards(id, turn)), 'chat', turn);
-      if (outcome === 'heard') this.consumeNotes(id, notes, followups);
-      // Failed: no retry that could bill in a loop; the next chat hears them instead.
-      else if (outcome === 'failed' && store.get(id) && !this.disposed) {
-        store.updateState(id, (state) => ({
-          ...state,
-          // Only the status line: notes reach every later prompt unfenced, the task's words must not.
-          notes: [...state.notes, ...followups.map((entry) => followupHeadline(entry.line))].slice(-20),
-          followups: withoutHeard(state.followups, followups),
-        }));
-        if (store.state(id).followups.length > 0) this.scheduleFollowup(id);
-      }
-      return;
-    }
-    if (item.jobId === FACTORY_REPORT_JOB) {
-      await this.runFactoryReport(id);
-      return;
-    }
-    const job = manager.jobs.find(candidate => candidate.id === item.jobId);
-    if (!job?.enabled || jobDueAt(manager, job) > this.now() || store.state(id).terminalWake?.job?.id === job.id) return;
-    const lastRunAt = this.iso();
-    store.update(id, current => ({
-      ...current, jobs: current.jobs.map(candidate => candidate.id === job.id ? { ...candidate, lastRunAt } : candidate),
-    }));
-    turn.sourceTasks = taskSources(job.prompt);
-    const outcome = await this.visibleTurn(id, manager, jobPrompt(job.name, job.prompt, this.openCards(id)), 'job', turn, job.name);
-    // Due again, so it runs as soon as the limit lifts.
-    if (outcome === 'limited') {
-      store.update(id, (current) => ({
-        ...current,
-        jobs: current.jobs.map((candidate) => (candidate.id === job.id ? { ...candidate, lastRunAt: job.lastRunAt } : candidate)),
-      }));
-    }
+    const manager = store.get(managerId);
+    if (!manager || this.disposed) return;
+    const at = this.iso();
+    store.updateState(managerId, (state) => {
+      const held = state.held ?? [];
+      if ((item.ledger !== undefined && held.some((other) => other.ledger === item.ledger))
+        || (item.messageId !== undefined && held.some((other) => other.messageId === item.messageId))) return state;
+      return { ...state, held: [...held, { ...item, id: randomUUID(), at }] };
+    });
+    this.emitChange(managerId);
+    this.syncTerminal(manager);
   }
 
-  /** The factory publishes this artifact itself, including while a native terminal holds the manager lease. */
-  private async runFactoryReport(id: string): Promise<void> {
+  /** What a fresh session's recap carries. The items stay held until `acknowledgeHeld`; no wake repeats them. */
+  takeHeld(managerId: string): HeldItem[] {
     const { store } = this.deps;
-    const claim = await withLifecycleFileLock(join(store.dir(id), 'terminal', 'delivery.lock'), async () => {
-      const manager = store.get(id);
-      const job = manager?.jobs.find(candidate => candidate.id === FACTORY_REPORT_JOB);
-      if (!manager || manager.inactive || !job?.enabled || jobDueAt(manager, job) > this.now()
-        || this.disposed || this.deps.releaseHoldActive?.() || this.deps.restartGate?.holding) return;
-      const runAt = this.iso();
-      store.update(id, current => ({ ...current, jobs: current.jobs.map(candidate =>
-        candidate.id === job.id ? { ...candidate, lastRunAt: runAt } : candidate) }));
-      const projectId = mainProjectId(manager);
-      return projectId ? { projectId, jobName: job.name, runAt } : undefined;
-    }).catch(error => {
-      if (!(error instanceof LifecycleConflictError)) throw error;
-      return undefined;
-    });
-    if (!claim || !this.deps.factoryWeeklyReport) return;
-    const { projectId, runAt, jobName } = claim;
-    const source = (await this.deps.projects().catch(() => [])).find(project => project.id === projectId && project.available);
-    if (!source) return;
-    const report = await this.deps.factoryWeeklyReport(source, new Date(runAt)).catch(() => undefined);
-    this.postDirect(id, {
-      messageId: `${FACTORY_REPORT_JOB}:${runAt}`, turn: 'job', attentionKeys: [], fields: { jobName },
-      text: report ? `${report.text}\n\n[Weekly factory report](/api/v1/p/${encodeURIComponent(projectId)}/factory/reports/${report.name})`
-        : 'The weekly factory report could not be written.',
-    });
+    if (!store.get(managerId)) return [];
+    const state = store.state(managerId);
+    const staged = new Set(state.terminalWake?.held ?? []);
+    const taken = this.recapTaken.get(managerId) ?? new Set<string>();
+    const items = (state.held ?? []).filter((item) => !staged.has(item.id) && !taken.has(item.id) && !this.adopted(managerId, item));
+    if (items.length > 0) this.recapTaken.set(managerId, new Set([...taken, ...items.map((item) => item.id)]));
+    return items;
   }
 
-  /** Drops exactly what a turn heard: anything that arrived during it stays for the next. */
-  private consumeNotes(id: string, notes: string[], followups: PendingFollowup[]): void {
-    if (notes.length === 0 && followups.length === 0) return;
-    this.deps.store.updateState(id, (state) => ({
+  /** The session confirmed these items: they leave, with the task events and messages they stand for. */
+  acknowledgeHeld(managerId: string, ids: string[]): void {
+    const { store } = this.deps;
+    const done = new Set(ids);
+    const taken = this.recapTaken.get(managerId);
+    for (const id of ids) taken?.delete(id);
+    if (!store.get(managerId)) return;
+    const acknowledged = (store.state(managerId).held ?? []).filter((item) => done.has(item.id));
+    if (acknowledged.length === 0) return;
+    const ledgers = new Set(acknowledged.flatMap((item) => (item.kind === 'followup' && item.ledger ? [item.ledger] : [])));
+    store.updateState(managerId, (state) => ({
       ...state,
-      notes: state.notes.slice(notes.length),
-      followups: withoutHeard(state.followups, followups),
+      held: state.held?.filter((item) => !done.has(item.id)),
+      followups: state.followups.filter((entry) => !ledgers.has(entry.ledger)),
     }));
-    if (this.deps.store.state(id).followups.length > 0) this.scheduleFollowup(id);
+    for (const item of acknowledged) {
+      const message = item.messageId ? store.message(managerId, item.messageId) : undefined;
+      if (message?.kind === 'user' && message.terminalDelivery?.status !== 'delivered') {
+        this.publish(managerId, { ...message, terminalDelivery: { ...message.terminalDelivery, status: 'delivered' } }, true);
+      }
+    }
+    this.emitChange(managerId);
+  }
+
+  /** A held message the session's own delivery already carries. */
+  private adopted(id: string, item: HeldItem): boolean {
+    if (item.kind !== 'message' || !item.messageId) return false;
+    const message = this.deps.store.message(id, item.messageId);
+    return message?.kind === 'user' && message.terminalDelivery?.generation !== undefined;
+  }
+
+  /** Each task event owed to the session is one held `followup` item; an event pruned meanwhile leaves with it. */
+  private holdFollowups(id: string): void {
+    const { store } = this.deps;
+    const manager = store.get(id);
+    if (!manager) return;
+    const state = store.state(id);
+    const owed = new Set(state.followups.map((entry) => entry.ledger));
+    const held = state.held ?? [];
+    const stale = new Set(held.filter((item) => item.kind === 'followup' && item.ledger !== undefined && !owed.has(item.ledger)).map((item) => item.id));
+    const missing = manager.followUp === false ? [] : state.followups.filter((entry) => !held.some((item) => item.ledger === entry.ledger));
+    if (stale.size === 0 && missing.length === 0) return;
+    const at = this.iso();
+    store.updateState(id, (current) => {
+      const kept = (current.held ?? []).filter((item) => !stale.has(item.id));
+      const fresh = missing.filter((entry) => !kept.some((item) => item.ledger === entry.ledger))
+        .map((entry) => ({ id: randomUUID(), at, kind: 'followup' as const, text: entry.line, ledger: entry.ledger }));
+      return { ...current, held: [...kept, ...fresh] };
+    });
+    this.emitChange(id);
+  }
+
+  /** A message sent while no session was open joins the session's own delivery once one is there. */
+  private adoptHeldMessages(manager: Manager): void {
+    const { store } = this.deps;
+    const id = manager.id;
+    const waiting = (store.state(id).held ?? []).filter((item) => item.kind === 'message' && item.messageId !== undefined);
+    if (waiting.length === 0) return;
+    const taken = this.recapTaken.get(id);
+    const settled = new Set<string>();
+    let target: { generation: string; threadId?: string } | undefined | null = null;
+    for (const item of waiting) {
+      const message = store.message(id, item.messageId!);
+      if (message?.kind !== 'user') {
+        settled.add(item.id);
+        continue;
+      }
+      const delivery = message.terminalDelivery;
+      if (delivery?.generation !== undefined) {
+        // The session took it: the held item is done.
+        if (delivery.status === 'accepted' || delivery.status === 'delivered') settled.add(item.id);
+        continue;
+      }
+      if ((delivery && delivery.status !== 'queued') || taken?.has(item.id)) continue;
+      if (target === null) target = this.deliveryTarget(manager);
+      if (!target) break;
+      this.publish(id, { ...message, terminalDelivery: { status: 'queued', generation: target.generation, ...(target.threadId ? { threadId: target.threadId } : {}) } }, true);
+    }
+    if (settled.size === 0) return;
+    store.updateState(id, (state) => ({ ...state, held: state.held?.filter((item) => !settled.has(item.id)) }));
+    this.emitChange(id);
+  }
+
+  /** Everything held but messages, as one wake's batch. */
+  private stageable(manager: Manager): HeldItem[] {
+    const taken = this.recapTaken.get(manager.id);
+    return (this.deps.store.state(manager.id).held ?? []).filter((item) => (item.kind !== 'message' || item.messageId === undefined)
+      && !taken?.has(item.id) && (item.kind !== 'followup' || manager.followUp !== false));
+  }
+
+  /** A session that is there gets the held work as one wake; its acknowledgement removes the items. */
+  private offerHeld(manager: Manager): void {
+    const id = manager.id;
+    if (this.disposed || this.stagingWakes.has(id) || this.deps.store.state(id).terminalWake || this.stageable(manager).length === 0) return;
+    if (!this.supervisionOwner(manager)) return;
+    this.stagingWakes.add(id);
+    this.trackTerminalTimer(this.stageTerminalWake(id).finally(() => this.stagingWakes.delete(id)));
   }
 
   private addNote(id: string, note: string): void {
     this.deps.store.updateState(id, (state) => ({ ...state, notes: [...state.notes, note].slice(-20) }));
-  }
-
-  /** `heard` when the agent really took the turn. */
-  private async visibleTurn(
-    id: string,
-    manager: Manager,
-    prompt: string,
-    kind: ManagerTurnKind,
-    turn: ActiveTurn,
-    jobName?: string,
-    chat?: Extract<QueueItem, { kind: 'chat' }>,
-  ): Promise<TurnOutcome> {
-    const { store } = this.deps;
-    // Before the reply's slot: a switch notice reads above the answer it explains.
-    const plan = await this.chainPlan(id, manager);
-    let base = {
-      sourceTasks: turn.sourceTasks ?? [], id: randomUUID(), seq: store.nextSeq(id), at: this.iso(), kind: 'assistant' as const, turn: kind,
-      ...(jobName ? { jobName } : {}),
-      ...(plan ? { agent: plan.infos[plan.row.slot]!.ref } : {}),
-    };
-    let sent = this.publish(id, { ...base, text: '', streaming: true, commands: [] }, true);
-    let keyframe = 0;
-    let throttle: NodeJS.Timeout | undefined;
-    let read: Progress = () => ({ text: '', commands: [] });
-    const flush = () => {
-      throttle = undefined;
-      const latest = read();
-      // Output stays for the final frame: every open tab parses these ten times a second. A task
-      // start keeps its line, so the card appears while the turn is still running.
-      const commands = latest.commands.map((command) => {
-        if (/\btask create\b/.test(command.summary)) return command;
-        const { output: _output, ...rest } = command;
-        return rest;
-      });
-      const text = judged(latest.text).text.replace(STREAMING_ASK, '').trim();
-      // Diffed after redaction: a secret completing mid-stream rewrites the prefix, a full frame.
-      const live = store.setLiveMessage(id, { ...base, text, commands, streaming: true });
-      if (live.kind !== 'assistant' || sent.kind !== 'assistant') return;
-      const before = sent;
-      sent = live;
-      if (!live.text.startsWith(before.text) || live.text.length >= Math.max(keyframe * 2, KEYFRAME_FLOOR)) {
-        keyframe = live.text.length;
-        this.deps.emit('manager-message', { managerId: id, message: live });
-        return;
-      }
-      const sameCommands = JSON.stringify(before.commands) === JSON.stringify(live.commands);
-      if (sameCommands && live.text.length === before.text.length) return;
-      this.deps.emit('manager-delta', {
-        managerId: id,
-        messageId: base.id,
-        offset: before.text.length,
-        append: live.text.slice(before.text.length),
-        ...(sameCommands ? {} : { commands: live.commands }),
-      });
-    };
-    const startedAt = this.now();
-    turn.ledgerMessageId = base.id;
-    const chain = await this.driveChain(id, manager, plan, prompt, turn, (progress) => {
-      read = progress;
-      if (!throttle) {
-        throttle = setTimeout(flush, STREAM_THROTTLE_MS);
-        throttle.unref?.();
-      }
-    }, {
-      // The reply a limit cut off stays, marked; the backup answers in a new one below the notice.
-      cutOff: (partial, ref) => {
-        if (throttle) clearTimeout(throttle);
-        throttle = undefined;
-        read = () => ({ text: '', commands: [] });
-        const text = judged(partial.text.replace(QUIET_LINE, '').trim()).text;
-        // The CLI's own limit or login line, echoed as the reply, is what the notice already says.
-        const echo = partial.commands.length === 0 && classifyManagerFailure(text) !== 'unknown';
-        if ((!text || echo) && partial.commands.length === 0) return;
-        this.publish(id, { ...base, agent: ref, text, streaming: false, commands: partial.commands, cutOff: true }, true);
-        base = { ...base, id: randomUUID() };
-      },
-      resumed: () => {
-        base = { ...base, seq: store.nextSeq(id), at: this.iso() };
-        keyframe = 0;
-        turn.ledgerMessageId = base.id;
-        sent = this.publish(id, { ...base, text: '', streaming: true, commands: [] }, true);
-      },
-    }).catch((error: unknown) => ({ result: turnFailure(error), ran: manager } as ChainOutcome));
-    const result = chain.result;
-    if (chain.ref) base = { ...base, agent: chain.ref };
-    this.reportTurn(chain.ran, turn, startedAt, result);
-    if (throttle) clearTimeout(throttle);
-    if (!store.get(id)) return 'failed';
-    this.addCost(id, result.costUsd);
-    const resetAt = chain.exhaustedUntil ?? this.usageLimit(result, turn);
-    const cause = result.error ? failureCause(result.error, result.text) : undefined;
-    const failed = cause && !turn.stopped && !resetAt ? this.recordFailure(id, kind, cause, result.runner) : undefined;
-    // A rejected login renders the reconnect card, and a reconnect of that account re-runs the chat.
-    const authFailure = failed && !turn.timedOut && classifyManagerFailure(cause!) === 'auth'
-      ? { provider: result.runner ?? await this.runnerOf(chain.ran), profileId: chain.ran.agentProfile ?? DEFAULT_AGENT_ACCOUNT_ID }
-      : undefined;
-    if (kind === 'chat' && chat) {
-      store.updateState(id, (state) => ({
-        ...state,
-        authRetry: authFailure ? { messageId: base.id, chat: { text: chat.text, paths: chat.paths, messageIds: chat.messageIds } } : undefined,
-      }));
-    }
-    // The CLI's own error line, echoed as the reply, is the cause the human line replaces.
-    const reply = failed && result.text.trim() === cause?.trim() ? '' : result.text;
-    const judgement = judged(reply.replace(QUIET_LINE, '').trim());
-    const final = this.publish(id, {
-      ...base,
-      text: judgement.text,
-      sourceTasks: taskSources(judgement.text).length ? taskSources(judgement.text) : turn.sourceTasks,
-      ...judgedFields(judgement),
-      streaming: false,
-      commands: result.commands,
-      ...(turn.timedOut ? { error: TURN_LIMIT_ERROR } : turn.stopped ? { stopped: true } : {}),
-      ...(resetAt ? { resumeAt: resetAt.toISOString() } : failed ? { error: failed } : {}),
-      ...(authFailure ? { authFailure } : {}),
-      ...(this.deps.costVisible() && result.costUsd > 0 ? { costUsd: result.costUsd } : {}),
-    }, true);
-    this.settleAsks(id, final, judgement.closes);
-    if (resetAt) {
-      this.armResume(id, resetAt, base.id, chat);
-      return 'limited';
-    }
-    const body = alertBody(judgement);
-    if (body) this.alert(id, base, body, judgement.important ? 'message' : 'question');
-    const heard = !result.error && !turn.stopped;
-    // A turn that got through proves the limit lifted (or the account changed).
-    if (heard && kind === 'chat') this.clearResume(id, false);
-    return heard ? 'heard' : 'failed';
   }
 
   /**
@@ -2773,27 +2167,10 @@ export class ManagerEngine {
   }
 
   /** A chat resuming a session that already saw these cards gets their ids; `drive` restores the list for a fresh one. */
-  private openCards(id: string, turn?: ActiveTurn): string {
-    const { store } = this.deps;
-    const cards = store.messages(id).filter(openAsk);
-    const full = openCardsBlock(cards, this.now());
-    if (turn?.kind !== 'chat') return full;
-    const meta = store.state(id).sessions.chat;
-    const digest = openCardsDigest(cards);
-    const ids = this.resumes('chat', meta) && meta?.cardsDigest === digest ? openCardsUnchanged(cards) : '';
-    turn.cards = { digest, full, ...(ids ? { ids } : {}) };
-    return ids || full;
+  private openCards(id: string): string {
+    return openCardsBlock(this.deps.store.messages(id).filter(openAsk), this.now());
   }
 
-  /** Waiting tasks' open questions, so a relayed card can name the one it copies (`about.ask`). */
-  private async taskQuestions(manager: Manager): Promise<Array<{ task: string; ask: string }>> {
-    return (await this.sources(manager)).filter((source) => source.available).flatMap((source) => source.runs()
-      .filter((run) => !run.archived && (run.status === 'waiting' || run.awaitingAnswerSince !== undefined))
-      .flatMap((run) => {
-        const ask = openTaskAskId(run);
-        return ask ? [{ task: `${source.id}/${run.id}`, ask }] : [];
-      }));
-  }
 
   /** A turn's reply: its `CEZ:ASK-CLOSE` lines first, then a new card replaces the ones it re-asks. */
   private settleAsks(id: string, written: ManagerMessage, closes: AskCloseMarker[]): void {
@@ -3172,26 +2549,23 @@ export class ManagerEngine {
     if (!store.state(id).followups.some(obsolete)) return;
     store.updateState(id, state => {
       const removed = state.followups.filter(obsolete);
+      const ledgers = new Set(removed.map(entry => entry.ledger));
       const wake = state.terminalWake;
       const rebuild = wake?.status === 'queued' && removed.some(entry => wake.ledgers.includes(entry.ledger));
-      return { ...state, followups: withoutHeard(state.followups, removed), terminalWake: rebuild ? undefined : wake };
+      return { ...state, followups: withoutHeard(state.followups, removed), terminalWake: rebuild ? undefined : wake,
+        held: state.held?.filter(item => item.kind !== 'followup' || item.ledger === undefined || !ledgers.has(item.ledger)) };
     });
   }
 
-  /** Coalesced: a burst of events, or a tree settling, is one turn. The queue keeps it behind a chat. */
+  /** Coalesced: a burst of events, or a tree settling, is held as one batch for the session. */
   private scheduleFollowup(id: string, delay = FOLLOWUP_COALESCE_MS): void {
     if (this.disposed || this.inactive(id) || this.followupTimers.has(id)) return;
     const timer = setTimeout(() => {
       this.followupTimers.delete(id);
-      const runtime = this.runtime(id);
-      if (runtime.deleted || !this.deps.store.get(id) || runtime.queue.some((item) => item.kind === 'followup')) return;
-      const manager = this.deps.store.get(id)!;
-      const owner = this.supervisionOwner(manager);
-      if (owner) {
-        this.trackTerminalTimer(this.stageTerminalWake(id, 'followup'));
-        return;
-      }
-      this.enqueue(id, { kind: 'followup' });
+      const manager = this.deps.store.get(id);
+      if (!manager || this.disposed) return;
+      this.holdFollowups(id);
+      this.syncTerminal(manager);
     }, delay);
     timer.unref?.();
     this.followupTimers.set(id, timer);
@@ -3204,35 +2578,31 @@ export class ManagerEngine {
     }).finally(() => this.settling.delete(work));
   }
 
-  /** Recheck the schedule under the delivery lock so two cockpits assign one native input ID. */
-  private async stageTerminalWake(id: string, kind: 'job' | 'followup'): Promise<void> {
+  /** Under the delivery lock, so two cockpits assign one native input ID to one batch. */
+  private async stageTerminalWake(id: string): Promise<void> {
     const { store } = this.deps;
+    let staged = false;
     await withLifecycleFileLock(join(store.dir(id), 'terminal', 'delivery.lock'), async () => {
       const manager = store.get(id);
       const owner = this.supervisionOwner(manager);
-      if (this.disposed || !manager || !owner) return;
+      if (this.disposed || !manager || manager.inactive || !owner) return;
       const state = store.state(id);
-      if (state.resume && msOf(state.resume.at) > this.now()) return;
       if (state.terminalWake && (state.terminalWake.status !== 'queued' || terminalWakeEnabled(manager, state.terminalWake))) return;
-      const base = { id: randomUUID(), generation: owner.generation, status: 'queued' as const, ...('sessionId' in owner ? { threadId: owner.sessionId } : {}) };
-      if (kind === 'job') {
-        const job = manager.jobs.filter(candidate => candidate.id !== FACTORY_REPORT_JOB && candidate.enabled
-          && jobDueAt(manager, candidate) <= this.now()).sort((a, b) => jobDueAt(manager, a) - jobDueAt(manager, b))[0];
-        if (!job) return;
-        store.updateState(id, current => ({ ...current, terminalWake: {
-          ...base, ledgers: [], job: { id: job.id, name: job.name, runAt: this.iso() },
-          text: jobPrompt(job.name, job.prompt, this.openCards(id)),
-        } }));
-      } else {
-        if (manager.followUp === false || !state.followups.length) return;
-        const batch = state.followups.slice(0, FOLLOWUP_BATCH_SIZE);
-        store.updateState(id, current => ({ ...current, terminalWake: {
-          ...base, ledgers: batch.map(entry => entry.ledger), text: followupPrompt(batch.map(entry => entry.line), [], this.openCards(id)),
-        } }));
-      }
+      const batch = this.stageable(manager).slice(0, FOLLOWUP_BATCH_SIZE);
+      if (batch.length === 0) return;
+      store.updateState(id, (current) => ({ ...current, terminalWake: {
+        id: randomUUID(), generation: owner.generation, status: 'queued',
+        ...('sessionId' in owner ? { threadId: owner.sessionId } : {}),
+        ledgers: batch.flatMap((item) => (item.kind === 'followup' && item.ledger ? [item.ledger] : [])),
+        held: batch.map((item) => item.id),
+        text: heldWakePrompt(batch, this.openCards(id)),
+      } }));
+      staged = true;
     });
     const manager = store.get(id);
-    if (manager) this.syncTerminal(manager);
+    if (!staged || !manager) return;
+    if (this.syncingTerminals.has(id)) this.pendingTerminalChanges.add(id);
+    else this.syncTerminal(manager);
   }
 
   /** Delayed, then skipped if the chat was read meanwhile: an open tab needs no interruption. */
@@ -3264,555 +2634,7 @@ export class ManagerEngine {
     pushSignal(id, 'task');
   }
 
-  private async watchTurn(
-    id: string,
-    manager: Manager,
-    snapshot: ManagerSnapshot,
-    fresh: ManagerSnapshot['attention'],
-    forced: boolean,
-    turn: ActiveTurn,
-  ): Promise<void> {
-    const { store } = this.deps;
-    const attention = watchAttention(snapshot, fresh);
-    turn.sourceTasks = attention.newItems.flatMap((item) => item.runId ? [{ projectId: item.projectId, runId: item.runId }] : []);
-    const startedAt = this.now();
-    const plan = await this.chainPlan(id, manager);
-    const chain = await this.driveChain(id, manager, plan, watchPrompt(snapshot, fresh, this.openCards(id), await this.taskQuestions(manager), manager.instructions, attention), turn, () => undefined)
-      .catch((error: unknown) => ({ result: turnFailure(error), ran: manager } as ChainOutcome));
-    const result = chain.result;
-    const agent = chain.ref ? { agent: chain.ref } : {};
-    this.reportTurn(chain.ran, turn, startedAt, result);
-    if (!store.get(id)) return;
-    this.addCost(id, result.costUsd);
-    // A user's Stop leaves the keys fresh for the next check; a hung backend is a failure the chat shows.
-    if (turn.stopped && !turn.timedOut) return;
-    const error = turn.timedOut ? TURN_LIMIT_ERROR : result.error;
-    const lastMessage = store.messages(id).at(-1);
-    const resetAt = chain.exhaustedUntil ?? this.usageLimit(result, turn);
-    if (resetAt) {
-      // Not a failure: no backoff, and its keys stay fresh for the check after the reset.
-      const repeat = lastMessage?.kind === 'assistant' && lastMessage.turn === 'watch' && lastMessage.resumeAt ? lastMessage : undefined;
-      const messageId = repeat?.id ?? randomUUID();
-      this.publish(id, {
-        id: messageId,
-        seq: repeat?.seq ?? store.nextSeq(id),
-        at: this.iso(),
-        kind: 'assistant',
-        turn: 'watch',
-        text: result.commands.length === 0 ? result.text.trim() : '',
-        streaming: false,
-        commands: [],
-        ...agent,
-        resumeAt: resetAt.toISOString(),
-      }, true);
-      this.armResume(id, resetAt, messageId);
-      return;
-    }
-    if (error) {
-      // Nobody asked for this turn: the cause goes to diagnostics, and the chat hears only of a streak.
-      const advice = turn.timedOut ? TURN_LIMIT_ERROR : this.recordFailure(id, 'watch', failureCause(error, result.text), result.runner);
-      const failures = store.updateState(id, (state) => ({ ...state, watchFailures: state.watchFailures + 1 })).watchFailures;
-      if (failures < WATCH_NOTICE_AFTER) return;
-      const text = `Background checks keep failing. ${advice}`;
-      // One line for the whole streak: a dead login must not add a message every check.
-      const noticeId = store.state(id).watchNoticeId;
-      const repeat = lastMessage?.kind === 'notice' && lastMessage.id === noticeId ? lastMessage : undefined;
-      if (repeat?.text === text) return;
-      const notice = { id: repeat?.id ?? randomUUID(), seq: repeat?.seq ?? store.nextSeq(id), at: this.iso(), kind: 'notice' as const, text };
-      this.publish(id, notice, true);
-      store.updateState(id, (state) => ({ ...state, watchNoticeId: notice.id }));
-      return;
-    }
-    const reportedAt = this.iso();
-    store.updateState(id, (state) => ({
-      ...state,
-      watchFailures: 0,
-      watchNoticeId: undefined,
-      reported: { ...state.reported, ...Object.fromEntries(attention.newItems.map((item) => [item.key, reportedAt])) },
-    }));
-    // A quiet check may still withdraw its own cards.
-    const closes = parseAskCloseMarkers(result.text);
-    const raw = stripAskCloseMarkers(result.text).trim();
-    if (!raw || QUIET_LINE.test(raw)) {
-      this.closeMarked(id, closes);
-      if (forced) this.addNotice(id, 'Checked: nothing needs you right now.');
-      return;
-    }
-    const judgement = judged(raw);
-    const written = this.publish(id, {
-      id: randomUUID(),
-      seq: store.nextSeq(id),
-      at: this.iso(),
-      kind: 'assistant',
-      turn: 'watch',
-      text: judgement.text,
-      sourceTasks: taskSources(judgement.text).length ? taskSources(judgement.text) : turn.sourceTasks,
-      ...judgedFields(judgement),
-      streaming: false,
-      commands: result.commands,
-      ...agent,
-      ...(this.deps.costVisible() && result.costUsd > 0 ? { costUsd: result.costUsd } : {}),
-    }, true);
-    this.settleAsks(id, written, closes);
-    if (turn.observingTerminal && fresh.length && !this.inactive(id) && store.get(id)?.followUp !== false) {
-      const observation = { ledger: 'watch:' + written.id, line: 'A read-only project check reported: ' + judgement.text };
-      store.updateState(id, state => ({ ...state, followups: [...state.followups, observation] }));
-      this.scheduleFollowup(id);
-      return;
-    }
-    const body = alertBody(judgement);
-    if (body) this.alert(id, written, body, judgement.important ? 'message' : 'question');
-  }
-
-  /** `manager_turn_completed`, and the turn's duration as a timing (stopped turns time nothing). */
-  private reportTurn(manager: Manager, turn: ActiveTurn, startedAt: number, result: DriveResult): void {
-    const { telemetry } = this.deps;
-    if (!telemetry) return;
-    const trigger = MANAGER_TURN_TRIGGER[turn.kind];
-    const outcome = turn.timedOut || (result.error && !turn.stopped) ? 'error' : turn.stopped ? 'stopped' : 'ok';
-    telemetry.track('manager_turn_completed', `${trigger}:${outcome}`);
-    if (outcome === 'stopped') return;
-    telemetry.timing('manager_turn', this.now() - startedAt, {
-      operation: trigger,
-      target: manager.runner !== undefined && isRunnerId(manager.runner) ? manager.runner : 'default',
-      outcome: turn.timedOut ? 'timeout' : outcome === 'error' ? 'error' : 'ok',
-    });
-  }
-
-  /** Keeps a failed turn's real cause in the cockpit log and the manager's state; returns the line a user may see. */
-  private recordFailure(id: string, turn: ManagerTurnKind, cause: string, runner: RunnerId | undefined): string {
-    const kind: ManagerFailureKind = classifyManagerFailure(cause);
-    console.warn(`[cezar] manager ${id}: ${turn} turn failed (${kind}): ${cause}`);
-    this.deps.store.updateState(id, (state) => ({ ...state, lastFailure: { at: this.iso(), turn, kind, cause: cause.slice(0, OUTPUT_LIMIT) } }));
-    return managerFailureMessage(kind, cause, runner, kind === 'usage-limit' ? parseUsageLimit(cause, this.now())?.resetAt : undefined);
-  }
-
-  /** Logged for the settings menu, where the user can allow the pattern when it is read-only. */
-  private recordBashDenial(id: string, command: string): void {
-    const manager = this.deps.store.get(id);
-    if (!manager) return;
-    const verdict = isManagerBashAllowed(command, manager.bashAllow);
-    const reason = verdict.ok ? 'Claude Code refused it' : verdict.reason;
-    const text = command.trim().slice(0, DENIAL_COMMAND_LIMIT);
-    this.deps.store.updateState(id, (state) => {
-      const previous = state.bashDenials.find((denial) => denial.command === text);
-      const rest = state.bashDenials.filter((denial) => denial.command !== text);
-      return { ...state, bashDenials: [{ command: text, reason, at: this.iso(), count: (previous?.count ?? 0) + 1 }, ...rest].slice(0, DENIALS_KEPT) };
-    });
-  }
-
-  private addCost(id: string, usd: number): void {
-    if (usd > 0) this.deps.store.updateState(id, (state) => ({ ...state, costUsd: state.costUsd + usd }));
-  }
-
-  /**
-   * Parks the current transcripts under their key and brings back `sessionKey`'s, if any. A parked
-   * transcript that missed replies another row wrote since starts over: only the preamble carries them.
-   */
-  private swapSessions(id: string, sessionKey: string): void {
-    const { store } = this.deps;
-    const state = store.state(id);
-    if (state.sessionKey === sessionKey) return;
-    const messages = store.messages(id);
-    // The turn's own streaming placeholder keeps its seq for the reply, so it does not count as seen.
-    const lastSeq = messages.filter((message) => !(message.kind === 'assistant' && message.streaming)).at(-1)?.seq ?? 0;
-    store.updateState(id, (current) => {
-      const parked = { ...current.parkedSessions };
-      if (current.sessionKey) {
-        parked[current.sessionKey] = {
-          ...(current.sessionId ? { sessionId: current.sessionId } : {}),
-          ...(current.watchSessionId ? { watchSessionId: current.watchSessionId } : {}),
-          ...(current.jobSessionId ? { jobSessionId: current.jobSessionId } : {}),
-          sessions: current.sessions,
-          parkedSeq: lastSeq,
-        };
-      }
-      const candidate = parked[sessionKey];
-      const missed = candidate && messages.some((message) => message.kind === 'assistant' && !message.streaming && message.seq > (candidate.parkedSeq ?? 0));
-      const restored = missed ? undefined : candidate;
-      delete parked[sessionKey];
-      // One per chain row at most.
-      const kept = Object.fromEntries(Object.entries(parked).slice(-4));
-      return {
-        ...current,
-        sessionId: restored?.sessionId,
-        watchSessionId: restored?.watchSessionId,
-        jobSessionId: restored?.jobSessionId,
-        sessions: restored?.sessions ?? {},
-        sessionKey,
-        parkedSessions: kept,
-      };
-    });
-  }
-
-  /** One agent session, resumed when there is one; a failed resume restarts from a recap once. */
-  private async drive(
-    id: string,
-    manager: Manager,
-    prompt: string,
-    turn: ActiveTurn,
-    onProgress: (progress: Progress) => void,
-  ): Promise<DriveResult> {
-    const { store } = this.deps;
-    const runner = await this.runnerOf(manager);
-    const sessionKey = `${runner}|${manager.agentProfile ?? ''}`;
-    // A chain keeps each row's transcript, so going back to #1 resumes it while it is still young.
-    if (hasChain(manager)) this.swapSessions(id, sessionKey);
-    const state = store.state(id);
-    const field = SESSION_FIELD[turn.kind];
-    const resumeId = state.sessionKey === sessionKey && this.resumes(turn.kind, state.sessions[turn.kind]) ? state[field] : undefined;
-    const resumable = resumeId !== undefined;
-    const sources = await this.sources(manager);
-    const profile = supportsProfiles(runner) ? await resolveProfileEnvForRoot(undefined, runner, manager.agentProfile) : { env: {} };
-    const planProvider = runner === 'claude' || runner === 'codex' ? runner : undefined;
-    const planProfile = 'profile' in profile ? profile.profile : undefined;
-    turn.planAccount = planProvider && planProfile
-      ? await ledgerAccountRef(planProvider, planProfile).catch(() => undefined)
-      : undefined;
-    const planAccount = turn.planAccount;
-    // Stopped or deleted during setup: building the spec would recreate the workdir.
-    if (turn.stopped) return { text: '', commands: [], costUsd: 0 };
-    // The manager playbook and its kin live only in a manager's own folder, never globally.
-    const harnessProjects = sources.filter((source) => source.available && existsSync(join(source.root, '.ai/cezar/HARNESS')));
-    let skillIndex = '';
-    try {
-      const skills = managerSkillSources();
-      if (harnessProjects.length === 0) skills.delete('manage-harness');
-      skillIndex = managerSkillIndex(skills);
-      provisionManagerSkills(store.workdir(id), skills);
-    } catch (error) {
-      console.warn(`[cezar] manager skills: ${error instanceof Error ? error.message : String(error)}`);
-    }
-    const apiUrl = process.env.CEZ_API_URL;
-    let shimDir: string | undefined;
-    try {
-      shimDir = ensureManagerShim();
-    } catch (error) {
-      console.warn(`[cezar] manager shim: ${error instanceof Error ? error.message : String(error)}`);
-    }
-    const locked = agentModelsLocked();
-    let writable: string | undefined;
-    if (runner === 'claude' && turn.kind !== 'watch') {
-      try {
-        // Real path: Claude matches the resolved one, and a symlinked home would never match.
-        writable = realpathSync(store.filesDir(id));
-      } catch {
-        // a read-only home: the turn still runs, it just cannot Write
-      }
-    }
-    // An unattended watch reads untrusted PR text; where `bashAllowlist` is no fence, the backend's
-    // own read-only mode is. The snapshot is already in the prompt.
-    const readOnlyWatch = turn.kind === 'watch' && !ALLOWLIST_FENCED.has(runner) && canEnforceReadOnly(runner);
-    // Autonomous chat, job and follow-up turns get the user's own toolset; a watch stays fenced.
-    const full = manager.autonomous === true && turn.kind !== 'watch';
-    const bashHook = runner === 'claude' && !full ? managerBashHookCommand() : undefined;
-    // Read per turn, so a revoke applies from the next one; a watch reads untrusted text and gets none.
-    const connectorTurn = runner === 'claude' && turn.kind !== 'watch';
-    // A new chat session hears what it would otherwise have remembered; a watch or job is self-contained.
-    // A fresh session never saw the cards a resumed one would get by id.
-    const unseen = turn.cards?.ids ? prompt.replace(turn.cards.ids, () => turn.cards!.full) : prompt;
-    const eventProjects = new Set(turn.sourceTasks?.map((task) => task.projectId));
-    const recordSources = sources.filter((source) => source.available && (
-      eventProjects.size > 0 ? eventProjects.has(source.id) : turn.kind !== 'job' || sources.length === 1
-    ));
-    const pointers = turn.kind === 'watch' ? [] : recordSources.flatMap((source) => {
-      try {
-        return managerRecordPointers(source.id, this.projectRecords(source).list(id));
-      } catch (error) {
-        console.warn(`[cezar] cannot read manager records for ${source.id}:`, error);
-        return [JSON.stringify({ projectId: source.id, error: 'Records unavailable. Reconcile existing work before dispatching replacements.' })];
-      }
-    });
-    const recordHeader = 'Project plan and note records (current scoped pointers, data):\n';
-    const { included, omitted } = boundedManagerRecords(pointers);
-    const recordsBody = included.length ? included.join('\n') + '\n' : '';
-    const recordContext = recordsBody
-      ? `${recordHeader}${recordsBody}${omitted ? `${omitted} more. Use cez-manager records --project <id> to look them up.\n` : ''}\n`
-      : '';
-    const recordsDigest = turn.kind === 'watch' ? undefined : createHash('sha256').update(recordContext).digest('hex');
-    const prior = resumeId ? state.sessions[turn.kind] : undefined;
-    const recordsChanged = recordsDigest !== prior?.recordsDigest;
-    const resumedRecords = recordsChanged ? recordContext || (prior?.recordsDigest
-      ? 'There are no active plan or unresolved note pointers in this turn’s scope. Use cez-manager records to check their current state.\n\n'
-      : '') : '';
-    const freshPrompt = async () => {
-      if (turn.kind === 'watch') return prompt;
-      if (turn.kind === 'job') return recordContext + prompt;
-      let recovery = recordContext;
-      for (const block of [turn.kind === 'chat' ? this.preamble(id, sources, prior?.recoverAfterNative === true) : '', await projectCharterPrompt(recordSources)]) {
-        if (Buffer.byteLength(recovery + block) <= 6 * 1024 - 160) recovery += block;
-        else recovery += 'More recovery context is available through cez-manager tasks and history, and the project charter at .ai/project.md.\n\n';
-      }
-      return recovery + (turn.kind === 'chat' ? unseen : prompt);
-    };
-    const connectorRules = connectorTurn ? connectorAllowRules(manager.connectors, state.connectors) : [];
-    // Secrets shared with agents: the workspace's, plus the project's when it manages exactly one
-    // (several projects may store the same name; `cezar secrets get --repo` reads any of them).
-    const secretEnv = full ? await this.agentSecretEnv(sources) : {};
-    // A manager with nothing granted loads no connector; a watch never calls one (spec 2026-11-21 § 2.4).
-    const noMcpServers = runner === 'claude' && (!connectorTurn || !hasConnectorGrant(manager.connectors));
-    // Read per turn, so an edit in Settings reaches a resumed session too.
-    const globalInstructions = (await loadWorkspaceConfig().catch(() => null))?.systemPrompt;
-    const base: AgentRunSpec = {
-      systemPrompt: managerSystemPrompt(
-        manager,
-        sources.map((source) => ({ id: source.id, name: source.name })),
-        connectorTurn ? connectorPromptSection(manager.connectors, state.connectors) : '',
-        // Only where the turn can Write the file it would pass.
-        {
-          textInFiles: runner === 'claude' && writable !== undefined,
-          full,
-          skillIndex: full ? skillIndex : undefined,
-          harnessProjects: harnessProjects.map((source) => source.id),
-          memory: renderMemory(this.memoryFor(id, (profile.env as Record<string, string | undefined>).CLAUDE_CONFIG_DIR ?? process.env.CLAUDE_CONFIG_DIR).entries),
-          globalInstructions,
-        },
-      ),
-      // A session restored from another row may not have seen the cards an ids-only prompt names.
-      userPrompt: resumeId && !prior?.recoverAfterNative ? resumedRecords + (turn.cards?.ids && state.sessions.chat?.cardsDigest !== turn.cards.digest ? unseen : prompt) : await freshPrompt(),
-      cwd: store.workdir(id),
-      // A full turn off Claude sends no tool list: Codex and the others then run unrestricted.
-      ...(full && runner !== 'claude' ? {} : {
-        allowedTools: full
-          ? [...MANAGER_FULL_TOOLS, ...connectorRules]
-          : [...MANAGER_ALLOWED_TOOLS, ...(writable ? managerWriteRules(writable) : []), ...connectorRules],
-      }),
-      ...(full ? { bypassPermissions: true } : { bashAllowlist: [...MANAGER_BASH_ALLOWLIST, ...(manager.bashAllow ?? [])] }),
-      ...(bashHook ? { bashHookCommand: bashHook } : {}),
-      // The user's Bash sandbox blocks the loopback cockpit `cez-manager` talks to; the hook still vets it.
-      ...(runner === 'claude' ? { sandboxExcludedCommands: [...MANAGER_SANDBOX_EXCLUDED] } : {}),
-      // Attachments stay readable: "that screenshot" can come a few turns later.
-      additionalDirectories: [
-        ...sources.filter((source) => source.available).map((source) => source.root),
-        ...(existsSync(store.attachmentsDir(id)) ? [store.attachmentsDir(id)] : []),
-      ],
-      ...(turn.images ? { images: turn.images } : {}),
-      env: {
-        ...secretEnv,
-        ...profile.env,
-        CEZ_MANAGER_ID: id,
-        CEZ_MANAGER_TURN: turn.kind,
-        // One memory, cezar's: Claude's own would split it per runner and grow unseen.
-        ...(runner === 'claude' ? { CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' } : {}),
-        ...(manager.bashAllow?.length ? { [MANAGER_BASH_ALLOW_ENV]: JSON.stringify(manager.bashAllow) } : {}),
-        ...(apiUrl ? { CEZ_API_URL: apiUrl } : {}),
-        ...(process.env.CEZ_BIN ? { CEZ_BIN: process.env.CEZ_BIN } : {}),
-        ...(shimDir ? { PATH: `${shimDir}${delimiter}${process.env.PATH ?? ''}` } : {}),
-        ...(readOnlyWatch ? readOnlyEnv() : {}),
-      },
-      ...(readOnlyWatch ? { enforceReadOnly: true } : {}),
-      ...(noMcpServers ? { noMcpServers: true } : {}),
-      ...(planAccount ? { onUsageWindows: (observation) => recordUsageObservation(planAccount, observation) } : {}),
-      ...(manager.model && !locked ? { model: manager.model } : {}),
-      // Another backend refuses an explicit effort, so a manager moved off one drops it.
-      ...(manager.effort && runnerSupportsReasoningEffort(runner) ? { reasoningEffort: manager.effort } : {}),
-    };
-    // Claude's Bash inherits the cockpit's env plus the turn's; the broker runs Codex's commands in the same.
-    if (runner === 'codex' && !full) base.brokeredShell = codexManagerShell(manager.bashAllow, { ...process.env, ...base.env });
-    // A retry is the same user turn: it counts once, measured from the session as it stood before.
-    const origin: TurnOrigin = { startedAt: this.now(), prior, recordsDigest };
-    const first = await this.session(id, base, sessionKey, runner, resumeId, turn, onProgress, origin);
-    // A turn that ran a command may have acted: running it twice could act twice.
-    if (!first.error || turn.stopped || turn.timedOut || first.commands.length > 0) return { ...first, runner };
-    const plan = retryPlan(classifyManagerFailure(failureCause(first.error, first.text)), resumable);
-    if (plan === 'none') return { ...first, runner };
-    if (plan === 'again') {
-      await new Promise((resolve) => setTimeout(resolve, this.deps.retryDelayMs ?? RETRY_BACKOFF_MS).unref?.());
-      if (turn.stopped || !store.get(id)) return { ...first, runner };
-      const again = await this.session(id, base, sessionKey, runner, resumeId, turn, onProgress, origin);
-      return { ...again, costUsd: again.costUsd + first.costUsd, runner };
-    }
-    const fresh = await this.session(id, { ...base, userPrompt: await freshPrompt() }, sessionKey, runner, undefined, turn, onProgress, { startedAt: origin.startedAt, recordsDigest });
-    return { ...fresh, costUsd: fresh.costUsd + first.costUsd, runner };
-  }
-
-  private async session(
-    id: string,
-    base: AgentRunSpec,
-    sessionKey: string,
-    runnerId: RunnerId,
-    resumeId: string | undefined,
-    turn: ActiveTurn,
-    onProgress: (progress: Progress) => void,
-    origin: TurnOrigin = { startedAt: this.now() },
-  ): Promise<DriveResult> {
-    const { store } = this.deps;
-    // Claude takes an id we mint; every other backend mints its own and reports it (`session`).
-    const sessionId = resumeId ?? (runnerId === 'claude' ? randomUUID() : undefined);
-    const guidanceDigest = base.systemPrompt ? createHash('sha256').update(base.systemPrompt).digest('hex') : undefined;
-    const unchangedCodexGuidance = runnerId === 'codex' && resumeId && !origin.prior?.recoverAfterNative && guidanceDigest === origin.prior?.guidanceDigest;
-    const spec: AgentRunSpec = {
-      ...base,
-      ...(unchangedCodexGuidance ? { systemPrompt: undefined, globalInstructions: false } : {}),
-      ...(sessionId ? { sessionId } : {}),
-      ...(resumeId ? { resume: true } : {}),
-    };
-    let committed = '';
-    let draft = '';
-    let costUsd = 0;
-    let error: string | undefined;
-    let saved = false;
-    const commands: ManagerCommand[] = [];
-    const bashCommands = new Map<string, string>();
-    const text = () => [committed, draft].filter(Boolean).join('\n\n');
-    const turnStats = new TurnStatsCollector();
-    const turnStartedAt = origin.startedAt;
-    const priorSession = origin.prior;
-    // Read when the throttle flushes, not per token: re-joining a long reply per delta is quadratic.
-    const snapshot: Progress = () => ({ text: text(), commands: [...commands] });
-    const progress = () => onProgress(snapshot);
-    const saveSession = (value: string) => {
-      if (saved || !store.get(id)) return;
-      saved = true;
-      const field = SESSION_FIELD[turn.kind];
-      store.updateState(id, (state) => ({
-        ...state,
-        // A transcript does not follow a runner or account change: drop its siblings with it.
-        ...(state.sessionKey === sessionKey ? {} : { sessionId: undefined, watchSessionId: undefined, jobSessionId: undefined }),
-        [field]: value,
-        sessionKey,
-      }));
-    };
-    const onEvent = (event: AgentEvent) => {
-      turnStats.event(event);
-      // An error first means no transcript exists; resuming it would only fail again.
-      if (sessionId && event.type !== 'error') saveSession(sessionId);
-      switch (event.type) {
-        case 'session':
-          saved = false;
-          saveSession(event.sessionId);
-          break;
-        case 'text':
-          committed = [committed, event.text].filter(Boolean).join('\n\n');
-          draft = '';
-          progress();
-          break;
-        case 'tool-call':
-          if (event.tool === 'Bash' && typeof (event.input as { command?: unknown } | undefined)?.command === 'string') {
-            bashCommands.set(event.id, (event.input as { command: string }).command);
-          }
-          commands.push({ id: event.id, tool: event.tool, summary: commandSummary(event.input) || event.tool });
-          progress();
-          break;
-        case 'tool-result': {
-          const bash = bashCommands.get(event.toolCallId);
-          if (bash !== undefined && event.isError && BASH_DENIED.test(event.result)) this.recordBashDenial(id, bash);
-          const index = commands.findIndex((command) => command.id === event.toolCallId);
-          const command = commands[index];
-          if (command) {
-            commands[index] = { ...command, output: event.result.slice(0, OUTPUT_LIMIT), ...(event.isError ? { isError: true } : {}) };
-            progress();
-          }
-          break;
-        }
-        case 'cost':
-          costUsd += event.usd;
-          break;
-        // The first is the cause; the CLI's "exited with code 1" that follows it is only the effect.
-        case 'error':
-          error ??= event.message;
-          break;
-        case 'mcp-servers':
-          // A turn that loaded none would report every server gone; the probe still sees them.
-          if (!base.noMcpServers) this.observeConnectors(id, event);
-          break;
-        default:
-          break;
-      }
-    };
-    const onUiEvent = (event: UiEvent) => {
-      if (event.type === 'item.delta' && event.field === 'text') {
-        draft += event.delta;
-        progress();
-      } else if (event.type === 'ask.closed' && turn.nativeQuestion?.requestId === event.requestId) {
-        this.expireNativeQuestion(id, turn.nativeQuestion.card);
-        delete turn.nativeQuestion;
-      } else if (event.type === 'ask.requested' && event.managerMayAnswer && !event.source && !turn.stopped) {
-        const prior = turn.nativeQuestion;
-        if (prior?.requestId === event.requestId) return;
-        if (prior) this.expireNativeQuestion(id, prior.card);
-        const cardId = randomUUID();
-        const card: AskMessage = {
-          id: cardId, seq: store.nextSeq(id), at: this.iso(),
-          kind: 'assistant', turn: turn.kind, text: '', streaming: false, commands: [],
-          ask: { id: cardId, questions: event.questions }, nativeQuestion: true,
-        };
-        turn.nativeQuestion = { requestId: event.requestId, card };
-        const written = this.publish(id, card, true);
-        if (written.kind === 'assistant') this.askChanged(id, written, false);
-        this.emitChange(id);
-      }
-    };
-    if (turn.stopped) return { text: '', commands, costUsd };
-    turn.started = true;
-    this.emitChange(id);
-    // Its own consumer: tasks this manager starts count on those tasks, never here.
-    const planUsage = turn.planAccount ? new PlanUsageTracker(turn.planAccount.provider, turn.planAccount, {
-      id: managerConsumerId(id), kind: 'manager', title: store.get(id)?.name ?? id, managerId: id,
-    }, { part: turn.kind, ...(turn.ledgerMessageId ? { messageId: turn.ledgerMessageId } : {}), endOnClose: true }) : undefined;
-    try {
-      const runner = (this.deps.runnerFor ?? createRunner)(runnerId);
-      const session = runner.startSession(spec, (event) => { planUsage?.event(event); onEvent(event); }, {
-        autoEndAfterFirstTurn: true,
-        onUiEvent: (event) => { planUsage?.ui(event); onUiEvent(event); },
-      });
-      turn.session = session;
-      if (turn.stopped) session.interrupt();
-      await session.result;
-    } catch (cause) {
-      error ??= cause instanceof Error ? cause.message : String(cause);
-    }
-    if (turn.nativeQuestion) {
-      this.expireNativeQuestion(id, turn.nativeQuestion.card);
-      delete turn.nativeQuestion;
-    }
-    const sessionTurn = (priorSession?.turns ?? 0) + 1;
-    const stats = turnStats.stats({
-      fresh: !resumeId,
-      sessionTurn,
-      ...(sessionId ? { session: sessionId.slice(0, 8) } : {}),
-      ...(priorSession ? { idleMs: turnStartedAt - msOf(priorSession.lastAt) } : {}),
-    });
-    // A watch that reported nothing new is "quiet": the hint weighs its cadence against that.
-    planUsage?.close({ ...(turn.kind === 'watch' ? { quiet: !judged(text().replace(QUIET_LINE, '').trim()).text } : {}), turn: stats });
-    if (saved && store.get(id)) {
-      const at = this.iso();
-      store.updateState(id, (state) => {
-        const cardsDigest = !error && turn.cards ? turn.cards.digest : resumeId ? state.sessions[turn.kind]?.cardsDigest : undefined;
-        const seenGuidance = error ? origin.prior?.guidanceDigest : guidanceDigest;
-        const seenRecords = error ? origin.prior?.recordsDigest : origin.recordsDigest;
-        return {
-          ...state,
-          sessions: {
-            ...state.sessions,
-            [turn.kind]: {
-              // Seen only once the turn ran; a failed one keeps what the resumed transcript had.
-              ...(cardsDigest !== undefined ? { cardsDigest } : {}),
-              ...(seenGuidance !== undefined ? { guidanceDigest: seenGuidance } : {}),
-              ...(seenRecords !== undefined ? { recordsDigest: seenRecords } : {}),
-              ...(error && origin.prior?.recoverAfterNative ? { recoverAfterNative: true } : {}),
-              startedAt: priorSession?.startedAt ?? new Date(turnStartedAt).toISOString(),
-              lastAt: at,
-              turns: sessionTurn,
-              ...(turnStats.context > 0 ? { contextTokens: turnStats.context } : priorSession?.contextTokens !== undefined ? { contextTokens: priorSession.contextTokens } : {}),
-            },
-          },
-        };
-      });
-    }
-    return { text: committed || draft, commands, costUsd, ...(error ? { error } : {}) };
-  }
-
   // ---- the timer ---------------------------------------------------------------------------
-
-  private nextDue(manager: Manager, now: number): number | undefined {
-    if (manager.inactive) return undefined;
-    const resume = this.deps.store.state(manager.id).resume;
-    if (resume) return Math.max(msOf(resume.at), now);
-    const dues = manager.jobs.filter((job) => job.enabled).map((job) => jobDueAt(manager, job));
-    if (manager.cronMinutes > 0) dues.push(this.checkDueAt(manager, this.deps.store.state(manager.id)));
-    return dues.length > 0 ? Math.max(Math.min(...dues), now) : undefined;
-  }
 
   /** Armed for the earliest due manager, never for none. Missed ticks collapse into one. */
   private reschedule(): void {
@@ -3820,7 +2642,8 @@ export class ManagerEngine {
     this.timer = undefined;
     if (!this.started || this.disposed) return;
     const now = this.now();
-    const dues = this.deps.store.list().flatMap((manager) => this.nextDue(manager, now) ?? []);
+    const dues = this.deps.store.list().flatMap((manager) => (manager.inactive || manager.cronMinutes <= 0 ? []
+      : [Math.max(this.checkDueAt(manager, this.deps.store.state(manager.id)), now)]));
     if (dues.length === 0) return;
     const delay = Math.min(Math.max(Math.min(...dues) - now, TICK_FLOOR_MS), MAX_TIMER_MS);
     this.timer = outsideRelayScope(() => setTimeout(() => {
@@ -3830,295 +2653,71 @@ export class ManagerEngine {
     this.timer.unref?.();
   }
 
-  /** Public for tests; the timer is its only production caller. */
+  /** Public for tests; the timer is its only production caller. Nothing here makes a model call. */
   tick(): void {
     const now = this.now();
     for (const manager of this.deps.store.list()) {
       if (manager.inactive) continue;
-      const runtime = this.runtime(manager.id);
-      if (runtime.active || runtime.queue.length > 0) continue;
-      const resume = this.deps.store.state(manager.id).resume;
-      if (resume) {
-        if (msOf(resume.at) > now) continue;
-        // Claimed in `runTurn`: a cockpit that loses the lease drops it, as it does a timed watch.
-        this.enqueue(manager.id, { kind: 'resume' });
-      }
-      const state = this.deps.store.state(manager.id);
-      // Held by a usage limit until now: the turn they were owed.
-      if (resume && state.followups.length > 0) this.enqueue(manager.id, { kind: 'followup' });
-      if (manager.cronMinutes > 0 && this.checkDueAt(manager, state) <= now) {
-        this.enqueue(manager.id, { kind: 'watch', forced: false });
-      }
-      const due = manager.jobs.filter(job => job.enabled && jobDueAt(manager, job) <= now);
-      if (!due.length) continue;
-      if (this.supervisionOwner(manager)) {
-        if (due.some(job => job.id === FACTORY_REPORT_JOB)) this.trackTerminalTimer(this.runFactoryReport(manager.id));
-        if (due.some(job => job.id !== FACTORY_REPORT_JOB)) this.trackTerminalTimer(this.stageTerminalWake(manager.id, 'job'));
-      } else {
-        for (const job of due) this.enqueue(manager.id, { kind: 'job', jobId: job.id });
+      this.holdLegacyChats(manager.id);
+      if (manager.cronMinutes > 0 && !this.checking.has(manager.id) && this.checkDueAt(manager, this.deps.store.state(manager.id)) <= now) {
+        this.trackTerminalTimer(this.attentionCheck(manager.id, false));
       }
     }
-  }
-
-  // ---- agent chain (spec 2026-11-25-manager-agent-chain) -------------------------------------
-
-  /** Usage-limit holds this process recorded, per manager: `accountHolds()` is asked on every pump. */
-  private readonly chainHolds = new Map<string, Map<string, number>>();
-  private chainHoldsLoaded = false;
-
-  /** Rows a manager's chain has exhausted, as the queue keys them, so tasks avoid them too. */
-  accountHolds(): { deadlines: ReadonlyMap<string, number>; deadline: ReadonlySet<string>; inFlight: ReadonlySet<string> } {
-    if (!this.chainHoldsLoaded) {
-      this.chainHoldsLoaded = true;
-      // Inside a pump: loading must not re-enter the semaphore.
-      for (const manager of this.deps.store.list()) if (hasChain(manager)) this.syncChainHolds(manager.id, false);
-    }
-    const now = this.now();
-    const deadlines = new Map<string, number>();
-    for (const holds of this.chainHolds.values()) {
-      for (const [key, until] of holds) if (until > now) deadlines.set(key, Math.min(until, deadlines.get(key) ?? Infinity));
-    }
-    return { deadlines, deadline: new Set(deadlines.keys()), inFlight: new Set() };
-  }
-
-  private readonly chainHoldTimers = new Map<string, NodeJS.Timeout>();
-
-  private syncChainHolds(id: string, notify = true): void {
-    const manager = this.deps.store.get(id);
-    const now = this.now();
-    const holds = new Map<string, number>();
-    // Only a manager with a chain shares its limits: one without backups behaves as it always did.
-    if (manager && hasChain(manager)) {
-      for (const hold of Object.values(this.deps.store.state(id).chain?.holds ?? {})) {
-        const until = msOf(hold.until);
-        if (hold.accountKey && hold.reason === 'usage-limit' && until > now) holds.set(hold.accountKey, Math.max(until, holds.get(hold.accountKey) ?? 0));
-      }
-    }
-    const before = JSON.stringify([...(this.chainHolds.get(id) ?? [])]);
-    if (holds.size > 0) this.chainHolds.set(id, holds);
-    else this.chainHolds.delete(id);
-    // A queue waiting on one of these must hear when it ends: nothing else wakes it.
-    clearTimeout(this.chainHoldTimers.get(id));
-    this.chainHoldTimers.delete(id);
-    if (holds.size > 0) {
-      const timer = setTimeout(() => this.syncChainHolds(id), Math.min(Math.min(...holds.values()) - now + 1_000, MAX_TIMER_MS));
-      timer.unref?.();
-      this.chainHoldTimers.set(id, timer);
-    }
-    if (notify && before !== JSON.stringify([...holds])) this.deps.onAccountHoldsChanged?.();
-  }
-
-  private async rowInfo(row: ChainRow): Promise<RowInfo> {
-    const runner = row.runner !== undefined && isRunnerId(row.runner) ? row.runner : await this.deps.defaultRunner();
-    const limit = await this.deps.accountLimit?.(runner, row.agentProfile).catch(() => undefined);
-    const account = limit?.account ?? row.agentProfile ?? DEFAULT_AGENT_ACCOUNT_ID;
-    const label = limit?.label ?? (row.agentProfile ?? 'default account');
-    return {
-      row,
-      ref: { slot: row.slot, runner, profileId: account, label, ...(row.model ? { model: row.model } : {}) },
-      key: rowKey(runner, account),
-      accountKey: `${runner}:${account}`,
-      ...(limit?.until !== undefined ? { workspaceUntil: limit.until } : {}),
-    };
-  }
-
-  /** Why this row cannot answer now: its own hold, or a workspace hold on its account. */
-  private rowHold(id: string, info: RowInfo, now: number): ChainHold | undefined {
-    const own = this.deps.store.state(id).chain?.holds[info.key];
-    if (own && msOf(own.until) > now) return own;
-    if (info.workspaceUntil !== undefined && info.workspaceUntil > now) return { until: new Date(info.workspaceUntil).toISOString(), reason: 'held' };
-    return undefined;
-  }
-
-  private updateChain(id: string, change: (chain: NonNullable<ManagerState['chain']>) => NonNullable<ManagerState['chain']>): void {
-    this.deps.store.updateState(id, (state) => ({ ...state, chain: change(state.chain ?? { holds: {} }) }));
-    this.syncChainHolds(id);
-  }
-
-  private setActive(id: string, slot: number, reason: ManagerAgentSwitchReason): void {
-    this.updateChain(id, (chain) => {
-      if (slot === 0) {
-        const { active: _active, ...rest } = chain;
-        return rest;
-      }
-      return { ...chain, active: { slot, reason, since: chain.active?.slot === slot ? chain.active.since : this.iso() } };
-    });
-  }
-
-  private chainNotice(id: string, manager: Manager, from: RowInfo, to: RowInfo, reason: ManagerAgentSwitchReason, until?: string): void {
-    const lost: Array<'connectors' | 'write'> = to.ref.runner !== 'claude' && hasConnectorGrant(manager.connectors) ? ['connectors'] : [];
-    const reconnect = reason === 'auth' && isRunnerId(from.ref.runner) ? { provider: from.ref.runner, profileId: from.ref.profileId } : undefined;
-    this.publish(id, {
-      id: randomUUID(),
-      seq: this.deps.store.nextSeq(id),
-      at: this.iso(),
-      kind: 'notice',
-      text: switchNoticeText(from.ref, to.ref, reason, until, lost),
-      agentSwitch: {
-        from: from.ref,
-        to: to.ref,
-        reason,
-        ...(until ? { until } : {}),
-        ...(lost.length ? { lost } : {}),
-        ...(reconnect ? { reconnect } : {}),
-      },
-    }, true);
-    this.emitChange(id);
-  }
-
-  /** Back to #1. A settings edit also forgets login, billing and CLI retries, which it may have fixed. */
-  private resetChain(id: string, manager: Manager, switchBack: boolean): void {
-    const chain = this.deps.store.state(id).chain;
-    if (!chain) return;
-    const was = chain.active?.slot ?? 0;
-    this.updateChain(id, (current) => ({
-      holds: Object.fromEntries(Object.entries(current.holds).filter(([, hold]) => !switchBack && (hold.reason === 'usage-limit' || hold.reason === 'held'))),
-    }));
-    if (!switchBack || was === 0 || !hasChain(manager)) return;
-    void Promise.all([this.rowInfo(chainOf(manager)[Math.min(was, chainOf(manager).length - 1)]!), this.rowInfo(chainOf(manager)[0]!)])
-      .then(([from, to]) => this.chainNotice(id, manager, from, to, 'manual'), () => undefined);
-  }
-
-  /** A login is back: no row waits on it any longer (spec 2026-11-18-inline-account-reconnect). */
-  private releaseAuthHolds(provider: string, profileId: string): void {
-    const key = rowKey(provider, profileId);
-    for (const manager of this.deps.store.list()) {
-      const hold = this.deps.store.state(manager.id).chain?.holds[key];
-      if (hold?.reason !== 'auth') continue;
-      this.updateChain(manager.id, (chain) => ({ ...chain, holds: Object.fromEntries(Object.entries(chain.holds).filter(([other]) => other !== key)) }));
-    }
-  }
-
-  /** The row a turn starts on, with the notice when that is not the row that answered last. */
-  private async chainPlan(id: string, manager: Manager): Promise<ChainPlan | undefined> {
-    if (!hasChain(manager)) return undefined;
-    const rows = chainOf(manager);
-    const infos = await Promise.all(rows.map((row) => this.rowInfo(row)));
-    const now = this.now();
-    const state = this.deps.store.state(id);
-    const active = Math.min(state.chain?.active?.slot ?? 0, rows.length - 1);
-    const preferred = manager.failback === 'manual' ? active : 0;
-    const { row, skipped } = pickRow(rows, preferred, (candidate) => this.rowHold(id, infos[candidate.slot]!, now));
-    // Every row held: the preferred row is tried as today, but nothing switched, so no notice.
-    if (row.slot !== active && skipped.length < rows.length) {
-      if (row.slot === 0) {
-        this.chainNotice(id, manager, infos[active]!, infos[0]!, 'back');
-        this.setActive(id, 0, 'back');
-      } else {
-        const blocked = skipped.find((entry) => entry.row.slot === active) ?? skipped[0];
-        const cause = blocked?.hold;
-        const reason = cause?.reason ?? 'held';
-        this.chainNotice(id, manager, infos[blocked?.row.slot ?? active]!, infos[row.slot]!, reason, reason === 'usage-limit' || reason === 'held' ? cause?.until : undefined);
-        this.setActive(id, row.slot, reason);
-      }
-    }
-    return { rows, infos, row };
   }
 
   /**
-   * One turn across the chain: a row that runs out of limits, loses its login, its credits or its CLI
-   * hands the same turn to the next open row. A manager without backups runs exactly `drive`.
+   * The attention check (spec 2026-12-08-terminal-only-managers goal 4): the snapshot every `cronMinutes`,
+   * with no model call. Each new attention key is held for the session; a key already reported stays quiet.
    */
-  private async driveChain(
-    id: string,
-    manager: Manager,
-    plan: ChainPlan | undefined,
-    prompt: string,
-    turn: ActiveTurn,
-    onProgress: (progress: Progress) => void,
-    hooks: { cutOff?: (partial: DriveResult, ref: ManagerAgentRef) => void; resumed?: () => void } = {},
-  ): Promise<ChainOutcome> {
-    if (!plan) return { result: await this.drive(id, manager, prompt, turn, onProgress), ran: manager };
-    const { rows, infos } = plan;
-    const attempted = new Set<number>();
-    let row = plan.row;
-    let current = prompt;
-    let spent = 0;
-    for (;;) {
-      attempted.add(row.slot);
-      const info = infos[row.slot]!;
-      const ran = withRow(manager, row);
-      const attempt = await this.drive(id, ran, current, turn, onProgress);
-      spent += attempt.costUsd;
-      const result = { ...attempt, costUsd: spent };
-      if (!this.deps.store.get(id)) return { result, ran, ref: info.ref };
-      const now = this.now();
-      const resetAt = this.usageLimit(result, turn);
-      const cause = result.error ? failureCause(result.error, result.text) : undefined;
-      const reason = cause && !turn.stopped && !turn.timedOut ? failoverReason(classifyManagerFailure(cause), resetAt !== undefined) : undefined;
-      if (!reason) {
-        // A turn that got through proves the row works again.
-        if (!result.error && !turn.stopped && this.deps.store.state(id).chain?.holds[info.key]) {
-          this.updateChain(id, (chain) => ({ ...chain, holds: Object.fromEntries(Object.entries(chain.holds).filter(([key]) => key !== info.key)) }));
-        }
-        // Every row was held and the preferred one got through anyway: it is the one answering now.
-        if (!result.error && !turn.stopped && (this.deps.store.state(id).chain?.active?.slot ?? 0) !== row.slot) {
-          this.setActive(id, row.slot, row.slot === 0 ? 'back' : 'held');
-        }
-        return { result, ran, ref: info.ref };
+  private async attentionCheck(id: string, forced: boolean): Promise<void> {
+    const { store } = this.deps;
+    if (this.checking.has(id) || !store.get(id)) return;
+    this.checking.add(id);
+    let release: (() => void) | undefined;
+    try {
+      // One cockpit checks at a time; an open session keeps the manager lease.
+      try {
+        release = takeManagerLease(join(store.dir(id), 'terminal', 'watch'), () => undefined);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ELOCKED') return;
+        throw error;
       }
-      const reset = resetAt?.getTime() ?? (reason === 'usage-limit' ? parseUsageLimit(cause!, now)?.resetAt.getTime() : undefined);
-      const hold = holdFor(reason, this.deps.store.state(id).chain?.holds[info.key], now, reset);
-      this.updateChain(id, (chain) => ({ ...chain, holds: { ...chain.holds, [info.key]: { ...hold, ...(reason === 'usage-limit' ? { accountKey: info.accountKey } : {}) } } }));
-      const next = nextRow(rows, row.slot, attempted, (candidate) => this.rowHold(id, infos[candidate.slot]!, now));
-      if (!next) {
-        // Every row is out: wait for the first reset, as a manager without backups waits for its own.
-        const release = reason === 'usage-limit' && this.deps.autoResume?.() !== false
-          ? earliestRelease(infos.map((candidate) => this.rowHold(id, candidate, now)))
-          : undefined;
-        return { result, ran, ref: info.ref, ...(release !== undefined ? { exhaustedUntil: new Date(release) } : {}) };
+      const manager = store.get(id);
+      if (!manager || manager.inactive || (!forced && this.checkDueAt(manager, store.state(id)) > this.now())) return;
+      // Stamped first: a snapshot that throws waits for the next due time, not the next tick.
+      store.updateState(id, (state) => ({ ...state, lastCheckAt: this.iso() }));
+      let snapshot: ManagerSnapshot | undefined;
+      try {
+        snapshot = await this.snapshot(id);
+      } catch (error) {
+        if (store.get(id)) store.updateState(id, (state) => ({ ...state, watchFailures: state.watchFailures + 1 }));
+        console.warn(`[cezar] manager ${id} attention check: ${error instanceof Error ? error.message : String(error)}`);
+        return;
       }
-      hooks.cutOff?.(result, info.ref);
-      this.chainNotice(id, manager, info, infos[next.slot]!, reason, reason === 'usage-limit' ? hold.until : undefined);
-      this.setActive(id, next.slot, reason);
-      hooks.resumed?.();
-      current = `${cutOffNote(refName(info.ref), result.commands)}${prompt}`;
-      row = next;
+      // Deleted meanwhile: writing its state would bring the directory back.
+      if (!snapshot || !store.get(id)) return;
+      this.collapseDuplicateCards(id);
+      await this.dismissStaleMerges(id, snapshot);
+      await this.dismissStaleEnables(id, snapshot);
+      if (!store.get(id)) return;
+      const { fresh, kept } = gateAttention(snapshot, store.state(id).reported);
+      this.pushWaitingTasks(id, fresh);
+      const reportedAt = this.iso();
+      store.updateState(id, (state) => ({
+        ...state, watchFailures: 0, watchNoticeId: undefined,
+        reported: { ...kept, ...Object.fromEntries(fresh.map((item) => [item.key, reportedAt])) },
+      }));
+      for (const item of fresh) this.holdForSession(id, { kind: 'attention', text: attentionLine(item), ledger: `attention:${item.key}` });
+      if (forced && fresh.length === 0) this.addNotice(id, 'Checked: nothing needs you right now.');
+    } finally {
+      this.checking.delete(id);
+      release?.();
+      if (store.get(id)) this.emitChange(id);
+      this.reschedule();
     }
   }
 
-  /** `activeAgent` for the summary: only while a backup answers. */
-  private async activeAgentOf(manager: Manager, state: ManagerState): Promise<ManagerSummary['activeAgent'] | undefined> {
-    const active = state.chain?.active;
-    if (!hasChain(manager) || !active || active.slot === 0) return undefined;
-    const rows = chainOf(manager);
-    const row = rows[active.slot];
-    if (!row) return undefined;
-    const [info, primary] = await Promise.all([this.rowInfo(row), this.rowInfo(rows[0]!)]);
-    const hold = this.rowHold(manager.id, primary, this.now());
-    return {
-      agent: info.ref,
-      reason: active.reason,
-      since: active.since,
-      ...(hold ? { primaryBackAt: hold.until } : {}),
-    };
-  }
-
   // ---- sessions and memory (spec 2026-11-21-manager-short-sessions-and-memory) ---------------
-
-  /** Watches and jobs always start over; a chat resumes only a warm, small, young transcript. */
-  private resumes(kind: ActiveTurn['kind'], meta: ManagerState['sessions']['chat']): boolean {
-    if (kind !== 'chat' || !meta) return false;
-    const now = this.now();
-    return now - msOf(meta.lastAt) < SESSION_IDLE_MS
-      && now - msOf(meta.startedAt) < SESSION_AGE_MS
-      && (meta.contextTokens ?? 0) < SESSION_CONTEXT_MAX;
-  }
-
-  /** What a new chat session starts from besides memory: recent exchanges and followed tasks. */
-  private preamble(id: string, sources: ManagerProjectSource[], handback = false): string {
-    const { store } = this.deps;
-    const messages = store.messages(id).filter((message) => !(message.kind === 'assistant' && message.streaming));
-    const tasks = Object.entries(store.state(id).follows)
-      .sort(([, a], [, b]) => msOf(b.at) - msOf(a.at))
-      .slice(0, PREAMBLE_TASKS)
-      .flatMap(([key]) => {
-        const [projectId, runId] = key.split('/');
-        const run = projectId && runId ? findRun(sources.find((source) => source.id === projectId)?.runs() ?? [], runId) : undefined;
-        return run ? [`- [[task:${projectId}/${run.id}]] ${run.status}${run.prNumber !== undefined ? `, PR #${run.prNumber}` : ''}: ${run.title ?? run.task.slice(0, 80)}`] : [];
-      });
-    return sessionPreamble(messages, tasks, handback);
-  }
 
   /** The manager's memory, importing Claude Code's auto-memory for its workdir once. */
   private memoryFor(id: string, claudeConfigDir?: string): MemoryFile {
@@ -4147,12 +2746,6 @@ export class ManagerEngine {
     return { entries: file.entries, limits: { entries: MANAGER_MEMORY_LIMITS.entries, bytes: MANAGER_MEMORY_LIMITS.bytes }, usedBytes: memoryBytes(file.entries) };
   }
 
-  /** Memory reaches every later system prompt unfenced, and a watch reads untrusted text: no write
-   *  lands while one runs. The route cannot tell the cockpit from the agent, so the user's waits too. */
-  private watching(id: string): boolean {
-    return this.runtimes.get(id)?.active?.kind === 'watch';
-  }
-
   /** The Claude config dir a turn would import from: the manager's account, not the server's own. */
   private async claudeConfigDir(manager: Manager): Promise<string | undefined> {
     const runner = await this.runnerOf(manager);
@@ -4169,7 +2762,6 @@ export class ManagerEngine {
   async setMemory(id: string, key: string, input: PutManagerMemoryInput): Promise<ManagerMemoryResponse | ManagerRefusal | undefined> {
     const manager = this.deps.store.get(id);
     if (!manager) return undefined;
-    if (this.watching(id)) return { error: MEMORY_DURING_WATCH, status: 409 };
     const next = setMemoryEntry(this.memoryFor(id, await this.claudeConfigDir(manager)), key, input, this.iso(), input.source);
     if ('error' in next) return next;
     writeMemory(this.deps.store.dir(id), next);
@@ -4179,7 +2771,6 @@ export class ManagerEngine {
   async removeMemory(id: string, key: string): Promise<ManagerMemoryResponse | ManagerRefusal | undefined> {
     const manager = this.deps.store.get(id);
     if (!manager) return undefined;
-    if (this.watching(id)) return { error: MEMORY_DURING_WATCH, status: 409 };
     const next = removeMemoryEntry(this.memoryFor(id, await this.claudeConfigDir(manager)), key);
     if ('error' in next) return next;
     writeMemory(this.deps.store.dir(id), next);
@@ -4345,7 +2936,6 @@ export class ManagerEngine {
   private async toolScope(id: string, projectId: string | undefined, write: boolean): Promise<{ manager: Manager; source?: ManagerProjectSource } | ManagerRefusal> {
     const manager = this.deps.store.get(id);
     if (!manager) return { error: 'manager not found', status: 404 };
-    if (write && this.runtimes.get(id)?.active?.kind === 'watch') return { error: WATCH_REFUSAL, status: 409 };
     if (projectId === undefined) return { manager };
     const source = (await this.sources(manager)).find((candidate) => candidate.id === projectId);
     if (!source) return { error: `this manager is not connected to project ${projectId}`, status: 403 };
@@ -4449,14 +3039,9 @@ export class ManagerEngine {
       return { error: 'this manager cannot modify project records', status: 403 } as const;
     }
     if (command.action === 'acknowledge-note') {
-      const active = this.runtimes.get(id)?.active;
       const noteId = command.id;
-      const requested = command.ownerRequestMessageId;
-      const chat = active?.messageIds?.map(mid => this.deps.store.message(id, mid)).reverse().find(message =>
-        message?.kind === 'user' && (!requested || message.id === requested)
-        && message.text.split('\n').some(line => requestsNoteAcknowledgement(line, noteId)));
-      let intent = chat?.id;
-      if (!intent) {
+      let intent: string | undefined;
+      {
         try {
           const openCode = this.deps.openCodeScreens;
           const claude = this.deps.claudeScreen?.(scope.manager);
@@ -4468,7 +3053,7 @@ export class ManagerEngine {
           }
         } catch { return { error: 'Could not confirm the current terminal request. Try again when the terminal is connected.', status: 503 } as const; }
       }
-      if (!intent || (requested && intent !== requested)) {
+      if (!intent || (command.ownerRequestMessageId && intent !== command.ownerRequestMessageId)) {
         return { error: 'Marking a note read requires the client’s current message: /ack-note <id> or Mark note <id> as read.', status: 403 } as const;
       }
       command = { ...command, ownerRequestMessageId: intent };
@@ -4562,13 +3147,6 @@ export class ManagerEngine {
   }
 
   /** Tool reads and writes can discover a source after the turn started. */
-  private rememberTaskSource(id: string, projectId: string, runId: string): void {
-    const active = this.runtimes.get(id)?.active;
-    if (active && !active.sourceTasks?.some((entry) => entry.projectId === projectId && entry.runId === runId)) {
-      active.sourceTasks = [...(active.sourceTasks ?? []), { projectId, runId }];
-    }
-  }
-
   async taskDetail(id: string, projectId: string, runId: string): Promise<ManagerTaskDetail | ManagerRefusal> {
     const scope = await this.toolScope(id, projectId, false);
     if ('error' in scope) return scope;
@@ -4576,7 +3154,6 @@ export class ManagerEngine {
     const runs = source?.runs() ?? [];
     const rows = taskDetailRows(runs, runId);
     if (!source || !rows) return { error: 'task not found', status: 404 };
-    this.rememberTaskSource(id, projectId, rows.task.runId);
     const lastMessage = lastAssistantText(source.root, rows.task.runId);
     const run = runs.find((candidate) => candidate.id === rows.task.runId);
     const requestId = activeTaskRequestId(run);
@@ -4604,7 +3181,7 @@ export class ManagerEngine {
   private forwardOf(id: string, ref: string): Forward | ManagerRefusal {
     const { store } = this.deps;
     const newestFirst = [...store.messages(id)].reverse();
-    const wanted = ref === 'last' ? this.runtimes.get(id)?.active?.messageIds?.at(-1) : ref;
+    const wanted = ref === 'last' ? undefined : ref;
     const message = wanted ? newestFirst.find((candidate) => candidate.id === wanted) : newestFirst.find((candidate) => candidate.kind === 'user');
     if (message?.kind !== 'user') return { error: ref === 'last' ? 'there is no user message to forward' : `no user message ${ref} in this chat`, status: 404 };
     const images: AttachmentInput[] = [];
@@ -4661,7 +3238,6 @@ export class ManagerEngine {
       if (!Object.hasOwn(this.deps.store.state(id).created, followKey(input.projectId, run.id))) {
         this.recordFollow(id, input.projectId, run.id, run.createdAt, true);
       }
-      this.rememberTaskSource(id, input.projectId, run.id);
       return { projectId: input.projectId, runId: run.id };
     }, async reserve => {
       const result = await this.startManagerTask(id, input, scope, retry, reserve);
@@ -4930,7 +3506,6 @@ export class ManagerEngine {
     if (input.title) {
       await this.forward(`${prefix}/runs/${encodeURIComponent(run.id)}`, { method: 'PATCH', body: { title: input.title } }).catch(() => undefined);
     }
-    this.rememberTaskSource(id, input.projectId, run.id);
     const named = `${input.title ?? ''}\n${input.task ?? ''}`;
     this.managerActed(id, { tasks: taskSources(named).map((task) => followKey(task.projectId, task.runId)), prs: prRefs(named) }, 'you started a task on it since');
     return {
@@ -5016,7 +3591,6 @@ export class ManagerEngine {
     }
     const steeringId = randomUUID();
     const body = { text, idempotencyKey: steeringId, ...(forward && forward.images.length > 0 ? { images: forward.images } : {}) };
-    this.rememberTaskSource(id, input.projectId, input.runId);
     // Recorded only once the task took the message: a refusal changed nothing to report.
     const sent = () => {
       this.managerActed(id, { tasks: [followKey(input.projectId, input.runId)] }, 'you messaged that task since');
@@ -5323,7 +3897,6 @@ export class ManagerEngine {
     });
     if (!response.ok) return ManagerEngine.refusalOf(response);
     const { summary } = (await response.json()) as SwitchRunAgentResponse;
-    this.rememberTaskSource(manager.id, projectId, run.id);
     this.managerActed(manager.id, { tasks: [followKey(projectId, run.id)] }, 'you switched that task’s agent since');
     return { projectId, runId: run.id, notice: effortNote ? `${summary} (${effortNote})` : summary };
   }
@@ -5468,6 +4041,7 @@ export class ManagerEngine {
   }
 
   async propose(id: string, input: ManagerProposeActionInput): Promise<{ actionId: string; status: ManagerActionStatus; replaced?: string[]; alsoWaitingIn?: string[]; result?: string } | ManagerRefusal> {
+    if (input.action.type === 'add-job') return { error: JOBS_REMOVED, status: 400 };
     const scope = await this.toolScope(id, actionProject(input.action), true);
     if ('error' in scope) return scope;
     const refused = accessRefusal(scope.manager, input.action);
@@ -5824,11 +4398,8 @@ export class ManagerEngine {
         : `Detached ${action.projectId}` };
     }
     if (action.type === 'connector-call') return this.callConnector(id, action);
-    if (action.type === 'add-job') {
-      // Counted from now: an approved job must not fire seconds after the click.
-      const added = this.addJob(id, { name: action.name, prompt: action.prompt, everyMinutes: action.everyMinutes, enabled: true, lastRunAt: this.iso() });
-      return 'error' in added ? { ok: false, result: added.error } : { ok: true, result: `Added job ${action.name}` };
-    }
+    // Scheduled jobs are gone (spec 2026-12-08-terminal-only-managers): an old proposal adds nothing.
+    if (action.type === 'add-job') return { ok: false, result: JOBS_REMOVED };
     const prefix = `/p/${encodeURIComponent(action.projectId)}`;
     if (action.type === 'remove-artifact') {
       const response = await this.forward(`${prefix}/published-artifacts/${action.artifactId}`, { method: 'DELETE' });
@@ -5860,27 +4431,6 @@ export class ManagerEngine {
     return { ok: false, result: (await ManagerEngine.refusalOf(merged)).error };
   }
 
-  /** Reached only from an approved `add-job`; the cockpit edits jobs through `update`. */
-  private addJob(id: string, input: Omit<ManagerJob, 'id'>): ManagerJob | ManagerRefusal {
-    const manager = this.deps.store.get(id);
-    if (!manager) return { error: 'manager not found', status: 404 };
-    if (manager.jobs.length >= 32) return { error: 'a manager holds at most 32 jobs', status: 409 };
-    const job: ManagerJob = { ...input, id: randomUUID() };
-    this.deps.store.update(id, (manager) => ({ ...manager, jobs: [...manager.jobs.filter((other) => other.id !== job.id), job], updatedAt: this.iso() }));
-    this.reschedule();
-    this.emitChange(id);
-    return job;
-  }
-
-  async removeJob(id: string, jobId: string): Promise<{ ok: true } | ManagerRefusal> {
-    const scope = await this.toolScope(id, undefined, true);
-    if ('error' in scope) return scope;
-    if (!scope.manager.jobs.some((job) => job.id === jobId)) return { error: 'job not found', status: 404 };
-    this.deps.store.update(id, (manager) => ({ ...manager, jobs: manager.jobs.filter((job) => job.id !== jobId), updatedAt: this.iso() }));
-    this.reschedule();
-    this.emitChange(id);
-    return { ok: true as const };
-  }
 }
 
 const firstFreeAvatar = (managers: readonly Manager[]): number => {

@@ -261,7 +261,7 @@ describe('the workspace terminal routes', () => {
     }
   });
 
-  it.runIf(process.platform === 'linux')('opens one owner when the first local chat arrives before any manager screen', async () => {
+  it.runIf(process.platform === 'linux')('a first local chat before any manager screen opens nothing and waits for the session', async () => {
     const home = join(repoRoot, 'home');
     vi.stubEnv('CEZ_HOME', home);
     mkdirSync(home);
@@ -276,13 +276,15 @@ describe('the workspace terminal routes', () => {
         headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text }) });
       const responses = await Promise.all([send('First ledger'), send('Second ledger')]);
       expect(responses.map(response => response.status)).toEqual([200, 200]);
-      expect(commands).toHaveLength(1);
+      // Cezar never opens a manager session on its own (spec 2026-12-08-terminal-only-managers rule 6).
+      expect(commands).toHaveLength(0);
       const messages = new ManagerStore().messages(manager.id).filter(row => row.kind === 'user');
       expect(messages.map(row => row.text).sort()).toEqual(['First ledger', 'Second ledger']);
-      expect(messages.map(row => row.terminalDelivery?.status)).toEqual(['queued', 'queued']);
+      expect(messages.map(row => row.terminalDelivery)).toEqual([{ status: 'queued' }, { status: 'queued' }]);
+      expect(new ManagerStore().state(manager.id).held?.map(item => item.kind)).toEqual(['message', 'message']);
       const screen = await apiRequest(app, route + '/connect-terminal', { method: 'POST',
         headers: { 'content-type': 'application/json' }, body: '{}' });
-      expect(await screen.json()).toMatchObject({ kind: 'terminal', created: false });
+      expect(await screen.json()).toMatchObject({ kind: 'terminal', created: true });
       expect(commands).toHaveLength(1);
     } finally { ptys[0]?.exit(); await engine.shutdown(); vi.unstubAllEnvs(); }
   });

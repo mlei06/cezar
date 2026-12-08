@@ -12,7 +12,7 @@ import { managerWorkspaceRecordsSchema, managerRecordCommandSchema, managerProje
 import { runAutomationCommand } from '../automations/automation-cli.ts';
 import { missingCockpitMessage } from '../cockpit-address.ts';
 import { parseConnectorTool } from './connectors.ts';
-import { MANAGER_COMMANDS, MANAGER_JOB_SUBCOMMANDS, MANAGER_MEMORY_SUBCOMMANDS, MANAGER_TASK_SUBCOMMANDS } from './cli-vocabulary.ts';
+import { MANAGER_COMMANDS, MANAGER_MEMORY_SUBCOMMANDS, MANAGER_TASK_SUBCOMMANDS } from './cli-vocabulary.ts';
 import { managerSkillSources } from './manager-skills.ts';
 import { KNOWN_PRESETS_BY_RUNNER } from '../core/model-presets.ts';
 import { STATIC_EFFORTS } from './task-model.ts';
@@ -67,9 +67,6 @@ const USAGE = `cez manager — the tools of a cezar manager's agent (CEZ_MANAGER
                                                  what it creates posts each run's result to this chat
                                                  (--report-mode failure-only|none, --no-report; change
                                                  it later with: report <id> --mode m | --unlink)
-  cez manager job add --name <name> --every <minutes> "<prompt>"
-                                                 schedule a recurring manager job
-  cez manager job list | job remove <id>
   cez manager propose-action --connector <key> --tool <tool> --args '<json>' [--reason "…"]
                                                  request exactly one connector call (--tool may also be the full
                                                  mcp__<key>__<tool>)
@@ -96,7 +93,6 @@ function fail(message: string): never {
 
 const COMMANDS = MANAGER_COMMANDS;
 const TASK_SUBCOMMANDS = MANAGER_TASK_SUBCOMMANDS;
-const JOB_SUBCOMMANDS = MANAGER_JOB_SUBCOMMANDS;
 const MEMORY_SUBCOMMANDS = MANAGER_MEMORY_SUBCOMMANDS;
 /** `history` prints at most this much: older chat is a lookup, not a reload. */
 const HISTORY_CHARS = 8_000;
@@ -235,16 +231,6 @@ Merge the reviewed head. An autonomous manager runs the merge directly. If clien
 Creates and inspects automations, always paused; \`enable <id>\` proposes enabling one.
 What it creates posts each run's result to this chat (--report-mode failure-only|none, --no-report;
 change it later with: report <id> --mode m | --unlink). See cez automation schema for the definition.`,
-  job: `cez manager job add|list|remove   (each takes --help)
-
-Saved prompts this manager runs on a cadence.`,
-  'job add': `cez manager job add --name <name> --every <minutes> "<prompt>"
-
-Schedule a recurring manager job. If client approval is required, Cezar posts a card.
-  --name <name>        its name
-  --every <minutes>    how often it runs (5 to 10080)`,
-  'job list': 'cez manager job list\n\nThis manager\'s jobs, as JSON.',
-  'job remove': 'cez manager job remove <id>\n\nRemoves a job.',
   'propose-action': `cez manager propose-action --connector <key> --tool <tool> --args '<json>' [--reason "…"]
 
 Request one connector call with these exact arguments. If client approval is required, Cezar posts a card.
@@ -273,7 +259,7 @@ Earlier messages of this chat, oldest first, ${HISTORY_CHARS} characters at most
 /** The help key for `args`: `task create` when the subcommand is known, else the command. */
 function helpKey(command: string, rest: string[]): string {
   const sub = rest[0];
-  const subs: readonly string[] = command === 'task' ? TASK_SUBCOMMANDS : command === 'job' ? JOB_SUBCOMMANDS : command === 'memory' ? MEMORY_SUBCOMMANDS : [];
+  const subs: readonly string[] = command === 'task' ? TASK_SUBCOMMANDS : command === 'memory' ? MEMORY_SUBCOMMANDS : [];
   return sub && subs.includes(sub) ? `${command} ${sub}` : command;
 }
 
@@ -996,33 +982,6 @@ export async function runManagerCommand(
         // What it creates reports its results to this chat unless it passes --no-report.
         return runAutomationCommand(forwarded, { ...env, CEZ_PROJECT_ID: project.projectId }, io, { neverEnable: true, reportTo: env.CEZ_MANAGER_ID });
       }
-
-      case 'job': {
-        const [sub, ...jobArgs] = rest;
-        if (sub === 'list') {
-          const summary = await call<{ jobs: unknown[] }>('');
-          printJson(summary.jobs);
-          return 0;
-        }
-        if (sub === 'remove') {
-          if (!jobArgs[0]) fail('usage: cez manager job remove <id>');
-          await call(`/jobs/${encodeURIComponent(jobArgs[0])}`, { method: 'DELETE' });
-          io.log(`removed job ${jobArgs[0]}`);
-          return 0;
-        }
-        if (sub === 'add') {
-          const { values, positionals } = parse('job add', jobArgs, { name: { type: 'string' }, every: { type: 'string' } }, true);
-          const prompt = positionals.join(' ').trim();
-          const everyMinutes = Number(values.every);
-          if (!values.name || !prompt || !Number.isInteger(everyMinutes)) fail('usage: cez manager job add --name <name> --every <minutes> "<prompt>"');
-          await propose({ action: { type: 'add-job', name: values.name, prompt, everyMinutes } }, `the job ${values.name}`);
-          return 0;
-        }
-        fail(sub === undefined
-          ? `usage: cez manager job ${JOB_SUBCOMMANDS.join('|')}`
-          : `unknown subcommand '${sub}' for 'job'. Valid: ${JOB_SUBCOMMANDS.join(', ')}. See: cez manager job --help`);
-      }
-      // falls through: `fail` never returns
 
       case 'guide': {
         const { positionals } = parse('guide', rest, {}, true);

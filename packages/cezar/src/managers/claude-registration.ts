@@ -34,6 +34,6 @@ export function pendingClaude(manager: Manager, store: ManagerStore) {
   const wake = state.terminalWake;
   if (wake?.generation.startsWith(saved.binding) && wake.status !== 'uncertain' && terminalWakeEnabled(manager, wake)) return saved;
   if (!wake && manager.followUp !== false && state.followups.length) return saved;
-  if (store.messages(manager.id).some(m => m.kind === 'user' && m.terminalDelivery?.generation.startsWith(saved.binding)
+  if (store.messages(manager.id).some(m => m.kind === 'user' && m.terminalDelivery?.generation?.startsWith(saved.binding)
     && (m.terminalDelivery.status === 'queued' || m.terminalDelivery.status === 'accepted'))) return saved;
 }

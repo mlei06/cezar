@@ -397,39 +397,6 @@ linux('retracts an admitted credential wake after withdrawal and preserves other
   expect(store.state(id).followups).toEqual([worker]);
 });
 
-linux('recovers a scheduled job receipt separately from worker follow-ups and attributes its reply', async () => {
-  const job = { id: 'daily', name: 'Sales totals', prompt: 'Check totals', everyMinutes: 5, enabled: true };
-  const runAt = new Date().toISOString();
-  const wakeId = randomUUID();
-  store.update(id, manager => ({ ...manager, followUp: false, jobs: [job] }));
-  const worker = { ledger: 'task:later', line: 'Later report' };
-  store.updateState(id, state => ({ ...state, followups: [worker], terminalWake: {
-    id: wakeId, ledgers: [], job: { id: job.id, name: job.name, runAt },
-    generation: owner.generation, text: job.prompt, status: 'queued',
-  } }));
-  const publish = (msg: ManagerMessage) => { store.persistMessage(id, msg); };
-  await syncTerminalDelivery(store, id, publish, undefined, () => false);
-  expect(queued).toEqual([]);
-  expect(store.get(id)?.jobs[0]?.lastRunAt).toBeUndefined();
-  dropReceipt = true;
-  await expect(sync()).rejects.toThrow();
-  dropReceipt = false;
-  store = new ManagerStore();
-  await sync();
-  expect(store.state(id).terminalWake).toMatchObject({ id: wakeId, status: 'accepted', threadId });
-  turns.push({ id: 'job-turn', status: 'completed', items: [
-    { type: 'userMessage', id: 'input', clientId: wakeId, content: [{ type: 'text', text: job.prompt }] },
-    { type: 'agentMessage', id: 'result', phase: 'final_answer', text: 'Totals verified.' },
-  ] });
-  await sync();
-  await sync();
-  expect(store.messages(id)).toEqual([expect.objectContaining({ kind: 'assistant', turn: 'job', jobName: job.name })]);
-  expect(store.state(id).terminalWake).toBeUndefined();
-  expect(store.state(id).followups).toEqual([worker]);
-  expect(store.get(id)?.jobs[0]?.lastRunAt).toBeDefined();
-  expect(queued.map(row => row.clientUserMessageId)).toEqual([wakeId]);
-});
-
 linux('rechecks a worker wake disabled while looking up the interrupted queue head', async () => {
   store.updateState(id, state => ({ ...state, terminalWake: {
     id: randomUUID(), ledgers: ['worker:1'], generation: owner.generation, text: 'Worker outcome', status: 'queued',
@@ -443,9 +410,9 @@ linux('rechecks a worker wake disabled while looking up the interrupted queue he
   expect(startedReceipts).toEqual([]);
 });
 
-linux('drops a disabled scheduled job before making a native submission', async () => {
-  const job = { id: 'disabled', name: 'Sales totals', runAt: new Date().toISOString() };
-  store.update(id, manager => ({ ...manager, jobs: [{ ...job, prompt: 'Totals', everyMinutes: 5, enabled: false }] }));
+linux('drops a scheduled job an older release staged, enabled or not, before making a native submission', async () => {
+  const job = { id: 'daily', name: 'Sales totals', runAt: new Date().toISOString() };
+  store.update(id, manager => ({ ...manager, jobs: [{ ...job, prompt: 'Totals', everyMinutes: 5, enabled: true }] }));
   store.updateState(id, state => ({ ...state, terminalWake: {
     id: randomUUID(), ledgers: [], job, generation: owner.generation, text: 'Totals', status: 'queued',
   } }));

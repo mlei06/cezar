@@ -21,7 +21,6 @@ export const managerAttachmentParamSchema = z.object({
   file: z.string().regex(/^pasted-[a-z0-9-]+\.[a-z0-9]+$/),
 });
 export const managerActionParamSchema = z.object({ id: managerIdSchema, actionId: z.string().min(1).max(64) });
-export const managerJobParamSchema = z.object({ id: managerIdSchema, jobId: z.string().min(1).max(64) });
 
 const boundedId = z.string().min(1).max(200);
 const runnerInput = z.string().max(64);
@@ -330,6 +329,8 @@ export const managerSummarySchema = managerSchema.extend({
   pendingActions: z.number().int().min(0),
   /** Question cards still waiting for an answer. */
   pendingQuestions: z.number().int().min(0),
+  /** Items held for the manager's session: delivered when one is open (spec 2026-12-08-terminal-only-managers). */
+  waiting: z.number().int().optional(),
   /** `GET /workspace/managers` only: its approvals and questions Now still lists, after dismissals, snoozes
    *  and Probably done; Notify off keeps them (spec 2026-11-23-needs-you-triage). The notch reads this. */
   needsYou: z.object({ approvals: z.number().int().min(0), questions: z.number().int().min(0) }).optional(),
@@ -568,7 +569,8 @@ export const managerMessageSchema = z.discriminatedUnion('kind', [
   z.object({ ...managerMessageBase, kind: z.literal('user'), text: z.string(), attachments: z.array(managerAttachmentSchema).optional(),
     terminalDelivery: z.object({
       status: z.enum(['queued', 'submitting', 'accepted', 'delivered', 'uncertain']),
-      generation: z.string(), threadId: z.string().optional(), receiptId: z.string().optional(),
+      /** Absent while the message waits for a session (spec 2026-12-08-terminal-only-managers). */
+      generation: z.string().optional(), threadId: z.string().optional(), receiptId: z.string().optional(),
     }).optional(),
   }),
   z.object({
