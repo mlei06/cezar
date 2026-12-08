@@ -181,7 +181,7 @@ async function bridgeFixture() {
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk as Buffer);
     const input = claudeBridgeRequest.safeParse(JSON.parse(Buffer.concat(chunks).toString('utf8')));
-    const result = input.success && input.data.action !== 'adopt' && await screen?.handle(input.data, req.headers['x-cezar-claude-screen'] as string | undefined, store,
+    const result = input.success && input.data.action !== 'adopt' && input.data.action !== 'recap' && await screen?.handle(input.data, req.headers['x-cezar-claude-screen'] as string | undefined, store,
       m => { store.persistMessage(id, m); }, () => true, async () => {}, port);
     res.writeHead(result ? 200 : 409, { 'content-type': 'application/json' }).end(JSON.stringify(result || { error: 'changed' }));
   });

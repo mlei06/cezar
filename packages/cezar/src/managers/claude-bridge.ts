@@ -20,6 +20,9 @@ const hook = z.object({ session_id: z.uuid(), transcript_path: z.string().option
 const toolHook = hook.extend({ tool_input: z.record(z.string(), z.unknown()).optional() });
 const CHECKS = new Set(['pretool', 'stop', 'question', 'question-closed']);
 const sessionEntry = z.object({ generation: z.uuid(), root: z.string() });
+const ADOPT_MS = 8000;
+/** SessionStart runs `adopt` and `wait` side by side: `wait` waits this long for the binding adopt writes. */
+const BINDING_WAIT_MS = 4 * ADOPT_MS;
 
 type Body = ClaudeBridgeRequest extends infer R ? R extends { generation: string } ? Omit<R, 'generation'> : never : never;
 
@@ -95,7 +98,9 @@ export async function runClaudeHook(args: string[], options: { pid?: () => numbe
   const input = parsed.data;
   if (event === 'adopt') return adopt(input, options);
   // Every other event belongs to a session the cockpit adopted; a second session has no entry.
-  const managerId = new ManagerStore().list().find(manager => sessionFile(manager.id, input.session_id) !== undefined)?.id;
+  const bound = () => new ManagerStore().list().find(manager => sessionFile(manager.id, input.session_id) !== undefined)?.id;
+  let managerId = bound();
+  for (const until = Date.now() + BINDING_WAIT_MS; !managerId && event === 'wait' && Date.now() < until; managerId = bound()) await delay(250);
   const link = managerId && await sessionLink(managerId, input.session_id, input, options);
   return link ? hookEvent(event, link, payload) : 0;
 }
@@ -130,9 +135,9 @@ async function requestAdopt(managerId: string, fields: { session: string; cwd: s
   const pid = (options.pid ?? (() => claudePid(fields.session)))();
   if (!origin || !pid) return;
   const url = new URL('/api/v1/workspace/managers/' + encodeURIComponent(managerId) + '/claude-bridge', origin);
-  const body = { action: 'adopt', ...fields, pid, startToken: process.env.CEZ_START_TOKEN || undefined, configDir: process.env.CLAUDE_CONFIG_DIR || undefined };
+  const body = { action: 'adopt', ...fields, pid, startToken: process.env.CEZ_START_TOKEN || undefined };
   const res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
-    signal: AbortSignal.timeout(8000), redirect: 'error' });
+    signal: AbortSignal.timeout(ADOPT_MS), redirect: 'error' });
   return res.ok ? reply.parse(await res.json()) : undefined;
 }
 
@@ -151,13 +156,19 @@ async function adopt(input: z.infer<typeof toolHook>, options: { pid?: () => num
     sessionStart(notice, notice);
     return 0;
   }
-  for (const wait of [0, 250, 750]) {
+  for (const wait of [0, 250, 750, 2000]) {
     if (wait) await delay(wait);
-    const result = await requestAdopt(project.manager.id, { session: input.session_id, cwd: project.root, transcript: input.transcript_path, source: input.source }, options);
+    // A lost reply is asked again: the cockpit answers the same session with the same unconfirmed recap.
+    const result = await requestAdopt(project.manager.id, { session: input.session_id, cwd: project.root, transcript: input.transcript_path, source: input.source }, options)
+      .catch((): Reply => ({ ready: false }));
     if (result?.notice) sessionStart(result.notice, result.notice);
     if (!result || result.notice) return 0;
     if (result.ready === false) continue;
-    if (result.text) sessionStart(result.text);
+    if (!result.text) return 0;
+    sessionStart(result.text);
+    // Printed: its held items reached the session, and only this confirmation acknowledges them.
+    const link = await sessionLink(project.manager.id, input.session_id, input, options);
+    await link?.call({ action: 'recap', session: input.session_id }).catch(() => undefined);
     return 0;
   }
   console.error('Cezar could not verify the foreground Claude session.');
@@ -219,7 +230,8 @@ async function hookEvent(action: string, link: Link, payload: unknown): Promise<
   let start = true;
   for (;;) {
     const generation = link.generation;
-    const result = await link.call({ action, session: event.session_id, watcher, start });
+    // An unreachable cockpit ends the watch; the next Stop starts another.
+    const result = await link.call({ action, session: event.session_id, watcher, start }).catch(() => undefined);
     if (!result || result.finished) return 0;
     // A re-adopted generation knows no watcher yet.
     start = link.generation !== generation;

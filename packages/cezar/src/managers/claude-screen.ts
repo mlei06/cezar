@@ -29,7 +29,9 @@ const actor = { generation: z.uuid(), session: z.uuid() };
 export const claudeBridgeRequest = z.discriminatedUnion('action', [
   // A folder hook asks the cockpit to make this session the manager; the cockpit issues generation and token.
   z.object({ action: z.literal('adopt'), session: z.uuid(), pid: z.int().positive(), cwd: z.string().max(4096), transcript: z.string().max(4096).optional(),
-    source: z.string().max(40).optional(), startToken: z.string().max(200).optional(), configDir: z.string().max(4096).optional(), readopt: z.boolean().optional() }),
+    source: z.string().max(40).optional(), startToken: z.string().max(200).optional(), readopt: z.boolean().optional() }),
+  // The adopt hook printed the recap: its held items reached the session.
+  z.object({ action: z.literal('recap'), ...actor }),
   z.object({ action: z.literal('register'), ...actor, transcript: z.string().optional() }),
   z.object({ action: z.literal('wait'), ...actor, watcher: z.uuid(), start: z.boolean() }),
   z.object({ action: z.literal('tool'), ...actor }),
@@ -46,7 +48,7 @@ type User = Extract<ManagerMessage, { kind: 'user' }>;
 type Reply = { text?: string; ticket?: string; ready?: boolean; finished?: boolean; deny?: string; answers?: Record<string, string> };
 export type ClaudeAdoptRequest = Extract<ClaudeBridgeRequest, { action: 'adopt' }>;
 /** What an adopted session asks of its screen. */
-export type ClaudeScreenRequest = Exclude<ClaudeBridgeRequest, ClaudeAdoptRequest>;
+export type ClaudeScreenRequest = Exclude<ClaudeBridgeRequest, ClaudeAdoptRequest | { action: 'recap' }>;
 /** Where a manager session runs: a cockpit **Start** terminal, or a plain launch in the owner's own terminal. */
 export type ClaudeSessionLocation = { where: 'cockpit' | 'external'; pid?: number };
 type Publish = (message: ManagerMessage) => void;
@@ -57,6 +59,8 @@ export interface ClaudeQuestionPort {
   close(requestId: string): void;
 }
 const QUESTION_POLL_MS = 20_000;
+/** An adopt hook confirms its recap within seconds; after this its items go to the session as a wake instead. */
+const RECAP_CONFIRM_MS = 60_000;
 
 /** Claude's `AskUserQuestion` input as card questions. Long headers and single options are kept; only malformed input is skipped. */
 export function claudeTerminalQuestionsOf(questions: unknown): { questions: ManagerAsk['questions'] } | { skipped: string } {
@@ -111,7 +115,7 @@ export class ClaudeScreen {
   private stopped = false;
   private release?: () => void;
   /** Held items the adopted session's recap carries, acknowledged on that session's next bridge call. */
-  private recapHeld?: { session: string; ids: string[] };
+  private recapHeld?: { session: string; ids: string[]; at: number };
   /** A **Start** launch passes this to its process, so its folder hook adopts into this screen. */
   readonly startToken?: string;
   private birth?: string;
@@ -182,11 +186,19 @@ export class ClaudeScreen {
     await rename(this.toolPath + '.tmp', this.toolPath);
   }
 
+  private sessionFile(session: string) { return join(this.project.dir, 'terminal', 'sessions', session + '.json'); }
+
   /** Later hooks of `session` reach this generation. Only the current session stays listed. */
   private async bindSession(session: string) {
     const dir = join(this.project.dir, 'terminal', 'sessions');
     for (const name of await readdir(dir).catch(() => [])) if (name !== session + '.json') await unlink(join(dir, name)).catch(() => undefined);
-    atomicWriteJsonSync(join(dir, session + '.json'), { generation: this.generation, root: this.project.root });
+    this.saveBinding(session);
+  }
+
+  /** The binding keeps the recap's unconfirmed held items, so a restarted cockpit neither repeats nor loses them. */
+  private saveBinding(session: string) {
+    const recap = this.recapHeld?.session === session ? { ids: this.recapHeld.ids, at: this.recapHeld.at } : undefined;
+    atomicWriteJsonSync(this.sessionFile(session), { generation: this.generation, root: this.project.root, ...(recap ? { recap } : {}) });
   }
 
   location(): ClaudeSessionLocation {
@@ -215,14 +227,29 @@ export class ClaudeScreen {
     return reply;
   }
 
-  recapIncludes(session: string, ids: string[]) { this.recapHeld = ids.length ? { session, ids } : undefined; }
+  recapIncludes(session: string, ids: string[]) {
+    this.recapHeld = ids.length ? { session, ids, at: Date.now() } : undefined;
+    this.saveBinding(session);
+  }
 
-  /** The recap's held items, once the session that took them calls again. */
-  takeRecapHeld(session: string): string[] | undefined {
-    if (this.recapHeld?.session !== session || this.registeredSession !== session) return;
-    const { ids } = this.recapHeld;
+  /** A re-adopted session's unconfirmed recap items, from its binding. */
+  restoreRecap(session: string): string[] {
+    try {
+      const saved = z.object({ recap: z.object({ ids: z.array(z.string()), at: z.number() }) })
+        .parse(JSON.parse(readFileSync(this.sessionFile(session), 'utf8')));
+      this.recapHeld = { session, ...saved.recap };
+      return saved.recap.ids;
+    } catch { return []; }
+  }
+
+  /** The recap's held items, once the adopt hook confirms it printed them; or, `expired`, once nothing confirmed them in time. */
+  takeRecapHeld(session: string, mode: 'confirmed' | 'expired'): string[] | undefined {
+    const pending = this.recapHeld;
+    if (pending?.session !== session || this.registeredSession !== session) return;
+    if (mode === 'expired' && Date.now() - pending.at < RECAP_CONFIRM_MS) return;
     this.recapHeld = undefined;
-    return ids;
+    this.saveBinding(session);
+    return pending.ids;
   }
 
   private saveSession(session: string) {

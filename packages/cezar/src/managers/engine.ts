@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { eligibleTerminalOwner, nativeNoteRequest, requestsNoteAcknowledgement, scopedTerminalOwner, syncTerminalDelivery } from './terminal-delivery.ts';
 import { homeConflict, mainProjectId, managerHome, type ManagerHome } from './home.ts';
 import { sessionRecap, type RoleOptions } from './recap.ts';
-import type { ClaudeAdoptRequest, ClaudeScreenRequest, ClaudeQuestionPort, ClaudeScreen, ClaudeSessionLocation } from './claude-screen.ts';
+import type { ClaudeAdoptRequest, ClaudeBridgeRequest, ClaudeQuestionPort, ClaudeScreen, ClaudeSessionLocation } from './claude-screen.ts';
 import { terminalSession } from './terminal-cli.ts';
 import { installFolderHooks, removeFolderHooks } from './folder-hooks.ts';
 import { terminalWakeEnabled } from './terminal-wake.ts';
@@ -899,14 +899,21 @@ export class ManagerEngine {
   }
 
   /** `'unknown'`: no screen holds this token, as after a cockpit restart; the hook re-adopts its session. */
-  async claudeBridge(id: string, token: string | undefined, input: ClaudeScreenRequest) {
+  async claudeBridge(id: string, token: string | undefined, input: Exclude<ClaudeBridgeRequest, ClaudeAdoptRequest>) {
     const manager = this.deps.store.get(id);
     const screen = manager && this.deps.claudeScreen?.(manager);
-    if (!screen?.ownsCapability(token) || !manager) return 'unknown' as const;
+    if (!screen?.ownsCapability(token) || !manager || input.generation !== screen.generation) return 'unknown' as const;
     this.adoptStranded(id, manager, screen.deliveryGeneration);
-    // The adopted session called again, so its SessionStart recap reached it.
-    const recapped = screen.takeRecapHeld(input.session);
-    if (recapped) this.acknowledgeHeld(id, recapped);
+    if (input.action === 'recap') {
+      // Exactly once: only the adopt hook that printed the recap acknowledges its items.
+      const recapped = screen.takeRecapHeld(input.session, 'confirmed');
+      if (!recapped) return;
+      this.acknowledgeHeld(id, recapped);
+      return { ready: true };
+    }
+    // A recap nobody confirmed (its hook died before printing) goes to the session as a wake.
+    const unconfirmed = screen.takeRecapHeld(input.session, 'expired');
+    if (unconfirmed) this.releaseRecap(id, unconfirmed);
     let prepared: Promise<void> | undefined;
     const prepare = () => prepared ??= this.sources(manager).then(sources => this.agentSecretEnv(sources)).then(() => {});
     if (input.action === 'stop' && input.text) await prepare();
@@ -930,10 +937,16 @@ export class ManagerEngine {
     const manager = this.deps.store.get(id);
     if (!manager || !screen.matches(manager)) return;
     this.adoptStranded(id, manager, screen.deliveryGeneration);
+    // A restarted cockpit keeps the open session's unconfirmed recap out of wakes, before anything can stage one.
+    const restored = input.readopt ? screen.restoreRecap(input.session) : [];
+    if (restored.length) this.recapTaken.set(id, new Set([...(this.recapTaken.get(id) ?? []), ...restored]));
     const prepare = () => this.sources(manager).then(sources => this.agentSecretEnv(sources)).then(() => {});
     const reply = await screen.register(input, this.deps.store, message => this.publishTerminal(id, message), prepare,
       this.claudeQuestions(id, screen.generation));
-    if (!reply?.ready) return reply?.ready === false ? { ready: false } : undefined;
+    if (!reply?.ready) {
+      this.releaseRecap(id, restored);
+      return reply?.ready === false ? { ready: false } : undefined;
+    }
     this.emitChange(id);
     if (input.readopt) return { generation: screen.generation };
     const tool = shellQuote(screen.toolPath);
@@ -941,10 +954,18 @@ export class ManagerEngine {
     const inbox = `When notified of a cockpit inbox ticket, read it with ${tool} inbox read <ticket>. Carry out the request or follow-up, acknowledge the ticket after handling it with ${tool} inbox ack <ticket> silently. In your terminal reply, tell the client the outcome and what it means for them.`;
     // A recap no session confirmed, like one whose process died at once, goes into this one.
     this.recapTaken.delete(id);
-    const recap = await this.recapFor(id, { resumed: input.source === 'resume', session: { role, context: `${context}\n${inbox}` } });
+    // A resumed or compacted conversation already holds its history.
+    const recap = await this.recapFor(id, { resumed: input.source === 'resume' || input.source === 'compact', session: { role, context: `${context}\n${inbox}` } });
     if (!recap) return;
     screen.recapIncludes(input.session, recap.heldIds);
     return { generation: screen.generation, text: recap.text };
+  }
+
+  /** Recap items no session confirmed are held again for the next wake or recap. */
+  private releaseRecap(id: string, ids: string[]): void {
+    const taken = this.recapTaken.get(id);
+    for (const item of ids) taken?.delete(item);
+    if (ids.length) this.emitChange(id);
   }
 
   /** Where the manager's Claude session runs, for the summary (Task 14). */

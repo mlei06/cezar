@@ -10614,8 +10614,11 @@ export function createAppParts(deps: ServerDeps) {
       if (codex) return input.readopt ? {} : { notice: holderCopy(manager.name, tab ? 'cockpit' : 'external', codex.pid) };
       const origin = await localCockpitOrigin(process.env);
       if (!origin || !managerEngine.canOpenProjectTerminal(id)) return {};
+      // The manager's own account, as Start uses it: the foreground check never trusts the caller's word.
+      const profile = await handoffEnv('claude', manager.agentProfile);
+      if ('error' in profile) return {};
       try {
-        screen = created = await ClaudeScreen.adopt(project, input.configDir ? { CLAUDE_CONFIG_DIR: input.configDir } : {}, origin, input.pid,
+        screen = created = await ClaudeScreen.adopt(project, profile.env, origin, input.pid,
           () => { if (claudeScreens.get(id) === created) claudeScreens.delete(id); managerEngine.terminalChanged(id); },
           { onChange: () => managerEngine.terminalChanged(id), syncPlans: () => managerEngine.syncManagerPlans(id) });
       } catch (error) {

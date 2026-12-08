@@ -671,6 +671,70 @@ describe('the workspace terminal routes', () => {
       await after.stop();
     });
 
+    const adoptRoute = (app: Awaited<ReturnType<typeof cockpit>>['app'], id: string, session: string, pid: number) =>
+      apiRequest(app, `/api/v1/workspace/managers/${id}/claude-bridge`, { method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ action: 'adopt', session, pid, cwd: repoRoot, source: 'startup' }) });
+    const confirmRoute = (app: Awaited<ReturnType<typeof cockpit>>['app'], id: string, session: string) => {
+      const binding = JSON.parse(readFileSync(join(new ManagerStore().dir(id), 'terminal', 'sessions', session + '.json'), 'utf8')) as { generation: string };
+      const token = readFileSync(join(new ManagerStore().dir(id), 'terminal', binding.generation + '-claude-token'), 'utf8');
+      return apiRequest(app, `/api/v1/workspace/managers/${id}/claude-bridge`, { method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-cezar-claude-screen': token },
+        body: JSON.stringify({ action: 'recap', generation: binding.generation, session }) });
+    };
+
+    it('the SessionStart wait started beside adopt reaches the cockpit once the session is bound', async () => {
+      const { engine } = await cockpit();
+      const manager = await created(engine);
+      const claude = live();
+      const session = randomUUID();
+      foreground([claude.pid!, session]);
+      vi.spyOn(process, 'stdin', 'get').mockReturnValue(Readable.from([Buffer.from(JSON.stringify({ session_id: session, cwd: repoRoot }))]) as typeof process.stdin);
+      const quiet = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const waiting = runClaudeHook(['wait'], { pid: () => claude.pid! });
+      expect((await start(session, claude.pid!)).context).toContain('You are "Manager"');
+      engine.holdForSession(manager.id, { kind: 'attention', text: 'A PR needs review', ledger: 'attention:pr' });
+      expect(await waiting).toBe(2);
+      quiet.mockRestore();
+    });
+
+    it('a lost adopt reply still delivers each held item exactly once', async () => {
+      const { app, engine } = await cockpit();
+      const manager = await created(engine);
+      engine.holdForSession(manager.id, { kind: 'attention', text: 'CI failed on main', ledger: 'attention:ci' });
+      const claude = live();
+      const session = randomUUID();
+      foreground([claude.pid!, session]);
+      // The cockpit bound the session and built the recap, but the hook never got the reply.
+      expect(await (await adoptRoute(app, manager.id, session, claude.pid!)).json()).toHaveProperty('text', expect.stringContaining('CI failed on main'));
+      expect(new ManagerStore().state(manager.id).held).toHaveLength(1);
+      // The hook asks again: the same item comes back, and its confirmation acknowledges it.
+      expect((await start(session, claude.pid!)).context).toContain('attention: CI failed on main');
+      expect(new ManagerStore().state(manager.id).held ?? []).toEqual([]);
+      expect(new ManagerStore().state(manager.id).terminalWake).toBeUndefined();
+    });
+
+    it('a recap left unconfirmed by a restart is neither repeated as a wake nor lost', async () => {
+      const before = await cockpit();
+      const manager = await created(before.engine);
+      before.engine.holdForSession(manager.id, { kind: 'attention', text: 'CI failed on main', ledger: 'attention:ci' });
+      const claude = live();
+      const session = randomUUID();
+      foreground([claude.pid!, session]);
+      expect(await (await adoptRoute(before.app, manager.id, session, claude.pid!)).json()).toHaveProperty('text', expect.stringContaining('CI failed on main'));
+      const [first] = new ManagerStore().state(manager.id).held!;
+      await before.stop();
+
+      const after = await cockpit();
+      expect(await hook('stop', { session_id: session, cwd: repoRoot, last_assistant_message: 'On it.' }, claude.pid!)).toEqual({ code: 0, context: undefined });
+      after.engine.holdForSession(manager.id, { kind: 'attention', text: 'A PR needs review', ledger: 'attention:pr' });
+      await vi.waitFor(() => expect(new ManagerStore().state(manager.id).terminalWake).toBeDefined());
+      // The wake carries only the new item; the recap's stays with its confirmation.
+      expect(new ManagerStore().state(manager.id).terminalWake?.held).not.toContain(first!.id);
+      expect((await confirmRoute(after.app, manager.id, session)).status).toBe(200);
+      expect(new ManagerStore().state(manager.id).held?.map(item => item.id)).not.toContain(first!.id);
+      await after.stop();
+    });
+
     it('Start binds its own launch through the start token', async () => {
       const { app, engine } = await cockpit();
       const manager = await created(engine);
