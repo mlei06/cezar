@@ -105,7 +105,7 @@ function ManagerRowMenu({ manager, open, onOpenChange, trigger }: { manager: Man
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>Delete {manager.name}?</AlertDialogTitle>
-            <AlertDialogDescription>Its chat history and jobs are gone for good. Tasks it started stay where they are.</AlertDialogDescription>
+            <AlertDialogDescription>Its chat history is gone for good. Tasks it started stay where they are.</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>Cancel</AlertDialogCancel>
@@ -441,7 +441,7 @@ function NowNavLink({ to, count, onNavigate }: { to: string; count: number | nul
 /**
  * Manager mode's sidebar body, between the switch and the footer (design 2026-11 "Manager mode"):
  * New manager, the managers with their latest line, and a small Workspace group — Now, workspace
- * Approvals and Questions, the active chat's Jobs, and the global Manager settings.
+ * Approvals and Questions, and the global Manager settings.
  */
 export function ManagerSidebar({ nowTo = '/manager/now', nowCount = null }: {
   /** Manager mode's Now: every manager's items. */

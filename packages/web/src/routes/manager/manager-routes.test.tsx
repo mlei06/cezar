@@ -1365,7 +1365,7 @@ describe('/manager/:id', () => {
     expect(screen.queryByRole('button', { name: 'Model and effort' })).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: 'Manager settings' }))
     const menu = await waitFor(() => document.querySelector<HTMLElement>('[data-slot="manager-settings-menu"]')!)
-    expect(menu.querySelector('[data-slot="manager-chron-picker"]')?.textContent).toContain('Attention check every 15 minutes')
+    expect(menu.querySelector('[data-slot="manager-chron-picker"]')?.textContent).toContain('Attention check every 15 min')
     expect(screen.queryByRole('button', { name: 'Agent account' })).toBeNull()
     fireEvent.click(within(menu).getByRole('button', { name: 'Manager agent…' }))
     const dialog = await screen.findByRole('dialog', { name: 'Manager agent' })

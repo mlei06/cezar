@@ -56,8 +56,8 @@ function TriggerLabel({ children }: { children: ReactNode }) {
   )
 }
 
-function Check({ on }: { on: boolean }) {
-  return on ? <CheckIcon aria-hidden="true" className="ml-auto size-3.5 shrink-0 text-primary" /> : null
+function Check({ on, locked = false }: { on: boolean; locked?: boolean }) {
+  return on ? <CheckIcon aria-hidden="true" data-slot="manager-project-check" {...(locked ? { 'aria-disabled': true } : {})} className={cn('ml-auto size-3.5 shrink-0 text-primary', locked && 'opacity-50')} /> : null
 }
 
 /** Inside a command row, so its own click and Enter must not also tick the row. */
@@ -100,7 +100,7 @@ export function ProjectsPicker({
   onAccess: (patch: ManagerPatch) => void
   /** The Watching panel's "Edit": the same picker behind another button. */
   trigger?: ReactNode
-  /** The first listed project is the main one and cannot be unticked while others are listed. Setup has no session to keep, so it passes false. */
+  /** The first listed project is the main one and cannot be unticked while others are listed (its access switch still works). Setup has no session to keep, so it passes false. */
   lockMain?: boolean
 }) {
   const registry = useProjects().data?.projects
@@ -113,7 +113,10 @@ export function ProjectsPicker({
   const reached = value === 'all' ? projects.map((project) => project.id) : selected
   const label = allRemoved ? 'Project removed' : projectsLabel(value === 'all' ? value : selected, nameOf)
   const main = value !== 'all' && selected.length >= 2 && selected[0] === value[0] ? value[0] : undefined
+  const locked = (id: string) => lockMain && id === main
   const toggle = (id: string) => {
+    // The main project stays listed; its access switch is a separate control and still works.
+    if (locked(id)) return
     const next = selected.includes(id) ? selected.filter((entry) => entry !== id) : [...selected, id]
     // The contract refuses an empty list, and no project at all is not a manager.
     onChange(next.length === 0 ? 'all' : next)
@@ -147,13 +150,12 @@ export function ProjectsPicker({
                   value={`${project.name} ${project.id}`}
                   data-slot="manager-project-option"
                   data-project={project.id}
-                  disabled={lockMain && project.id === main}
                   onSelect={() => toggle(project.id)}
                 >
                   <span className="truncate">{project.name}</span>
                   <span className="ml-auto flex items-center gap-2">
                     {project.id === main ? <span data-slot="manager-project-main" className="text-meta text-muted-foreground">Main project</span> : null}
-                    <Check on={selected.includes(project.id)} />
+                    <Check on={selected.includes(project.id)} locked={locked(project.id)} />
                     {reached.includes(project.id) ? (
                       <AccessToggle
                         access={accessOf(project.id)}
@@ -480,7 +482,7 @@ export function RefreshPicker({
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
         <button type="button" data-slot="manager-chron-picker" aria-label="Attention check cadence" className={cn(PICKER_TRIGGER, className)}>
-          <TriggerLabel>{minutes === 0 ? 'Attention check off' : `Attention check every ${minutes} minutes`}</TriggerLabel>
+          <TriggerLabel>{minutes === 0 ? 'Attention check off' : `Attention check every ${cronLabel(minutes)}`}</TriggerLabel>
         </button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start">

@@ -171,17 +171,21 @@ describe('the main project', () => {
     await waitFor(() => expect(screen.queryByRole('alert')).toBeNull())
   })
 
-  it('disables the main project\'s checkbox, labelled Main project, while others are listed', async () => {
+  it('locks the main project\'s tick, labelled Main project, but leaves its access switch working', async () => {
     const onChange = vi.fn()
-    render(<ProjectsPicker value={['alpha', 'beta']} onChange={onChange} onAccess={vi.fn()} />)
+    const onAccess = vi.fn()
+    render(<ProjectsPicker value={['alpha', 'beta']} projectAccess={{ alpha: 'write' }} onChange={onChange} onAccess={onAccess} />)
     fireEvent.click(screen.getByRole('button', { name: 'Connected projects' }))
     const main = await screen.findByRole('option', { name: /Alpha/ })
-    expect(main.getAttribute('aria-disabled')).toBe('true')
     expect(main.textContent).toContain('Main project')
+    expect(main.querySelector('[data-slot="manager-project-check"]')?.getAttribute('aria-disabled')).toBe('true')
+    // Not a disabled cmdk row: that would drop pointer events and keyboard focus for its access switch too.
+    expect(main.getAttribute('data-disabled')).not.toBe('true')
     fireEvent.click(main)
     expect(onChange).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: /Alpha: write access/ }))
+    expect(onAccess).toHaveBeenCalledWith({ projectAccess: { alpha: 'read' } })
     const other = screen.getByRole('option', { name: /Beta/ })
-    expect(other.getAttribute('aria-disabled')).not.toBe('true')
     expect(other.textContent).not.toContain('Main project')
     fireEvent.click(other)
     expect(onChange).toHaveBeenCalledWith(['alpha'])
@@ -190,18 +194,20 @@ describe('the main project', () => {
   it('leaves a lone project and the setup screen\'s picker free to change', async () => {
     const { unmount } = render(<ProjectsPicker value={['alpha']} onChange={vi.fn()} onAccess={vi.fn()} />)
     fireEvent.click(screen.getByRole('button', { name: 'Connected projects' }))
-    expect((await screen.findByRole('option', { name: /Alpha/ })).getAttribute('aria-disabled')).not.toBe('true')
+    expect((await screen.findByRole('option', { name: /Alpha/ })).querySelector('[data-slot="manager-project-check"]')?.getAttribute('aria-disabled')).toBeNull()
     unmount()
     render(<ProjectsPicker value={['alpha', 'beta']} lockMain={false} onChange={vi.fn()} onAccess={vi.fn()} />)
     fireEvent.click(screen.getByRole('button', { name: 'Connected projects' }))
-    expect((await screen.findByRole('option', { name: /Alpha/ })).getAttribute('aria-disabled')).not.toBe('true')
+    expect((await screen.findByRole('option', { name: /Alpha/ })).querySelector('[data-slot="manager-project-check"]')?.getAttribute('aria-disabled')).toBeNull()
   })
 })
 
 describe('the attention check cadence', () => {
-  it('reads as "Attention check every N minutes", or off', () => {
+  it('reads as "Attention check every <cadence>", or off', () => {
     const { rerender } = render(<RefreshPicker minutes={15} onChange={vi.fn()} />)
-    expect(screen.getByRole('button', { name: 'Attention check cadence' }).textContent).toBe('Attention check every 15 minutes')
+    expect(screen.getByRole('button', { name: 'Attention check cadence' }).textContent).toBe('Attention check every 15 min')
+    rerender(<RefreshPicker minutes={240} onChange={vi.fn()} />)
+    expect(screen.getByRole('button', { name: 'Attention check cadence' }).textContent).toBe('Attention check every 4 hours')
     rerender(<RefreshPicker minutes={0} onChange={vi.fn()} />)
     expect(screen.getByRole('button', { name: 'Attention check cadence' }).textContent).toBe('Attention check off')
   })

@@ -100,7 +100,7 @@ export function ManagerActivitySection() {
     <SettingsCard
       slot="manager-activity-settings"
       title="Active managers"
-      description="An inactive manager keeps its chat, memory and jobs, but runs nothing and makes no model calls until you switch it back on."
+      description="An inactive manager keeps its chat, memory and settings, but runs nothing and makes no model calls until you switch it back on."
       action={
         <>
           <Button variant="outline" size="sm" data-slot="settings-deactivate-all" disabled={active.length === 0} onClick={() => void activity.deactivateAll(list)}>Deactivate all…</Button>

@@ -77,7 +77,7 @@ function WhileInactive({ manager }: { manager: ManagerSummary }) {
   const since = manager.inactive ? managerMessageTime(manager.inactive.since) : ''
   return (
     <Group label={since ? `While inactive · since ${since}` : 'While inactive'}>
-      <p className="text-sm text-muted-foreground">Task cards and automation reports that arrived are in its chat. Checks and job runs were skipped.</p>
+      <p className="text-sm text-muted-foreground">Task cards and automation reports that arrived are in its chat. Attention checks were skipped.</p>
     </Group>
   )
 }
@@ -132,14 +132,14 @@ function dialogBody(request: ActivityRequest, catchUp: boolean, setCatchUp: (nex
     const count = request.managers.length
     return {
       title: <Title>Deactivate all {plural(count, 'active manager')}?</Title>,
-      description: 'For a laptop going to sleep or a server saving cost. Each keeps its chat, memory and jobs; tasks they started keep running.',
+      description: 'For a laptop going to sleep or a server saving cost. Each keeps its chat, memory and settings; tasks they started keep running.',
       extra: (
         <>
           <ul aria-label="Managers to deactivate" className="flex flex-wrap gap-1.5">
             {request.managers.map((manager) => <li key={manager.id} className="rounded-full border border-border bg-muted px-2 py-px text-meta text-muted-foreground">{manager.name}</li>)}
           </ul>
           <Group tone="stop" label="Stops for all of them">
-            <p className="text-sm text-muted-foreground">Checks, jobs, follow-up turns, notifications, model calls.</p>
+            <p className="text-sm text-muted-foreground">Attention checks, follow-up turns, notifications, model calls.</p>
           </Group>
         </>
       ),
@@ -179,7 +179,7 @@ function dialogBody(request: ActivityRequest, catchUp: boolean, setCatchUp: (nex
   if (request.kind === 'answer') {
     return {
       title: <Title manager={manager}>Reactivate {manager.name} and answer?</Title>,
-      description: <>Your answer — <b className="text-foreground">“{request.answer}”</b> — starts its next turn, so {manager.name} has to be active. Checks and jobs restart from now.</>,
+      description: <>Your answer — <b className="text-foreground">“{request.answer}”</b> — starts its next turn, so {manager.name} has to be active. Attention checks restart from now.</>,
       extra: <p className="text-label text-muted-foreground">Don’t want to spend a turn? Cancel and use <b>Dismiss</b> instead: it closes the question and {manager.name} stays inactive.</p>,
       action: 'Reactivate and answer',
       icon: <SendIcon aria-hidden="true" />,
@@ -189,7 +189,7 @@ function dialogBody(request: ActivityRequest, catchUp: boolean, setCatchUp: (nex
   const check = request.kind === 'check'
   return {
     title: <Title manager={manager}>{send ? `Reactivate ${manager.name} and send?` : check ? `Reactivate ${manager.name} and check?` : `Reactivate ${manager.name}?`}</Title>,
-    description: `${send ? 'Your message starts its next turn. ' : check ? 'A single check runs now: one model call. ' : ''}Checks and jobs restart from now — nothing overdue fires at once.`,
+    description: `${send ? 'Your message starts its next turn. ' : check ? 'A single check runs now: one model call. ' : ''}Attention checks restart from now — nothing overdue fires at once.`,
     extra: (
       <>
         <WhileInactive manager={manager} />
