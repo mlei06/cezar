@@ -5,7 +5,8 @@ import { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readF
 import { join, resolve, sep } from 'node:path';
 import { tmpdir } from 'node:os';
 import { eligibleTerminalOwner, nativeNoteRequest, requestsNoteAcknowledgement, scopedTerminalOwner, syncTerminalDelivery } from './terminal-delivery.ts';
-import { homeConflict, mainProjectId } from './home.ts';
+import { homeConflict, mainProjectId, managerHome } from './home.ts';
+import { sessionRecap } from './recap.ts';
 import { terminalWakeEnabled } from './terminal-wake.ts';
 import { LifecycleConflictError, withLifecycleFileLock } from '../worktree-lifecycle/store.ts';
 import { MANAGER_LEASE_STALE_MS, takeManagerLease, terminalOwner } from './terminal-owner.ts';
@@ -1729,6 +1730,22 @@ export class ManagerEngine {
     const items = (state.held ?? []).filter((item) => !staged.has(item.id) && !taken.has(item.id) && !this.adopted(managerId, item));
     if (items.length > 0) this.recapTaken.set(managerId, new Set([...taken, ...items.map((item) => item.id)]));
     return items;
+  }
+
+  /** A fresh session's first context. The held items it carries stay held until `acknowledgeHeld(heldIds)`. */
+  async recapFor(id: string, opts: { resumed: boolean }): Promise<{ text: string; heldIds: string[] } | undefined> {
+    const manager = this.deps.store.get(id);
+    if (!manager) return;
+    const projects = (await this.deps.projects()).map((source) => ({
+      id: source.id, name: source.name, root: source.root, status: source.available ? undefined : 'missing',
+    }));
+    const home = managerHome(manager, projects);
+    if (!home) return;
+    const data = join(home.root, '.ai', 'cezar');
+    return sessionRecap(manager, {
+      resumed: opts.resumed, held: this.takeHeld(id), messages: this.deps.store.messages(id), projects,
+      planPaths: { plans: join(data, 'plans'), notes: join(data, 'notes') },
+    });
   }
 
   /** The session confirmed these items: they leave, with the task events and messages they stand for. */

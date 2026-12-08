@@ -1401,6 +1401,21 @@ describe('ManagerEngine', () => {
       expect(user?.kind === 'user' && user.terminalDelivery?.status).toBe('delivered');
       expect(engine.takeHeld(id)).toEqual([]);
     });
+
+    it('recapFor carries the waiting items and their ids without removing them', async () => {
+      const engine = makeEngine();
+      const created = await engine.create({ instructions: 'Lead', projects: ['alpha'], cronMinutes: 0 });
+      if ('error' in created) throw new Error(created.error);
+      const id = created.id;
+      engine.holdForSession(id, { kind: 'attention', text: 'PR #7 is ready', ledger: 'attention:pr-ready:alpha:7' });
+      const recap = await engine.recapFor(id, { resumed: false });
+      expect(recap?.text).toContain('PR #7 is ready');
+      expect(recap?.text).toContain('Your home is /alpha');
+      expect(recap?.heldIds).toEqual(store.state(id).held?.map((item) => item.id));
+      expect(recap?.heldIds).toHaveLength(1);
+      expect(store.state(id).held).toHaveLength(1);
+      expect(await engine.recapFor('missing', { resumed: false })).toBeUndefined();
+    });
   });
 
   describe('jobs', () => {

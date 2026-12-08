@@ -26,7 +26,7 @@ import { excludeFromGit, unexcludeFromGit } from '../skills-remote.ts';
 import { readPlanMode, modeLine } from './plan-mode.ts';
 import { questionCheck, turnEndCheck, type CheckDecision } from './escalation-check.ts';
 import { hookAdapter, type HookReply } from './harness-adapter.ts';
-import { managerSystemPrompt } from './prompts.ts';
+import { managerRole } from './recap.ts';
 import { ProjectManagerRecords, boundedManagerRecords, managerRecordPointers } from './records.ts';
 import { ManagerStore } from './store.ts';
 import { managerForHome, managerHome } from './home.ts';
@@ -170,8 +170,8 @@ async function syncProjectSkills(root: string, install: boolean) {
 
 export function terminalRole(project: ProjectTerminal, toolPath: string) {
   const skills = projectManagerSkills(project.root);
-  const role = managerSystemPrompt(project.manager, [project.project], '', {
-    full: true, terminalTool: shellQuote(toolPath), globalInstructions: project.config.systemPrompt, skillIndex: managerSkillIndex(skills),
+  const role = managerRole(project.manager, project.config.projects, {
+    terminalTool: shellQuote(toolPath), globalInstructions: project.config.systemPrompt, skillIndex: managerSkillIndex(skills),
   });
   const dataDir = join(project.root, '.ai', 'cezar');
   const mode = readPlanMode(dataDir, project.manager.id);
