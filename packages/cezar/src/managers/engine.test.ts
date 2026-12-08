@@ -1796,6 +1796,8 @@ describe('ManagerEngine', () => {
       expect(await engine.projectListing(ownerApproval.id, false)).toMatchObject({ projects: [{ id: 'alpha' }] });
       await engine.decide(ownerApproval.id, proposed.actionId, 'approve');
       expect(await engine.projectListing(ownerApproval.id, false)).toMatchObject({ projects: [{ id: 'alpha' }, { id: 'beta', access: 'write' }] });
+      // One active manager per main project (spec 2026-12-08 rule 8).
+      await engine.update(ownerApproval.id, { active: false });
 
       const auto = await engine.create({ name: 'Autonomous', instructions: '', projects: ['alpha'], autonomous: true, access: 'read' });
       if ('error' in auto) throw auto;
@@ -3423,6 +3425,21 @@ describe('ManagerEngine', () => {
         expect(store.get(second.id)?.projects).toEqual(['beta', 'alpha']);
         await engine.update(first.id, { active: false });
         expect(await engine.update(second.id, { projects: ['alpha', 'beta'] })).toMatchObject({ id: second.id });
+      });
+
+      it('creating or reactivating a manager on a used main project is refused', async () => {
+        const engine = twoProjects();
+        const first = await engine.create({ name: 'Alpha lead', instructions: '', projects: ['alpha'], autonomous: true });
+        if ('error' in first) throw first;
+        const refusal = { error: 'Alpha is already the main project of Alpha lead.', status: 409 };
+        expect(await engine.create({ name: 'Second', instructions: '', projects: ['alpha', 'beta'] })).toEqual(refusal);
+        expect(store.list()).toHaveLength(1);
+        await engine.update(first.id, { active: false });
+        const second = await engine.create({ name: 'Second', instructions: '', projects: ['alpha'] });
+        if ('error' in second) throw second;
+        expect(await engine.update(first.id, { active: true })).toEqual({ ...refusal, error: 'Alpha is already the main project of Second.' });
+        expect(store.get(first.id)?.inactive).toBeDefined();
+        expect(await engine.create({ name: 'All', instructions: '', projects: 'all' })).toMatchObject({ projects: 'all' });
       });
 
       it("auto creation makes a manager for a project that is only another manager's extra", async () => {

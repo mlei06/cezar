@@ -1442,7 +1442,8 @@ export class ManagerEngine {
 
   async create(input: CreateManagerInput, ctx: ManagerTelemetryContext = {}): Promise<ManagerSummary | ManagerRefusal> {
     const issue = await this.accountIssue(input.runner, input.agentProfile) ?? await this.taskAccountsIssue(input.taskAgents)
-      ?? await this.backupsIssue(input.runner, input.agentProfile, input.backups);
+      ?? await this.backupsIssue(input.runner, input.agentProfile, input.backups)
+      ?? await this.homeConflictRefusal('', input.projects);
     if (issue) return issue;
     const first = this.deps.store.list().length === 0;
     const id = randomUUID();
@@ -1490,6 +1491,11 @@ export class ManagerEngine {
     const activityOnly = Object.keys(input).every(key => key === 'active' || key === 'catchUp');
     if (this.nativeChats.has(id) || (!activityOnly && this.hasNativeChat(id))) {
       return { error: 'Exit the manager terminal before changing settings.', status: 409 };
+    }
+    // Reactivating must not make a second active manager on a main project taken meanwhile.
+    if (input.active === true && current.inactive) {
+      const refusal = await this.homeConflictRefusal(id, input.projects ?? current.projects);
+      if (refusal) return refusal;
     }
     // A toggle alone writes nothing else, and one already in that state is a no-op.
     if (activityOnly) {
@@ -5376,16 +5382,24 @@ export class ManagerEngine {
   /** Spec 2026-12-08-terminal-only-managers rules 7 and 8: the main project stays until another is chosen, and is never shared. */
   private async mainProjectRefusal(manager: Manager, projects: Manager['projects']): Promise<ManagerRefusal | undefined> {
     if (projects === 'all') return;
-    const label = async (projectId: string) =>
-      (await this.deps.projects().catch(() => [])).find((source) => source.id === projectId)?.name || projectId;
     const currentMain = mainProjectId(manager);
-    // A one-project manager swapping its only project chooses a new main; that keeps working as before.
+    // A one-project manager swapping its only project chooses a new main, as before
+    // ('a project disconnected after the proposal cannot be merged' relies on it).
     if (currentMain !== undefined && manager.projects.length > 1 && !projects.includes(currentMain)) {
-      return { error: `${await label(currentMain)} is this manager's main project. Choose another main project first.`, status: 409 };
+      return { error: `${await this.projectLabel(currentMain)} is this manager's main project. Choose another main project first.`, status: 409 };
     }
-    const nextMain = projects[0];
-    const other = nextMain !== undefined && nextMain !== currentMain ? homeConflict(manager.id, nextMain, this.deps.store.list()) : undefined;
-    if (other && nextMain) return { error: `${await label(nextMain)} is already the main project of ${other.name}.`, status: 409 };
+    return projects[0] === currentMain ? undefined : this.homeConflictRefusal(manager.id, projects);
+  }
+
+  /** Spec 2026-12-08-terminal-only-managers rule 8: no two active managers share a main project. */
+  private async homeConflictRefusal(managerId: string, projects: Manager['projects']): Promise<ManagerRefusal | undefined> {
+    const mainId = projects === 'all' ? undefined : projects[0];
+    const other = mainId === undefined ? undefined : homeConflict(managerId, mainId, this.deps.store.list());
+    if (other && mainId) return { error: `${await this.projectLabel(mainId)} is already the main project of ${other.name}.`, status: 409 };
+  }
+
+  private async projectLabel(projectId: string): Promise<string> {
+    return (await this.deps.projects().catch(() => [])).find((source) => source.id === projectId)?.name || projectId;
   }
 
   /** Checked against the forge now, so a card never offers a merge that was already impossible. */

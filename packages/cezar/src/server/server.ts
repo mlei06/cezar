@@ -10980,7 +10980,8 @@ export function createAppParts(deps: ServerDeps) {
         if (reactivate === true && manager.inactive) {
           const refusal = askId === undefined ? undefined : questionRefusal(id, askId);
           if (refusal) return c.json({ error: refusal.error }, refusal.status);
-          await managerEngine.update(id, { active: true });
+          const reactivated = await managerEngine.update(id, { active: true });
+          if ('error' in reactivated) return c.json({ error: reactivated.error }, reactivated.status);
         }
         if (deps.semaphore?.releaseHold?.current()) return c.json({ error: 'Wait for the harness release before sending a manager message.' }, 409);
         let connection = connectingScreens.get(id)?.ready;
