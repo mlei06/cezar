@@ -194,11 +194,11 @@ describe('ManagerSidebar', () => {
     expect(links[1]!.getAttribute('aria-current')).toBeNull()
     expect(links[2]!.getAttribute('href')).toBe('/manager/questions')
     expect(links[3]!.getAttribute('href')).toBe('/settings/global/manager')
-    expect(within(workspace()).getByRole('button', { name: 'Jobs' }).getAttribute('aria-haspopup')).toBe('dialog')
+    expect(within(workspace()).queryByRole('button', { name: 'Jobs' })).toBeNull()
   })
 
   // Questions inbox design § 01: workspace counts fill info-blue above zero, muted at zero.
-  it('lists Questions between Approvals and Jobs, with the live count; counts fill blue above zero', async () => {
+  it('lists Questions after Approvals, with the live count; counts fill blue above zero', async () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } })
     client.setQueryData(queryKeys.health, { capabilities: { managers: true } })
     client.setQueryData(managerKeys.list, { managers: [managerFixture({ pendingActions: 0, jobs: [] })] })
@@ -209,7 +209,7 @@ describe('ManagerSidebar', () => {
     expect(questions.getAttribute('href')).toBe('/manager/questions')
     const labels = [...nav.querySelectorAll('a, button')].map((node) => node.getAttribute('data-slot'))
     expect(labels.indexOf('sidebar-questions')).toBe(labels.indexOf('manager-sidebar-approvals') + 1)
-    expect(labels.indexOf('manager-sidebar-jobs')).toBe(labels.indexOf('sidebar-questions') + 1)
+    expect(labels).not.toContain('manager-sidebar-jobs')
     // Older questions are not counted.
     expect(questions.querySelector('[data-slot="sidebar-questions-count"]')?.textContent).toBe('3')
     expect(questions.querySelector('[data-slot="sidebar-questions-count"]')?.className).toContain('bg-info')
@@ -259,7 +259,7 @@ describe('ManagerSidebar', () => {
     expect(document.querySelector('[data-slot="manager-sidebar-now"]')?.getAttribute('aria-current')).toBe('page')
   })
 
-  it('keeps Approvals reachable with zero pending actions, and Jobs needs an open chat', () => {
+  it('keeps Approvals reachable with zero pending actions, and has no Jobs row', () => {
     renderSidebar([managerFixture()], true, '/manager/new')
     expect(within(workspace()).getByRole('link', { name: 'Approvals, 0 pending approvals' }).getAttribute('href')).toBe('/manager/approvals')
     expect(within(workspace()).queryByRole('button', { name: 'Jobs' })).toBeNull()
@@ -274,12 +274,6 @@ describe('ManagerSidebar', () => {
     expect(rows().every((row) => row.getAttribute('aria-current') === null)).toBe(true)
     expect(within(workspace()).queryByRole('button', { name: 'Jobs' })).toBeNull()
     expect(rows()[0]!.textContent).toContain('1 approval waiting')
-  })
-
-  it('opens the open chat\'s jobs dialog from Jobs', async () => {
-    renderSidebar([managerFixture({ jobs: [] })])
-    fireEvent.click(within(workspace()).getByRole('button', { name: 'Jobs' }))
-    expect(await screen.findByRole('dialog')).toBeTruthy()
   })
 
   it('holds the rows\' shape while the list loads, then shows them', () => {

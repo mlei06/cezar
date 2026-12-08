@@ -1,5 +1,5 @@
 import { CheckIcon, ChevronDownIcon } from 'lucide-react'
-import { useState, type ReactNode } from 'react'
+import { useId, useState, type ReactNode } from 'react'
 
 import { useAgentProfiles, useHealth, useProjects, useProviderStatus, useRunnerModels } from '@/api/queries'
 import { useAddAccount } from '@/components/add-account/add-account-host'
@@ -16,6 +16,7 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { accessLabel, cronLabel, effortLabel, projectsLabel } from '@/lib/managers'
 import { usableRunners } from '@/lib/provider-status'
 import { cn } from '@/lib/utils'
@@ -28,6 +29,7 @@ import {
   runnerSupportsReasoningEffort,
   type ManagerEffort,
   type ManagerProjects,
+  type ManagerSummary,
   type ManagerTaskAgent,
   type Runner,
   type UpdateManagerInput,
@@ -38,7 +40,7 @@ import {
 /** What a picker edits. `null` clears, as in the update route; the setup screen maps it to absent. */
 export type ManagerPatch = Pick<
   UpdateManagerInput,
-  'projects' | 'access' | 'projectAccess' | 'runner' | 'taskRunner' | 'taskAgents' | 'model' | 'effort' | 'agentProfile' | 'cronMinutes' | 'backups' | 'failback' | 'taskBusyAt' | 'taskLimitSwitch'
+  'projects' | 'access' | 'projectAccess' | 'runner' | 'taskRunner' | 'taskAgents' | 'model' | 'effort' | 'agentProfile' | 'cronMinutes' | 'taskBusyAt' | 'taskLimitSwitch'
 >
 
 export const PICKER_TRIGGER =
@@ -89,6 +91,7 @@ export function ProjectsPicker({
   onChange,
   onAccess,
   trigger,
+  lockMain = true,
 }: {
   value: ManagerProjects
   access?: ManagerAccess | undefined
@@ -97,6 +100,8 @@ export function ProjectsPicker({
   onAccess: (patch: ManagerPatch) => void
   /** The Watching panel's "Edit": the same picker behind another button. */
   trigger?: ReactNode
+  /** The first listed project is the main one and cannot be unticked while others are listed. Setup has no session to keep, so it passes false. */
+  lockMain?: boolean
 }) {
   const registry = useProjects().data?.projects
   const projects = registry ?? []
@@ -107,6 +112,7 @@ export function ProjectsPicker({
   const accessOf = (id: string) => managerAccessOf({ access, projectAccess }, id)
   const reached = value === 'all' ? projects.map((project) => project.id) : selected
   const label = allRemoved ? 'Project removed' : projectsLabel(value === 'all' ? value : selected, nameOf)
+  const main = value !== 'all' && selected.length >= 2 && selected[0] === value[0] ? value[0] : undefined
   const toggle = (id: string) => {
     const next = selected.includes(id) ? selected.filter((entry) => entry !== id) : [...selected, id]
     // The contract refuses an empty list, and no project at all is not a manager.
@@ -141,10 +147,12 @@ export function ProjectsPicker({
                   value={`${project.name} ${project.id}`}
                   data-slot="manager-project-option"
                   data-project={project.id}
+                  disabled={lockMain && project.id === main}
                   onSelect={() => toggle(project.id)}
                 >
                   <span className="truncate">{project.name}</span>
                   <span className="ml-auto flex items-center gap-2">
+                    {project.id === main ? <span data-slot="manager-project-main" className="text-meta text-muted-foreground">Main project</span> : null}
                     <Check on={selected.includes(project.id)} />
                     {reached.includes(project.id) ? (
                       <AccessToggle
@@ -161,6 +169,44 @@ export function ProjectsPicker({
         </Command>
       </PopoverContent>
     </Popover>
+  )
+}
+
+/** Which listed project is the main one: the folder a manager session starts in (spec 2026-12-08-terminal-only-managers). */
+export function MainProjectSelect({ manager, onPatch }: {
+  manager: Pick<ManagerSummary, 'projects'>
+  onPatch: (patch: ManagerPatch) => void | Promise<unknown>
+}) {
+  const registry = useProjects().data?.projects
+  const labelId = useId()
+  const [error, setError] = useState<string | null>(null)
+  const [pending, setPending] = useState(false)
+  const listed = manager.projects
+  if (listed === 'all' || listed.length < 2) return null
+  const nameOf = (id: string) => registry?.find((project) => project.id === id)?.name ?? id
+  const choose = (chosen: string) => {
+    setError(null)
+    setPending(true)
+    // The server refuses a main project another manager already uses; its words are the message.
+    void Promise.resolve()
+      .then(() => onPatch({ projects: [chosen, ...listed.filter((id) => id !== chosen)] }))
+      .catch((failure: unknown) => setError(failure instanceof Error ? failure.message : String(failure)))
+      .finally(() => setPending(false))
+  }
+  return (
+    <div data-slot="manager-main-project" className="flex flex-col gap-1 px-1.5 py-1">
+      <span id={labelId} className="text-sm text-muted-foreground">Main project</span>
+      <Select value={listed[0]!} disabled={pending} onValueChange={choose}>
+        <SelectTrigger size="sm" aria-labelledby={labelId} className="w-full max-md:h-11">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          {listed.map((id) => <SelectItem key={id} value={id}>{nameOf(id)}</SelectItem>)}
+        </SelectContent>
+      </Select>
+      <p className="text-meta text-muted-foreground">A running session keeps its folder until it restarts.</p>
+      {error ? <p role="alert" data-slot="manager-main-project-error" className="text-meta text-danger">{error}</p> : null}
+    </div>
   )
 }
 
@@ -433,8 +479,8 @@ export function RefreshPicker({
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <button type="button" data-slot="manager-chron-picker" aria-label="Watch check cadence" className={cn(PICKER_TRIGGER, className)}>
-          <TriggerLabel>Refresh: {cronLabel(minutes)}</TriggerLabel>
+        <button type="button" data-slot="manager-chron-picker" aria-label="Attention check cadence" className={cn(PICKER_TRIGGER, className)}>
+          <TriggerLabel>{minutes === 0 ? 'Attention check off' : `Attention check every ${minutes} minutes`}</TriggerLabel>
         </button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start">

@@ -1,9 +1,14 @@
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { AccountPicker, ManagerRunnerPicker, ModelPicker, TaskRunnerPicker } from './manager-pickers'
+import { AccountPicker, MainProjectSelect, ManagerRunnerPicker, ModelPicker, ProjectsPicker, RefreshPicker, TaskRunnerPicker } from './manager-pickers'
 
 vi.mock('@/api/queries', () => ({
+  useProjects: () => ({ data: { projects: [
+    { id: 'alpha', name: 'Alpha' },
+    { id: 'beta', name: 'Beta' },
+    { id: 'gamma', name: 'Gamma' },
+  ] } }),
   useHealth: () => ({ data: { defaultRunner: 'claude' } }),
   useProviderStatus: () => ({ data: { providers: [
     { provider: 'claude', status: 'connected', enabled: true },
@@ -21,6 +26,9 @@ vi.mock('@/api/queries', () => ({
 }))
 
 afterEach(cleanup)
+
+// Radix Select scrolls the highlighted option into view; jsdom has no layout to scroll.
+Element.prototype.scrollIntoView = vi.fn()
 
 describe('manager agent and account selection', () => {
   it('keeps the dialog agent picker restricted and clears incompatible model/account pins', async () => {
@@ -127,5 +135,74 @@ describe('manager task agent selection', () => {
     fireEvent.pointerDown(screen.getByRole('button', { name: 'Agent for new tasks' }))
     fireEvent.click(await screen.findByRole('menuitemcheckbox', { name: 'Automatic' }))
     expect(onChange).toHaveBeenCalledWith({ taskRunner: null, taskAgents: null })
+  })
+})
+
+describe('the main project', () => {
+  const pick = async (name: string) => {
+    fireEvent.keyDown(screen.getByRole('combobox', { name: 'Main project' }), { key: 'ArrowDown' })
+    fireEvent.click(await screen.findByRole('option', { name }))
+  }
+
+  it('is not offered for one project or for all of them', () => {
+    const { rerender } = render(<MainProjectSelect manager={{ projects: ['alpha'] }} onPatch={vi.fn()} />)
+    expect(screen.queryByRole('combobox', { name: 'Main project' })).toBeNull()
+    rerender(<MainProjectSelect manager={{ projects: 'all' }} onPatch={vi.fn()} />)
+    expect(screen.queryByRole('combobox', { name: 'Main project' })).toBeNull()
+  })
+
+  it('puts the chosen project first and keeps the others in order', async () => {
+    const onPatch = vi.fn()
+    render(<MainProjectSelect manager={{ projects: ['alpha', 'beta', 'gamma'] }} onPatch={onPatch} />)
+    expect(screen.getByRole('combobox', { name: 'Main project' }).textContent).toContain('Alpha')
+    expect(screen.getByText('A running session keeps its folder until it restarts.')).toBeTruthy()
+    await pick('Gamma')
+    expect(onPatch).toHaveBeenCalledWith({ projects: ['gamma', 'alpha', 'beta'] })
+  })
+
+  it('shows the server\'s refusal inline and clears it on the next try', async () => {
+    const refusal = 'Gamma is already the main project of Shop.'
+    const onPatch = vi.fn().mockRejectedValueOnce(new Error(refusal)).mockResolvedValue(undefined)
+    render(<MainProjectSelect manager={{ projects: ['alpha', 'beta', 'gamma'] }} onPatch={onPatch} />)
+    await pick('Gamma')
+    expect((await screen.findByRole('alert')).textContent).toBe(refusal)
+    await waitFor(() => expect((screen.getByRole('combobox', { name: 'Main project' }) as HTMLButtonElement).disabled).toBe(false))
+    await pick('Beta')
+    await waitFor(() => expect(screen.queryByRole('alert')).toBeNull())
+  })
+
+  it('disables the main project\'s checkbox, labelled Main project, while others are listed', async () => {
+    const onChange = vi.fn()
+    render(<ProjectsPicker value={['alpha', 'beta']} onChange={onChange} onAccess={vi.fn()} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Connected projects' }))
+    const main = await screen.findByRole('option', { name: /Alpha/ })
+    expect(main.getAttribute('aria-disabled')).toBe('true')
+    expect(main.textContent).toContain('Main project')
+    fireEvent.click(main)
+    expect(onChange).not.toHaveBeenCalled()
+    const other = screen.getByRole('option', { name: /Beta/ })
+    expect(other.getAttribute('aria-disabled')).not.toBe('true')
+    expect(other.textContent).not.toContain('Main project')
+    fireEvent.click(other)
+    expect(onChange).toHaveBeenCalledWith(['alpha'])
+  })
+
+  it('leaves a lone project and the setup screen\'s picker free to change', async () => {
+    const { unmount } = render(<ProjectsPicker value={['alpha']} onChange={vi.fn()} onAccess={vi.fn()} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Connected projects' }))
+    expect((await screen.findByRole('option', { name: /Alpha/ })).getAttribute('aria-disabled')).not.toBe('true')
+    unmount()
+    render(<ProjectsPicker value={['alpha', 'beta']} lockMain={false} onChange={vi.fn()} onAccess={vi.fn()} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Connected projects' }))
+    expect((await screen.findByRole('option', { name: /Alpha/ })).getAttribute('aria-disabled')).not.toBe('true')
+  })
+})
+
+describe('the attention check cadence', () => {
+  it('reads as "Attention check every N minutes", or off', () => {
+    const { rerender } = render(<RefreshPicker minutes={15} onChange={vi.fn()} />)
+    expect(screen.getByRole('button', { name: 'Attention check cadence' }).textContent).toBe('Attention check every 15 minutes')
+    rerender(<RefreshPicker minutes={0} onChange={vi.fn()} />)
+    expect(screen.getByRole('button', { name: 'Attention check cadence' }).textContent).toBe('Attention check off')
   })
 })

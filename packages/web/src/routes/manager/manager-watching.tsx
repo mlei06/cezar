@@ -1,4 +1,4 @@
-import { ArrowRightIcon, ClockIcon, PlusIcon } from 'lucide-react'
+import { ArrowRightIcon } from 'lucide-react'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Link, useLocation } from 'react-router'
 
@@ -13,7 +13,6 @@ import { managerTaskCount, managerTasksPath, toGlobalTasks } from '@/lib/global-
 import { cn } from '@/lib/utils'
 import { shortAge } from '@/lib/format'
 import {
-  everyLabel,
   lastCheckResult,
   managerMessageTime,
   nextCheckLabel,
@@ -67,7 +66,6 @@ type WatchingProps = {
   /** No older page is left: a quiet check can then be told from one not loaded yet. */
   loadedAll: boolean
   onPatch: (patch: ManagerPatch) => void
-  onAddJob: () => void
 }
 
 /**
@@ -231,7 +229,6 @@ function WatchingSections({
   messages,
   loadedAll,
   onPatch,
-  onAddJob,
   tasksFirst = false,
 }: WatchingProps & { tasksFirst?: boolean }) {
   const location = useLocation()
@@ -371,25 +368,6 @@ function WatchingSections({
           </dl>
         </Section>
       ) : null}
-
-      <Section
-        title="Jobs"
-        action={(
-          <Button variant="ghost" size="icon-xs" aria-label="Add job" data-slot="manager-watching-add-job" className="group-data-[touch]/watching:size-11" onClick={onAddJob}>
-            <PlusIcon aria-hidden="true" />
-          </Button>
-        )}
-      >
-        {manager.jobs.length === 0 ? (
-          <Row className="text-muted-foreground">No jobs yet</Row>
-        ) : manager.jobs.map((job) => (
-          <Row key={job.id}>
-            <ClockIcon aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
-            <span className="min-w-0 flex-1 truncate">{job.name}</span>
-            <span className="shrink-0 text-muted-foreground">{job.enabled ? everyLabel(job.everyMinutes) : 'paused'}</span>
-          </Row>
-        ))}
-      </Section>
 
       {tasksFirst ? null : tasks}
     </>

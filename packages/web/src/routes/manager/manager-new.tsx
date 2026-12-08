@@ -146,7 +146,7 @@ export function ManagerNewRoute() {
         ))}
       </div>
       <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1">
-        <ProjectsPicker value={setup.projects} access={setup.access} projectAccess={setup.projectAccess} onAccess={onChange} onChange={(projects) => onChange({ projects })} />
+        <ProjectsPicker value={setup.projects} lockMain={false} access={setup.access} projectAccess={setup.projectAccess} onAccess={onChange} onChange={(projects) => onChange({ projects })} />
         <ModelPicker {...setup} onChange={onChange} />
         <AccountPicker {...setup} onChange={onChange} />
         <TaskRunnerPicker taskAgents={setup.taskAgents} {...(setup.taskRunner ? { taskRunner: setup.taskRunner } : {})} onChange={onChange} />

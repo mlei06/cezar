@@ -1,4 +1,4 @@
-import { BellIcon, BotIcon, BrainIcon, ClockIcon, MessageSquareTextIcon, OctagonXIcon, PlugIcon, PlusIcon, RefreshCwIcon, ReplyIcon, SettingsIcon, TerminalIcon, Trash2Icon, UserRoundIcon, ZapIcon } from 'lucide-react'
+import { BellIcon, BotIcon, BrainIcon, MessageSquareTextIcon, OctagonXIcon, PlugIcon, PlusIcon, RefreshCwIcon, ReplyIcon, SettingsIcon, TerminalIcon, Trash2Icon, UserRoundIcon } from 'lucide-react'
 import { useCallback, useImperativeHandle, useRef, useState, type ReactNode, type Ref } from 'react'
 
 import { checkManager, useDeleteManager, useUpdateManager } from '@/api/managers'
@@ -15,7 +15,6 @@ import {
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
-import { IntegerStepper } from '@/components/integer-stepper'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
@@ -33,125 +32,15 @@ import { SheetContent } from './manager-approval'
 import { ConnectorsDialog } from './manager-connectors'
 import { MemoryDialog } from './manager-memory'
 import { ShellAccessDialog } from './manager-shell-access'
-import { PICKER_TRIGGER, RefreshPicker, ProjectsPicker, type ManagerPatch } from './manager-pickers'
+import { MainProjectSelect, PICKER_TRIGGER, RefreshPicker, ProjectsPicker, type ManagerPatch } from './manager-pickers'
 import { ManagerAgentDialog } from './manager-agent-dialog'
 import { activityMenuLabel, useManagerActivityActions } from './manager-activity'
 import { isInactive } from '@/lib/managers'
 
 const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error))
 
-type JobDraft = NonNullable<UpdateManagerInput['jobs']>[number]
-
 /** Header and footer stay put while the body scrolls: on a phone Save must not sit below a long form. */
 const SCROLLING_DIALOG = 'grid max-h-[85dvh] grid-rows-[auto_minmax(0,1fr)_auto]'
-
-const newJob = (): JobDraft => ({ name: '', prompt: '', everyMinutes: 60, enabled: true })
-
-/** A saved prompt must name itself and say something; `everyMinutes` is the contract's range. */
-export function jobIsValid(job: JobDraft): boolean {
-  return job.name.trim() !== '' && job.prompt.trim() !== '' && Number.isInteger(job.everyMinutes) && job.everyMinutes >= 5 && job.everyMinutes <= 10_080
-}
-
-export function JobsDialog({
-  manager,
-  open,
-  onOpenChange,
-  onSave,
-  onCloseAutoFocus,
-}: {
-  manager: ManagerSummary
-  open: boolean
-  onOpenChange: (open: boolean) => void
-  onSave: (jobs: JobDraft[]) => Promise<unknown>
-  onCloseAutoFocus?: (event: Event) => void
-}) {
-  const [jobs, setJobs] = useState<JobDraft[]>(() =>
-    manager.jobs.map(({ id, name, prompt, everyMinutes, enabled }) => ({ id, name, prompt, everyMinutes, enabled })))
-  const [saving, setSaving] = useState(false)
-  const patch = (index: number, next: Partial<JobDraft>) =>
-    setJobs((current) => current.map((job, at) => (at === index ? { ...job, ...next } : job)))
-  const save = () => {
-    setSaving(true)
-    void onSave(jobs).then(
-      () => onOpenChange(false),
-      (error: unknown) => toast(errorMessage(error), { tone: 'danger' }),
-    ).finally(() => setSaving(false))
-  }
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className={cn(SCROLLING_DIALOG, 'sm:max-w-xl')} {...(onCloseAutoFocus ? { onCloseAutoFocus } : {})}>
-        <DialogHeader>
-          <DialogTitle>Jobs</DialogTitle>
-          <DialogDescription>Saved prompts this manager runs on their own cadence.</DialogDescription>
-        </DialogHeader>
-        <div className="-mx-1 flex min-h-0 flex-col gap-3 overflow-y-auto overscroll-contain px-1 py-1">
-          {jobs.length === 0 ? <p className="text-sm text-muted-foreground">No jobs yet.</p> : null}
-          {jobs.map((job, index) => (
-            <fieldset key={job.id ?? `new-${index}`} data-slot="manager-job" className="flex flex-col gap-2 rounded-lg border border-border p-3">
-              <legend className="sr-only">Job {index + 1}</legend>
-              <div className="flex items-center gap-2">
-                <Input
-                  aria-label="Job name"
-                  placeholder="Name"
-                  value={job.name}
-                  maxLength={80}
-                  onChange={(event) => patch(index, { name: event.target.value })}
-                />
-                <Switch
-                  aria-label="Job enabled"
-                  checked={job.enabled}
-                  onCheckedChange={(enabled) => patch(index, { enabled })}
-                />
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-sm"
-                  aria-label="Remove job"
-                  onClick={() => setJobs((current) => current.filter((_, at) => at !== index))}
-                >
-                  <Trash2Icon aria-hidden="true" />
-                </Button>
-              </div>
-              <Textarea
-                aria-label="Job prompt"
-                placeholder="What should it do?"
-                rows={2}
-                value={job.prompt}
-                onChange={(event) => patch(index, { prompt: event.target.value })}
-              />
-              <span className="flex items-center gap-2 text-label text-muted-foreground">
-                Every
-                <IntegerStepper
-                  aria-label="Job interval in minutes"
-                  value={job.everyMinutes}
-                  min={5}
-                  max={10_080}
-                  onCommit={(next) => patch(index, { everyMinutes: next ?? 5 })}
-                />
-                minutes
-              </span>
-            </fieldset>
-          ))}
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            className="self-start"
-            disabled={jobs.length >= 32}
-            onClick={() => setJobs((current) => [...current, newJob()])}
-          >
-            <PlusIcon aria-hidden="true" />
-            Add job
-          </Button>
-        </div>
-        <DialogFooter>
-          <Button variant="outline" onClick={() => onOpenChange(false)}>Cancel</Button>
-          <Button disabled={saving || !jobs.every(jobIsValid)} onClick={save}>Save jobs</Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  )
-}
 
 export const quickPromptIsValid = (entry: ManagerQuickPrompt): boolean => entry.label.trim() !== '' && entry.prompt.trim() !== ''
 
@@ -343,10 +232,9 @@ export function useCheckNow(managerId: string): () => void {
   }, [managerId])
 }
 
-/** A failed check's "Switch account" focuses the dialog's account field; Watching's "+" opens jobs. */
+/** A failed check's "Switch account" focuses the dialog's account field. */
 export interface ManagerSettingsHandle {
   openAccount: () => void
-  openJobs: () => void
   /** The (i) popover's "Agent settings": the Manager agent dialog. */
   openAgent: () => void
   /** A sidebar row's Settings…: the gear menu itself. */
@@ -357,7 +245,7 @@ export interface ManagerSettingsHandle {
 export function ManagerSettings({ manager, onPatch, ref }: { manager: ManagerSummary; onPatch: (patch: ManagerPatch) => void; ref?: Ref<ManagerSettingsHandle> }) {
   const update = useUpdateManager(manager.id)
   const remove = useDeleteManager(manager.id)
-  const [dialog, setDialog] = useState<'agent' | 'rename' | 'jobs' | 'connectors' | 'memory' | 'shell' | 'prompts' | 'delete' | null>(null)
+  const [dialog, setDialog] = useState<'agent' | 'rename' | 'connectors' | 'memory' | 'shell' | 'prompts' | 'delete' | null>(null)
   const [menuOpen, setMenuOpen] = useState(false)
   const connectorCount = Object.values(manager.connectors ?? {}).filter((grant) => grant.level !== 'off').length
   const trigger = useRef<HTMLButtonElement>(null)
@@ -368,11 +256,10 @@ export function ManagerSettings({ manager, onPatch, ref }: { manager: ManagerSum
       setMenuOpen(false)
       setDialog('agent')
     },
-    openJobs: () => { setMenuOpen(false); setDialog('jobs') },
     openAgent: () => { setFocusAccount(false); setMenuOpen(false); setDialog('agent') },
     openMenu: () => setMenuOpen(true),
   }), [])
-  const openDialog = (next: 'agent' | 'rename' | 'jobs' | 'connectors' | 'memory' | 'shell' | 'prompts' | 'delete') => {
+  const openDialog = (next: 'agent' | 'rename' | 'connectors' | 'memory' | 'shell' | 'prompts' | 'delete') => {
     setFocusAccount(false)
     setMenuOpen(false)
     setDialog(next)
@@ -404,6 +291,7 @@ export function ManagerSettings({ manager, onPatch, ref }: { manager: ManagerSum
         </PopoverTrigger>
         <PopoverContent align="end" className="flex w-64 flex-col items-stretch gap-0.5 p-2" data-slot="manager-settings-menu">
           <ProjectsPicker value={manager.projects} access={manager.access} projectAccess={manager.projectAccess} onAccess={onPatch} onChange={(projects) => onPatch({ projects })} />
+          <MainProjectSelect manager={manager} onPatch={(patch) => update.mutateAsync(patch)} />
           <MenuRow icon={<BotIcon aria-hidden="true" />} onClick={() => openDialog('agent')}>Manager agent…</MenuRow>
           <RefreshPicker minutes={manager.cronMinutes} onChange={onPatch} />
           <label className="flex min-h-8 w-full items-center gap-1.5 px-1.5 text-sm text-muted-foreground pointer-coarse:min-h-11">
@@ -433,20 +321,8 @@ export function ManagerSettings({ manager, onPatch, ref }: { manager: ManagerSum
               onCheckedChange={(cancelAnyTask) => update.mutate({ cancelAnyTask })}
             />
           </label>
-          <label className="flex min-h-8 w-full items-center gap-1.5 px-1.5 text-sm text-muted-foreground pointer-coarse:min-h-11">
-            <ZapIcon aria-hidden="true" className="size-3.5 shrink-0" />
-            <span className="flex-1" title="Merges, automation enables and jobs run without an approval card, and chat turns get your full toolset: any shell command, file edits anywhere, no permission prompts. Scheduled checks stay read-only.">Act without asking</span>
-            <Switch
-              aria-label="Act without asking"
-              checked={manager.autonomous === true}
-              onCheckedChange={(autonomous) => update.mutate({ autonomous })}
-            />
-          </label>
           <Separator className="my-1.5" />
           <MenuRow icon={<UserRoundIcon aria-hidden="true" />} onClick={() => openDialog('rename')}>Persona…</MenuRow>
-          <MenuRow icon={<ClockIcon aria-hidden="true" />} onClick={() => openDialog('jobs')}>
-            Jobs{manager.jobs.length > 0 ? ` (${manager.jobs.length})` : ''}…
-          </MenuRow>
           <MenuRow icon={<PlugIcon aria-hidden="true" />} onClick={() => openDialog('connectors')}>
             Connectors{connectorCount > 0 ? ` (${connectorCount})` : ''}…
           </MenuRow>
@@ -478,9 +354,6 @@ export function ManagerSettings({ manager, onPatch, ref }: { manager: ManagerSum
       {dialog === 'rename' ? (
         <PersonaDialog manager={manager} open onOpenChange={closeDialog} onCloseAutoFocus={returnFocus} onSave={(patch) => update.mutateAsync(patch)} />
       ) : null}
-      {dialog === 'jobs' ? (
-        <JobsDialog manager={manager} open onOpenChange={closeDialog} onCloseAutoFocus={returnFocus} onSave={(jobs) => update.mutateAsync({ jobs })} />
-      ) : null}
       {dialog === 'connectors' ? (
         <ConnectorsDialog manager={manager} open onOpenChange={closeDialog} onCloseAutoFocus={returnFocus} onSave={(connectors) => update.mutateAsync({ connectors })} />
       ) : null}
@@ -497,7 +370,7 @@ export function ManagerSettings({ manager, onPatch, ref }: { manager: ManagerSum
           <AlertDialogHeader>
             <AlertDialogTitle>Delete {manager.name}?</AlertDialogTitle>
             <AlertDialogDescription>
-              Its chat history and jobs are gone for good. Tasks it started stay where they are.
+              Its chat history is gone for good. Tasks it started stay where they are.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

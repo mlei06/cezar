@@ -1,8 +1,8 @@
-import { CheckCheckIcon, CircleDotIcon, ClockIcon, EllipsisIcon, MessageCircleQuestionIcon, MessageSquareIcon, PlayIcon, PlusIcon, PowerIcon, SettingsIcon, Trash2Icon } from 'lucide-react'
-import { Fragment, lazy, memo, Suspense, useMemo, useRef, useState, type ReactNode } from 'react'
+import { CheckCheckIcon, CircleDotIcon, EllipsisIcon, MessageCircleQuestionIcon, MessageSquareIcon, PlayIcon, PlusIcon, PowerIcon, SettingsIcon, Trash2Icon } from 'lucide-react'
+import { Fragment, memo, useMemo, useState, type ReactNode } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router'
 
-import { managerKeys, orderManagers, useDeleteManager, useManagers, useUpdateManager } from '@/api/managers'
+import { managerKeys, orderManagers, useDeleteManager, useManagers } from '@/api/managers'
 import { useInactiveQuestionCount, useLiveQuestionCount } from '@/api/questions'
 import { CacheStatusChip } from '@/components/cache-status'
 import { useHealth } from '@/api/queries'
@@ -379,46 +379,6 @@ function ManagersBulkMenu({ managers }: { managers: readonly ManagerSummary[] })
   )
 }
 
-// Code-split: the dialog and its pickers load on the first click, not with the shell.
-const JobsDialog = lazy(() => import('./manager-settings').then((module) => ({ default: module.JobsDialog })))
-
-/** The Workspace group's Jobs: the active chat's jobs dialog, the same one its gear opens. */
-function SidebarJobs({ manager }: { manager: ManagerSummary }) {
-  const [open, setOpen] = useState(false)
-  const trigger = useRef<HTMLButtonElement>(null)
-  const update = useUpdateManager(manager.id)
-  return (
-    <>
-      <button
-        ref={trigger}
-        type="button"
-        data-slot="manager-sidebar-jobs"
-        aria-haspopup="dialog"
-        onClick={() => setOpen(true)}
-        className={NAV_ROW_CLASS}
-      >
-        <ClockIcon className="size-4 shrink-0" aria-hidden="true" />
-        Jobs
-        {manager.jobs.length > 0 ? <span className={workspaceCountClass(0)}>{manager.jobs.length}</span> : null}
-      </button>
-      {open ? (
-        <Suspense fallback={null}>
-          <JobsDialog
-            manager={manager}
-            open
-            onOpenChange={(next) => { if (!next) setOpen(false) }}
-            onCloseAutoFocus={(event) => {
-              event.preventDefault()
-              trigger.current?.focus()
-            }}
-            onSave={(jobs) => update.mutateAsync({ jobs })}
-          />
-        </Suspense>
-      ) : null}
-    </>
-  )
-}
-
 /** Info fill while something waits on the user, the muted pill at zero (Questions inbox design § 01). */
 export function workspaceCountClass(count: number): string {
   return cn('ml-auto rounded-full px-1.5 py-px text-micro font-semibold tabular-nums', count > 0 ? 'bg-info text-background' : 'bg-muted text-muted-foreground')
@@ -544,7 +504,6 @@ export function ManagerSidebar({ nowTo = '/manager/now', nowCount = null }: {
             </span> : null}
           </Link>
           <QuestionsNavLink to="/manager/questions" onNavigate={onNavigate} />
-          {active ? <SidebarJobs key={active.id} manager={active} /> : null}
           <Link
             to="/settings/global/manager"
             data-slot="manager-sidebar-settings"

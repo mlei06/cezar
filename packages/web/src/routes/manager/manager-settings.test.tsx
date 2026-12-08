@@ -2,63 +2,13 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import { workspaceQueryKeys } from '@/api/queries'
 import { TOUCH_PRIMARY_QUERY } from '@/lib/enter-key'
 
 import { managerFixture } from './manager-fixtures'
-import { jobIsValid, JobsDialog, ManagerSettings, PersonaDialog } from './manager-settings'
+import { ManagerSettings, PersonaDialog } from './manager-settings'
 
 afterEach(cleanup)
-
-describe('jobIsValid', () => {
-  const job = { name: 'n', prompt: 'p', everyMinutes: 60, enabled: true }
-
-  it('holds the contract\'s bounds', () => {
-    expect(jobIsValid(job)).toBe(true)
-    expect(jobIsValid({ ...job, name: ' ' })).toBe(false)
-    expect(jobIsValid({ ...job, prompt: '' })).toBe(false)
-    expect(jobIsValid({ ...job, everyMinutes: 4 })).toBe(false)
-    expect(jobIsValid({ ...job, everyMinutes: 10_081 })).toBe(false)
-    expect(jobIsValid({ ...job, everyMinutes: 7.5 })).toBe(false)
-  })
-})
-
-describe('JobsDialog', () => {
-  const existing = { id: 'j1', name: 'Nightly', prompt: 'Summarize', everyMinutes: 1440, enabled: true, lastRunAt: 'x' }
-
-  it('adds a job, keeps existing ids, and drops server-owned keys', async () => {
-    const onSave = vi.fn(() => Promise.resolve())
-    const onOpenChange = vi.fn()
-    render(<JobsDialog manager={managerFixture({ jobs: [existing] })} open onOpenChange={onOpenChange} onSave={onSave} />)
-    fireEvent.click(screen.getByRole('button', { name: 'Add job' }))
-    expect((screen.getByRole('button', { name: 'Save jobs' }) as HTMLButtonElement).disabled).toBe(true)
-    fireEvent.change(screen.getAllByLabelText('Job name')[1]!, { target: { value: 'Weekly' } })
-    fireEvent.change(screen.getAllByLabelText('Job prompt')[1]!, { target: { value: 'Report' } })
-    fireEvent.click(screen.getByRole('button', { name: 'Save jobs' }))
-    expect(onSave).toHaveBeenCalledWith([
-      { id: 'j1', name: 'Nightly', prompt: 'Summarize', everyMinutes: 1440, enabled: true },
-      { name: 'Weekly', prompt: 'Report', everyMinutes: 60, enabled: true },
-    ])
-    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false))
-  })
-
-  it('removes a job', () => {
-    const onSave = vi.fn(() => Promise.resolve())
-    render(<JobsDialog manager={managerFixture({ jobs: [existing] })} open onOpenChange={vi.fn()} onSave={onSave} />)
-    fireEvent.click(screen.getByRole('button', { name: 'Remove job' }))
-    expect(screen.getByText('No jobs yet.')).toBeTruthy()
-    fireEvent.click(screen.getByRole('button', { name: 'Save jobs' }))
-    expect(onSave).toHaveBeenCalledWith([])
-  })
-
-  it('stays open on a refused save', async () => {
-    const onOpenChange = vi.fn()
-    render(<JobsDialog manager={managerFixture()} open onOpenChange={onOpenChange} onSave={() => Promise.reject(new Error('no'))} />)
-    fireEvent.click(screen.getByRole('button', { name: 'Save jobs' }))
-    await waitFor(() => expect((screen.getByRole('button', { name: 'Save jobs' }) as HTMLButtonElement).disabled).toBe(false))
-    expect(onOpenChange).not.toHaveBeenCalled()
-  })
-})
-
 
 describe('PersonaDialog', () => {
   it('saves a chosen mascot without changing its instructions or legacy avatar', async () => {
@@ -136,10 +86,10 @@ describe('ManagerSettings', () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
     render(<QueryClientProvider client={client}><ManagerSettings manager={managerFixture()} onPatch={vi.fn()} /></QueryClientProvider>)
     fireEvent.click(screen.getByRole('button', { name: 'Manager settings' }))
-    const picker = await screen.findByRole('button', { name: 'Watch check cadence' })
+    const picker = await screen.findByRole('button', { name: 'Attention check cadence' })
     expect(screen.getByRole('switch', { name: 'Cancel or switch any task' })).toBeTruthy()
     expect(screen.getByText('Cancel or switch any task').title).toContain('another vendor or use another account’s quota')
-    const rows = ['Persona…', 'Jobs…', 'Connectors…', 'Check now', 'Delete…'].map((name) => screen.getByRole('button', { name }))
+    const rows = ['Persona…', 'Connectors…', 'Check now', 'Delete…'].map((name) => screen.getByRole('button', { name }))
     for (const row of rows) {
       expect(row.dataset.slot).toBe('manager-menu-row')
       for (const token of ['min-h-8', 'pointer-coarse:min-h-11', 'px-1.5', 'text-sm', 'w-full']) expect(row.className).toContain(token)
@@ -150,10 +100,8 @@ describe('ManagerSettings', () => {
 
   it.each([
     ['Persona…', 'Cancel'],
-    ['Jobs…', 'Cancel'],
     ['Delete…', 'Cancel'],
     ['Persona…', 'Escape'],
-    ['Jobs…', 'Escape'],
     ['Delete…', 'Escape'],
   ])('returns focus to the settings button when %s closes on %s', async (item, how) => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
@@ -177,6 +125,42 @@ describe('ManagerSettings', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Manager settings' }))
       fireEvent.click(await screen.findByRole('button', { name: 'Connectors (1)…' }))
       expect(await screen.findByRole('dialog', { name: 'Connectors' })).toBeTruthy()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('has no jobs editor and no autonomy switch', async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(<QueryClientProvider client={client}><ManagerSettings manager={managerFixture({ jobs: [{ id: 'j1', name: 'Nightly', prompt: 'x', everyMinutes: 60, enabled: true }], autonomous: true })} onPatch={vi.fn()} /></QueryClientProvider>)
+    fireEvent.click(screen.getByRole('button', { name: 'Manager settings' }))
+    await screen.findByRole('button', { name: 'Attention check cadence' })
+    expect(screen.queryByRole('switch', { name: 'Act without asking' })).toBeNull()
+    expect(screen.queryByRole('button', { name: /^Jobs/ })).toBeNull()
+  })
+
+  it('offers the main project once two are listed and shows the server\'s refusal inline', async () => {
+    const refusal = 'Beta is already the main project of Shop.'
+    const calls: unknown[] = []
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      if (init?.method === 'PATCH') {
+        calls.push(JSON.parse(String(init.body)))
+        return new Response(JSON.stringify({ error: refusal }), { status: 409, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+    }))
+    Element.prototype.scrollIntoView = vi.fn()
+    try {
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      client.setQueryData(workspaceQueryKeys.projects, { projects: [{ id: 'alpha', name: 'Alpha' }, { id: 'beta', name: 'Beta' }], bootProject: 'alpha', projectsDir: '' })
+      const onPatch = vi.fn()
+      render(<QueryClientProvider client={client}><ManagerSettings manager={managerFixture({ projects: ['alpha', 'beta'] })} onPatch={onPatch} /></QueryClientProvider>)
+      fireEvent.click(screen.getByRole('button', { name: 'Manager settings' }))
+      fireEvent.keyDown(await screen.findByRole('combobox', { name: 'Main project' }), { key: 'ArrowDown' })
+      fireEvent.click(await screen.findByRole('option', { name: 'Beta' }))
+      expect((await screen.findByRole('alert')).textContent).toBe(refusal)
+      expect(calls).toEqual([{ projects: ['beta', 'alpha'] }])
+      expect(onPatch).not.toHaveBeenCalled()
     } finally {
       vi.unstubAllGlobals()
     }

@@ -457,7 +457,7 @@ describe('/manager/:id', () => {
     const panel = () => document.querySelector<HTMLElement>('[data-slot="manager-watching"]')
     const section = (name: string) => screen.queryByRole('region', { name })
 
-    it('shows the connected projects with their access, the jobs, and nothing it cannot know', async () => {
+    it('shows the connected projects with their access, no jobs, and nothing it cannot know', async () => {
       seedChat({ projectAccess: { beta: 'read' }, jobs: [{ id: 'j1', name: 'Nightly', prompt: 'x', everyMinutes: 1440, enabled: true }] })
       renderAt('/manager/global', (client) => {
         client.setQueryData(workspaceQueryKeys.runsIndex, { runs: [
@@ -471,7 +471,7 @@ describe('/manager/:id', () => {
       expect(watching.textContent).toContain('Alphawrite · 1 running')
       expect(watching.textContent).toContain('Betaread-only')
       expect(within(watching).getByRole('button', { name: 'Edit connected projects' })).toBeTruthy()
-      expect(section('Jobs')?.textContent).toContain('Nightlydaily')
+      expect(section('Jobs')).toBeNull()
       // No check has run, no card named a task, and the summary has no spend per day.
       expect(section('Last check')).toBeNull()
       expect(section('Tasks it started')).toBeNull()
@@ -613,14 +613,6 @@ describe('/manager/:id', () => {
       expect(localStorage.getItem('cez.manager.watching')).toBe('0')
       fireEvent.click(toggle)
       expect(panel()).not.toBeNull()
-    })
-
-    it('opens the jobs dialog from its +', async () => {
-      seedChat()
-      renderAt('/manager/global')
-      await screen.findByRole('heading', { name: 'Global Manager' })
-      fireEvent.click(screen.getByRole('button', { name: 'Add job' }))
-      expect(await screen.findByRole('dialog', { name: 'Jobs' })).toBeTruthy()
     })
   })
 
@@ -1373,7 +1365,7 @@ describe('/manager/:id', () => {
     expect(screen.queryByRole('button', { name: 'Model and effort' })).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: 'Manager settings' }))
     const menu = await waitFor(() => document.querySelector<HTMLElement>('[data-slot="manager-settings-menu"]')!)
-    expect(menu.querySelector('[data-slot="manager-chron-picker"]')?.textContent).toContain('Refresh: 15 min')
+    expect(menu.querySelector('[data-slot="manager-chron-picker"]')?.textContent).toContain('Attention check every 15 minutes')
     expect(screen.queryByRole('button', { name: 'Agent account' })).toBeNull()
     fireEvent.click(within(menu).getByRole('button', { name: 'Manager agent…' }))
     const dialog = await screen.findByRole('dialog', { name: 'Manager agent' })
@@ -1890,8 +1882,8 @@ describe('/manager/:id', () => {
     const ref = (slot: number, runner: string, label: string) => ({ slot, runner, profileId: label.toLowerCase(), label })
     const patches = () => calls.filter((call) => call.method === 'PATCH').map((call) => call.body)
 
-    it('a manager without backups shows no (i), no reply labels, and one #1 row', async () => {
-      seedChat()
+    it('a manager shows no (i), no reply labels, and one #1 row with no backup controls', async () => {
+      seedChat({ backups: [{ runner: 'codex' }] })
       renderAt('/manager/global')
       await screen.findByRole('heading', { name: 'Global Manager' })
       expect(document.querySelector('[data-slot="manager-active-agent"]')).toBeNull()
@@ -1899,9 +1891,10 @@ describe('/manager/:id', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Manager settings' }))
       fireEvent.click(within(await waitFor(() => document.querySelector<HTMLElement>('[data-slot="manager-settings-menu"]')!)).getByRole('button', { name: 'Manager agent…' }))
       const dialog = await screen.findByRole('dialog', { name: 'Manager agent' })
+      // A saved backup is not listed: Restart on <agent> replaces the chain editor.
       expect(dialog.querySelectorAll('[data-slot="manager-chain-row"]')).toHaveLength(1)
       expect(dialog.querySelector('[data-slot="manager-chain-failback"]')).toBeNull()
-      expect(within(dialog).getByRole('button', { name: 'Add backup agent' })).toBeTruthy()
+      expect(within(dialog).queryByRole('button', { name: 'Add backup agent' })).toBeNull()
     })
 
     it('#1 that follows the default agent can still pin it, with the same single-field PATCH', async () => {
@@ -1916,28 +1909,6 @@ describe('/manager/:id', () => {
       fireEvent.pointerDown(within(dialog).getByRole('button', { name: 'Manager agent' }))
       fireEvent.click(await screen.findByRole('menuitemradio', { name: 'claude' }))
       await waitFor(() => expect(patches()).toContainEqual({ runner: 'claude' }))
-    })
-
-    it('lists the chain, swaps a backup into #1 in one PATCH, and sets failback', async () => {
-      seedChat({ runner: 'claude', model: 'opus', backups: [{ runner: 'codex', model: 'gpt-5.5' }] })
-      renderAt('/manager/global')
-      fireEvent.click(await screen.findByRole('button', { name: 'Manager settings' }))
-      fireEvent.click(within(await waitFor(() => document.querySelector<HTMLElement>('[data-slot="manager-settings-menu"]')!)).getByRole('button', { name: 'Manager agent…' }))
-      const dialog = await screen.findByRole('dialog', { name: 'Manager agent' })
-      const rows = dialog.querySelectorAll<HTMLElement>('[data-slot="manager-chain-row"]')
-      expect(rows).toHaveLength(2)
-      expect(rows[0]!.textContent).toContain('claude')
-      expect(rows[1]!.textContent).toContain('codex')
-      expect(rows[0]!.textContent).toContain('answering')
-      fireEvent.click(rows[1]!)
-      fireEvent.click(within(dialog).getByRole('button', { name: 'Make primary' }))
-      await waitFor(() => expect(patches()).toContainEqual({
-        runner: 'codex', agentProfile: null, model: 'gpt-5.5', effort: null,
-        backups: [{ runner: 'claude', model: 'opus' }],
-      }))
-      fireEvent.pointerDown(within(dialog).getByRole('button', { name: 'When it’s available' }))
-      fireEvent.click(await screen.findByRole('menuitemradio', { name: 'Only when I switch' }))
-      await waitFor(() => expect(patches()).toContainEqual({ failback: 'manual' }))
     })
 
     it('a backup answering shows a quiet (i) whose popover explains it and switches back', async () => {
@@ -1981,8 +1952,7 @@ describe('/manager/:id', () => {
       globalThis.PointerEvent = TestPointerEvent as unknown as typeof PointerEvent
       try {
         seedChat({
-          runner: 'claude',
-          backups: [{ runner: 'codex' }],
+          runner: 'codex',
           connectors: { github: { level: 'read' } },
         })
         renderAt('/manager/global')
@@ -1992,11 +1962,9 @@ describe('/manager/:id', () => {
 
         expect(dialog.textContent).not.toContain('no connectors')
         const items = dialog.querySelectorAll<HTMLElement>('[data-slot="manager-chain"] ol > li')
-        expect(items).toHaveLength(2)
-        expect(items[0]!.querySelector('[data-slot="manager-chain-no-connectors"]')).toBeNull()
-        expect(items[1]!.querySelector('[data-slot="manager-chain-status"]')).toBeNull()
+        expect(items).toHaveLength(1)
 
-        const info = within(items[1]!).getByRole('button', { name: 'No connectors on this agent' })
+        const info = within(items[0]!).getByRole('button', { name: 'No connectors on this agent' })
         // Hidden accessible description exposes the explanation to screen readers without reading twice.
         const describedBy = info.getAttribute('aria-describedby')
         expect(describedBy).toBeTruthy()
@@ -2069,53 +2037,28 @@ describe('/manager/:id', () => {
         await waitFor(() => expect(popover()).toBeNull())
 
         // Clicking the row button itself opens the editor (proves the earlier editor-absent check is meaningful).
-        fireEvent.click(items[1]!.querySelector<HTMLElement>('[data-slot="manager-chain-row"]')!)
+        fireEvent.click(items[0]!.querySelector<HTMLElement>('[data-slot="manager-chain-row"]')!)
         expect(dialog.querySelector('[data-slot="manager-chain-editor"]')).not.toBeNull()
       } finally {
         globalThis.PointerEvent = OrigPointerEvent
       }
     })
 
-    it('reorders chain rows by dragging the row button', async () => {
-      seedChat({ runner: 'claude', model: 'opus', backups: [{ runner: 'codex', model: 'gpt-5.5' }] })
-      renderAt('/manager/global')
-      fireEvent.click(await screen.findByRole('button', { name: 'Manager settings' }))
-      fireEvent.click(within(await waitFor(() => document.querySelector<HTMLElement>('[data-slot="manager-settings-menu"]')!)).getByRole('button', { name: 'Manager agent…' }))
-      const dialog = await screen.findByRole('dialog', { name: 'Manager agent' })
-      const items = dialog.querySelectorAll<HTMLElement>('[data-slot="manager-chain"] ol > li')
-      const rows = dialog.querySelectorAll<HTMLElement>('[data-slot="manager-chain-row"]')
-      expect(rows).toHaveLength(2)
-      expect(rows[0]!.getAttribute('draggable')).toBe('true')
-      expect(rows[1]!.getAttribute('draggable')).toBe('true')
-
-      fireEvent.dragStart(rows[1]!)
-      fireEvent.dragOver(items[0]!)
-      fireEvent.drop(items[0]!)
-      await waitFor(() => expect(patches()).toContainEqual({
-        runner: 'codex', agentProfile: null, model: 'gpt-5.5', effort: null,
-        backups: [{ runner: 'claude', model: 'opus' }],
-      }))
-    })
-
-    it('shows the no-connectors info icon on an answering non-Claude row and hides it when no grants are enabled', async () => {
+    it('shows the no-connectors info icon on a non-Claude manager and hides it when no grants are enabled', async () => {
       seedChat({
-        runner: 'claude',
-        backups: [{ runner: 'codex' }],
+        runner: 'codex',
         connectors: { github: { level: 'read' } },
-        activeAgent: { agent: ref(1, 'codex', 'Work'), reason: 'usage-limit', since: '2026-11-25T16:12:00.000Z' },
       })
       const first = renderAt('/manager/global')
       fireEvent.click(await screen.findByRole('button', { name: 'Manager settings' }))
       fireEvent.click(within(await waitFor(() => document.querySelector<HTMLElement>('[data-slot="manager-settings-menu"]')!)).getByRole('button', { name: 'Manager agent…' }))
       const dialog = await screen.findByRole('dialog', { name: 'Manager agent' })
       const items = dialog.querySelectorAll<HTMLElement>('[data-slot="manager-chain"] ol > li')
-      expect(items[1]!.textContent).toContain('answering')
-      expect(within(items[1]!).getByRole('button', { name: 'No connectors on this agent' })).toBeTruthy()
+      expect(within(items[0]!).getByRole('button', { name: 'No connectors on this agent' })).toBeTruthy()
       first.unmount()
 
       seedChat({
-        runner: 'claude',
-        backups: [{ runner: 'codex' }],
+        runner: 'codex',
         connectors: { github: { level: 'off' } },
       })
       renderAt('/manager/global')

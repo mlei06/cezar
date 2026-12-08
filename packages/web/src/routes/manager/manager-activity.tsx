@@ -70,9 +70,7 @@ function Title({ manager, children }: { manager?: ManagerSummary | undefined; ch
 }
 
 function stopsLine(manager: ManagerSummary): string {
-  const enabled = manager.jobs.filter((job) => job.enabled).length
-  const checks = manager.cronMinutes > 0 ? `Checks every ${cronLabel(manager.cronMinutes)}` : 'Checks'
-  return enabled > 0 ? `${checks} and ${plural(enabled, 'saved job')}` : checks
+  return manager.cronMinutes > 0 ? `Attention checks every ${cronLabel(manager.cronMinutes)}` : 'Attention checks'
 }
 
 function WhileInactive({ manager }: { manager: ManagerSummary }) {
@@ -153,7 +151,7 @@ function dialogBody(request: ActivityRequest, catchUp: boolean, setCatchUp: (nex
   if (request.kind === 'deactivate') {
     return {
       title: <Title manager={manager}>Deactivate {manager.name}?</Title>,
-      description: 'It keeps its chat, memory, jobs and settings. Nothing runs and no model is called until you reactivate it.',
+      description: 'It keeps its chat, memory and settings. Nothing runs and no model is called until you reactivate it.',
       extra: (
         <>
           <Group tone="stop" label="Stops">

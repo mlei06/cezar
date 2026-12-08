@@ -526,8 +526,7 @@ function WorkingSpinner({ label }: { label: string }) {
 
 /** The header's sub line while inactive: since when, and what is paused. */
 function inactiveLine(manager: ManagerSummary): string {
-  const jobs = manager.jobs.filter((job) => job.enabled).length
-  const paused = [jobs > 0 ? `${jobs} ${jobs === 1 ? 'job' : 'jobs'}` : '', manager.cronMinutes > 0 ? `checks every ${cronLabel(manager.cronMinutes)}` : ''].filter(Boolean).join(' and ')
+  const paused = manager.cronMinutes > 0 ? `attention checks every ${cronLabel(manager.cronMinutes)}` : ''
   return `${inactiveSinceLabel(manager).replace(' · since', ' since')}${paused ? ` · ${paused} paused` : ''}`
 }
 
@@ -1091,7 +1090,6 @@ function ManagerChat({ manager }: { manager: ManagerSummary }) {
         messages={chat.messages}
         loadedAll={chat.data !== undefined && !hasNextPage}
         onPatch={onPatch}
-        onAddJob={() => settings.current?.openJobs()}
       />
     ) : null}
     <WatchingSheet
@@ -1102,10 +1100,6 @@ function ManagerChat({ manager }: { manager: ManagerSummary }) {
       messages={chat.messages}
       loadedAll={chat.data !== undefined && !hasNextPage}
       onPatch={onPatch}
-      onAddJob={() => {
-        setSheetOpen(false)
-        settings.current?.openJobs()
-      }}
     />
     </div>
   )
