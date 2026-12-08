@@ -100,3 +100,24 @@ it('replays submitted human turns once and keeps hook, tool, and other project c
   expect(texts().slice(-2)).toEqual(['/supplier-brief Read the sales brief', 'Please supply the region.']);
   reader.close();
 });
+
+it('hands over Claude\'s own API error rows once, and only recent ones, never a model reply about limits', async () => {
+  temp = await mkdtemp(join(tmpdir(), 'cez-native-errors-'));
+  vi.stubEnv('CEZ_HOME', join(temp, 'cockpit'));
+  const store = new ManagerStore();
+  const session = randomUUID();
+  const root = join(temp, 'sales');
+  const account = join(temp, 'account');
+  await mkdir(join(account, 'projects', 'sales'), { recursive: true });
+  const file = join(account, 'projects', 'sales', session + '.jsonl');
+  const row = (text: string, extra: Record<string, unknown>, at = new Date()) => ({ type: 'assistant', uuid: randomUUID(), timestamp: at.toISOString(),
+    sessionId: session, cwd: root, isSidechain: false, parentUuid: null, message: { content: [{ type: 'text', text }] }, ...extra });
+  const limit = row("You've hit your 5-hour limit · resets 8pm (America/New_York)", { isApiErrorMessage: true, error: 'rate_limit' });
+  const old = row("You've hit your 5-hour limit · resets 3pm (America/New_York)", { isApiErrorMessage: true }, new Date(Date.now() - 3 * 60 * 60_000));
+  const reply = row('The usage limit of the worker resets at 8pm.', { madeBy: 'model' });
+  await writeFile(file, [old, reply, limit].map(r => JSON.stringify(r) + '\n').join(''));
+  const reader = new ClaudeTranscript(session, root, account, file);
+  await reader.sync(store, randomUUID(), () => {}, async () => true, () => true);
+  expect(reader.takeAgentErrors()).toEqual([{ key: limit.uuid, text: limit.message.content[0]!.text }]);
+  expect(reader.takeAgentErrors()).toEqual([]);
+});

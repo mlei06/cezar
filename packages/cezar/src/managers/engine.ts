@@ -48,6 +48,7 @@ import {
   type ManagerSnapshot,
   type ManagerProjectsResponse,
   type ManagerSummary,
+  type ManagerRestartOption,
   type ManagerTaskDetail,
   type ManagerTaskAgent,
   type ManagerTaskBudgetInput,
@@ -77,7 +78,8 @@ import {
 import type { AttentionKind, AutomationDefinition, AutomationReportMode, ManagerAsk, ManagerTerminalAnswers } from '@open-mercato/cezar-contract';
 import { questionKey } from '@open-mercato/cezar-contract';
 import type { AnswerOptions, QuestionResult } from '../questions/types.ts';
-import { DEFAULT_AGENT_ACCOUNT_ID } from '../workspace/agent-accounts.ts';
+import { DEFAULT_AGENT_ACCOUNT_ID, loadAgentAccounts } from '../workspace/agent-accounts.ts';
+import { agentLimitOf, type AgentLimitEvent } from './failure.ts';
 import { taskAgentSelection } from '../runs/agent-selection.ts';
 import { loadConfig } from '../config.ts';
 import { atomicWriteJsonSync, loadWorkspaceConfig, readWorkspaceConfigSync } from '../workspace/config.ts';
@@ -222,6 +224,11 @@ export interface ManagerEngineDeps {
   onActivityChange?: (managerId: string) => void;
   /** "Restart when idle": a session mid-turn blocks it, and while it is pending nothing is delivered. */
   restartGate?: RestartGate;
+  /** The agent CLIs installed here, of those a manager session runs on. Absent: none, so a limit card offers no restart. */
+  installedRunners?: () => Promise<RunnerId[]>;
+  /** The manager's session as the cockpit runs it (Restart on another agent). `close` ends a **Start** session and answers
+   *  `external` for one in the owner's own terminal, which it cannot close; `start` opens one through **Start**. */
+  managerSession?: { close: (id: string) => Promise<'closed' | 'external'>; start: (id: string) => Promise<void> };
 }
 
 /** What `check`, a connector probe and the chat routes answer for a deactivated manager (spec 2026-11-19-manager-deactivate). */
@@ -244,6 +251,12 @@ export interface AutomationRunReport {
   resumesAt?: string;
   /** The watch's keys for this run, marked reported. */
   attentionKeys: string[];
+}
+
+/** A reset today reads as a clock time; a later one names its day. */
+function limitTime(until: Date, now: number): string {
+  const later = until.getTime() - now > 20 * 60 * 60_000;
+  return new Intl.DateTimeFormat(undefined, { ...(later ? { weekday: 'short', month: 'short', day: 'numeric' } : {}), hour: '2-digit', minute: '2-digit' }).format(until);
 }
 
 const REPORT_REASON_LIMIT = 300;
@@ -547,6 +560,8 @@ export class ManagerEngine {
   private readonly askListeners = new Set<(change: ManagerAskChange) => void>();
 
   private readonly offRestartGate: Array<() => void> = [];
+  /** Limit cards being posted, by message id, so two reads of one event post one card. */
+  private readonly postingLimits = new Set<string>();
 
   constructor(private readonly deps: ManagerEngineDeps) {
     const gate = deps.restartGate;
@@ -960,8 +975,76 @@ export class ManagerEngine {
     let prepared: Promise<void> | undefined;
     const prepare = () => prepared ??= this.sources(manager).then(sources => this.agentSecretEnv(sources)).then(() => {});
     if (input.action === 'stop' && input.text) await prepare();
-    return screen.handle(input, token, this.deps.store, message => this.publishTerminal(id, message),
+    const reply = await screen.handle(input, token, this.deps.store, message => this.publishTerminal(id, message),
       () => !this.disposed && !this.deps.releaseHoldActive?.() && !this.deps.restartGate?.holding, prepare, this.claudeQuestions(id, screen.generation));
+    if (input.action === 'stop') this.reportClaudeLimits(id, screen);
+    return reply;
+  }
+
+  /** Claude's error rows since the last look: a usage limit or a rejected login posts the restart card. */
+  private reportClaudeLimits(id: string, screen: Pick<ClaudeScreen, 'takeAgentErrors'>): void {
+    for (const error of screen.takeAgentErrors()) {
+      const limit = agentLimitOf(error.text, this.now());
+      if (limit) void this.reportAgentLimit(id, { runner: 'claude', ...limit, key: error.key });
+    }
+  }
+
+  /**
+   * The manager's own agent is out of usage or signed out (spec 2026-12-08-terminal-only-managers § Usage limit on the
+   * manager's own agent): one card per event, with **Restart on <agent>** for each other agent and account set up here.
+   * Nothing restarts until the owner clicks one.
+   */
+  async reportAgentLimit(id: string, event: AgentLimitEvent): Promise<void> {
+    const messageId = `agent-limit:${event.runner}:` + (event.reason === 'usage-limit' && event.until !== undefined ? String(event.until) : `${event.reason}:${event.key}`);
+    if (!this.deps.store.get(id) || this.deps.store.message(id, messageId) || this.postingLimits.has(messageId)) return;
+    this.postingLimits.add(messageId);
+    try {
+      const options = await this.restartOptions(event.runner);
+      if (!this.deps.store.get(id) || this.deps.store.message(id, messageId)) return;
+      const name = RUNNER_LABEL[event.runner];
+      const until = event.until === undefined ? undefined : new Date(event.until);
+      const external = this.sessionLocation(id)?.where === 'external';
+      const headline = event.reason === 'auth' ? `${name} needs you to sign in again`
+        : `${name} is out of usage${until ? ` until ${limitTime(until, this.now())}` : ''}`;
+      const text = headline + (external ? `. Close the ${name} session in your terminal first.` : '');
+      this.publish(id, { id: messageId, seq: this.deps.store.nextSeq(id), at: this.iso(), kind: 'notice', text,
+        agentLimit: { runner: event.runner, reason: event.reason, ...(until ? { until: until.toISOString() } : {}), options, ...(external ? { external } : {}) } }, true);
+      this.emitChange(id);
+    } finally { this.postingLimits.delete(messageId); }
+  }
+
+  /** One button per other installed agent: per named account when it has any, else its default login. */
+  private async restartOptions(current: 'claude' | 'codex'): Promise<ManagerRestartOption[]> {
+    const installed = await this.deps.installedRunners?.().catch(() => []) ?? [];
+    const accounts = (await loadAgentAccounts()).accounts.filter(account => !account.pending);
+    return (['claude', 'codex'] as const).filter(runner => runner !== current && installed.includes(runner)).flatMap(runner => {
+      const name = RUNNER_LABEL[runner];
+      const named = accounts.filter(account => account.provider === runner);
+      if (!named.length) return [{ runner, label: `Restart on ${name}` }];
+      return named.map(account => ({ runner, agentProfile: account.id,
+        label: named.length > 1 ? `Restart on ${name} (${account.label || account.id})` : `Restart on ${name}` }));
+    });
+  }
+
+  /**
+   * **Restart on <agent>** (spec 2026-12-08-terminal-only-managers § Usage limit on the manager's own agent): ends the
+   * session, makes `runner` (and `agentProfile`) the manager's agent, and opens a fresh session through **Start**, whose
+   * first message is the recap. A session in the owner's own terminal is theirs to close first.
+   */
+  async restartOn(id: string, runner: 'claude' | 'codex', agentProfile?: string): Promise<ManagerSummary | ManagerRefusal> {
+    const manager = this.deps.store.get(id);
+    if (!manager) return { error: 'manager not found', status: 404 };
+    if (manager.inactive) return { error: MANAGER_INACTIVE, status: 409 };
+    const session = this.deps.managerSession;
+    if (!session) return { error: 'Restart on another agent needs the local cockpit.', status: 409 };
+    const issue = await this.accountIssue(runner, agentProfile);
+    if (issue) return issue;
+    const from = await this.runnerOf(manager);
+    if (await session.close(id) === 'external') return { error: `Close the ${RUNNER_LABEL[from]} session in your terminal first.`, status: 409 };
+    const updated = await this.update(id, { runner, agentProfile: agentProfile ?? null });
+    if ('error' in updated) return updated;
+    await session.start(id);
+    return await this.summary(id) ?? updated;
   }
 
   private claudeQuestions(id: string, generation: string): ClaudeQuestionPort {
@@ -1662,7 +1745,7 @@ export class ManagerEngine {
         await this.agentSecretEnv(await this.sources(manager));
       });
       this.settling.add(sync);
-      void sync.catch(() => { /* Reconcile new native rows on the next tick. */ }).finally(() => {
+      void sync.then(() => this.reportClaudeLimits(id, claude)).catch(() => { /* Reconcile new native rows on the next tick. */ }).finally(() => {
         this.finishedTerminalSync(id, sync);
       });
       const state = this.deps.store.state(id);
@@ -1708,7 +1791,8 @@ export class ManagerEngine {
     if (!live) return;
     this.syncingTerminals.add(id);
     const sync = (async () => {
-      await syncTerminalDelivery(this.deps.store, id, message => this.publishTerminal(id, message), async () => { await this.agentSecretEnv(await this.sources(manager)); }, maySubmit, () => this.now());
+      await syncTerminalDelivery(this.deps.store, id, message => this.publishTerminal(id, message), async () => { await this.agentSecretEnv(await this.sources(manager)); }, maySubmit, () => this.now(),
+        undefined, event => { void this.reportAgentLimit(id, event); });
       const state = this.deps.store.state(id);
       if (state.followups.length && !state.terminalWake) this.scheduleFollowup(id);
     })();

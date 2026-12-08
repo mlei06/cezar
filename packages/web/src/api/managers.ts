@@ -13,6 +13,7 @@ import {
   type ManagerListResponse,
   type ManagerMessage,
   type ManagerMessagesResponse,
+  type ManagerRestartOnInput,
   type ManagerSummary,
   type UpdateManagerInput,
 } from '@open-mercato/cezar-api-client'
@@ -51,6 +52,11 @@ export async function createManager(input: CreateManagerInput): Promise<ManagerS
 
 export async function updateManager(id: string, patch: UpdateManagerInput): Promise<ManagerSummary> {
   return unwrap(await managers()[':id'].$patch({ param: managerParam(id), json: patch }), managerPath(id))
+}
+
+/** Restart on another agent (spec 2026-12-08-terminal-only-managers): a fresh session on that agent, through Start. */
+export async function restartManagerOn(id: string, input: ManagerRestartOnInput): Promise<ManagerSummary> {
+  return unwrap(await managers()[':id']['restart-on'].$post({ param: managerParam(id), json: input }), managerPath(id, '/restart-on'))
 }
 
 /** Deactivate or reactivate (spec 2026-11-19-manager-deactivate); `catchUp` runs one forced check. */
@@ -625,6 +631,19 @@ export function useUpdateManager(id: string) {
     mutationFn: (patch: UpdateManagerInput) => updateManager(id, patch),
     onSuccess: (manager) => {
       queryClient.setQueryData<ManagerListResponse>(managerKeys.list, (list) => applyManagerChange(list, id, manager, false))
+    },
+  })
+}
+
+/** The card's **Restart on <agent>**: the list row takes the new agent, and the terminal reconnects to the new session. */
+export function useRestartManagerOn(id: string) {
+  const queryClient = useQueryClient()
+  return useMutation({
+    scope: { id: `manager-settings:${id}` },
+    mutationFn: (input: ManagerRestartOnInput) => restartManagerOn(id, input),
+    onSuccess: (manager) => {
+      queryClient.setQueryData<ManagerListResponse>(managerKeys.list, (list) => applyManagerChange(list, id, manager, false))
+      void queryClient.invalidateQueries({ queryKey: ['manager', id, 'connect-terminal'] })
     },
   })
 }

@@ -212,6 +212,11 @@ export class ClaudeScreen {
     return pid === undefined ? { where: this.where } : { where: this.where, pid };
   }
 
+  /** Claude's API error rows (a usage limit, a rejected login) the transcript showed since the last call. */
+  takeAgentErrors(): Array<{ key: string; text: string }> {
+    return this.transcript?.takeAgentErrors() ?? [];
+  }
+
   /** A Start screen lives while its pty does; an adopted one while its process does. */
   alive(): boolean {
     if (this.stopped) return false;

@@ -189,6 +189,23 @@ linux.each([
 });
 
 linux.each([
+  { error: { codexErrorInfo: 'usageLimitExceeded', message: "You've hit your usage limit. Try again in 60 minutes." }, limit: { reason: 'usage-limit', until: Date.UTC(2026, 10, 25, 10) } },
+  { error: { codexErrorInfo: 'unauthorized', message: 'Your access token could not be refreshed.' }, limit: { reason: 'auth' } },
+])('reports the manager\'s own Codex running out ($limit.reason) for the restart card instead of a plain notice', async ({ error, limit }) => {
+  const failedAt = Date.UTC(2026, 10, 25, 9);
+  const reported: unknown[] = [];
+  const poll = () => syncTerminalDelivery(store, id, message => store.persistMessage(id, message), undefined, () => true, () => failedAt,
+    undefined, event => reported.push(event));
+  const clientId = chat('Check the report.');
+  await poll();
+  turns.push({ id: 'failed-turn', status: 'failed', itemsView: 'full', completedAt: failedAt / 1000, error,
+    items: [{ type: 'userMessage', id: 'native-user', clientId, content: [{ type: 'text', text: 'Check the report.' }] }] });
+  await poll();
+  expect(reported).toEqual([{ runner: 'codex', ...limit, key: threadId + ':failed-turn' }]);
+  expect(store.messages(id).filter(message => message.kind === 'notice')).toHaveLength(0);
+});
+
+linux.each([
   { itemsView: 'full', acted: false, retries: true },
   { itemsView: 'full', acted: true, retries: false },
   { itemsView: 'summary', acted: false, retries: false },

@@ -59,6 +59,7 @@ import {
   managerFinishTaskInputSchema,
   managerRetryTaskInputSchema,
   managerSwitchTaskInputSchema,
+  managerRestartOnInputSchema,
   managerTaskBudgetInputSchema,
   runsListQuerySchema,
   managerAttachmentParamSchema,
@@ -10293,6 +10294,8 @@ export function createAppParts(deps: ServerDeps) {
     onActivityChange: () => refreshQuestions(),
     ...(deps.managerRunnerFor ? { runnerFor: deps.managerRunnerFor } : {}),
     ...(deps.semaphore ? { restartGate: deps.semaphore.restartGate } : {}),
+    installedRunners: async () => (await detectEnvironment()).flatMap(check => check.available && (check.name === 'claude' || check.name === 'codex') ? [check.name] : []),
+    managerSession: { close: id => closeManagerSession(id), start: async id => { await joinManagerScreen(id, { fresh: true }); } },
   });
   deps.onManagerEngine?.(managerEngine);
   const offReleaseHold = deps.semaphore?.onReleaseHoldEnded(() => managerEngine.resumeAfterReleaseHold());
@@ -10763,8 +10766,31 @@ export function createAppParts(deps: ServerDeps) {
   type ScreenRequest = {
     shell?: { runner: 'codex'; args: string[] } | { runner: 'opencode' | 'claude' };
     experimentalClaude?: true;
+    /** Restart on another agent: a new conversation, never the last one resumed. */
+    fresh?: true;
   };
-  async function connectManagerScreen(id: string, { shell, experimentalClaude }: ScreenRequest) {
+  /**
+   * Restart on another agent (spec 2026-12-08-terminal-only-managers § Usage limit on the manager's own agent): a **Start**
+   * session's terminal closes; a session in the owner's own terminal is theirs to close.
+   */
+  async function closeManagerSession(id: string): Promise<'closed' | 'external'> {
+    releaseEndedCodex(id);
+    const screen = await liveClaudeScreen(id);
+    const codex = eligibleTerminalOwner(managerStore.get(id), managerStore.dir(id));
+    if (screen?.where === 'external' || codex?.plain) return 'external';
+    if (screen) {
+      claudeScreens.delete(id);
+      await screen.close();
+    }
+    for (const session of terminalSessions.listFor(managerTerminalOwner(id))) terminalSessions.kill(session.id);
+    // A Start Codex lets go of its lease once its terminal has closed.
+    for (const until = Date.now() + 5_000; eligibleTerminalOwner(managerStore.get(id), managerStore.dir(id)) && Date.now() < until;) {
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    managerEngine.terminalChanged(id);
+    return 'closed';
+  }
+  async function connectManagerScreen(id: string, { shell, experimentalClaude, fresh }: ScreenRequest) {
     if (operatorTerminalRefusal(undefined)) return { kind: 'ordinary' as const };
     const selection = await screenProject(id);
     if (!selection || (shell && selection.configured !== shell.runner)) return { kind: 'ordinary' as const };
@@ -10840,7 +10866,7 @@ export function createAppParts(deps: ServerDeps) {
         return { kind: 'terminal' as const, session: withTopic(result.session), created: true };
       } catch (error) { await screen.close(); throw error; }
     }
-    const prior = eligibleTerminalOwner(manager, managerStore.dir(id), 'recoverable');
+    const prior = fresh ? undefined : eligibleTerminalOwner(manager, managerStore.dir(id), 'recoverable');
     if (!await configureTerminalHook(root, 'auto')) return { kind: 'ordinary' as const };
     let pty: string | undefined;
     let lost = false;
@@ -10880,7 +10906,8 @@ export function createAppParts(deps: ServerDeps) {
     const existing = connectingScreens.get(id);
     if (existing) {
       const state = await existing.ready;
-      if (existing.request.shell?.runner !== request.shell?.runner || existing.request.experimentalClaude !== request.experimentalClaude) return joinManagerScreen(id, request);
+      if (existing.request.shell?.runner !== request.shell?.runner || existing.request.experimentalClaude !== request.experimentalClaude
+        || existing.request.fresh !== request.fresh) return joinManagerScreen(id, request);
       return state.kind === 'terminal' ? { ...state, created: false } : state;
     }
     const ready = connectManagerScreen(id, request).finally(() => connectingScreens.delete(id));
@@ -10992,6 +11019,17 @@ export function createAppParts(deps: ServerDeps) {
       }
       const peer = isLoopbackHostHeader(c.req.header('host')) && await peerManagerTerminal(id);
       return peer ? c.json(peer) : c.json(result);
+    })
+    .post('/workspace/managers/:id/restart-on', paramZodValidator(managerIdParamSchema), jsonZodValidator(managerRestartOnInputSchema), async (c) => {
+      const { id } = c.req.valid('param');
+      if (!managerStore.get(id)) return c.json(MANAGER_NOT_FOUND, 404);
+      const refusal = operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
+      if (refusal) return c.json({ error: refusal }, 409);
+      const { runner, agentProfile } = c.req.valid('json');
+      let restarted;
+      try { restarted = await managerEngine.restartOn(id, runner, agentProfile); }
+      catch (error) { return c.json({ error: error instanceof Error ? error.message : 'Could not restart the manager.' }, 409); }
+      return 'error' in restarted ? c.json({ error: restarted.error }, restarted.status) : c.json(restarted);
     })
     .get('/workspace/managers/:id/native-terminal', paramZodValidator(managerIdParamSchema), async (c) => {
       c.header('Cache-Control', 'no-store');

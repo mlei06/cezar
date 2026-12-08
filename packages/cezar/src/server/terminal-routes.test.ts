@@ -789,6 +789,44 @@ describe('the workspace terminal routes', () => {
       expect(engine.sessionLocation(manager.id)).toEqual({ where: 'cockpit', pid: 777 });
       ptys[0]?.exit();
     });
+
+    const restartOn = (app: Awaited<ReturnType<typeof cockpit>>['app'], id: string, body: object) => apiRequest(app, '/api/v1/workspace/managers/' + id + '/restart-on',
+      { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+
+    it('restart-on closes the Start session and opens a fresh one on the other agent through Start', async () => {
+      const { app, engine } = await cockpit();
+      const manager = await created(engine);
+      // An earlier Codex conversation in the home: Restart starts a new one, never resumes it.
+      const earlier = claimTerminalOwner(new ManagerStore().dir(manager.id), 'sales', repoRoot, join(repoRoot, 'daemon.sock'), vi.fn(), { args: [] });
+      earlier.bind(randomUUID(), 'fixture-policy');
+      earlier.close();
+      const screen = await apiRequest(app, '/api/v1/workspace/managers/' + manager.id + '/connect-terminal', { method: 'POST',
+        headers: { 'content-type': 'application/json' }, body: JSON.stringify({ experimentalClaude: true }) });
+      const claudeTab = (await screen.json() as { session: { id: string } }).session.id;
+      const response = await restartOn(app, manager.id, { runner: 'codex' });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ id: manager.id, runner: 'codex' });
+      expect(sessions.get(claudeTab)).toBeNull();
+      expect(commands).toHaveLength(2);
+      expect(commands[1]?.args).toContain('--remote');
+      expect(commands[1]?.args).not.toContain('resume');
+      expect(engine.hasNativeChat(manager.id)).toBe(false);
+      ptys[1]?.exit();
+    });
+
+    it('restart-on refuses while a plain session holds the manager in the owner\'s terminal', async () => {
+      const { app, engine } = await cockpit();
+      const manager = await created(engine);
+      const claude = live();
+      const session = randomUUID();
+      foreground([claude.pid!, session]);
+      expect((await start(session, claude.pid!)).context).toContain('You are "Manager"');
+      const response = await restartOn(app, manager.id, { runner: 'codex' });
+      expect(response.status).toBe(409);
+      expect(await response.json()).toEqual({ error: 'Close the Claude session in your terminal first.' });
+      expect(commands).toHaveLength(0);
+      expect(new ManagerStore().get(manager.id)).toMatchObject({ runner: 'claude' });
+    });
   });
 
   describe.runIf(process.platform === 'linux')('a plain codex in the home', () => {

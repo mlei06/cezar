@@ -566,6 +566,25 @@ export const managerActivityNoticeSchema = z.object({
 });
 export type ManagerActivityNotice = z.infer<typeof managerActivityNoticeSchema>;
 
+/** One **Restart on <agent>** button: the agent and account a fresh session starts on. */
+export const managerRestartOptionSchema = z.object({
+  runner: z.enum(['claude', 'codex']),
+  agentProfile: z.string().min(1).max(64).optional(),
+  label: z.string(),
+});
+export type ManagerRestartOption = z.infer<typeof managerRestartOptionSchema>;
+
+export const managerAgentLimitSchema = z.object({
+  runner: z.enum(['claude', 'codex']),
+  reason: z.enum(['usage-limit', 'auth']),
+  /** When the usage limit resets, if the agent said. */
+  until: z.string().optional(),
+  options: z.array(managerRestartOptionSchema),
+  /** The session runs in the owner's own terminal, which only they can close. */
+  external: z.boolean().optional(),
+});
+export type ManagerAgentLimit = z.infer<typeof managerAgentLimitSchema>;
+
 /** Messages are replaced in place by `id`, newest write wins; `seq` orders the chat. */
 export const managerMessageSchema = z.discriminatedUnion('kind', [
   z.object({ ...managerMessageBase, kind: z.literal('user'), text: z.string(), attachments: z.array(managerAttachmentSchema).optional(),
@@ -659,6 +678,9 @@ export const managerMessageSchema = z.discriminatedUnion('kind', [
       /** The account to reconnect when a rejected login caused it. */
       reconnect: z.object({ provider: runnerSchema, profileId: z.string() }).optional(),
     }).optional(),
+    /** The manager's own agent hit a usage limit or lost its login (spec 2026-12-08-terminal-only-managers § Usage limit
+     *  on the manager's own agent): one **Restart on <agent>** button per option. `text` says the same for older cockpits. */
+    agentLimit: managerAgentLimitSchema.optional(),
   }),
 ]);
 export type ManagerMessage = z.infer<typeof managerMessageSchema>;
@@ -1018,6 +1040,13 @@ export const managerSwitchTaskInputSchema = managerRetryTaskInputSchema.refine(
   { message: 'choose a runner, account, model or effort' },
 );
 export type ManagerSwitchTaskInput = z.infer<typeof managerSwitchTaskInputSchema>;
+
+/** `POST /workspace/managers/:id/restart-on`: end the session and start a fresh one on this agent through **Start**. */
+export const managerRestartOnInputSchema = z.object({
+  runner: z.enum(['claude', 'codex']),
+  agentProfile: z.string().min(1).max(64).optional(),
+});
+export type ManagerRestartOnInput = z.infer<typeof managerRestartOnInputSchema>;
 
 export const managerProposeActionInputSchema = z.object({
   action: managerActionRequestSchema,

@@ -5,6 +5,7 @@ import { promisify } from 'node:util';
 import WebSocket from 'ws';
 import { z } from 'zod';
 import { parseUsageLimit } from '../core/usage-limit.ts';
+import { classifyAgentFailure } from '../core/agent-failure-class.ts';
 import { CodexAppServerRpc, resolveCodexExecutable } from '../core/codex-app-server-transport.ts';
 
 const execute = promisify(execFile);
@@ -27,6 +28,8 @@ const queuedPage = z.object({
   data: z.array(z.object({ id: z.string(), clientUserMessageId: z.string() })), nextCursor: z.string().nullable(),
 });
 const quotaError = z.object({ codexErrorInfo: z.literal('usageLimitExceeded'), message: z.string().optional() });
+/** Codex's rejected login: its own error code, or a message the shared classifier reads as one. */
+const turnError = z.object({ codexErrorInfo: z.unknown().optional(), message: z.string().optional() });
 const unavailableError = z.object({ codexErrorInfo: z.object({ httpConnectionFailed: z.object({ httpStatusCode: z.literal(503) }) }) });
 const turnPage = z.object({
   data: z.array(z.object({ id: z.string(), status: z.string(), items: z.array(z.unknown()),
@@ -193,7 +196,12 @@ export class CodexTerminal {
         const resetInFuture = reset !== undefined && failedAt !== undefined && reset > failedAt;
         const retryAt = resetInFuture ? reset : unavailable ? failedAt : undefined;
         const retry = input?.success && input.data.clientId && retryAt ? { clientId: input.data.clientId, at: retryAt } : undefined;
-        return { id: turn.id, usageLimited: quota.success, unavailable, retry };
+        const error = turnError.safeParse(turn.error);
+        const auth = error.success && (error.data.codexErrorInfo === 'unauthorized' || classifyAgentFailure(error.data.message) === 'auth');
+        const until = quota.success ? parseUsageLimit(quota.data.message, failedAt)?.resetAt.getTime() : undefined;
+        // The manager's own agent is out of usage or signed out: the chat offers Restart on another agent.
+        const limit = quota.success ? { reason: 'usage-limit' as const, ...(until !== undefined ? { until } : {}) } : auth ? { reason: 'auth' as const } : undefined;
+        return { id: turn.id, usageLimited: quota.success, unavailable, retry, ...(limit ? { limit } : {}) };
       }),
       turnIds: page.data.map(turn => turn.id),
     };

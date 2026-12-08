@@ -122,6 +122,17 @@ describe('the managers routes', () => {
     expect((await request(`${BASE}/missing/check`, { method: 'POST' })).status).toBe(404);
   });
 
+  it('restart-on takes only Claude or Codex, 404s an unknown manager, and changes nothing it cannot restart', async () => {
+    const { id } = await createManager({ instructions: 'Watch', projects: 'all', runner: 'claude' });
+    expect((await request(`${BASE}/${id}/restart-on`, { method: 'POST', body: { runner: 'opencode' } })).status).toBe(400);
+    expect((await request(`${BASE}/${id}/restart-on`, { method: 'POST', body: {} })).status).toBe(400);
+    expect((await request(`${BASE}/missing/restart-on`, { method: 'POST', body: { runner: 'codex' } })).status).toBe(404);
+    // An account that does not exist is refused before any session is touched.
+    const unknown = await request(`${BASE}/${id}/restart-on`, { method: 'POST', body: { runner: 'codex', agentProfile: 'nobody' } });
+    expect(unknown.status).toBe(400);
+    await expect(engine.summary(id)).resolves.toMatchObject({ runner: 'claude' });
+  });
+
   it('writes memory only with its writer named, and lists it (spec 2026-11-21 § 2.1)', async () => {
     const { id } = await createManager();
     expect((await request(`${BASE}/${id}/memory/full-prs`, { method: 'PUT', body: { kind: 'feedback', text: 'Open full PRs' } })).status).toBe(400);

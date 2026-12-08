@@ -10,7 +10,7 @@ const rowSchema = z.object({
   uuid: z.uuid(), parentUuid: z.uuid().nullish(), sessionId: z.uuid(), cwd: z.string(), type: z.string(), subtype: z.string().optional(),
   timestamp: z.iso.datetime({ offset: true }), isSidechain: z.boolean(), isMeta: z.boolean().optional(),
   promptId: z.string().optional(), turnCompanion: z.boolean().optional(), rowSource: z.string().optional(),
-  origin: z.object({ kind: z.string() }).optional(), madeBy: z.string().optional(),
+  origin: z.object({ kind: z.string() }).optional(), madeBy: z.string().optional(), isApiErrorMessage: z.boolean().optional(),
   message: z.object({ content: z.union([z.string(), z.array(block)]).optional() }).optional(),
 });
 
@@ -25,6 +25,8 @@ function displayInput(text: string) {
 }
 
 type Publish = (message: ManagerMessage) => void;
+/** An error row this much older than the reader is history a resumed transcript replays, not a new event. */
+const AGENT_ERROR_LOOKBACK_MS = 5 * 60_000;
 
 /** Follow the main transcript that SessionStart identified. A native hook notification is a separate turn. */
 export class ClaudeTranscript {
@@ -35,6 +37,9 @@ export class ClaudeTranscript {
   private reading?: Promise<boolean | undefined>;
 
   private watcher?: FSWatcher;
+  /** Claude's own API error rows (a usage limit, a rejected login) since this reader began, not yet taken. */
+  private agentErrors: Array<{ key: string; text: string }> = [];
+  private readonly since = Date.now() - AGENT_ERROR_LOOKBACK_MS;
 
   constructor(readonly session: string, private root: string, private account: string, private path: string, private onChange?: () => void) {}
 
@@ -66,6 +71,13 @@ export class ClaudeTranscript {
     // A poll already reading an earlier file length might end before the native Stop row.
     await this.reading?.catch(() => {});
     return this.sync(store, id, publish, authorize, current);
+  }
+
+  /** The API error rows read since the last call: Claude writes one in place of a reply it could not get. */
+  takeAgentErrors() {
+    const errors = this.agentErrors;
+    this.agentErrors = [];
+    return errors;
   }
 
   projectedAnswer(text: string) {
@@ -153,6 +165,10 @@ export class ClaudeTranscript {
 
   private projectLine(row: Row, store: ManagerStore, id: string, publish: Publish) {
     const content = row.message?.content;
+    if (row.type === 'assistant' && row.isApiErrorMessage && Date.parse(row.timestamp) >= this.since) {
+      const text = textOf(content);
+      if (text) this.agentErrors.push({ key: row.uuid, text });
+    }
     const human = row.type === 'user' && row.origin?.kind === 'human' && !row.isMeta;
     const toolResult = row.type === 'user' && Array.isArray(content) && content.some(b => b.type === 'tool_result');
     if ((row.type === 'user' && !toolResult) || row.type === 'assistant') this.lastAnswer = undefined;

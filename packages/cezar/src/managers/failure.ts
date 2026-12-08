@@ -1,4 +1,5 @@
 import { agentBackendName, classifyAgentFailure } from '../core/agent-failure-class.ts';
+import { parseUsageLimit } from '../core/usage-limit.ts';
 
 /**
  * Why a manager turn failed, read from the agent's own error (spec 2026-10-31-managers § Turns).
@@ -105,5 +106,29 @@ export function managerFailureMessage(
         ? `${name} stopped before answering: ${detail}`
         : `${name} stopped before answering. Try again; if it keeps happening, check that it runs in a terminal.`;
     }
+  }
+}
+
+/** The manager's own agent is out of usage or signed out (spec 2026-12-08-terminal-only-managers § Usage limit on the manager's own agent). */
+export interface AgentLimitEvent {
+  runner: 'claude' | 'codex';
+  reason: 'usage-limit' | 'auth';
+  /** When the usage limit resets (epoch ms), if the agent said. */
+  until?: number;
+  /** The event itself (a transcript row, a turn): a limit without a reset is reported once per event. */
+  key: string;
+}
+
+/** A usage limit or a rejected login in an agent's own error text; anything else is not one. */
+export function agentLimitOf(text: string, now = Date.now()): Pick<AgentLimitEvent, 'reason' | 'until'> | undefined {
+  switch (classifyAgentFailure(text)) {
+    case 'usage_limit': {
+      const until = parseUsageLimit(text, now)?.resetAt.getTime();
+      return { reason: 'usage-limit', ...(until !== undefined ? { until } : {}) };
+    }
+    case 'auth':
+      return { reason: 'auth' };
+    default:
+      return undefined;
   }
 }

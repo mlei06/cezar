@@ -12,6 +12,7 @@ import { mainProjectId } from './home.ts';
 import { liveTerminalOwner, terminalOwner, type TerminalOwner } from './terminal-owner.ts';
 import { finishTerminalWake, interruptClientDelivery, obsoletePlanWake, terminalWakeEnabled } from './terminal-wake.ts';
 import type { ManagerStore } from './store.ts';
+import type { AgentLimitEvent } from './failure.ts';
 
 type User = Extract<ManagerMessage, { kind: 'user' }>;
 type Delivery = NonNullable<User['terminalDelivery']>;
@@ -58,6 +59,8 @@ export async function syncTerminalDelivery(
   store: ManagerStore, id: string, publish: (message: ManagerMessage) => void,
   prepareTranscript?: () => Promise<void>, maySubmit: () => boolean = () => true, now = Date.now,
   paused?: { generation: string; rollback?: true },
+  /** The manager's own Codex hit a usage limit or lost its login: the caller posts the Restart on another agent card. */
+  onAgentLimit?: (event: AgentLimitEvent) => void,
 ) {
   const dir = store.dir(id);
   const current = () => {
@@ -149,6 +152,10 @@ export async function syncTerminalDelivery(
             }
             // Temporary outages on untouched worker reports recover silently. Client messages and partial turns still get a notice.
             if (failure.unavailable && retry && wakeTurns.has(sourceThread + ':' + turn)) continue;
+            if (failure.limit && onAgentLimit) {
+              onAgentLimit({ runner: 'codex', ...failure.limit, key: sourceThread + ':' + turn });
+              continue;
+            }
             const key = 'terminal-failure:' + sourceThread + ':' + turn;
             if (!store.message(id, key)) {
               verifyOwner();
