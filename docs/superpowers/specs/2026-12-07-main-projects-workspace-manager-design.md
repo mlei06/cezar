@@ -7,7 +7,7 @@ Design, 2026-12-07. Owner decisions are marked **(owner)**. The author's calls a
 The terminal manager setup assumes one manager, one project, and that project's folder. The assumption appears in `terminal-cli.ts:47-55`, `claude-screen.ts:177`, `terminal-delivery.ts:32`, `plan-files.ts:27-31`, `opencode-screens.ts:62,92`, `claude-registration.ts:23` and `engine.ts:1932`. The owner needs three things it rules out:
 
 1. **Multi-repo managers.** The owner regularly works across repos, for example open-webui with qdts and tms-mcp. Their `open-webui` manager already covers four projects, so it gets no terminal at all. Its cockpit Terminal tab falls back to a native-session handoff that cannot work without a saved chat conversation.
-2. **A workspace manager.** One always-present manager over every project, opened from a first-class button. It creates projects, coordinates the other managers, and runs exactly like a project manager.
+2. **A workspace manager.** One always-present manager over every project, opened from a first-class button. It creates projects, coordinates the other managers, and runs exactly like a project manager. It replaces the workspace operator, which is removed.
 3. **Managers that talk to each other.** No manager can start or message another today.
 
 A related bug is in scope. Several of the owner's managers run Claude with a Codex model, `gpt-6.2-sol`, apparently left behind when the agent was switched. Every turn fails, so no conversation is ever saved.
@@ -20,7 +20,7 @@ A related bug is in scope. Several of the owner's managers run Claude with a Cod
    - Typing `claude` or `codex` in that folder, or running `cezar manager terminal open` there, joins it.
    - The manager's other projects are access only. It can start tasks in them, read them, and reach them from its shell.
    - A manager with one project behaves exactly as today.
-2. **Its terminal reaches its other projects.** At launch the terminal gets every other connected, available project root as an extra working folder: Claude `--add-dir`, Codex `--add-dir`, and the OpenCode equivalent if one exists. A project attached after launch is included at the next launch. Until then it is reachable from the shell.
+2. **Its terminal reaches its other projects.** At launch the terminal of a manager with named projects gets every other connected, available project root as an extra working folder: Claude `--add-dir`, Codex `--add-dir`, and the OpenCode equivalent if one exists. A project attached after launch is included at the next launch. Until then it is reachable from the shell.
 3. **The main project is chosen explicitly.** Manager settings gain a **Main project** choice. The picker never reorders the list silently.
 4. **One terminal manager per main project** *(call)*.
    - When two active managers share a main project, only one owns its terminal: the one that already owns it, otherwise the older one. The other one's Terminal tab says which manager owns the folder.
@@ -29,7 +29,7 @@ A related bug is in scope. Several of the owner's managers run Claude with a Cod
    - Cezar creates one on boot when none exists. It is named **Workspace**, covers `projects: 'all'` with write access, is autonomous, and has its home in `~/cezar/workspace` **(owner)**.
    - It cannot be deleted, only paused. If it goes missing it is recreated.
    - It has the same terminal setup as any manager, with its home folder instead of a project.
-   - It replaces the workspace operator **(owner)**.
+   - It replaces the workspace operator, which is removed **(owner)**.
 6. **A first-class Workspace button (owner).** A **Workspace** entry is pinned at the top of the managers list. A button in the main navigation, on desktop and phone, opens its page directly.
 7. **Any manager can talk to any other (owner).** Every manager can list managers, start one, message one, and read its recent chat. Replies come back to the sender on their own.
 8. **Authority of a message (owner).**
@@ -62,7 +62,7 @@ A related bug is in scope. Several of the owner's managers run Claude with a Cod
   - an "Owner-approved (2026-12-07)" entry in `AGENTS.md`, stating three costs. An idle workspace manager makes no calls. A manager message buys at most one turn in the receiving manager per hop. The workspace manager can approve merges and enables.
 - `~/cezar/workspace` is created on demand and is not a git repository. The terminal code must not require `.git` there. Deleting the folder is harmless, because Cezar recreates it. A `CEZ_WORKSPACE_DIR` override may be added for tests and documented.
 - Supported Claude Code versions (2.1.333, 2.1.336, 2.1.337) and the terminal rules in `docs/managers/harness/*.md` still apply.
-- HTTP invariants (`AGENTS.md`): zod contract first, chained routes, middleware validation, `/api/v1`. The operator routes are a recorded compatibility surface (`BACKWARD_COMPATIBILITY.md`, factory D14).
+- HTTP invariants (`AGENTS.md`): zod contract first, chained routes, middleware validation, `/api/v1`. The operator routes are a recorded compatibility surface (`BACKWARD_COMPATIBILITY.md`, factory D14); their removal is recorded there.
 
 ## Approaches considered
 
@@ -131,7 +131,8 @@ A related bug is in scope. Several of the owner's managers run Claude with a Cod
   - A message sent during a turn that is answering a manager message carries `hop + 1`. At hop 3 the command refuses and tells the manager to ask the client.
   - A routed reply never starts a new conversation on its own. Only the receiving manager's own turn can send.
   - A manager cannot message itself.
-- **Opening another manager's terminal.** Any manager may do this, but only through a new route that requires the calling manager's tool identity and only on the local cockpit host. It never goes through the operator's owner-only path *(call)*.
+- **Opening another manager's terminal.** Any manager may do this, through a new manager tool route that works only on the local cockpit host *(call)*.
+- **Caller identity: trust the tool (owner).** A manager is identified by the manager id its `cez manager` tool sends (`CEZ_MANAGER_ID`, the URL path in `manager-cli.ts`). There is no per-manager secret. The engine enforces the rules from that id: workspace-only commands, the authority labels, the hop and queue limits. This guards against a manager using its tool wrongly, not against a manager that bypasses the tool and calls the cockpit directly. Terminal managers already have full shell access, so that limit is accepted and documented in the harness notes.
 
 ### Approval cards on other managers (workspace manager only)
 
@@ -144,11 +145,17 @@ A related bug is in scope. Several of the owner's managers run Claude with a Cod
 - `cez manager projects create <name> [--github <owner>] [--template <repo>]` uses the same server path as **New project…**, so a GitHub repository it creates is private.
 - Afterwards the project's own manager is created automatically and the charter task starts, as with `projects add` *(call)*.
 
-### Replacing the workspace operator
+### Removing the workspace operator (owner)
 
-- The Settings operator card becomes a pointer with an **Open Workspace** button.
-- `cezar operator` says it has been replaced and runs `cezar manager terminal open` for the workspace manager *(call)*.
-- The operator HTTP routes keep answering for one release, marked deprecated in `BACKWARD_COMPATIBILITY.md`, and are removed later. `operatorFullAccess` is still read and ignored *(call)*.
+- The operator is removed, not kept as a fallback: `packages/cezar/src/workspace/operator.ts`, the `cezar operator` command, the Settings card (`workspace-operator-card.tsx`), its routes (`/api/v1/workspace/operator/open`, `/api/v1/workspace/operator/terminal…`) and the `operatorFullAccess` config key's handling.
+- A cockpit without a workspace manager (opted out, single-project, or `CEZ_MANAGERS=0`) has no all-projects terminal. That is accepted.
+- `cezar operator` prints that it was replaced by the Workspace manager and exits non-zero.
+- The removal is recorded in `BACKWARD_COMPATIBILITY.md` (factory D14 entries marked removed, with the date), and `bc-route-inventory.test.ts` is updated. A config file that still has `operatorFullAccess` keeps parsing (passthrough) and the key is ignored.
+- What the operator could do and the workspace manager does differently:
+  - Its terminal runs the manager's agent with the usual terminal-manager access, a full shell, so configuring harnesses, skills, MCP servers and settings still works from it.
+  - Its background turns stay fenced like every manager's (`bash-policy.ts`).
+  - The operator's launch flags map to the manager's own agent settings (agent, account, model, effort).
+  - It gets no `--add-dir`, because it covers every project. Its role text lists each project's id and path instead *(call)*.
 
 ### Cockpit
 
@@ -166,11 +173,11 @@ A related bug is in scope. Several of the owner's managers run Claude with a Cod
 
 - `managers.mdx`: main project and extra projects; the Workspace manager (button, folder, terminal, creating projects, approvals, cost, turning it off); messages between managers and their authority.
 - `docs/managers/harness/*.md`: the home folder and `--add-dir`.
-- `AGENTS.md`, `.env.example` and `docs/reference.md` as in Constraints. Mark the operator's docs and compatibility entries as replaced and deprecated.
+- `AGENTS.md`, `.env.example` and `docs/reference.md` as in Constraints. Remove the operator's docs and record its removal in `BACKWARD_COMPATIBILITY.md`.
 
 ## Left to the builder
 
-- Exact field, contract and route names, and the refactor order. Start with `managerHome` and the eight sites, which gives multi-repo terminals. Then the workspace manager. Then messaging, then cards and project creation, then the operator replacement and cockpit polish.
+- Exact field, contract and route names, and the refactor order. Start with `managerHome` and the eight sites, which gives multi-repo terminals. Then the workspace manager. Then messaging, then cards and project creation, then the operator removal and cockpit polish.
 - How reply routing detects that the reply to a manager message has settled.
 - Phone bottom-bar layout.
 - Tests that pin:
