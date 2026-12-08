@@ -5,11 +5,10 @@ import { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readF
 import { join, resolve, sep } from 'node:path';
 import { tmpdir } from 'node:os';
 import { eligibleTerminalOwner, nativeNoteRequest, requestsNoteAcknowledgement, scopedTerminalOwner, syncTerminalDelivery } from './terminal-delivery.ts';
-import { pendingClaude, registeredClaude } from './claude-registration.ts';
 import { homeConflict, mainProjectId } from './home.ts';
 import { terminalWakeEnabled } from './terminal-wake.ts';
 import { LifecycleConflictError, withLifecycleFileLock } from '../worktree-lifecycle/store.ts';
-import { MANAGER_LEASE_STALE_MS, takeManagerLease, terminalOwner, type TerminalOwner } from './terminal-owner.ts';
+import { MANAGER_LEASE_STALE_MS, takeManagerLease, terminalOwner } from './terminal-owner.ts';
 import {
   managerAccessOf,
   managerProjectsResponseSchema,
@@ -170,7 +169,6 @@ const homeConflictError = (project: string, other: string) => `${project} is alr
 
 type LoopbackRequest = (path: string, init?: RequestInit) => Response | Promise<Response>;
 
-export type ManagedScreenResume = { runner: 'claude' | 'opencode'; sessionId: string };
 
 export interface ManagerEngineDeps {
   terminalActivity?: (managerId: string) => 'busy' | 'idle' | 'unknown' | undefined;
@@ -194,8 +192,6 @@ export interface ManagerEngineDeps {
   answerTaskQuestion?: (key: string, text: string, options: AnswerOptions) => Promise<QuestionResult>;
   costVisible: () => boolean;
   releaseHoldActive?: () => boolean;
-  reopenTerminal?: (manager: Manager, owner: TerminalOwner) => Promise<void>;
-  reopenScreen?: (managerId: string, owner: ManagedScreenResume) => Promise<void>;
   /** Raises the OS notification; absent where there is nobody at the machine. */
   notifySystem?: (title: string, body: string) => void;
   /** Wakes a sleeping phone (spec relay R5). The manager's id and the kind, which each phone's
@@ -517,7 +513,6 @@ export class ManagerEngine {
   /** Codex terminal questions mirrored as cards, per manager and native request ID. Lost on restart, like their cards. */
   private readonly terminalQuestions = new Map<string, Map<string, TerminalQuestion>>();
   private readonly terminalStates = new Map<string, 'busy' | 'unknown'>();
-  private readonly terminalRetryAt = new Map<string, number>();
   /** Managers whose held work is being staged as a wake, so a sync does not stage it twice. */
   private readonly stagingWakes = new Set<string>();
   /** Held items a fresh session's recap took (`takeHeld`), not yet acknowledged: no wake carries them too. */
@@ -754,8 +749,6 @@ export class ManagerEngine {
     if (manager.runner === 'opencode' || screens?.get(manager)) return screens?.registered(manager, dir);
     const liveCodex = (!manager.runner || manager.runner === 'codex') && eligibleTerminalOwner(manager, dir);
     if (liveCodex) return liveCodex;
-    const savedClaude = this.deps.reopenScreen && registeredClaude(manager, dir);
-    if (savedClaude) return savedClaude;
     if (manager.runner && manager.runner !== 'codex') return;
     return screens?.registered(manager, dir) ?? eligibleTerminalOwner(manager, dir, 'registered');
   }
@@ -782,8 +775,7 @@ export class ManagerEngine {
   /** A registered terminal retains delivery through a pause; legacy managers summarize missed reports. */
   private keepsFollowups(manager: Manager): boolean {
     return manager.followUp !== false && (!manager.inactive || !!scopedTerminalOwner(manager, this.deps.store.dir(manager.id), 'registered')
-      || !!this.deps.openCodeScreens?.registered(manager, this.deps.store.dir(manager.id), true)
-      || (!!this.deps.reopenScreen && !!registeredClaude(manager, this.deps.store.dir(manager.id), true)));
+      || !!this.deps.openCodeScreens?.registered(manager, this.deps.store.dir(manager.id), true));
   }
 
   /** A `streaming` message at boot is a turn an older release ran in the background and that died with its
@@ -1262,6 +1254,8 @@ export class ManagerEngine {
     if (input.active === false) await this.retractPausedInputs(id);
     // "Use another account" (spec 2026-11-18-inline-account-reconnect): the chat the old login failed waits for the session.
     if ((current.agentProfile !== updated.agentProfile || current.runner !== updated.runner) && !updated.inactive) this.retryAuthFailedChat(id);
+    // Follow-up switched off: the task events it held stop waiting for the session.
+    if (current.followUp !== updated.followUp) this.holdFollowups(id, false);
     for (const field of changedSettingFields(current, updated)) this.deps.telemetry?.track('manager_settings_changed', field, ctx);
     if (JSON.stringify(current.projects) !== JSON.stringify(updated.projects)) {
       const names = (await this.sources(updated)).map((source) => source.name);
@@ -1320,12 +1314,10 @@ export class ManagerEngine {
       const automationReports = missed.filter((message) => message.kind === 'assistant' && message.automationReport).length;
       const span = Math.max(0, this.now() - after);
       const checksSkipped = current.cronMinutes > 0 ? Math.floor(span / (current.cronMinutes * 60_000)) : 0;
-      const jobRunsSkipped = 0;
       const heard = [taskUpdates > 0 ? plural(taskUpdates, 'task update') : '', automationReports > 0 ? plural(automationReports, 'automation report') : ''].filter(Boolean);
-      const skipped = [checksSkipped > 0 ? plural(checksSkipped, 'check') : '', jobRunsSkipped > 0 ? plural(jobRunsSkipped, 'job run') : ''].filter(Boolean);
-      const meanwhile = [heard.join(', '), skipped.length > 0 ? `${skipped.join(' and ')} skipped` : ''].filter(Boolean).join('; ');
+      const meanwhile = [heard.join(', '), checksSkipped > 0 ? `${plural(checksSkipped, 'check')} skipped` : ''].filter(Boolean).join('; ');
       this.addActivityNotice(id, `Reactivated by you.${meanwhile ? ` While inactive: ${meanwhile}.` : ''}${catchUp ? ' Catching up now.' : ''}`, {
-        change: 'reactivated', since, taskUpdates, automationReports, checksSkipped, jobRunsSkipped, catchUp,
+        change: 'reactivated', since, taskUpdates, automationReports, checksSkipped, catchUp,
       });
       if (store.state(id).followups.length > 0) this.scheduleFollowup(id);
       if (catchUp) this.trackTerminalTimer(this.attentionCheck(id, true));
@@ -1388,14 +1380,6 @@ export class ManagerEngine {
     await syncTerminalDelivery(store, id, message => this.publishTerminal(id, message), async () => {
       await this.agentSecretEnv(await this.sources(manager));
     }, () => false, () => this.now(), { generation: owner.generation });
-  }
-
-  private pendingScreen(manager: Manager) {
-    if (!this.deps.reopenScreen) return;
-    const claude = pendingClaude(manager, this.deps.store);
-    if (claude) return claude;
-    const openCode = this.deps.openCodeScreens?.pendingSession(manager);
-    if (openCode) return { ...openCode, runner: 'opencode' as const };
   }
 
   /** Sync this manager's plan files, ending a file-withdrawn plan's workers. A hook process syncs without cancelling,
@@ -1462,6 +1446,7 @@ export class ManagerEngine {
     const id = manager.id;
     if (this.disposed || this.syncingTerminals.has(id)) return;
     if (!manager.inactive) {
+      this.holdFollowups(id, false);
       this.adoptHeldMessages(manager);
       this.offerHeld(manager);
     }
@@ -1496,7 +1481,6 @@ export class ManagerEngine {
     const screen = openCode?.get(manager);
     if (openCode && screen) {
       this.watchCodexOwner(id);
-      this.terminalRetryAt.delete(id);
       this.syncingTerminals.add(id);
       const sync = (async () => {
         const sources = await this.sources(manager);
@@ -1516,39 +1500,11 @@ export class ManagerEngine {
     const live = eligibleTerminalOwner(manager, dir);
     this.watchCodexOwner(id, live?.generation);
     this.expireTerminalQuestions(id, live?.generation);
-    const reopen = this.deps.reopenTerminal;
-    if (!live && ((this.terminalRetryAt.get(id) ?? 0) > this.now() || !maySubmit())) return;
+    // Cezar never starts a manager session (spec 2026-12-08-terminal-only-managers rule 6): with no live
+    // terminal its work waits, and a crashed one is recovered only when the owner presses Start.
+    if (!live) return;
     this.syncingTerminals.add(id);
     const sync = (async () => {
-      const owner = live ?? this.pendingScreen(manager) ?? (reopen && eligibleTerminalOwner(manager, dir, 'recoverable'));
-      if (!owner) return;
-      if (!live) {
-        const state = this.deps.store.state(id);
-        const hasWork = 'sessionId' in owner || !!owner.activeTurnId || (state.terminalWake && terminalWakeEnabled(manager, state.terminalWake))
-          || (manager.followUp !== false && state.followups.length > 0)
-          || this.deps.store.messages(id).some(m => m.kind === 'user' && m.terminalDelivery && m.terminalDelivery.status !== 'delivered');
-        if (!hasWork) return;
-        // Give the new TUI time to attach. A crash can also leave the old lease until its timeout.
-        this.terminalRetryAt.set(id, this.now() + MANAGER_LEASE_STALE_MS);
-        const source = (await this.sources(manager)).find(project => project.id === owner.projectId && project.root === owner.root && project.available);
-        if (!source) return;
-        const account = await this.deps.accountLimit?.('sessionId' in owner ? owner.runner : 'codex', manager.agentProfile, source.root);
-        if (account?.until && account.until > this.now()) {
-          this.terminalRetryAt.set(id, account.until);
-          return;
-        }
-        const current = this.deps.store.get(id);
-        const latest = current && ('sessionId' in owner ? this.pendingScreen(current)
-          : eligibleTerminalOwner(current, dir, 'recoverable'));
-        if (this.disposed || !maySubmit() || !current || latest?.generation !== owner.generation) {
-          this.terminalRetryAt.delete(id);
-          return;
-        }
-        if ('sessionId' in owner) await this.deps.reopenScreen?.(id, owner);
-        else await reopen?.(current, owner);
-        return;
-      }
-      if (live?.threadId) this.terminalRetryAt.delete(id);
       await syncTerminalDelivery(this.deps.store, id, message => this.publishTerminal(id, message), async () => { await this.agentSecretEnv(await this.sources(manager)); }, maySubmit, () => this.now());
       const state = this.deps.store.state(id);
       if (state.followups.length && !state.terminalWake) this.scheduleFollowup(id);
@@ -1637,8 +1593,7 @@ export class ManagerEngine {
     const screens = this.deps.openCodeScreens;
     const preferCodex = !screens?.get(manager) && eligibleTerminalOwner(manager, dir);
     const openCode = preferCodex ? undefined : screens?.registered(manager, dir);
-    const savedClaude = !claude && !preferCodex && !screens?.get(manager) && this.deps.reopenScreen ? registeredClaude(manager, dir) : undefined;
-    const generation = claude?.deliveryGeneration ?? savedClaude?.generation ?? openCode?.generation ?? (terminal ? terminal.generation : launching);
+    const generation = claude?.deliveryGeneration ?? openCode?.generation ?? (terminal ? terminal.generation : launching);
     if (!generation) return undefined;
     return { generation, ...(!claude && openCode ? { threadId: openCode.sessionId } : {}) };
   }
@@ -1807,16 +1762,18 @@ export class ManagerEngine {
     return message?.kind === 'user' && message.terminalDelivery?.generation !== undefined;
   }
 
-  /** Each task event owed to the session is one held `followup` item; an event pruned meanwhile leaves with it. */
-  private holdFollowups(id: string): void {
+  /** Each task event owed to the session is one held `followup` item; an event pruned meanwhile leaves with it,
+   *  and with follow-up off none is held. `add: false` only prunes. */
+  private holdFollowups(id: string, add = true): void {
     const { store } = this.deps;
     const manager = store.get(id);
     if (!manager) return;
     const state = store.state(id);
     const owed = new Set(state.followups.map((entry) => entry.ledger));
     const held = state.held ?? [];
-    const stale = new Set(held.filter((item) => item.kind === 'followup' && item.ledger !== undefined && !owed.has(item.ledger)).map((item) => item.id));
-    const missing = manager.followUp === false ? [] : state.followups.filter((entry) => !held.some((item) => item.ledger === entry.ledger));
+    const off = manager.followUp === false;
+    const stale = new Set(held.filter((item) => item.kind === 'followup' && (off || (item.ledger !== undefined && !owed.has(item.ledger)))).map((item) => item.id));
+    const missing = off || !add ? [] : state.followups.filter((entry) => !held.some((item) => item.ledger === entry.ledger));
     if (stale.size === 0 && missing.length === 0) return;
     const at = this.iso();
     store.updateState(id, (current) => {
@@ -3041,18 +2998,16 @@ export class ManagerEngine {
     if (command.action === 'acknowledge-note') {
       const noteId = command.id;
       let intent: string | undefined;
-      {
-        try {
-          const openCode = this.deps.openCodeScreens;
-          const claude = this.deps.claudeScreen?.(scope.manager);
-          if (claude || openCode?.get(scope.manager)) {
-            const client = claude ? await claude.currentClientInput(this.deps.store) : await openCode?.currentClientInput(scope.manager);
-            if (client && requestsNoteAcknowledgement(client.text, noteId)) intent = client.id;
-          } else {
-            intent = await nativeNoteRequest(this.deps.store, id, noteId);
-          }
-        } catch { return { error: 'Could not confirm the current terminal request. Try again when the terminal is connected.', status: 503 } as const; }
-      }
+      try {
+        const openCode = this.deps.openCodeScreens;
+        const claude = this.deps.claudeScreen?.(scope.manager);
+        if (claude || openCode?.get(scope.manager)) {
+          const client = claude ? await claude.currentClientInput(this.deps.store) : await openCode?.currentClientInput(scope.manager);
+          if (client && requestsNoteAcknowledgement(client.text, noteId)) intent = client.id;
+        } else {
+          intent = await nativeNoteRequest(this.deps.store, id, noteId);
+        }
+      } catch { return { error: 'Could not confirm the current terminal request. Try again when the terminal is connected.', status: 503 } as const; }
       if (!intent || (command.ownerRequestMessageId && intent !== command.ownerRequestMessageId)) {
         return { error: 'Marking a note read requires the client’s current message: /ack-note <id> or Mark note <id> as read.', status: 403 } as const;
       }

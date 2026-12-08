@@ -17,7 +17,7 @@ import { managerSystemPrompt } from './prompts.ts';
 import { type ManagerProjectSource } from './snapshot.ts';
 import type { RunRecord } from '../runs/store.ts';
 import { ManagerStore } from './store.ts';
-import { claimTerminalOwner } from './terminal-owner.ts';
+import { claimTerminalOwner, liveTerminalOwner } from './terminal-owner.ts';
 import { finishTerminalWake } from './terminal-wake.ts';
 import { hookCommand } from './terminal-hook.ts';
 import { randomUUID } from 'node:crypto';
@@ -197,48 +197,40 @@ describe('ManagerEngine', () => {
     expect(store.messages(manager.id).filter(m => m.kind === 'user').map(m => m.terminalDelivery?.generation)).toEqual(['claude:binding:screen-1', 'claude:binding:screen-1']);
   });
 
-  it.runIf(process.platform === 'linux')('keeps a client message queued through a release hold and reopens its closed terminal once', async () => {
+  it.runIf(process.platform === 'linux')('keeps a client message queued for a closed terminal through a release hold, and never reopens it', async () => {
     let hold = true;
-    const reopenTerminal = vi.fn(async () => {});
     const root = join(home, 'repo');
     mkdirSync(join(root, '.codex'), { recursive: true });
     writeFileSync(join(root, '.codex', 'hooks.json'), JSON.stringify({ hooks: { SessionStart: [
       { hooks: [{ type: 'command', command: hookCommand() }] },
     ] } }));
-    const engine = makeEngine({ projects: async () => [{ ...connected, root }],
-      releaseHoldActive: () => hold, reopenTerminal });
+    const engine = makeEngine({ projects: async () => [{ ...connected, root }], releaseHoldActive: () => hold });
     const manager = await engine.create({ instructions: 'Lead', projects: ['alpha'], autonomous: true, cronMinutes: 0 });
     if ('error' in manager) throw new Error(manager.error);
     const owner = claimTerminalOwner(store.dir(manager.id), 'alpha', root, '/unused', vi.fn(), { args: [] });
     owner.bind(randomUUID(), 'fixture-policy');
     owner.close();
     engine.send(manager.id, 'Please finish the approved work');
-    expect(reopenTerminal).not.toHaveBeenCalled();
-    expect(store.messages(manager.id).at(-1)).toMatchObject({ terminalDelivery: { status: 'queued' } });
+    expect(store.messages(manager.id).at(-1)).toMatchObject({ terminalDelivery: { status: 'queued', generation: owner.generation } });
     engine.recover();
     expect(store.messages(manager.id).at(-1)?.kind).toBe('user');
     hold = false;
     engine.send(manager.id, 'Use the same brief');
-    await vi.waitFor(() => expect(reopenTerminal).toHaveBeenCalledOnce());
-    engine.send(manager.id, 'One more detail');
-    expect(reopenTerminal).toHaveBeenCalledOnce();
+    engine.resumeAfterReleaseHold();
+    await settled(engine);
+    // Cezar never starts the session (spec 2026-12-08-terminal-only-managers rule 6): both wait for the owner's Start.
+    expect(store.messages(manager.id).filter((m) => m.kind === 'user').map((m) => m.terminalDelivery?.status)).toEqual(['queued', 'queued']);
+    expect(liveTerminalOwner(store.dir(manager.id))).toBeUndefined();
     expect(backend.specs).toHaveLength(0);
   });
 
-  it.runIf(process.platform === 'linux')('pause wins an in-flight terminal recovery check and preserves its worker ledger across restart', async () => {
+  it.runIf(process.platform === 'linux')('a closed terminal keeps its worker ledger through pause and restart, and nothing reopens it', async () => {
     const root = join(home, 'project');
     mkdirSync(join(root, '.codex'), { recursive: true });
     writeFileSync(join(root, '.codex', 'hooks.json'), JSON.stringify({ hooks: { SessionStart: [
       { hooks: [{ type: 'command', command: hookCommand() }] },
     ] } }));
-    let finishCheck!: () => void;
-    const checkingAccount = new Promise<void>(resolve => { finishCheck = resolve; });
-    const checking = vi.fn(async () => {
-      await checkingAccount;
-      return { account: 'primary', label: 'Primary' };
-    });
-    const reopenTerminal = vi.fn(async () => {});
-    const deps = { projects: async () => [{ ...connected, root }], accountLimit: checking, reopenTerminal };
+    const deps = { projects: async () => [{ ...connected, root }] };
     const engine = makeEngine(deps);
     const manager = await engine.create({ instructions: 'Lead', projects: ['alpha'], autonomous: true, cronMinutes: 0 });
     if ('error' in manager) throw new Error(manager.error);
@@ -249,23 +241,19 @@ describe('ManagerEngine', () => {
     const owed = { ledger: 'alpha/worker:done:1', line: 'Verify the worker result.' };
     store.updateState(id, state => ({ ...state, followups: [owed] }));
     engine.send(id, 'Carry the report through');
-    await vi.waitFor(() => expect(checking).toHaveBeenCalled());
     await engine.update(id, { active: false });
-    finishCheck();
     await engine.shutdown();
-    expect(reopenTerminal).not.toHaveBeenCalled();
     expect(store.state(id).followups).toEqual([owed]);
     const restarted = makeEngine(deps);
     restarted.start();
     restarted.tick();
     expect(store.get(id)?.inactive).toBeDefined();
-    expect(backend.specs).toHaveLength(0);
     await restarted.update(id, { active: true });
-    await vi.waitFor(() => expect(reopenTerminal).toHaveBeenCalledOnce(), { timeout: 4000 });
+    await settled(restarted);
     expect(store.state(id).followups).toEqual([owed]);
+    expect(liveTerminalOwner(store.dir(id))).toBeUndefined();
     expect(backend.specs).toHaveLength(0);
   });
-
 
   it('wakes a blocked plan once for its project credential, including a replacement written offline', async () => {
     const project = { ...connected, root: home, dataDir: join(home, 'project-data') };
@@ -1343,6 +1331,18 @@ describe('ManagerEngine', () => {
   });
 
   describe('holding work for the session (spec 2026-12-08-terminal-only-managers § Holding work for the session)', () => {
+    it('switching follow-up off drops the task events held for the session', async () => {
+      const engine = makeEngine();
+      const id = await create(engine, 0);
+      store.updateState(id, (state) => ({ ...state, followups: [{ ledger: 'alpha/r:done', line: '[[task:alpha/r]] finished' }] }));
+      engine.holdForSession(id, { kind: 'followup', text: '[[task:alpha/r]] finished', ledger: 'alpha/r:done' });
+      engine.send(id, 'Still here');
+      expect((await engine.summary(id))?.waiting).toBe(2);
+      await engine.update(id, { followUp: false });
+      expect(store.state(id).held?.map((item) => item.kind)).toEqual(['message']);
+      expect((await engine.summary(id))?.waiting).toBe(1);
+    });
+
     it('send with no session publishes queued, holds it, and starts no turn', async () => {
       const engine = makeEngine();
       const id = await create(engine, 0);
@@ -3678,6 +3678,36 @@ describe('ManagerEngine', () => {
         expect(store.state(id).authRetry).toBeUndefined();
         expect(assistants(id).some((message) => message.turn === 'job')).toBe(false);
       });
+
+      it.runIf(process.platform === 'linux')('with a registered but closed Codex terminal, no path starts a session', async () => {
+        let now = Date.now();
+        mkdirSync(join(root, '.codex'), { recursive: true });
+        writeFileSync(join(root, '.codex', 'hooks.json'), JSON.stringify({ hooks: { SessionStart: [
+          { hooks: [{ type: 'command', command: hookCommand() }] },
+        ] } }));
+        const runnerFor = vi.fn(() => backend.runner);
+        const engine = followedEngine({ runnerFor, github: readyPrGithub, now: () => now });
+        const id = await started(engine, 15);
+        await engine.update(id, { autonomous: true, projects: ['alpha'] });
+        const owner = claimTerminalOwner(store.dir(id), 'alpha', root, '/unused', vi.fn(), { args: [] });
+        owner.bind(randomUUID(), 'fixture-policy');
+        owner.close();
+        engine.send(id, 'What is the status?');
+        engine.taskChanged('alpha', dataDir(), run({ id: 'new-run', status: 'done', finishedAt: later(1) }), () => undefined);
+        now += 20 * 60_000;
+        engine.tick();
+        engine.check(id);
+        engine.terminalChanged(id);
+        await new Promise((resolve) => setTimeout(resolve, 2_500));
+        await settled(engine);
+        engine.tick();
+        await settled(engine);
+        // The engine has no hook to launch a terminal any more: the closed owner stays closed and the work waits for Start.
+        expect(liveTerminalOwner(store.dir(id))).toBeUndefined();
+        expect(runnerFor).not.toHaveBeenCalled();
+        expect(backend.specs).toHaveLength(0);
+        expect(store.messages(id).find((message) => message.kind === 'user')).toMatchObject({ terminalDelivery: { status: 'queued', generation: owner.generation } });
+      }, 15_000);
     });
 
     it('wakes the autonomous manager on a failed worker without raising a client alert', async () => {
@@ -4074,7 +4104,7 @@ describe('ManagerEngine', () => {
       expect(store.state(id).lastCheckAt).toBeUndefined();
       expect(notices(id).at(-1)).toMatchObject({
         text: 'Reactivated by you. While inactive: 1 automation report; 20 checks skipped.',
-        activity: { change: 'reactivated', since, taskUpdates: 0, automationReports: 1, checksSkipped: 20, jobRunsSkipped: 0, catchUp: false },
+        activity: { change: 'reactivated', since, taskUpdates: 0, automationReports: 1, checksSkipped: 20, catchUp: false },
       });
       engine.tick();
       await settled(engine);

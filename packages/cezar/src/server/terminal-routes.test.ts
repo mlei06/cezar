@@ -472,7 +472,7 @@ describe('the workspace terminal routes', () => {
     } finally { await engine.shutdown(); vi.unstubAllEnvs(); }
   });
 
-  it.runIf(process.platform === 'linux')('attaches a desktop arriving during an unattended Codex restart to the same terminal', async () => {
+  it.runIf(process.platform === 'linux')('a message for a closed Codex terminal starts nothing; the owner\'s Start resumes the same thread', async () => {
     const home = join(repoRoot, 'home');
     vi.stubEnv('CEZ_HOME', home);
     mkdirSync(home);
@@ -483,16 +483,6 @@ describe('the workspace terminal routes', () => {
     ] } }));
     let engine!: ManagerEngine;
     const app = makeApp({ onManagerEngine: created => { engine = created; } });
-    const create = sessions.create.bind(sessions);
-    let signalStart!: () => void;
-    let release!: () => void;
-    const started = new Promise<void>(resolve => { signalStart = resolve; });
-    const opening = new Promise<void>(resolve => { release = resolve; });
-    vi.spyOn(sessions, 'create').mockImplementationOnce(async options => {
-      signalStart();
-      await opening;
-      return create(options);
-    });
     try {
       const manager = await engine.create({ instructions: 'Lead', projects: ['sales'], autonomous: true, runner: 'codex', cronMinutes: 0 });
       if ('error' in manager) throw Error(manager.error);
@@ -502,19 +492,17 @@ describe('the workspace terminal routes', () => {
       owner.bind(previousThread, 'fixture-policy');
       owner.close();
       engine.send(manager.id, 'Finish the approved work');
-      await started;
-      const visit = apiRequest(app, '/api/v1/workspace/managers/' + manager.id + '/connect-terminal', {
+      // Cezar never starts a manager session on its own (spec 2026-12-08-terminal-only-managers rule 6).
+      await new Promise(resolve => setTimeout(resolve, 200));
+      expect(commands).toHaveLength(0);
+      const response = await apiRequest(app, '/api/v1/workspace/managers/' + manager.id + '/connect-terminal', {
         method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
       });
-      // Give the desktop a chance to launch a second PTY while the first is still opening.
-      await Promise.race([visit, new Promise(resolve => setTimeout(resolve, 100))]);
-      release();
-      const response = await visit;
-      expect(await response.json()).toMatchObject({ kind: 'terminal', created: false });
+      expect(await response.json()).toMatchObject({ kind: 'terminal', created: true });
       expect(commands).toHaveLength(1);
       expect(commands[0]?.args.slice(-2)).toEqual(['resume', previousThread]);
       expect(records.messages(manager.id).at(-1)).toMatchObject({ text: 'Finish the approved work', terminalDelivery: { status: 'queued' } });
-    } finally { release(); await engine.shutdown(); vi.unstubAllEnvs(); }
+    } finally { ptys[0]?.exit(); await engine.shutdown(); vi.unstubAllEnvs(); }
   });
 
   it('opens the saved manager chat in its own terminal and releases it on native exit', async () => {

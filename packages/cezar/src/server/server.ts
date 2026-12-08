@@ -72,11 +72,11 @@ import {
   workspaceLayoutsResponseSchema,
   workspaceLayoutsSchema,
 } from '@open-mercato/cezar-contract';
-import { describeAction, ensureManagerShim, ManagerEngine, MANAGER_INACTIVE, type ManagedScreenResume, type ManagerEngineDeps } from '../managers/engine.ts';
+import { describeAction, ensureManagerShim, ManagerEngine, MANAGER_INACTIVE, type ManagerEngineDeps } from '../managers/engine.ts';
 import { ManagerRecordError, ProjectManagerRecords } from '../managers/records.ts';
 import { withLifecycleFileLock } from '../worktree-lifecycle/store.ts';
 import { terminalRecoveryArgs } from '../managers/terminal-owner.ts';
-import { pendingClaude, registeredClaude } from '../managers/claude-registration.ts';
+import { registeredClaude } from '../managers/claude-registration.ts';
 import { ClaudeScreen, claudeBridgeRequest } from '../managers/claude-screen.ts';
 import { OpenCodeScreens } from '../managers/opencode-screens.ts';
 import { eligibleTerminalOwner } from '../managers/terminal-delivery.ts';
@@ -304,7 +304,7 @@ import { appendHandoffHeartbeat, handoffProgressExcerpt, readHandoff } from '../
 import { markStarted, onTodosChanged, readTodos, removeTodo, todoTaskText, type TodoItem } from '../todos.ts';
 import type { RunEvent, RunRecord, RunStatus, RunStore } from '../runs/store.ts';
 import { readStagedReplayDiff } from '../workflows/staged-replay.ts';
-import { artifactsDir, authParkForAccount, isIdleParked, readRunEvents } from '../runs/store.ts';
+import { artifactsDir, authParkForAccount, isIdleParked } from '../runs/store.ts';
 import { artifactsCdnEnabled, existingVersionDir, findArtifact, scanArtifacts } from '../runs/artifacts.ts';
 import {
   appendToStream,
@@ -10250,8 +10250,6 @@ export function createAppParts(deps: ServerDeps) {
       const screen = claudeScreens.get(manager.id);
       return screen?.matches(manager) ? screen : undefined;
     },
-    reopenScreen: async (id, resume) => { await joinManagerScreen(id, { resume }); },
-    reopenTerminal: async (manager, owner) => { await joinManagerScreen(manager.id, { recoverCodex: owner.generation }); },
     // Every manager acts like the user's own agent, and every project gets one (opt out with 0).
     autonomousDefault: process.env.CEZ_MANAGER_AUTONOMOUS_DEFAULT !== '0',
     autoProjectManagers: process.env.CEZ_AUTO_PROJECT_MANAGERS !== '0',
@@ -10584,19 +10582,12 @@ export function createAppParts(deps: ServerDeps) {
   type ScreenRequest = {
     shell?: { runner: 'codex'; args: string[] } | { runner: 'opencode' | 'claude' };
     experimentalClaude?: true;
-    resume?: ManagedScreenResume;
-    recoverCodex?: string;
   };
-  async function connectManagerScreen(id: string, { shell, experimentalClaude, resume, recoverCodex }: ScreenRequest) {
+  async function connectManagerScreen(id: string, { shell, experimentalClaude }: ScreenRequest) {
     if (operatorTerminalRefusal(undefined)) return { kind: 'ordinary' as const };
     const selection = await screenProject(id);
     if (!selection || (shell && selection.configured !== shell.runner)) return { kind: 'ordinary' as const };
     const { manager, root, configured } = selection;
-    if (recoverCodex && configured !== 'codex') return { kind: 'ordinary' as const };
-    if (resume) {
-      const pending = resume.runner === 'claude' ? pendingClaude(manager, managerStore) : openCodeScreens.pendingSession(manager);
-      if (configured !== resume.runner || pending?.sessionId !== resume.sessionId || pending.root !== root) return { kind: 'ordinary' as const };
-    }
     if (experimentalClaude && configured !== 'claude') return { kind: 'ordinary' as const };
     const runId = managerTerminalOwner(id);
     const active = terminalSessions.listFor(runId).find(session => session.exitCode === null);
@@ -10627,7 +10618,7 @@ export function createAppParts(deps: ServerDeps) {
       if (!origin) throw new Error('Cannot locate this local cockpit for the Claude inbox.');
       let pty: string | undefined;
       const { screen, program } = await ClaudeScreen.open(project, profile.env, origin,
-        () => pty ? terminalSessions.livePid(pty) : undefined, () => { if (pty) terminalSessions.kill(pty); }, resume?.sessionId ?? previousClaude,
+        () => pty ? terminalSessions.livePid(pty) : undefined, () => { if (pty) terminalSessions.kill(pty); }, previousClaude,
         () => { if (pty) managerEngine.terminalChanged(id); }, () => managerEngine.syncManagerPlans(id));
       try {
         const result = await terminalSessions.create({ runId, cwd: root, label: 'Project manager · Claude (experimental)', program,
@@ -10648,7 +10639,7 @@ export function createAppParts(deps: ServerDeps) {
       if (manager.agentProfile && manager.agentProfile !== DEFAULT_AGENT_ACCOUNT_ID && !Object.keys(profile.env).length) throw new Error('OpenCode named accounts are unavailable for a managed terminal.');
       let pty: string | undefined;
       const screen = await openCodeScreens.open(project, profile.env, () => { if (pty) terminalSessions.kill(pty); },
-        resume?.sessionId, () => { if (pty) managerEngine.terminalChanged(id); });
+        undefined, () => { if (pty) managerEngine.terminalChanged(id); });
       try {
         const result = await terminalSessions.create({ runId, cwd: root, label: 'Project manager · OpenCode',
           program: screen.terminal.program, env: screen.terminal.env });
@@ -10661,7 +10652,6 @@ export function createAppParts(deps: ServerDeps) {
       } catch (error) { await screen.close(); throw error; }
     }
     const prior = eligibleTerminalOwner(manager, managerStore.dir(id), 'recoverable');
-    if (recoverCodex && (prior?.generation !== recoverCodex || prior.root !== root)) return { kind: 'ordinary' as const };
     if (!await configureTerminalHook(root, 'auto')) return { kind: 'ordinary' as const };
     let pty: string | undefined;
     let lost = false;
@@ -10701,8 +10691,7 @@ export function createAppParts(deps: ServerDeps) {
     const existing = connectingScreens.get(id);
     if (existing) {
       const state = await existing.ready;
-      if (existing.request.shell?.runner !== request.shell?.runner || existing.request.experimentalClaude !== request.experimentalClaude
-        || existing.request.recoverCodex !== request.recoverCodex || existing.request.resume?.runner !== request.resume?.runner || existing.request.resume?.sessionId !== request.resume?.sessionId) return joinManagerScreen(id, request);
+      if (existing.request.shell?.runner !== request.shell?.runner || existing.request.experimentalClaude !== request.experimentalClaude) return joinManagerScreen(id, request);
       return state.kind === 'terminal' ? { ...state, created: false } : state;
     }
     const ready = connectManagerScreen(id, request).finally(() => connectingScreens.delete(id));
