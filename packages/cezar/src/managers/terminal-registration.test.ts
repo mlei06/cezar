@@ -31,7 +31,7 @@ it('restores outstanding work and omits an empty brief from a fresh manager’s 
   execFileSync('git', ['init', '-q', root]);
   registerLead(root);
   const project = await terminalProject(root);
-  if (!project) throw new Error('Expected the registered project.');
+  if (!project?.project) throw new Error('Expected the registered project.');
   const cli = join(home, 'terminal tools', 'cez-manager');
   const fresh = terminalRole(project, cli);
   expect(fresh).not.toContain('--brief');
@@ -51,7 +51,7 @@ const approvedPlan = '# Weekly sales report\nStatus: approved\n\n## Approval\nCl
 it('the role states the mode and plan paths', async () => {
   registerLead(root);
   const project = await terminalProject(root);
-  if (!project) throw new Error('Expected the registered project.');
+  if (!project?.project) throw new Error('Expected the registered project.');
   const cli = join(home, 'cez-manager');
   const fresh = terminalRole(project, cli);
   expect(fresh).toContain('No plan is approved. You are planning with the client.');
@@ -87,7 +87,7 @@ const FC5ABC16_FRESH_ROLE = 2114;
 it('the fresh role stays short', async () => {
   registerLead(root);
   const project = await terminalProject(root);
-  if (!project) throw new Error('Expected the registered project.');
+  if (!project?.project) throw new Error('Expected the registered project.');
   const cli = join(home, 'terminal tools', 'cez-manager');
   const length = terminalRole(project, cli).replaceAll(cli, '').length;
   expect(length).toBeLessThanOrEqual(FC5ABC16_FRESH_ROLE + 900);
@@ -206,10 +206,26 @@ it('a user skill with the same name is left alone', async () => {
 it("a turn-end check runs the cockpit's cancelling plan sync when it has one", async () => {
   registerLead(root);
   const project = await terminalProject(root);
-  if (!project) throw new Error('Fixture project was not registered');
+  if (!project?.project) throw new Error('Fixture project was not registered');
   const sync = vi.fn(async () => undefined);
   expect(await managerHookCheck(project, { kind: 'turnEnd', turnKey: 'turn-1', lastMessage: 'Done.' }, sync)).toMatchObject({ allow: true });
   expect(sync).toHaveBeenCalledTimes(1);
   // A failed sync still leaves the check to run on the files.
   expect(await managerHookCheck(project, { kind: 'turnEnd', turnKey: 'turn-2' }, async () => { throw new Error('busy'); })).toMatchObject({ allow: true });
+});
+
+it('terminalProject resolves a four-project manager from its main root, not from a secondary root', async () => {
+  const roots = Object.fromEntries(['ops', 'web', 'docs'].map((id) => [id, join(home, id)]));
+  for (const path of Object.values(roots)) mkdirSync(path);
+  execFileSync('git', ['init', '-q', root]);
+  writeFileSync(join(home, 'config.json'), JSON.stringify({ projects: [{ root, id: 'sales', name: 'Sales' },
+    ...Object.entries(roots).map(([id, path]) => ({ root: path, id, name: id }))] }));
+  const now = new Date().toISOString();
+  new ManagerStore().mutate(() => [{ id: 'lead', name: 'Lead', instructions: '', avatar: 0,
+    projects: ['sales', 'ops', 'web', 'docs'], autonomous: true, cronMinutes: 15, jobs: [], createdAt: now, updatedAt: now }]);
+  const project = await terminalProject(root);
+  expect(project?.manager.id).toBe('lead');
+  expect(project?.project?.id).toBe('sales');
+  expect(project?.home).toEqual({ root, projectId: 'sales', extraRoots: [roots.ops, roots.web, roots.docs] });
+  expect(await terminalProject(roots.ops!)).toBeUndefined();
 });

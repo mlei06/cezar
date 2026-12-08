@@ -83,6 +83,7 @@ import { OpenCodeScreens } from '../managers/opencode-screens.ts';
 import { eligibleTerminalOwner } from '../managers/terminal-delivery.ts';
 import { readColdRuns, type ManagerProjectSource } from '../managers/snapshot.ts';
 import { ManagerStore } from '../managers/store.ts';
+import { mainProjectId, managerHome } from '../managers/home.ts';
 import { watchAutomationReports } from '../managers/automation-reports.ts';
 import { watchTaskReports } from '../managers/task-reports.ts';
 import { createManagerQuestionProvider, openAsk } from '../managers/questions.ts';
@@ -10512,8 +10513,7 @@ export function createAppParts(deps: ServerDeps) {
     dataDir: project.dataDir,
     store: project.store,
     automation: (id) => project.automationStore.get(id),
-    factoryManager: (projectId) => managerStore.list().find(({ projects }) =>
-      projects !== 'all' && projects.length === 1 && projects[0] === projectId)?.id,
+    factoryManager: (projectId) => managerStore.list().find((manager) => mainProjectId(manager) === projectId)?.id,
     report: (input) => managerEngine.reportAutomationRun(input),
     unlink: (automationId) => {
       try {
@@ -10608,9 +10608,13 @@ export function createAppParts(deps: ServerDeps) {
   async function screenProject(id: string) {
     const manager = managerStore.get(id);
     if (!manager || manager.inactive || !manager.autonomous) return;
-    const projectId = manager.projects !== 'all' && manager.projects.length === 1 ? manager.projects[0] : undefined;
-    const root = projectId && await projectRootFor(projectId);
-    return { manager, root, configured: manager.runner ?? (root && (await loadConfig(root)).defaultRunner) };
+    const roots = manager.projects === 'all' ? [] : await Promise.all(manager.projects.map(async (projectId) => {
+      const root = await projectRootFor(projectId);
+      return root === null ? [] : [{ id: projectId, root }];
+    }));
+    const home = managerHome(manager, roots.flat());
+    const root = home?.root;
+    return { manager, root, extraRoots: home?.extraRoots ?? [], configured: manager.runner ?? (root && (await loadConfig(root)).defaultRunner) };
   }
   type ScreenRequest = {
     shell?: { runner: 'codex'; args: string[] } | { runner: 'opencode' | 'claude' };
@@ -10637,7 +10641,8 @@ export function createAppParts(deps: ServerDeps) {
     const runner = configured;
     if (!root || process.platform !== 'linux' || (runner !== 'codex' && runner !== 'opencode' && runner !== 'claude')) return { kind: 'ordinary' as const };
     const { terminalProject, configureTerminalHook, terminalOptOutFile, openCodexManager } = await import('../managers/terminal-cli.ts');
-    const project = await terminalProject(root);
+    const found = await terminalProject(root);
+    const project = found?.project ? found : undefined;
     if (project?.manager.id !== id || existsSync(terminalOptOutFile(root))) return { kind: 'ordinary' as const };
     const savedClaude = runner === 'claude' ? registeredClaude(manager, project.dir) : undefined;
     const previousClaude = savedClaude?.root === root && savedClaude.resumable ? savedClaude.sessionId : undefined;
@@ -10979,7 +10984,7 @@ export function createAppParts(deps: ServerDeps) {
         }
         if (deps.semaphore?.releaseHold?.current()) return c.json({ error: 'Wait for the harness release before sending a manager message.' }, 409);
         let connection = connectingScreens.get(id)?.ready;
-        if (!connection && !askId && manager.autonomous && manager.projects !== 'all' && manager.projects.length === 1
+        if (!connection && !askId && manager.autonomous && mainProjectId(manager) !== undefined
           && !operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER)) && managerEngine.canOpenProjectTerminal(id)
           && !managerStore.state(id).sessionId && !managerStore.messages(id).some(message => message.kind === 'user')) {
           // A first chat can arrive before the desktop's connect request. Both use the same launch.

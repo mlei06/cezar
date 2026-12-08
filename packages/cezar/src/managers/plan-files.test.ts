@@ -60,6 +60,21 @@ it('resolves the owner only for an active, autonomous, single-project manager wi
   expect(resolvePlanFileOwner(root)).toBeUndefined();
 });
 
+it('scopedTerminalOwner and resolvePlanFileOwner accept the main project of a multi-project manager', () => {
+  const other = realpathSync(mkdtempSync(join(tmpdir(), 'cezar-plan-files-other-')));
+  try {
+    writeFileSync(workspaceConfigPath(), JSON.stringify({ ...defaultWorkspaceConfig(), projects: [
+      { id: 'shop', root, name: 'shop', addedAt: '', lastOpenedAt: '', source: 'local' },
+      { id: 'warehouse', root: other, name: 'warehouse', addedAt: '', lastOpenedAt: '', source: 'local' }] }));
+    new ManagerStore(() => {}).mutate(managers => managers.map(manager => ({ ...manager, projects: ['shop', 'warehouse'] })));
+    expect(resolvePlanFileOwner(root)).toBe(ownerId);
+    expect(resolvePlanFileOwner(other)).toBeUndefined();
+    new ManagerStore(() => {}).mutate(managers => managers.map(manager => ({ ...manager, projects: ['warehouse', 'shop'] })));
+    expect(resolvePlanFileOwner(root)).toBeUndefined();
+    expect(resolvePlanFileOwner(other)).toBe(ownerId);
+  } finally { rmSync(other, { recursive: true, force: true }); }
+});
+
 it('overlays a new draft file as a draft plan', () => {
   writePlan('weekly-report', plan('draft'));
   const { plans } = new ProjectManagerRecords(dataDir).list(ownerId);

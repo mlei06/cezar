@@ -287,6 +287,26 @@ describe('the workspace terminal routes', () => {
     } finally { ptys[0]?.exit(); await engine.shutdown(); vi.unstubAllEnvs(); }
   });
 
+  it.runIf(process.platform === 'linux')('connect-terminal opens Claude for a multi-project manager in its main root', async () => {
+    const home = join(repoRoot, 'home');
+    vi.stubEnv('CEZ_HOME', home);
+    vi.stubEnv('CEZ_API_URL', 'http://127.0.0.1:1');
+    mkdirSync(home);
+    writeFileSync(join(home, 'config.json'), JSON.stringify({ projects: [
+      { id: 'sales', name: 'Sales', root: repoRoot }, { id: 'ops', name: 'Ops', root: worktree }] }));
+    let engine!: ManagerEngine;
+    const app = makeApp({ onManagerEngine: created => { engine = created; } });
+    try {
+      const manager = await engine.create({ instructions: 'Lead', projects: ['sales', 'ops'], autonomous: true, runner: 'claude', cronMinutes: 0 });
+      if ('error' in manager) throw Error(manager.error);
+      const screen = await apiRequest(app, '/api/v1/workspace/managers/' + manager.id + '/connect-terminal', { method: 'POST',
+        headers: { 'content-type': 'application/json' }, body: JSON.stringify({ experimentalClaude: true }) });
+      expect(await screen.json()).toMatchObject({ kind: 'terminal', created: true });
+      expect(spawned).toHaveLength(1);
+      expect(spawned[0]?.cwd).toBe(repoRoot);
+    } finally { ptys[0]?.exit(); await engine.shutdown(); vi.unstubAllEnvs(); }
+  });
+
   it.runIf(process.platform === 'linux')('opens a local shell in its enrolled root with its native options', async () => {
     const home = join(repoRoot, 'home');
     vi.stubEnv('CEZ_HOME', home);

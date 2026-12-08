@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { managerAccessOf, type Manager } from '@open-mercato/cezar-contract';
 import { z } from 'zod';
 import { terminalOptOutFile } from './terminal-hook.ts';
+import { mainProjectId } from './home.ts';
 import type { ManagerStore } from './store.ts';
 import { terminalWakeEnabled } from './terminal-wake.ts';
 
@@ -11,7 +12,8 @@ const registered = claudeCheckpoint.extend({ generation: z.string(), projectId: 
 
 /** Unattended recovery requires a session recorded by a previous project terminal. */
 export function registeredClaude(manager: Manager, dir: string, includeInactive = false) {
-  if ((manager.inactive && !includeInactive) || !manager.autonomous || manager.projects === 'all' || manager.projects.length !== 1
+  const mainId = mainProjectId(manager);
+  if ((manager.inactive && !includeInactive) || !manager.autonomous || mainId === undefined
     || (manager.runner && manager.runner !== 'claude')) return;
   let raw: string;
   try { raw = readFileSync(join(dir, 'terminal/claude-session.json'), 'utf8'); }
@@ -20,7 +22,7 @@ export function registeredClaude(manager: Manager, dir: string, includeInactive 
   const result = registered.safeParse(JSON.parse(raw));
   if (!result.success) return;
   const saved = result.data;
-  if (manager.projects[0] !== saved.projectId || manager.agentProfile !== saved.profile || managerAccessOf(manager, saved.projectId) !== 'write'
+  if (mainId !== saved.projectId || manager.agentProfile !== saved.profile || managerAccessOf(manager, saved.projectId) !== 'write'
     || existsSync(terminalOptOutFile(saved.root))) return;
   return { ...saved, runner: 'claude' as const, sessionId: saved.session };
 }

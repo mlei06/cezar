@@ -11,7 +11,7 @@ import { assertReasoningEffortSupported } from '../core/agent-runner.ts';
 import { atomicWriteJsonSync } from '../workspace/config.ts';
 import { hookAdapter } from './harness-adapter.ts';
 import { OpenCodeForegroundError, openCodeInputId, prepareOpenCodeTerminal, type OpenCodeHookCheck, type OpenCodeTerminal } from './opencode-terminal.ts';
-import { managerHookCheck, syncOpenCodeManagerSkills, terminalOptOutFile, terminalRole, writeTerminalTool, terminalProject } from './terminal-cli.ts';
+import { managerHookCheck, syncOpenCodeManagerSkills, terminalOptOutFile, terminalRole, writeTerminalTool, terminalProject, type ProjectTerminal } from './terminal-cli.ts';
 import { takeManagerLease } from './terminal-owner.ts';
 import { finishTerminalWake, interruptClientDelivery, obsoletePlanWake, recordTerminalJobStart, terminalWakeEnabled } from './terminal-wake.ts';
 import type { ManagerStore } from './store.ts';
@@ -110,7 +110,7 @@ export class OpenCodeScreens {
     await Promise.all([...this.screens.values()].map(screen => screen.close()));
   }
 
-  async open(project: NonNullable<Awaited<ReturnType<typeof terminalProject>>>, env: Record<string, string>, onLost: () => void, expectedSession?: string, onTurn?: () => void) {
+  async open(project: ProjectTerminal, env: Record<string, string>, onLost: () => void, expectedSession?: string, onTurn?: () => void) {
     const generation = randomUUID();
     const { root, manager } = project;
     const projectId = project.project.id;
@@ -159,7 +159,7 @@ export class OpenCodeScreens {
         reset: { stateDir: dir, role: async () => {
           if (closed || existsSync(terminalOptOutFile(root))) return;
           const current = await terminalProject(root);
-          if (current?.manager.id !== manager.id || current.project.id !== projectId || current.manager.agentProfile !== profile
+          if (current?.manager.id !== manager.id || !current.project || current.project.id !== projectId || current.manager.agentProfile !== profile
             || (current.manager.runner ?? (await loadConfig(root)).defaultRunner) !== 'opencode' || closed) return;
           return terminalRole(current, shim);
         }, commit: (previous, next) => {

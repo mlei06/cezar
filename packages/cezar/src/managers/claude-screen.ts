@@ -14,13 +14,14 @@ import { shellQuote } from '../core/shell-env.ts';
 import { atomicWriteJsonSync } from '../workspace/config.ts';
 import { commandPrefix } from './terminal-hook.ts';
 import { takeManagerLease } from './terminal-owner.ts';
-import { managerHookCheck, terminalOptOutFile, terminalRole, terminalProject } from './terminal-cli.ts';
+import { managerHookCheck, terminalOptOutFile, terminalRole, terminalProject, type ProjectTerminal } from './terminal-cli.ts';
 import { claudeCheckpoint } from './claude-registration.ts';
 import { ClaudeTranscript } from './claude-transcript.ts';
 import { interruptClientDelivery } from './terminal-wake.ts';
 import { ClaudeWakeInbox } from './claude-wake.ts';
 import { projectManagerSkills, writeManagerSkillPlugin } from './manager-skills.ts';
 import type { ManagerStore } from './store.ts';
+import { mainProjectId } from './home.ts';
 
 const activeAgent = z.object({ kind: z.string(), pid: z.int(), sessionId: z.string(), cwd: z.string() });
 const activityRecord = activeAgent.extend({ status: z.enum(['busy', 'idle']) });
@@ -37,7 +38,7 @@ export const claudeBridgeRequest = z.discriminatedUnion('action', [
   z.object({ action: z.literal('question-closed'), ...actor, questions: z.unknown() }),
 ]);
 export type ClaudeBridgeRequest = z.infer<typeof claudeBridgeRequest>;
-type Project = NonNullable<Awaited<ReturnType<typeof terminalProject>>>;
+type Project = ProjectTerminal;
 type User = Extract<ManagerMessage, { kind: 'user' }>;
 type Reply = { text?: string; ticket?: string; ready?: boolean; finished?: boolean; deny?: string; answers?: Record<string, string> };
 type Publish = (message: ManagerMessage) => void;
@@ -173,8 +174,8 @@ export class ClaudeScreen {
   }
 
   matches(manager?: Manager) {
-    return !this.stopped && !existsSync(terminalOptOutFile(this.project.root)) && !!manager && !manager.inactive && !!manager.autonomous && manager.projects !== 'all'
-      && manager.projects.length === 1 && manager.projects[0] === this.project.project.id
+    return !this.stopped && !existsSync(terminalOptOutFile(this.project.root)) && !!manager && !manager.inactive && !!manager.autonomous
+      && mainProjectId(manager) === this.project.project.id
       && manager.runner === this.project.manager.runner && manager.agentProfile === this.project.manager.agentProfile && managerAccessOf(manager, this.project.project.id) === 'write';
   }
 
@@ -212,7 +213,7 @@ export class ClaudeScreen {
     }).catch(() => undefined);
     if (!inventory) return undefined;
     const registered = await terminalProject(this.project.root);
-    if (registered?.manager.id !== this.project.manager.id || registered.project.id !== this.project.project.id) return false;
+    if (registered?.manager.id !== this.project.manager.id || registered.project?.id !== this.project.project.id) return false;
     if ((registered.manager.runner ?? (await loadConfig(this.project.root)).defaultRunner) !== 'claude') return false;
     // Claude also lists background agents that have no terminal PID.
     const identity = z.object({ kind: z.literal('interactive'), pid: z.literal(pid) });

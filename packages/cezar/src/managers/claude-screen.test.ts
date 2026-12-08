@@ -45,7 +45,7 @@ it('requires the current Claude account, foreground session, launch capability a
   store.mutate(() => [{ id, name: 'Sales', instructions: 'Check sales', avatar: 0, projects: ['sales'], runner: 'claude', model: 'sonnet', effort: 'high',
     autonomous: true, cronMinutes: 0, jobs: [], createdAt: now, updatedAt: now }]);
   const project = await terminalProject(root);
-  if (!project) throw new Error('Fixture project was not registered');
+  if (!project?.project) throw new Error('Fixture project was not registered');
   const { screen, program } = await ClaudeScreen.open(project, { CLAUDE_CONFIG_DIR: temp }, 'http://127.0.0.1:1', () => 19, () => {});
   active = screen;
   expect(program.args.slice(-4)).toEqual(['--model', 'sonnet', '--effort', 'high']);
@@ -168,7 +168,7 @@ async function bridgeFixture() {
   store.mutate(() => [{ id, name: 'Sales', instructions: 'Check sales', avatar: 0, projects: ['sales'], runner: 'claude',
     autonomous: true, cronMinutes: 0, jobs: [], createdAt: now, updatedAt: now }]);
   const project = await terminalProject(root);
-  if (!project) throw new Error('Fixture project was not registered');
+  if (!project?.project) throw new Error('Fixture project was not registered');
   // The fake engine side of a mirrored question: the card, its answer and its close.
   const cards = new Map<string, { questions: unknown; answers?: Record<string, { answers: string[] }>; closed?: boolean; wake: Set<() => void> }>();
   const port = {

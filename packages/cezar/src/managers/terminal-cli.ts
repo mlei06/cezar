@@ -29,6 +29,7 @@ import { hookAdapter, type HookReply } from './harness-adapter.ts';
 import { managerSystemPrompt } from './prompts.ts';
 import { ProjectManagerRecords, boundedManagerRecords, managerRecordPointers } from './records.ts';
 import { ManagerStore } from './store.ts';
+import { managerForHome, managerHome } from './home.ts';
 import { claimTerminalOwner, liveTerminalOwner, terminalOwner, terminalRecoveryArgs } from './terminal-owner.ts';
 
 const help = [
@@ -40,23 +41,32 @@ const help = [
 const hookSettings = z.object({ hooks: z.record(z.string(), z.unknown()).optional() }).passthrough();
 const hookGroup = z.object({ hooks: z.array(z.unknown()) }).passthrough();
 const sessionEvent = z.object({ hook_event_name: z.literal('SessionStart'), session_id: z.string().uuid(), cwd: z.string() });
+/** The manager whose home is `cwd` (spec 2026-12-08-terminal-only-managers, Home folder). */
 export async function terminalProject(cwd: string, mode?: 'rollback') {
   const root = await realpath(cwd);
   const config = await loadWorkspaceConfig();
-  const projects = config.projects.filter((p) => p.root === root);
-  const project = projects.length === 1 ? projects[0] : undefined;
-  if (!project || !await shouldRegisterProject(root)) return;
-  if ((await lstat(join(root, '.git')).catch(() => undefined))?.isFile()) {
+  // Two registry rows on one root leave the home ambiguous.
+  if (config.projects.filter((p) => p.root === root).length > 1 || !await shouldRegisterProject(root)) return;
+  const store = new ManagerStore();
+  // Rollback reaches a paused manager too.
+  const candidates = store.list().map((m) => (mode === 'rollback' ? { ...m, inactive: undefined } : m));
+  const found = managerForHome(root, candidates, config.projects);
+  const manager = found && store.get(found.id);
+  const home = manager && managerHome(manager, config.projects);
+  if (!manager || !home) return;
+  const project = home.projectId === undefined ? undefined : config.projects.find((p) => p.id === home.projectId);
+  if (home.projectId !== undefined && (await lstat(join(root, '.git')).catch(() => undefined))?.isFile()) {
     const probe = await promisify(execFile)('git', ['rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir'], { cwd: root }).catch(() => undefined);
     const [gitDir, commonDir] = probe?.stdout.trimEnd().split('\n') ?? [];
     if (!gitDir || gitDir !== commonDir) return;
   }
-  const store = new ManagerStore();
-  const managers = store.list().filter((m) => m.projects !== 'all' && m.projects.length === 1 && m.projects[0] === project.id);
-  const manager = managers.length === 1 ? managers[0] : undefined;
-  if (!manager || (manager.inactive && mode !== 'rollback') || !manager.autonomous || managerAccessOf(manager, project.id) !== 'write') return;
-  return { root, config, project, manager, dir: store.dir(manager.id) };
+  if (!manager.autonomous || (project && managerAccessOf(manager, project.id) !== 'write')) return;
+  const resolved = { root, config, manager, dir: store.dir(manager.id), home };
+  return project ? { ...resolved, project } : { ...resolved, project: undefined };
 }
+
+/** A home that is a registered project; the launch paths below still need one. */
+export type ProjectTerminal = Extract<NonNullable<Awaited<ReturnType<typeof terminalProject>>>, { project: object }>;
 
 /** The harness can isolate its PID namespace. Only the cockpit host can check the launcher's birth time. */
 export async function terminalToolEnvironment(root: string, env: NodeJS.ProcessEnv, generation?: string) {
@@ -64,7 +74,7 @@ export async function terminalToolEnvironment(root: string, env: NodeJS.ProcessE
   const threadId = openCode || env.CODEX_THREAD_ID;
   if (!threadId || env.CEZ_TASK_ID || env.CEZ_RUN_ID) return;
   const project = await terminalProject(root);
-  if (!project) return;
+  if (!project?.project) return;
   if (!openCode) {
     const owner = terminalOwner(project.dir);
     if (!owner || owner.endedAt || owner.root !== project.root || owner.threadId !== threadId
@@ -158,7 +168,7 @@ async function syncProjectSkills(root: string, install: boolean) {
   }
 }
 
-export function terminalRole(project: NonNullable<Awaited<ReturnType<typeof terminalProject>>>, toolPath: string) {
+export function terminalRole(project: ProjectTerminal, toolPath: string) {
   const skills = projectManagerSkills(project.root);
   const role = managerSystemPrompt(project.manager, [project.project], '', {
     full: true, terminalTool: shellQuote(toolPath), globalInstructions: project.config.systemPrompt, skillIndex: managerSkillIndex(skills),
@@ -181,7 +191,7 @@ export function terminalRole(project: NonNullable<Awaited<ReturnType<typeof term
   return [`${role}\n\n${session}`, brief, ...included, ...(omitted ? [`${omitted} more records in the project brief.`] : [])].join('\n');
 }
 
-export async function writeTerminalTool(project: NonNullable<Awaited<ReturnType<typeof terminalProject>>>, generation: string) {
+export async function writeTerminalTool(project: ProjectTerminal, generation: string) {
   const origin = await localCockpitOrigin(process.env);
   const directory = join(project.dir, 'terminal');
   await mkdir(directory, { recursive: true, mode: 0o700 });
@@ -248,7 +258,7 @@ async function emitContext() {
   const event = sessionEvent.safeParse(JSON.parse(await readStdin()));
   if (!event.success) return;
   const project = await terminalProject(event.data.cwd);
-  if (!project) return;
+  if (!project?.project) return;
   const owner = liveTerminalOwner(project.dir);
   if (!owner || owner.root !== project.root || owner.threadId !== event.data.session_id) return;
   // Bring records.json up to date with the plan files; a failed sync still leaves the files readable.
@@ -315,7 +325,8 @@ ${bare('claude')}`);
   if (!command || command === '--help') { console.log(help); return 0; }
   if (command === 'auto' && (!process.stdin.isTTY || !process.stdout.isTTY || !terminalRecoveryArgs(rest))) return runHarness('codex', rest);
   const insideAgent = process.env.CEZ_TASK_ID || process.env.CEZ_RUN_ID || process.env.CEZ_MANAGER_ID || process.env.CODEX_THREAD_ID || process.env.CLAUDECODE || process.env.OPENCODE_SESSION_ID;
-  const project = !insideAgent && process.platform === 'linux' ? await terminalProject(process.cwd(), command === 'rollback' ? 'rollback' : undefined) : undefined;
+  const found = !insideAgent && process.platform === 'linux' ? await terminalProject(process.cwd(), command === 'rollback' ? 'rollback' : undefined) : undefined;
+  const project = found?.project ? found : undefined;
   if (command === 'auto-opencode' || command === 'auto-claude') {
     const runner = command === 'auto-claude' ? 'claude' : 'opencode';
     if (project && !rest.length && process.stdin.isTTY && process.stdout.isTTY
@@ -409,7 +420,7 @@ ${bare('claude')}`);
   finally { await owner.close(); }
 }
 
-export async function openCodexManager(project: NonNullable<Awaited<ReturnType<typeof terminalProject>>>,
+export async function openCodexManager(project: ProjectTerminal,
   args: string[], prior: ReturnType<typeof terminalOwner>, env: NodeJS.ProcessEnv, onLost: () => void) {
   if (prior && (!prior.recovery || prior.root !== project.root || prior.projectId !== project.project.id
     || !terminalRecoveryArgs(prior.recovery.args))) throw new Error('The saved Codex manager or account has changed.');

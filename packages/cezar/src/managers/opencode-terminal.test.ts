@@ -183,7 +183,7 @@ if (op === 'session.create' || op === 'session.get') {
     await writeFile(join(options.cwd, '.ai', 'cezar', 'plans', 'weekly-report.md'),
       '# Weekly sales report\nStatus: approved\n\n## Approval\nClient said go.\n\n## Goal and success\nThe client gets a weekly report.\n\n## Steps\n- [ ] build: Build the report. Done when: it renders.\n');
     const project = await terminalProject(options.cwd);
-    if (!project) throw new Error('Fixture project was not registered');
+    if (!project?.project) throw new Error('Fixture project was not registered');
     const stateDir = join(project.dir, 'terminal');
     await mkdir(stateDir, { recursive: true });
     const terminal = await prepareOpenCodeTerminal({ ...options, reset: { stateDir, role: async () => undefined, commit: () => {},
@@ -254,7 +254,7 @@ if (op === 'session.create' || op === 'session.get') {
       new ManagerStore().mutate(() => [{ id: 'shop-manager', name: 'Shop', instructions: '', avatar: 0, projects: ['shop'], runner: 'opencode',
         autonomous: true, cronMinutes: 0, jobs: [], createdAt: now, updatedAt: now }]);
       const project = await terminalProject(options.cwd);
-      if (!project) throw new Error('Fixture project was not registered');
+      if (!project?.project) throw new Error('Fixture project was not registered');
       const link = join(options.cwd, '.agents', 'skills', 'client-intake');
       const screen = await new OpenCodeScreens(new ManagerStore()).open(project, options.env, () => {});
       try {

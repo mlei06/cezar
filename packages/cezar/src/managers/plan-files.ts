@@ -9,6 +9,7 @@ import {
 import { readWorkspaceConfigSync } from '../workspace/config.ts';
 import { parseNoteFile, parsePlanFile, type ParsedNoteFile, type ParsedPlanFile } from './plan-file.ts';
 import { ManagerStore } from './store.ts';
+import { managerForHome, managerHome } from './home.ts';
 
 export interface PlanFileProblem { file: string; error: string }
 
@@ -23,14 +24,12 @@ export function planFileRoot(dataDir: string): string | undefined {
 export function resolvePlanFileOwner(root: string): string | undefined {
   let real: string;
   try { real = realpathSync(root); } catch { return; }
-  const projects = readWorkspaceConfigSync()?.projects.filter((project) => project.root === real) ?? [];
-  const project = projects.length === 1 ? projects[0] : undefined;
-  if (!project) return;
+  const projects = readWorkspaceConfigSync()?.projects ?? [];
+  if (projects.filter((project) => project.root === real).length !== 1) return;
   // A no-op warning keeps this read free of side effects; `list()` calls it.
-  const managers = new ManagerStore(() => {}).list()
-    .filter((manager) => manager.projects !== 'all' && manager.projects.length === 1 && manager.projects[0] === project.id);
-  const manager = managers.length === 1 ? managers[0] : undefined;
-  if (!manager || manager.inactive || !manager.autonomous || managerAccessOf(manager, project.id) !== 'write') return;
+  const manager = managerForHome(real, new ManagerStore(() => {}).list(), projects);
+  const home = manager && managerHome(manager, projects);
+  if (!manager || !home?.projectId || !manager.autonomous || managerAccessOf(manager, home.projectId) !== 'write') return;
   return manager.id;
 }
 

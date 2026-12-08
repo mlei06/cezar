@@ -8,6 +8,7 @@ import { withLifecycleFileLock } from '../worktree-lifecycle/store.ts';
 import { atomicWriteJsonSync } from '../workspace/config.ts';
 import { withCodexTerminal, type CodexTerminal, type CodexTerminalMessage } from './codex-terminal.ts';
 import { hasTerminalHook } from './terminal-hook.ts';
+import { mainProjectId } from './home.ts';
 import { liveTerminalOwner, terminalOwner, type TerminalOwner } from './terminal-owner.ts';
 import { finishTerminalWake, interruptClientDelivery, obsoletePlanWake, recordTerminalJobStart, terminalWakeEnabled } from './terminal-wake.ts';
 import type { ManagerStore } from './store.ts';
@@ -25,11 +26,12 @@ export function eligibleTerminalOwner(
 export function scopedTerminalOwner(
   manager: Manager, dir: string, includeClosed?: 'recoverable' | 'registered',
 ): TerminalOwner | undefined {
-  if (!manager.autonomous || manager.projects === 'all' || manager.projects.length !== 1) return;
+  const mainId = mainProjectId(manager);
+  if (!manager.autonomous || mainId === undefined) return;
   const live = liveTerminalOwner(dir);
   const owner = live ?? (includeClosed && terminalOwner(dir));
   if (!live && (!owner || !hasTerminalHook(owner.root) || (includeClosed === 'recoverable' && !owner.recovery?.policy))) return;
-  if (owner && manager.projects[0] === owner.projectId && managerAccessOf(manager, owner.projectId) === 'write') return owner;
+  if (owner && mainId === owner.projectId && managerAccessOf(manager, owner.projectId) === 'write') return owner;
 }
 
 /** Native clients can reserve slash commands, so the ordinary sentence is also accepted. */

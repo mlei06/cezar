@@ -11,7 +11,7 @@ import { ManagerStore } from './store.ts';
 import { claimTerminalOwner, liveTerminalOwner, terminalOwner, terminalRecoveryArgs } from './terminal-owner.ts';
 import { managerCodexPermissions } from './terminal-options.ts';
 import { rollbackTerminal } from './terminal-rollback.ts';
-import { nativeNoteRequest, syncTerminalDelivery } from './terminal-delivery.ts';
+import { nativeNoteRequest, scopedTerminalOwner, syncTerminalDelivery } from './terminal-delivery.ts';
 
 let home: string;
 let store: ManagerStore;
@@ -121,6 +121,13 @@ linux('shows one quiet conversation boundary after clear, including after a cock
   await sync();
   await syncTerminalDelivery(new ManagerStore(), id, message => store.persistMessage(id, message));
   expect(store.messages(id)).toMatchObject([{ kind: 'notice', id: `terminal-context:${cleared}` }]);
+});
+
+linux('scopedTerminalOwner and resolvePlanFileOwner accept the main project of a multi-project manager', () => {
+  store.update(id, manager => ({ ...manager, projects: [id, 'ops', 'web', 'docs'] }));
+  expect(scopedTerminalOwner(store.get(id)!, store.dir(id))?.generation).toBe(owner.generation);
+  store.update(id, manager => ({ ...manager, projects: ['ops', id] }));
+  expect(scopedTerminalOwner(store.get(id)!, store.dir(id))).toBeUndefined();
 });
 
 linux('elects one manager and keeps its generation across native resets', () => {

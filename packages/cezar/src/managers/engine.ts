@@ -6,6 +6,7 @@ import { delimiter, dirname, join, resolve, sep } from 'node:path';
 import { tmpdir } from 'node:os';
 import { eligibleTerminalOwner, nativeNoteRequest, requestsNoteAcknowledgement, scopedTerminalOwner, syncTerminalDelivery } from './terminal-delivery.ts';
 import { pendingClaude, registeredClaude } from './claude-registration.ts';
+import { homeConflict, mainProjectId } from './home.ts';
 import { terminalWakeEnabled } from './terminal-wake.ts';
 import { LifecycleConflictError, withLifecycleFileLock } from '../worktree-lifecycle/store.ts';
 import { MANAGER_LEASE_STALE_MS, takeManagerLease, terminalOwner, type TerminalOwner } from './terminal-owner.ts';
@@ -914,7 +915,11 @@ export class ManagerEngine {
       // first run, or unreadable: start from the managers that exist
     }
     const known = new Set(seen);
-    const named = new Set(this.deps.store.list().flatMap((manager) => (manager.projects === 'all' ? [] : manager.projects)));
+    // Only a home counts: a project that is just another manager's extra still gets its own manager.
+    const named = new Set(this.deps.store.list().flatMap((manager) => {
+      const mainId = !manager.inactive && mainProjectId(manager);
+      return mainId ? [mainId] : [];
+    }));
     const sources = await this.deps.projects().catch(() => null);
     if (!sources) return [];
     const made: string[] = [];
@@ -986,8 +991,7 @@ export class ManagerEngine {
     if (this.deps.factoryWeeklyReport) {
       for (const source of sources) {
         if (!source.available || isScratchRoot(source.root)) continue;
-        const manager = this.deps.store.list().find((entry) =>
-          entry.projects !== 'all' && entry.projects.length === 1 && entry.projects[0] === source.id);
+        const manager = this.deps.store.list().find((entry) => mainProjectId(entry) === source.id);
         if (!manager || manager.jobs.length >= 32 || manager.jobs.some((job) => job.id === FACTORY_REPORT_JOB)) continue;
         const job: ManagerJob = {
           id: FACTORY_REPORT_JOB, name: 'Weekly factory report',
@@ -1507,6 +1511,8 @@ export class ManagerEngine {
         )
       : undefined);
     if (issue) return issue;
+    const mainRefusal = input.projects === undefined ? undefined : await this.mainProjectRefusal(current, input.projects);
+    if (mainRefusal) return mainRefusal;
     const badPattern = input.bashAllow?.map(managerBashPatternIssue).find(Boolean);
     if (badPattern) return { error: badPattern, status: 400 };
     const optional = <K extends 'runner' | 'taskRunner' | 'taskAgents' | 'model' | 'effort' | 'agentProfile' | 'failback' | 'taskBusyAt' | 'taskLimitSwitch'>(key: K): Partial<Pick<Manager, K>> => {
@@ -1928,8 +1934,9 @@ export class ManagerEngine {
     const closedCodex = !manager.runner || manager.runner === 'codex' ? 'registered' as const : undefined;
     const terminal = !native && eligibleTerminalOwner(manager, this.deps.store.dir(id), closedCodex);
     const pendingLaunch = openingTerminal ?? pendingTerminalLaunch(messages);
-    const launching = manager.autonomous && !manager.inactive && manager.projects !== 'all' && manager.projects.length === 1
-      && managerAccessOf(manager, manager.projects[0]!) === 'write' && (openingTerminal || pendingLaunch !== this.strandedCodexGeneration(manager)) ? pendingLaunch : undefined;
+    const mainId = mainProjectId(manager);
+    const launching = manager.autonomous && !manager.inactive && mainId !== undefined
+      && managerAccessOf(manager, mainId) === 'write' && (openingTerminal || pendingLaunch !== this.strandedCodexGeneration(manager)) ? pendingLaunch : undefined;
     const claude = this.deps.claudeScreen?.(manager);
     if (claude) this.adoptStranded(id, manager, claude.deliveryGeneration);
     const screens = this.deps.openCodeScreens;
@@ -2310,7 +2317,7 @@ export class ManagerEngine {
       const runAt = this.iso();
       store.update(id, current => ({ ...current, jobs: current.jobs.map(candidate =>
         candidate.id === job.id ? { ...candidate, lastRunAt: runAt } : candidate) }));
-      const projectId = manager.projects !== 'all' && manager.projects.length === 1 ? manager.projects[0] : undefined;
+      const projectId = mainProjectId(manager);
       return projectId ? { projectId, jobName: job.name, runAt } : undefined;
     }).catch(error => {
       if (!(error instanceof LifecycleConflictError)) throw error;
@@ -5174,8 +5181,7 @@ export class ManagerEngine {
 
   reportHarnessRelease(projectId: string, report: HarnessReleaseReport): boolean {
     if (this.disposed) return false;
-    const manager = this.deps.store.list().find(({ projects }) =>
-      projects !== 'all' && projects.length === 1 && projects[0] === projectId);
+    const manager = this.deps.store.list().find((entry) => mainProjectId(entry) === projectId);
     if (!manager) return false;
     const messageId = `factory-release:${report.id}`;
     if (this.deps.store.message(manager.id, messageId)) return true;
@@ -5363,7 +5369,23 @@ export class ManagerEngine {
     }
     if (!connected) return { error: 'Project is not attached.', status: 409 };
     if (manager.projects.length === 1) return { error: 'A manager must keep at least one project.', status: 409 };
-    return { manager, projects: manager.projects.filter((project) => project !== action.projectId) };
+    const projects = manager.projects.filter((project) => project !== action.projectId);
+    return await this.mainProjectRefusal(manager, projects) ?? { manager, projects };
+  }
+
+  /** Spec 2026-12-08-terminal-only-managers rules 7 and 8: the main project stays until another is chosen, and is never shared. */
+  private async mainProjectRefusal(manager: Manager, projects: Manager['projects']): Promise<ManagerRefusal | undefined> {
+    if (projects === 'all') return;
+    const label = async (projectId: string) =>
+      (await this.deps.projects().catch(() => [])).find((source) => source.id === projectId)?.name || projectId;
+    const currentMain = mainProjectId(manager);
+    // A one-project manager swapping its only project chooses a new main; that keeps working as before.
+    if (currentMain !== undefined && manager.projects.length > 1 && !projects.includes(currentMain)) {
+      return { error: `${await label(currentMain)} is this manager's main project. Choose another main project first.`, status: 409 };
+    }
+    const nextMain = projects[0];
+    const other = nextMain !== undefined && nextMain !== currentMain ? homeConflict(manager.id, nextMain, this.deps.store.list()) : undefined;
+    if (other && nextMain) return { error: `${await label(nextMain)} is already the main project of ${other.name}.`, status: 409 };
   }
 
   /** Checked against the forge now, so a card never offers a merge that was already impossible. */

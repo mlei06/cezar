@@ -3396,6 +3396,45 @@ describe('ManagerEngine', () => {
       expect(await engine.ensureProjectManagers()).toEqual([]);
     });
 
+    describe('main project (spec 2026-12-08-terminal-only-managers, rules 7 and 8)', () => {
+      const beta: ManagerProjectSource = { ...connected, id: 'beta', name: 'Beta', root: '/beta' };
+      const twoProjects = () => makeEngine({ projects: async () => [{ ...connected, name: 'Alpha' }, beta] });
+
+      it('detaching the main project is refused', async () => {
+        const engine = twoProjects();
+        const manager = await engine.create({ name: 'Lead', instructions: '', projects: ['alpha', 'beta'], autonomous: true });
+        if ('error' in manager) throw manager;
+        const refusal = { error: "Alpha is this manager's main project. Choose another main project first.", status: 409 };
+        expect(await engine.propose(manager.id, { action: { type: 'detach-project', projectId: 'alpha' } })).toMatchObject(refusal);
+        expect(await engine.update(manager.id, { projects: ['beta'] })).toEqual(refusal);
+        expect(store.get(manager.id)?.projects).toEqual(['alpha', 'beta']);
+        expect(await engine.update(manager.id, { projects: ['beta', 'alpha'] })).toMatchObject({ id: manager.id });
+        expect(await engine.propose(manager.id, { action: { type: 'detach-project', projectId: 'alpha' } })).toMatchObject({ status: 'done' });
+        expect(store.get(manager.id)?.projects).toEqual(['beta']);
+      });
+
+      it('a second manager cannot take a used main project', async () => {
+        const engine = twoProjects();
+        const first = await engine.create({ name: 'Alpha lead', instructions: '', projects: ['alpha'], autonomous: true });
+        const second = await engine.create({ name: 'Beta lead', instructions: '', projects: ['beta', 'alpha'], autonomous: true });
+        if ('error' in first || 'error' in second) throw new Error('create failed');
+        expect(await engine.update(second.id, { projects: ['alpha', 'beta'] }))
+          .toEqual({ error: 'Alpha is already the main project of Alpha lead.', status: 409 });
+        expect(store.get(second.id)?.projects).toEqual(['beta', 'alpha']);
+        await engine.update(first.id, { active: false });
+        expect(await engine.update(second.id, { projects: ['alpha', 'beta'] })).toMatchObject({ id: second.id });
+      });
+
+      it("auto creation makes a manager for a project that is only another manager's extra", async () => {
+        const engine = makeEngine({ autoProjectManagers: true, projects: async () => [connected, beta] });
+        const lead = await engine.create({ name: 'Beta lead', instructions: '', projects: ['beta', 'alpha'], autonomous: true });
+        if ('error' in lead) throw lead;
+        const made = await engine.ensureProjectManagers();
+        expect(made).toHaveLength(1);
+        expect(store.get(made[0]!)?.projects).toEqual(['alpha']);
+      });
+    });
+
     it('updates the old generated goal once and keeps the client’s custom instructions', async () => {
       const engine = makeEngine({ autoProjectManagers: true });
       const [id] = await engine.ensureProjectManagers();
