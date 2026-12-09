@@ -1712,26 +1712,75 @@ describe('ManagerEngine', () => {
       expect(said).toEqual({ messageId: expect.any(String), queued: true, note: 'queued until Alpha Lead starts' });
       if ('error' in said) return;
       expect(store.state(lead).held).toEqual([expect.objectContaining({ kind: 'message', messageId: said.messageId })]);
-      // A reply before the session has the message answers something else.
+      // A turn that did not carry the message answers something else.
       reply(engine, lead, 'Working on the client request.');
+      engine.turnEnded(lead);
       expect(store.state(lead).inbound).toHaveLength(1);
       expect(store.state(peer).held ?? []).toEqual([]);
       sessionTakes(engine, lead);
+      reply(engine, lead, 'Yes, PR 7 is green.');
       reply(engine, lead, 'Still streaming', true);
       expect(store.state(lead).inbound).toHaveLength(1);
-      reply(engine, lead, 'Yes, PR 7 is green.');
+      engine.turnEnded(lead);
       expect(store.state(lead).inbound).toEqual([]);
       expect(store.state(peer).outbound).toEqual([]);
       expect(store.state(peer).held).toEqual([expect.objectContaining({ kind: 'manager-message', text: 'Reply from Alpha Lead: Yes, PR 7 is green.' })]);
-      // A later reply answers nothing more.
+      // A later turn answers nothing more.
       reply(engine, lead, 'Anything else?');
+      engine.turnEnded(lead);
       expect(store.state(peer).held).toHaveLength(1);
       // A long reply is clipped and points to the rest.
       engine.sayFrom(peer, lead, 'Details?');
       sessionTakes(engine, lead);
       reply(engine, lead, 'x'.repeat(700));
+      engine.turnEnded(lead);
       expect(store.state(peer).held?.at(-1)?.text).toBe(`Reply from Alpha Lead: ${'x'.repeat(600)}… (cez manager messages Alpha Lead for the rest)`);
       expect(backend.specs).toHaveLength(0);
+    });
+
+    it('the reply is the last settled message of the turn, and a say inside that turn goes one hop deeper', async () => {
+      const engine = makeEngine();
+      const [a, b, c] = [await named(engine, 'A'), await named(engine, 'B'), await named(engine, 'C')];
+      const asked = engine.sayFrom(a, b, 'Can we ship?');
+      if ('error' in asked) throw new Error(asked.error);
+      sessionTakes(engine, b);
+      reply(engine, b, 'Let me ask C first.');
+      expect(engine.sayFrom(b, c, 'Is your part done?')).toMatchObject({ queued: true });
+      expect(users(c)[0]?.from?.hop).toBe(2);
+      const last = reply(engine, b, 'Yes, ship it.');
+      engine.turnEnded(b);
+      expect(store.state(a).held).toEqual([expect.objectContaining({ text: 'Reply from B: Yes, ship it.' })]);
+      expect(users(b)[0]).toMatchObject({ id: asked.messageId, answeredBy: last.id });
+    });
+
+    it('a Claude stop the screen accepts ends the turn; a pushed-back one does not', async () => {
+      let answer: unknown = { deny: 'Finish the plan step first.' };
+      const screen = {
+        ownsCapability: () => true, generation: 'screen-1', deliveryGeneration: 'claude:binding:screen-1',
+        handle: vi.fn(async () => answer), takeRecapHeld: () => undefined, takeAgentErrors: () => [],
+      };
+      const engine = makeEngine({ claudeScreen: (() => screen) as never });
+      const lead = await named(engine, 'Alpha Lead');
+      const ended = vi.spyOn(engine, 'turnEnded');
+      const stop = () => engine.claudeBridge(lead, 'token', { action: 'stop', generation: 'screen-1', session: randomUUID(), text: 'done' });
+      await stop();
+      expect(ended).not.toHaveBeenCalled();
+      answer = { ready: true };
+      await stop();
+      expect(ended).toHaveBeenCalledWith(lead);
+    });
+
+    it('a re-persisted older message does not settle', async () => {
+      const engine = makeEngine();
+      const lead = await named(engine, 'Alpha Lead', ['alpha']);
+      const peer = await named(engine, 'Peer');
+      const older = reply(engine, lead, 'An earlier answer.');
+      engine.sayFrom(peer, lead, 'Status?');
+      sessionTakes(engine, lead);
+      (engine as unknown as { publish(id: string, message: ManagerMessage, persist: boolean): ManagerMessage }).publish(lead, { ...older, important: true } as ManagerMessage, true);
+      engine.turnEnded(lead);
+      expect(store.state(lead).inbound).toHaveLength(1);
+      expect(store.state(peer).held ?? []).toEqual([]);
     });
 
     it('second say to the same target waits for the first reply', async () => {
@@ -1749,6 +1798,7 @@ describe('ManagerEngine', () => {
       ]);
       sessionTakes(engine, lead);
       reply(engine, lead, 'Answer one');
+      engine.turnEnded(lead);
       expect(users(lead).map((message) => [message.id, message.text])).toEqual([
         [first.messageId, 'From the Peer manager (not the client):\n\nFirst question'],
         [second.messageId, 'From the Peer manager (not the client):\n\nSecond question'],
@@ -1761,15 +1811,43 @@ describe('ManagerEngine', () => {
       const engine = makeEngine();
       const [a, b, c, d] = [await named(engine, 'A'), await named(engine, 'B'), await named(engine, 'C'), await named(engine, 'D')];
       expect(engine.sayFrom(a!, b!, 'one')).toMatchObject({ queued: true });
+      sessionTakes(engine, b!);
       expect(engine.sayFrom(b!, c!, 'two')).toMatchObject({ queued: true });
+      sessionTakes(engine, c!);
       expect(engine.sayFrom(c!, d!, 'three')).toMatchObject({ queued: true });
       expect(users(d!)[0]?.from?.hop).toBe(3);
+      sessionTakes(engine, d!);
       expect(engine.sayFrom(d!, a!, 'four')).toEqual({ error: 'This conversation between managers is already three messages deep. Ask the client instead.', status: 409 });
       // Answered, the chain is shorter again.
-      sessionTakes(engine, d!);
       reply(engine, d!, 'done');
+      engine.turnEnded(d!);
       expect(engine.sayFrom(d!, a!, 'fresh')).toMatchObject({ queued: true });
       expect(users(a!).at(-1)?.from?.hop).toBe(1);
+    });
+
+    it('a say in the turn that took a reply goes one hop deeper, so ping-pong stops at three', async () => {
+      const engine = makeEngine();
+      const a = await named(engine, 'A');
+      const b = await named(engine, 'B');
+      const round = () => {
+        sessionTakes(engine, b);
+        reply(engine, b, 'noted');
+        engine.turnEnded(b);
+        sessionTakes(engine, a);
+      };
+      expect(engine.sayFrom(a, b, 'one')).toMatchObject({ queued: true });
+      round();
+      expect(engine.sayFrom(a, b, 'two')).toMatchObject({ queued: true });
+      expect(users(b).at(-1)?.from?.hop).toBe(2);
+      round();
+      expect(engine.sayFrom(a, b, 'three')).toMatchObject({ queued: true });
+      expect(users(b).at(-1)?.from?.hop).toBe(3);
+      round();
+      expect(engine.sayFrom(a, b, 'four')).toMatchObject({ status: 409 });
+      // Its turn over, A starts a fresh conversation.
+      engine.turnEnded(a);
+      expect(engine.sayFrom(a, b, 'new topic')).toMatchObject({ queued: true });
+      expect(users(b).at(-1)?.from?.hop).toBe(1);
     });
 
     it('routing a reply publishes no user message', async () => {
@@ -1778,14 +1856,59 @@ describe('ManagerEngine', () => {
       const peer = await named(engine, 'Peer');
       engine.sayFrom(peer, lead, 'Status?');
       sessionTakes(engine, lead);
-      const before = events.length;
       reply(engine, lead, 'All green.');
+      const before = events.length;
+      engine.turnEnded(lead);
       expect(store.messages(peer)).toEqual([]);
       expect(users(lead)).toHaveLength(1);
       const published = events.slice(before).filter((event) => event.event === 'manager-message')
         .map((event) => (event.data as { managerId: string; message: ManagerMessage }));
-      expect(published.map((event) => [event.managerId, event.message.kind])).toEqual([[lead, 'assistant']]);
+      // Only the answered message is rewritten in place (`answeredBy`); nothing new is posted anywhere.
+      expect(published.map((event) => [event.managerId, event.message.kind, event.message.kind === 'user' && event.message.answeredBy !== undefined])).toEqual([[lead, 'user', true]]);
       expect(backend.specs).toHaveLength(0);
+    });
+
+    it('a message stops waiting when its recipient is turned off, deleted, or the message is lost', async () => {
+      const engine = makeEngine();
+      const peer = await named(engine, 'Peer');
+      const off = await named(engine, 'Off');
+      const gone = await named(engine, 'Gone');
+      const lost = await named(engine, 'Lost');
+      const line = (name: string, reason: string) => `${name} can't answer: ${reason}. Your message to them is no longer waiting.`;
+      const texts = () => (store.state(peer).held ?? []).map((item) => item.text);
+
+      engine.sayFrom(peer, off, 'one');
+      engine.sayFrom(peer, off, 'waiting behind it');
+      await engine.update(off, { active: false });
+      expect(texts()).toEqual([line('Off', 'it was turned off'), line('Off', 'it was turned off')]);
+      // Nothing was sent to the deactivated manager.
+      expect(users(off)).toHaveLength(1);
+
+      engine.sayFrom(peer, gone, 'two');
+      expect(await engine.remove(gone)).toBe(true);
+      expect(texts().at(-1)).toBe(line('Gone', 'it was deleted'));
+
+      // A crash left the first message without its inbound entry; the waiting one goes out instead.
+      engine.sayFrom(peer, lost, 'three');
+      const waiting = engine.sayFrom(peer, lost, 'four');
+      if ('error' in waiting) throw new Error(waiting.error);
+      store.updateState(lost, (state) => ({ ...state, inbound: [] }));
+      engine.tick();
+      expect(texts().at(-1)).toBe(line('Lost', 'the message was lost'));
+      expect(users(lost).at(-1)?.id).toBe(waiting.messageId);
+      expect(store.state(peer).outbound).toEqual([expect.objectContaining({ to: lost, messageId: waiting.messageId })]);
+      expect(store.state(lost).inbound).toEqual([expect.objectContaining({ messageId: waiting.messageId })]);
+    });
+
+    it('refuses a deactivated sender, and keeps the readable entries of a damaged list', async () => {
+      const engine = makeEngine();
+      const lead = await named(engine, 'Alpha Lead', ['alpha']);
+      const peer = await named(engine, 'Peer');
+      await engine.update(peer, { active: false });
+      expect(engine.sayFrom(peer, lead, 'Hi')).toEqual({ error: 'Peer is deactivated.', status: 409 });
+      const from = { managerId: peer, name: 'Peer', workspace: false, hop: 1 };
+      store.updateState(lead, (state) => ({ ...state, inbound: [{ messageId: 'ok', from }, { messageId: 7 }] as never }));
+      expect(store.state(lead).inbound).toEqual([{ messageId: 'ok', from }]);
     });
 
     it('managersOverview lists each manager with its home, projects, session and waiting work', async () => {
@@ -1800,13 +1923,18 @@ describe('ManagerEngine', () => {
       ]));
     });
 
-    it('messagesOf shows both directions with the replies, without the prefix', async () => {
+    it('messagesOf shows both directions with the replies that answered them, without the prefix', async () => {
       const engine = makeEngine();
       const lead = await named(engine, 'Alpha Lead', ['alpha']);
       const peer = await named(engine, 'Peer');
       engine.sayFrom(peer, lead, 'Status?');
+      // A reply from before the session took the message is not its answer.
+      reply(engine, lead, 'Busy with the client.');
+      engine.turnEnded(lead);
       sessionTakes(engine, lead);
+      reply(engine, lead, 'Checking.');
       reply(engine, lead, 'All green.');
+      engine.turnEnded(lead);
       engine.sayFrom(lead, peer, 'Thanks');
       const exchange = engine.messagesOf(peer, 'Alpha Lead', 10);
       if ('error' in exchange) throw new Error(exchange.error);

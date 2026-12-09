@@ -14,11 +14,11 @@ export function answersMessages(message: ManagerMessage): message is Assistant {
   return message.kind === 'assistant' && !message.streaming && !message.taskReport && !message.automationReport && message.text.trim() !== '';
 }
 
-/** A message the recipient's session has been given, so a reply after it may answer it. */
+/** A message the recipient's session has taken into a turn, so that turn's reply answers it. */
 export function reachedSession(message: ManagerMessage | undefined): boolean {
   if (message?.kind !== 'user') return false;
   const status = message.terminalDelivery?.status;
-  return status === undefined || status === 'accepted' || status === 'delivered';
+  return status === undefined || status === 'delivered';
 }
 
 /** The held line the sender's session gets for a reply. */
@@ -46,19 +46,16 @@ export function cardSummary(action: ManagerActionRequest, reason?: string): stri
   return reason ? `${what}: ${reason}` : what;
 }
 
-/**
- * In `owner`'s chat, the messages `sender` sent it and the reply that answered each one: the first settled
- * reply after it.
- */
+/** In `owner`'s chat, the messages `sender` sent it and the reply that answered each one (`answeredBy`). */
 export function exchangeIn(messages: readonly ManagerMessage[], senderId: string, names: { sender: string; owner: string }): ManagerExchangeEntry[] {
   const sorted = [...messages].sort((a, b) => a.seq - b.seq);
-  return sorted.flatMap((message, index) => {
+  return sorted.flatMap((message) => {
     if (message.kind !== 'user' || message.from?.managerId !== senderId) return [];
     const sent: ManagerExchangeEntry = {
       messageId: message.id, at: message.at, from: names.sender, to: names.owner, text: managerOriginBody(message.text, message.from), reply: false,
     };
-    const answer = reachedSession(message) ? sorted.slice(index + 1).find(answersMessages) : undefined;
-    return answer
+    const answer = message.answeredBy === undefined ? undefined : sorted.find((other) => other.id === message.answeredBy);
+    return answer?.kind === 'assistant'
       ? [sent, { messageId: answer.id, at: answer.at, from: names.owner, to: names.sender, text: answer.text, reply: true }]
       : [sent];
   });

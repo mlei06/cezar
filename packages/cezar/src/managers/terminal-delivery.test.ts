@@ -301,6 +301,19 @@ linux('reconciles a lost receipt after restart and projects a single reply, excl
   expect(JSON.stringify(store.messages(id))).not.toContain('private tool detail');
 });
 
+linux('says when a turn completes, once its messages are projected', async () => {
+  const ended = vi.fn(() => {
+    expect(store.messages(id).some(row => row.kind === 'assistant' && row.text === 'Answered')).toBe(true);
+  });
+  const poll = () => syncTerminalDelivery(store, id, m => { store.persistMessage(id, m); }, undefined, () => true, Date.now, undefined, undefined, ended);
+  await poll();
+  expect(ended).not.toHaveBeenCalled();
+  turns.push({ id: 'turn-a', status: 'completed', items: [{ type: 'agentMessage', id: 'r1', phase: 'final_answer', text: 'Answered' }] });
+  await poll();
+  await poll();
+  expect(ended).toHaveBeenCalledTimes(1);
+});
+
 linux('a release hold retains the accepted client input and submits it when released', async () => {
   const input = chat('Check the report');
   await syncTerminalDelivery(store, id, m => { store.persistMessage(id, m); }, undefined, () => false);

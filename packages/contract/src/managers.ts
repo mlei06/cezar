@@ -620,6 +620,8 @@ export const managerMessageSchema = z.discriminatedUnion('kind', [
   z.object({ ...managerMessageBase, kind: z.literal('user'), text: z.string(), attachments: z.array(managerAttachmentSchema).optional(),
     /** Sent by another manager (`cez manager say`), not typed by the client. `text` starts with its fixed prefix. */
     from: managerOriginSchema.optional(),
+    /** With `from`: the recipient's reply that answered it, the last settled one of the turn that carried it. */
+    answeredBy: z.string().optional(),
     terminalDelivery: z.object({
       status: z.enum(['queued', 'submitting', 'accepted', 'delivered', 'uncertain']),
       /** Absent while the message waits for a session (spec 2026-12-08-terminal-only-managers). */

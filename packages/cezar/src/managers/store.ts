@@ -53,6 +53,12 @@ const sessionMetaSchema = z
   .optional()
   .catch(undefined);
 
+/** A list whose unreadable entries are dropped one by one, not the whole list. */
+function salvaged<T extends z.ZodType>(entry: T) {
+  return z.array(z.unknown()).optional().catch(undefined)
+    .transform((list) => list?.flatMap((item) => { const parsed = entry.safeParse(item); return parsed.success ? [parsed.data as z.output<T>] : []; }));
+}
+
 const heldItemSchema = z.object({
   id: z.string(),
   at: z.string(),
@@ -112,12 +118,15 @@ const stateSchema = z
     held: z.array(heldItemSchema).optional().catch(undefined),
     /** Messages from other managers this one has not answered yet (spec 2026-12-08-terminal-only-managers § Messages
      *  between managers): `messageId` is the user message in this chat. Its next settled reply answers them. */
-    inbound: z.array(z.object({ messageId: z.string(), from: managerOriginSchema })).optional().catch(undefined),
+    inbound: salvaged(z.object({ messageId: z.string(), from: managerOriginSchema })),
     /** Messages this manager sent: one unanswered per recipient (`messageId` set); later ones wait here without it.
      *  `id` is the chat message id a waiting one gets once it is sent. */
-    outbound: z.array(z.object({
+    outbound: salvaged(z.object({
       id: z.string(), to: z.string(), messageId: z.string().optional(), text: z.string(), hop: z.number().int().min(1),
-    })).optional().catch(undefined),
+    })),
+    /** Replies from other managers routed to this one, by held item, with their hop: the turn that takes one carries
+     *  its hop, so a message sent in that turn goes one deeper. Cleared when that turn ends. */
+    replyHops: salvaged(z.object({ heldId: z.string(), hop: z.number().int().min(1) })),
     /** A submitted batch remains owed until its native turn finishes. Other arrivals retain their own ledger. */
     terminalWake: z.object({
       id: z.string().uuid(), ledgers: z.array(z.string()), text: z.string(), generation: z.string(),

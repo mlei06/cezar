@@ -1044,7 +1044,11 @@ export class ManagerEngine {
     if (input.action === 'stop' && input.text) await prepare();
     const reply = await screen.handle(input, token, this.deps.store, message => this.publishTerminal(id, message),
       () => !this.disposed && !this.deps.releaseHoldActive?.() && !this.deps.restartGate?.holding, prepare, this.claudeQuestions(id, screen.generation));
-    if (input.action === 'stop') this.reportClaudeLimits(id, screen);
+    if (input.action === 'stop') {
+      this.reportClaudeLimits(id, screen);
+      // A pushed-back stop continues the turn; only one the screen accepted ends it.
+      if (reply && 'ready' in reply && reply.ready) this.turnEnded(id);
+    }
     return reply;
   }
 
@@ -1427,7 +1431,6 @@ export class ManagerEngine {
   private publish(id: string, message: ManagerMessage, persist: boolean): ManagerMessage {
     const written = persist ? this.deps.store.persistMessage(id, message) : this.deps.store.setLiveMessage(id, message);
     this.deps.emit('manager-message', { managerId: id, message: written });
-    if (persist) this.routeReply(id, written);
     return written;
   }
 
@@ -1539,7 +1542,11 @@ export class ManagerEngine {
     // A toggle alone writes nothing else, and one already in that state is a no-op.
     if (activityOnly) {
       if (input.active !== undefined) this.applyActivity(id, input.active, input.catchUp === true);
-      if (input.active === false) await this.retractPausedInputs(id);
+      if (input.active === false) {
+      await this.retractPausedInputs(id);
+      // Messages other managers sent it stop waiting for an answer.
+      this.releaseStuckMessages();
+    }
       const generation = this.nextChange(id);
       const summary = await this.summarize(this.deps.store.get(id) ?? current);
       this.emitSummary(id, generation, summary);
@@ -1706,6 +1713,7 @@ export class ManagerEngine {
     this.deps.store.mutate((managers) => managers.filter((manager) => manager.id !== id));
     this.leases.get(id)?.();
     this.deps.store.removeFiles(id);
+    this.releaseStuckMessages(existing);
     this.recapTaken.delete(id);
     this.codexRecaps.delete(id);
     // A summary still in flight must not bring the row back.
@@ -1875,7 +1883,7 @@ export class ManagerEngine {
     this.syncingTerminals.add(id);
     const sync = (async () => {
       await syncTerminalDelivery(this.deps.store, id, message => this.publishTerminal(id, message), async () => { await this.agentSecretEnv(await this.sources(manager)); }, maySubmit, () => this.now(),
-        undefined, event => { void this.reportAgentLimit(id, event); });
+        undefined, event => { void this.reportAgentLimit(id, event); }, () => this.turnEnded(id));
       const state = this.deps.store.state(id);
       if (state.followups.length && !state.terminalWake) this.scheduleFollowup(id);
     })();
@@ -1995,14 +2003,16 @@ export class ManagerEngine {
    */
   sayFrom(fromId: string, target: string, text: string): ManagerSayResponse | ManagerRefusal {
     const { store } = this.deps;
+    this.releaseStuckMessages();
     const sender = store.get(fromId);
     if (!sender) return { error: 'manager not found', status: 404 };
+    if (sender.inactive) return { error: `${sender.name} is deactivated.`, status: 409 };
     const recipient = this.resolveTarget(target);
     if ('error' in recipient) return recipient;
     if (recipient.id === sender.id) return { error: MANAGER_SELF_MESSAGE, status: 409 };
     if (recipient.inactive) return { error: `${recipient.name} is deactivated. Ask the client to reactivate it.`, status: 409 };
-    // One message deeper than the deepest one this manager has not answered yet.
-    const hop = Math.max(0, ...(store.state(fromId).inbound ?? []).map((entry) => entry.from.hop)) + 1;
+    // One deeper than the deepest message or reply the sender's current turn carries.
+    const hop = this.carriedHop(fromId) + 1;
     if (hop > MANAGER_MESSAGE_HOPS) return { error: MANAGER_HOP_LIMIT, status: 409 };
     const id = randomUUID();
     if ((store.state(fromId).outbound ?? []).some((entry) => entry.to === recipient.id)) {
@@ -2010,6 +2020,23 @@ export class ManagerEngine {
       return { messageId: id, queued: true, note: `waiting until ${recipient.name} answers your earlier message` };
     }
     return this.deliverPeerMessage(sender, recipient, { id, text, hop });
+  }
+
+  /**
+   * The deepest hop the manager's current turn carries: the messages from other managers its session has and has
+   * not answered, and the replies it has taken since its last turn ended. 0 when it carries none.
+   */
+  private carriedHop(id: string): number {
+    const { store } = this.deps;
+    const state = store.state(id);
+    const inbound = (state.inbound ?? []).filter((entry) => reachedSession(store.message(id, entry.messageId))).map((entry) => entry.from.hop);
+    const replies = (state.replyHops ?? []).filter((entry) => this.replyTaken(state, entry.heldId)).map((entry) => entry.hop);
+    return Math.max(0, ...inbound, ...replies);
+  }
+
+  /** A routed reply's held item the session has: confirmed and gone, or carried by the wake now running. */
+  private replyTaken(state: ManagerState, heldId: string): boolean {
+    return !(state.held ?? []).some((item) => item.id === heldId) || (state.terminalWake?.held ?? []).includes(heldId);
   }
 
   private deliverPeerMessage(sender: Manager, recipient: Manager, entry: { id: string; text: string; hop: number }): ManagerSayResponse {
@@ -2030,32 +2057,47 @@ export class ManagerEngine {
   }
 
   /**
-   * The recipient's first settled reply after a message its session has answers it: the sender's session gets
-   * the reply as a held item, never a chat message, and its next waiting message to the recipient goes out.
+   * The manager's session finished a turn (Claude's Stop, a completed Codex turn). Each message from another manager
+   * that turn carried is answered by the turn's last settled reply: the sender's session gets it as a held item,
+   * never a chat message, and the sender's next waiting message to this manager goes out. The replies this manager
+   * took leave its carried hop.
    */
-  private routeReply(id: string, reply: ManagerMessage): void {
+  turnEnded(id: string): void {
     const { store } = this.deps;
-    if (!answersMessages(reply)) return;
-    const inbound = store.state(id).inbound ?? [];
-    if (inbound.length === 0) return;
-    const answered = inbound.filter((entry) => {
-      const message = store.message(id, entry.messageId);
-      return message !== undefined && message.seq < reply.seq && reachedSession(message);
+    const recipient = store.get(id);
+    if (!recipient) return;
+    const state = store.state(id);
+    const taken = (state.replyHops ?? []).filter((entry) => this.replyTaken(state, entry.heldId)).map((entry) => entry.heldId);
+    if (taken.length > 0) store.updateState(id, (current) => ({ ...current, replyHops: current.replyHops?.filter((entry) => !taken.includes(entry.heldId)) }));
+    const messages = store.messages(id);
+    const answered = (state.inbound ?? []).flatMap((entry) => {
+      const message = messages.find((other) => other.id === entry.messageId);
+      if (message?.kind !== 'user' || !reachedSession(message)) return [];
+      const reply = messages.filter((other) => other.seq > message.seq && answersMessages(other)).sort((a, b) => b.seq - a.seq)[0];
+      return reply?.kind === 'assistant' ? [{ entry, message, reply }] : [];
     });
     if (answered.length === 0) return;
-    const settled = new Set(answered.map((entry) => entry.messageId));
-    store.updateState(id, (state) => ({ ...state, inbound: state.inbound?.filter((entry) => !settled.has(entry.messageId)) }));
-    const name = store.get(id)?.name ?? 'another manager';
-    for (const entry of answered) {
+    const settled = new Set(answered.map(({ entry }) => entry.messageId));
+    store.updateState(id, (current) => ({ ...current, inbound: current.inbound?.filter((entry) => !settled.has(entry.messageId)) }));
+    for (const { entry, message, reply } of answered) {
+      this.publish(id, { ...message, answeredBy: reply.id }, true);
       const senderId = entry.from.managerId;
       if (!store.get(senderId)) continue;
-      store.updateState(senderId, (state) => ({ ...state, outbound: state.outbound?.filter((other) => other.messageId !== entry.messageId) }));
-      this.holdForSession(senderId, { kind: 'manager-message', text: replyLine(name, reply.text), ledger: `manager-reply:${entry.messageId}` });
+      store.updateState(senderId, (current) => ({ ...current, outbound: current.outbound?.filter((other) => other.messageId !== entry.messageId) }));
+      this.holdReplyItem(senderId, replyLine(recipient.name, reply.text), `manager-reply:${entry.messageId}`, entry.from.hop);
       this.sendNextWaiting(senderId, id);
     }
   }
 
-  /** The sender's oldest message waiting behind an answered one to the same recipient. */
+  /** A routed line for the sender's session, carrying `hop` into the turn that takes it. */
+  private holdReplyItem(senderId: string, text: string, ledger: string, hop: number): void {
+    const { store } = this.deps;
+    this.holdForSession(senderId, { kind: 'manager-message', text, ledger });
+    const heldId = (store.state(senderId).held ?? []).find((item) => item.ledger === ledger)?.id;
+    if (heldId) store.updateState(senderId, (state) => ({ ...state, replyHops: [...(state.replyHops ?? []), { heldId, hop }] }));
+  }
+
+  /** The sender's oldest message waiting behind an answered one to the same recipient, while that one can take it. */
   private sendNextWaiting(senderId: string, recipientId: string): void {
     const { store } = this.deps;
     const outbound = store.state(senderId).outbound ?? [];
@@ -2063,8 +2105,36 @@ export class ManagerEngine {
     const next = outbound.find((entry) => entry.to === recipientId);
     const sender = store.get(senderId);
     const recipient = store.get(recipientId);
-    if (!next || !sender || !recipient) return;
+    if (!next || !sender || !recipient || recipient.inactive) return;
     this.deliverPeerMessage(sender, recipient, next);
+  }
+
+  /**
+   * Messages that can no longer be answered stop waiting: their recipient was turned off or deleted, or the message
+   * itself is gone. The sender's session is told, and its next message to a recipient that is still there goes out.
+   */
+  private releaseStuckMessages(deleted?: Pick<Manager, 'id' | 'name'>): void {
+    const { store } = this.deps;
+    const managers = store.list();
+    for (const recipient of managers) {
+      const state = store.state(recipient.id);
+      const lost = (state.inbound ?? []).filter((entry) => !store.message(recipient.id, entry.messageId)).map((entry) => entry.messageId);
+      if (lost.length > 0) store.updateState(recipient.id, (current) => ({ ...current, inbound: current.inbound?.filter((entry) => !lost.includes(entry.messageId)) }));
+    }
+    for (const sender of managers) {
+      for (const entry of store.state(sender.id).outbound ?? []) {
+        const recipient = store.get(entry.to);
+        const reason = !recipient ? 'it was deleted'
+          : recipient.inactive ? 'it was turned off'
+          : entry.messageId !== undefined && !(store.state(recipient.id).inbound ?? []).some((other) => other.messageId === entry.messageId) ? 'the message was lost'
+          : undefined;
+        if (!reason) continue;
+        store.updateState(sender.id, (current) => ({ ...current, outbound: current.outbound?.filter((other) => other.id !== entry.id) }));
+        const name = recipient?.name ?? (deleted?.id === entry.to ? deleted.name : 'That manager');
+        this.holdForSession(sender.id, { kind: 'manager-message', text: `${name} can't answer: ${reason}. Your message to them is no longer waiting.`, ledger: `manager-released:${entry.id}` });
+        if (recipient && !recipient.inactive) this.sendNextWaiting(sender.id, recipient.id);
+      }
+    }
   }
 
   /** The messages between `id` and `target`, both ways, each with the reply that answered it; the newest `limit`. */
@@ -3139,6 +3209,7 @@ export class ManagerEngine {
   /** Public for tests; the timer is its only production caller. Nothing here makes a model call. */
   tick(): void {
     const now = this.now();
+    this.releaseStuckMessages();
     for (const manager of this.deps.store.list()) {
       if (manager.inactive) continue;
       this.holdLegacyChats(manager.id);

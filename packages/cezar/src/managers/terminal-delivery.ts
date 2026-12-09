@@ -69,6 +69,8 @@ export async function syncTerminalDelivery(
   paused?: { generation: string; rollback?: true },
   /** The manager's own Codex hit a usage limit or lost its login: the caller posts the Restart on another agent card. */
   onAgentLimit?: (event: AgentLimitEvent) => void,
+  /** A turn completed and its messages are projected: messages from other managers it carried are answered. */
+  onTurnEnd?: () => void,
 ) {
   const dir = store.dir(id);
   const current = () => {
@@ -181,6 +183,7 @@ export async function syncTerminalDelivery(
       if (latest && latest !== cursors[sourceThread]) {
         cursors[sourceThread] = latest;
         atomicWriteJsonSync(cursorPath, cursors);
+        onTurnEnd?.();
       }
     };
     await withCodexTerminal(async (terminal) => {
