@@ -292,6 +292,13 @@ describe('manager docked project shell', () => {
     expect(screen.queryByTestId('dock')).toBeNull()
   })
 
+  it("docks the Workspace manager's shell in its home through its own shell route", async () => {
+    server.managers = [managerFixture({ id: 'm1', name: 'Workspace', autonomous: true, projects: 'all', workspace: true })]
+    renderAt('/manager/m1')
+    fireEvent.click(await screen.findByRole('button', { name: 'Workspace shell' }))
+    expect((await screen.findByTestId('dock')).textContent).toBe('manager-shell:m1')
+  })
+
   it('starts closed and restores a stored height', async () => {
     renderAt('/manager/m1')
     await screen.findByRole('button', { name: 'Project shell' })

@@ -9,7 +9,7 @@ import {
 import { childrenOf } from '../dispatch/engine.ts';
 import type { RunRecord } from '../runs/store.ts';
 import { FILE_ID } from './plan-file.ts';
-import { overlayPlanFiles, planFileRoot, resolvePlanFileOwner, type PlanFileProblem } from './plan-files.ts';
+import { overlayPlanFiles, planFileOwner, type PlanFileProblem } from './plan-files.ts';
 import { LifecycleConflictError, withLifecycleFileLock } from '../worktree-lifecycle/store.ts';
 import { atomicWriteJsonSync } from '../workspace/config.ts';
 
@@ -111,11 +111,10 @@ export class ProjectManagerRecords {
 
   /** The records with the owner's plan and note files applied, read-only. */
   private overlay(data: ManagerRecords): { data: ManagerRecords; problems: PlanFileProblem[]; ownerId?: string } {
-    const root = planFileRoot(this.dataDir);
     // Skip the registry read for projects that have never had a plan or note file.
     const used = existsSync(join(this.dataDir, 'plans')) || existsSync(join(this.dataDir, 'notes'))
       || data.plans.some((plan) => plan.file !== undefined) || data.notes.some((note) => note.file !== undefined);
-    const ownerId = root && used ? resolvePlanFileOwner(root) : undefined;
+    const ownerId = used ? planFileOwner(this.dataDir) : undefined;
     if (!ownerId) return { data, problems: [] };
     return { ...overlayPlanFiles(this.dataDir, ownerId, data), ownerId };
   }

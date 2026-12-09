@@ -6,7 +6,7 @@ import { managerNoteSchema, managerPlanSchema, managerRecordCommandSchema, manag
 import { z } from 'zod';
 import { workspaceConfigPath } from '../paths.ts';
 import { defaultWorkspaceConfig } from '../workspace/config.ts';
-import { overlayPlanFiles, resolvePlanFileOwner } from './plan-files.ts';
+import { managerRecordsDir, overlayPlanFiles, planFileOwner, resolvePlanFileOwner } from './plan-files.ts';
 import { readPlanMode } from './plan-mode.ts';
 import { ProjectManagerRecords } from './records.ts';
 import { ManagerStore } from './store.ts';
@@ -320,4 +320,24 @@ it('overlayPlanFiles leaves other managers and the input untouched', () => {
   expect(problems).toEqual([]);
   expect(overlaid.plans).toHaveLength(1);
   expect(data.plans).toHaveLength(0);
+});
+
+it('managerRecordsDir: the Workspace manager keeps its plan files under its own state, any other manager in its project', () => {
+  expect(managerRecordsDir({ id: 'ws', workspace: true }, dataDir)).toBe(join(home, 'managers', 'ws', 'records'));
+  expect(managerRecordsDir({ id: ownerId }, dataDir)).toBe(dataDir);
+});
+
+it('the Workspace manager owns the plan files in its records folder, which the records and hook mode readers see', () => {
+  const now = new Date().toISOString();
+  new ManagerStore(() => {}).mutate((managers) => [...managers, { id: 'ws', name: 'Workspace', instructions: '', avatar: 1, projects: 'all',
+    workspace: true, autonomous: true, cronMinutes: 15, jobs: [], createdAt: now, updatedAt: now }]);
+  const workspaceDir = managerRecordsDir({ id: 'ws', workspace: true })!;
+  mkdirSync(join(workspaceDir, 'plans'), { recursive: true });
+  writeFileSync(join(workspaceDir, 'plans', 'onboard.md'), plan('approved'));
+  expect(planFileOwner(workspaceDir)).toBe('ws');
+  expect(planFileOwner(dataDir)).toBe(ownerId);
+  // A project manager's own id in the managers folder is not a records owner.
+  expect(planFileOwner(join(home, 'managers', ownerId, 'records'))).toBeUndefined();
+  expect(new ProjectManagerRecords(workspaceDir).list('ws').plans).toMatchObject([{ id: 'onboard', file: 'plans/onboard.md', managerId: 'ws', status: 'active' }]);
+  expect(readPlanMode(workspaceDir, 'ws')).toMatchObject({ approved: ['onboard'], jsonOnly: [] });
 });

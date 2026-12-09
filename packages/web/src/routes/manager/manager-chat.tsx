@@ -70,8 +70,7 @@ import { answersShownOnCard, ManagerChatActionsContext, ManagerMessageRow, PrTit
 import { useManagerMyMessages } from './use-manager-my-messages'
 import type { ManagerPatch } from './manager-pickers'
 import { ManagerNativeTerminal, ManagerTerminalBody, useManagerTerminal } from './manager-native-terminal'
-import { chooseManagerTab, managerShellProjectId, readManagerView, writeManagerView, type ManagerTab, type ManagerViewState } from './manager-view-state'
-import { projectTerminalScope } from '../task-workspace/terminal-scope'
+import { chooseManagerTab, managerShellScope, readManagerView, writeManagerView, type ManagerTab, type ManagerViewState } from './manager-view-state'
 import { ManagerSettings, useCheckNow, type ManagerSettingsHandle } from './manager-settings'
 import { ManagerListRail } from './manager-sidebar'
 import { startedTaskCount, WatchingPanel, WatchingSheet } from './manager-watching'
@@ -677,8 +676,10 @@ function ManagerChat({ manager }: { manager: ManagerSummary }) {
   useLayoutEffect(() => setTranscriptHidden(terminalShown), [terminalShown, setTranscriptHidden])
 
   // A plain shell in the manager's project folder, docked under either tab (spec: "Docked shell").
-  const shellProject = tabbed ? managerShellProjectId(manager) : undefined
-  const shellScope = useMemo(() => (shellProject === undefined ? undefined : projectTerminalScope(shellProject)), [shellProject])
+  const shellKey = tabbed ? managerShellScope(manager)?.key : undefined
+  // Rebuilt only when the shell's owner changes, so the drawer keeps its sessions across summary updates.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const shellScope = useMemo(() => (shellKey === undefined ? undefined : managerShellScope(manager)), [shellKey])
   const [dock, setDock] = useState(() => readManagerView(id).dock)
   const dockRef = useRef(dock)
   // Merges into the stored record, as `selectTab` does, so the tab and the dock never clobber each other.
@@ -696,7 +697,7 @@ function ManagerChat({ manager }: { manager: ManagerSummary }) {
   }, [updateDock])
   // The bare ` key, guarded as the task workspace's drawer shortcut is (task-workspace.tsx).
   useEffect(() => {
-    if (shellProject === undefined) return
+    if (shellKey === undefined) return
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== '`') return
       if (event.metaKey || event.ctrlKey || event.altKey || event.repeat || event.defaultPrevented) return
@@ -707,7 +708,7 @@ function ManagerChat({ manager }: { manager: ManagerSummary }) {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [shellProject, toggleDock])
+  }, [shellKey, toggleDock])
 
   // What a card can ask of the chat: the gear, opened on the account picker.
   const confirmActivity = activity.confirmActivity
@@ -850,13 +851,13 @@ function ManagerChat({ manager }: { manager: ManagerSummary }) {
             </TabsList>
           </Tabs>
         ) : null}
-        {shellProject !== undefined ? (
+        {shellKey !== undefined ? (
           <Button
             variant="ghost"
             size="icon-sm"
-            aria-label="Project shell"
+            aria-label={manager.workspace ? 'Workspace shell' : 'Project shell'}
             aria-pressed={dock.open}
-            title="Project shell (`)"
+            title={manager.workspace ? 'Workspace shell (`)' : 'Project shell (`)'}
             data-slot="manager-shell-toggle"
             onClick={toggleDock}
           >

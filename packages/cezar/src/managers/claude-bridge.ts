@@ -148,8 +148,8 @@ export function sessionStart(context: string, notice?: string) {
 /** SessionStart in the home: this session becomes the manager, or learns why it is not (rules 4 and 5b). */
 async function adopt(input: z.infer<typeof toolHook>, options: { pid?: () => number | undefined }): Promise<number> {
   const project = await terminalProject(input.cwd ?? process.cwd()).catch(() => undefined);
-  // A subfolder, a task worktree or another folder: nothing to do.
-  if (!project?.project) return 0;
+  // A subfolder, a task worktree or another folder: nothing to do. The Workspace folder is a home too.
+  if (!project) return 0;
   const name = project.manager.name;
   if (!await runningCockpit()) {
     const notice = `Cezar isn't running, so this session is not the ${name} manager. Start Cezar and relaunch.`;

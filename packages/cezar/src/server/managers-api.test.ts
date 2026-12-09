@@ -184,6 +184,37 @@ describe('the managers routes', () => {
     expect(events.filter((event) => event === 'manager-change').length).toBeGreaterThanOrEqual(3);
   });
 
+  describe('the Workspace manager', () => {
+    beforeEach(() => { process.env.CEZ_WORKSPACE_DIR = join(home, 'workspace'); });
+    afterEach(() => { delete process.env.CEZ_WORKSPACE_DIR; });
+
+    it('delete and projects patch are refused', async () => {
+      const id = (await engine.ensureWorkspaceManager())!;
+      const deleted = await request(`${BASE}/${id}`, { method: 'DELETE' });
+      expect(deleted.status).toBe(409);
+      expect(await deleted.json()).toEqual({ error: "The Workspace manager can't be deleted." });
+      const patched = await request(`${BASE}/${id}`, { method: 'PATCH', body: { projects: ['default'] } });
+      expect(patched.status).toBe(409);
+      expect(await patched.json()).toEqual({ error: 'The Workspace manager always covers all projects.' });
+      expect(await (await request(`${BASE}/${id}`)).json()).toMatchObject({ name: 'Workspace', projects: 'all', workspace: true });
+    });
+
+    it('records route returns plan files from the workspace home; a deleted folder shows them gone', async () => {
+      const id = (await engine.ensureWorkspaceManager())!;
+      const records = join(home, 'managers', id, 'records');
+      mkdirSync(join(records, 'plans'), { recursive: true });
+      writeFileSync(join(records, 'plans', 'onboard.md'),
+        '# Onboard the shop\nStatus: approved\n\n## Approval\nClient said go.\n\n## Goal and success\nThe shop has a manager.\n\n## Steps\n- [ ] add: Add the project\n');
+      const read = async () => (await (await request(`${BASE}/${id}/records`)).json()) as { projects: unknown[]; home?: { plans: unknown[]; notes: unknown[] } };
+      expect((await read()).home).toMatchObject({ plans: [{ id: 'onboard', file: 'plans/onboard.md', managerId: id, objective: 'Onboard the shop' }], notes: [] });
+      rmSync(records, { recursive: true, force: true });
+      expect((await read()).home).toEqual({ plans: [], notes: [] });
+      // A project manager's answer has no home.
+      const project = await createManager({ instructions: 'Lead', projects: ['default'] });
+      expect(await (await request(`${BASE}/${project.id}/records`)).json()).not.toHaveProperty('home');
+    });
+  });
+
   it('is workspace-level: no project-scoped spelling', async () => {
     expect((await request('/api/v1/p/default/workspace/managers')).status).toBe(404);
   });

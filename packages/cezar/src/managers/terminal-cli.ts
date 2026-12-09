@@ -24,6 +24,7 @@ import { cockpitQuestionMirror } from './terminal-questions.ts';
 import { managerSkillIndex, managerSkillSources, ownLink, projectManagerSkills, provisionManagerSkills, unlinkManagerSkills } from './manager-skills.ts';
 import { excludeFromGit, unexcludeFromGit } from '../skills-remote.ts';
 import { readPlanMode, modeLine } from './plan-mode.ts';
+import { managerRecordsDir } from './plan-files.ts';
 import { questionCheck, turnEndCheck, type CheckDecision } from './escalation-check.ts';
 import { hookAdapter, type HookReply } from './harness-adapter.ts';
 import { managerRole, type RoleOptions } from './recap.ts';
@@ -66,7 +67,7 @@ export async function terminalProject(cwd: string, mode?: 'rollback') {
 }
 
 /** A home that is a registered project; the launch paths below still need one. */
-export type ProjectTerminal = Extract<NonNullable<Awaited<ReturnType<typeof terminalProject>>>, { project: object }>;
+export type ProjectTerminal = NonNullable<Awaited<ReturnType<typeof terminalProject>>>;
 
 /** The harness can isolate its PID namespace. Only the cockpit host can check the launcher's birth time. */
 export async function terminalToolEnvironment(root: string, env: NodeJS.ProcessEnv, generation?: string) {
@@ -173,16 +174,19 @@ export function terminalRole(project: ProjectTerminal, toolPath: string) {
   return `${managerRole(project.manager, project.config.projects, role)}\n\n${context}`;
 }
 
-/** The terminal session's part of the role: its tool, skills and global instructions, then its plan and records lines. */
+/** The terminal session's part of the role: its tool, skills and global instructions, then its plan and records lines.
+ *  The Workspace manager keeps its plan and note files in its own records folder, which holds no project's records. */
 export function terminalSession(project: ProjectTerminal, toolPath: string): { role: RoleOptions; context: string } {
   const role = { terminalTool: shellQuote(toolPath), globalInstructions: project.config.systemPrompt, skillIndex: managerSkillIndex(projectManagerSkills(project.root)) };
-  const dataDir = join(project.root, '.ai', 'cezar');
+  const dataDir = homeRecordsDir(project);
   const mode = readPlanMode(dataDir, project.manager.id);
   const filed = mode.approved.filter((id) => !mode.jsonOnly.includes(id));
-  const session = ['The project charter is .ai/project.md.', modeLine(mode),
+  const shown = project.project ? '.ai/cezar' : dataDir;
+  const session = [...(project.project ? ['The project charter is .ai/project.md.'] : []), modeLine(mode),
     ...filed.map((id) => `Plan \`${id}\` is at ${join(dataDir, 'plans', `${id}.md`)}.`),
-    ...(mode.jsonOnly.length ? [`Plans ${mode.jsonOnly.map((id) => `\`${id}\``).join(', ')} have no file yet. Write each one to .ai/cezar/plans/<plan-id>.md.`] : []),
-    ...mode.problems.map((problem) => `Fix .ai/cezar/${problem.file}: ${problem.error}.`)].join('\n');
+    ...(mode.jsonOnly.length ? [`Plans ${mode.jsonOnly.map((id) => `\`${id}\``).join(', ')} have no file yet. Write each one to ${shown}/plans/<plan-id>.md.`] : []),
+    ...mode.problems.map((problem) => `Fix ${shown}/${problem.file}: ${problem.error}.`)].join('\n');
+  if (!project.project) return { role, context: session };
   // File-backed records are read from their files; only JSON-only ones need the brief.
   const records = new ProjectManagerRecords(dataDir).list(project.manager.id);
   const pointers = managerRecordPointers(project.project.id, {
@@ -192,6 +196,12 @@ export function terminalSession(project: ProjectTerminal, toolPath: string): { r
   const brief = `To recover the commitments below, use records --project ${shellQuote(project.project.id)} --brief.`;
   const { included, omitted } = boundedManagerRecords(pointers);
   return { role, context: [session, brief, ...included, ...(omitted ? [`${omitted} more records in the project brief.`] : [])].join('\n') };
+}
+
+/** The data dir holding the home's plan and note files. */
+function homeRecordsDir(project: { root: string; manager: { id: string; workspace?: boolean } }): string {
+  const projectDir = join(project.root, '.ai', 'cezar');
+  return managerRecordsDir(project.manager, projectDir) ?? projectDir;
 }
 
 export async function writeTerminalTool(project: ProjectTerminal, generation: string) {
@@ -249,10 +259,10 @@ type HookCheck = { kind: 'question'; turnKey: string } | { kind: 'turnEnd'; turn
 
 /** The question or turn-end check for a manager terminal, from local files. Every harness shares one budget per turn.
  *  Inside the cockpit, `syncPlans` is the engine's sync, which also stops a file-withdrawn plan's workers. */
-export async function managerHookCheck(project: { root: string; dir: string; manager: { id: string } }, check: HookCheck,
+export async function managerHookCheck(project: { root: string; dir: string; manager: { id: string; workspace?: boolean } }, check: HookCheck,
   syncPlans?: () => Promise<unknown>): Promise<CheckDecision> {
   try {
-    const dataDir = join(project.root, '.ai', 'cezar');
+    const dataDir = homeRecordsDir(project);
     await (syncPlans ?? (() => new ProjectManagerRecords(dataDir).syncFiles()))().catch(() => undefined);
     const input = { dataDir, managerId: project.manager.id, stateDir: join(project.dir, 'terminal', 'escalation'), turnKey: check.turnKey };
     return check.kind === 'question' ? questionCheck(input) : turnEndCheck({ ...input, lastMessage: check.lastMessage, continued: check.continued });
@@ -426,7 +436,10 @@ ${bare('claude')}`);
 
 export async function openCodexManager(project: ProjectTerminal,
   args: string[], prior: ReturnType<typeof terminalOwner>, env: NodeJS.ProcessEnv, onLost: () => void) {
-  if (prior && (!prior.recovery || prior.root !== project.root || prior.projectId !== project.project.id
+  // A Codex manager's terminal lease names its main project; the Workspace manager has none.
+  if (!project.project) throw new Error('The Workspace manager has no project terminal.');
+  const projectId = project.project.id;
+  if (prior && (!prior.recovery || prior.root !== project.root || prior.projectId !== projectId
     || !terminalRecoveryArgs(prior.recovery.args))) throw new Error('The saved Codex manager or account has changed.');
   const supplied = prior?.recovery?.args ?? args;
   const parsed = terminalRecoveryArgs(supplied);
@@ -445,7 +458,7 @@ export async function openCodexManager(project: ProjectTerminal,
     if (prior && socket !== prior.socket) throw new Error('The saved Codex manager or account has changed.');
     return socket;
   };
-  const claim = claimTerminalOwner(project.dir, project.project.id, project.root, resolveSocket, onLost,
+  const claim = claimTerminalOwner(project.dir, projectId, project.root, resolveSocket, onLost,
     savedArgs && { args: savedArgs, resume, policy: prior?.recovery?.policy }, prior?.generation);
   try {
     await writeCodexToolRule(project.root, await writeTerminalTool(project, claim.generation));

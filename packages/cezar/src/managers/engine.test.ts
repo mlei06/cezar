@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -13,7 +13,7 @@ import type { UiEvent } from '../core/ui-events.ts';
 import { ClaudeCliRunner } from '../core/claude-cli-runner.ts';
 import { fileURLToPath } from 'node:url';
 import { isScratchRoot, ManagerEngine, type AutomationRunReport, type ManagerEngineDeps } from './engine.ts';
-import { managerSystemPrompt } from './prompts.ts';
+import { managerSystemPrompt, workspaceManagerGoal } from './prompts.ts';
 import { type ManagerProjectSource } from './snapshot.ts';
 import type { RunRecord } from '../runs/store.ts';
 import { ManagerStore } from './store.ts';
@@ -1616,6 +1616,57 @@ describe('ManagerEngine', () => {
       expect(recap?.heldIds).toHaveLength(1);
       expect(store.state(id).held).toHaveLength(1);
       expect(await engine.recapFor('missing', { resumed: false })).toBeUndefined();
+    });
+  });
+
+  describe('the Workspace manager', () => {
+    beforeEach(() => { process.env.CEZ_WORKSPACE_DIR = join(home, 'workspace'); });
+    afterEach(() => { delete process.env.CEZ_WORKSPACE_DIR; });
+
+    it('ensureWorkspaceManager creates once with the defaults, recreates when missing, respects the opt-out', async () => {
+      const engine = makeEngine();
+      const id = await engine.ensureWorkspaceManager();
+      expect(id).toBeDefined();
+      expect(store.get(id!)).toMatchObject({
+        name: 'Workspace', projects: 'all', autonomous: true, cronMinutes: 15, followUp: true, workspace: true, instructions: workspaceManagerGoal(),
+      });
+      // Its folder is made on demand and gets the folder hooks; it is not a repository.
+      expect(readFileSync(join(home, 'workspace', '.claude', 'settings.local.json'), 'utf8')).toContain('manager hook claude adopt');
+      expect(existsSync(join(home, 'workspace', '.git'))).toBe(false);
+      expect(await engine.ensureWorkspaceManager()).toBeUndefined();
+      expect(store.list().filter((manager) => manager.workspace).map((manager) => manager.id)).toEqual([id]);
+      // Unlike a project's manager, a missing one comes back.
+      store.mutate((managers) => managers.filter((manager) => manager.id !== id));
+      const again = await engine.ensureWorkspaceManager();
+      expect(again).toBeDefined();
+      expect(store.workspaceManager()?.id).toBe(again);
+
+      store.mutate(() => []);
+      makeEngine().start();
+      makeEngine({ workspaceManager: false }).start();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(store.list()).toEqual([]);
+      makeEngine({ workspaceManager: true }).start();
+      await vi.waitFor(() => expect(store.workspaceManager()).toMatchObject({ name: 'Workspace', workspace: true }));
+    });
+
+    it('delete and projects patch are refused', async () => {
+      const engine = makeEngine();
+      const id = (await engine.ensureWorkspaceManager())!;
+      expect(await engine.remove(id)).toEqual({ error: "The Workspace manager can't be deleted.", status: 409 });
+      expect(await engine.update(id, { projects: ['alpha'] })).toEqual({ error: 'The Workspace manager always covers all projects.', status: 409 });
+      expect(store.get(id)).toMatchObject({ projects: 'all', workspace: true });
+      // Everything else, and a form that sends `all` again, still saves.
+      expect(await engine.update(id, { projects: 'all', cronMinutes: 30 })).toMatchObject({ cronMinutes: 30 });
+    });
+
+    it('keeps its plans and notes in its own records folder and names that folder in the recap', async () => {
+      const engine = makeEngine();
+      const id = (await engine.ensureWorkspaceManager())!;
+      const recap = await engine.recapFor(id, { resumed: false });
+      const records = join(home, 'managers', id, 'records');
+      expect(recap?.text).toContain(`Plan files are in ${join(records, 'plans')} and note files in ${join(records, 'notes')}.`);
+      expect(recap?.text).toContain(`Keep each plan in ${records}/plans/<plan-id>.md`);
     });
   });
 

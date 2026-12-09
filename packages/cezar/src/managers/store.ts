@@ -324,6 +324,11 @@ export class ManagerStore {
     return this.list().find((manager) => manager.id === id);
   }
 
+  /** The Workspace manager; of legacy duplicates, the oldest. */
+  workspaceManager(): Manager | undefined {
+    return this.list().filter((manager) => manager.workspace).sort((a, b) => a.createdAt.localeCompare(b.createdAt))[0];
+  }
+
   /** Read-modify-write in one tick, atomic rename. A corrupt file is kept aside, never overwritten. */
   mutate(change: (managers: Manager[]) => Manager[]): Manager[] {
     const { file, rows, corrupt } = this.readRows();

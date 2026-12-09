@@ -113,6 +113,7 @@ export class OpenCodeScreens {
   async open(project: ProjectTerminal, env: Record<string, string>, onLost: () => void, expectedSession?: string, onTurn?: () => void) {
     const generation = randomUUID();
     const { root, manager } = project;
+    if (!project.project) throw new Error('The Workspace manager has no project terminal.');
     const projectId = project.project.id;
     const profile = manager.agentProfile;
     const locked = agentModelsLocked(root);

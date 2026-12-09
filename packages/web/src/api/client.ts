@@ -2209,6 +2209,21 @@ export function managerNativeTerminalIo(id: string, sessionId: string) {
   }
 }
 
+/** The Workspace manager's docked shell in its home; read, write and resize share the native-terminal routes. */
+const managerShell = cez.api.v1.workspace.managers[':id'].shell
+
+export async function getManagerShell(id: string): Promise<TerminalState> {
+  return unwrap(await managerShell.$get({ param: { id } }), '/workspace/managers/shell')
+}
+
+export async function createManagerShell(id: string, body: TerminalCreateInput): Promise<TerminalSession> {
+  return unwrap(await managerShell.$post({ param: { id }, json: body }), '/workspace/managers/shell')
+}
+
+export async function stopManagerShell(id: string, sessionId: string): Promise<void> {
+  await unwrap(await managerShell[':sessionId'].$delete({ param: { id, sessionId } }), '/workspace/managers/shell')
+}
+
 const operatorTerminal = cez.api.v1.workspace.operator.terminal
 
 export async function getOperatorTerminal(): Promise<TerminalState> {

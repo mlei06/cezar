@@ -6,7 +6,7 @@ import { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readF
 import { join, resolve, sep } from 'node:path';
 import { tmpdir } from 'node:os';
 import { eligibleTerminalOwner, nativeNoteRequest, requestsNoteAcknowledgement, scopedTerminalOwner, syncTerminalDelivery } from './terminal-delivery.ts';
-import { homeConflict, mainProjectId, managerHome, type ManagerHome } from './home.ts';
+import { ensureWorkspaceDir, homeConflict, mainProjectId, managerHome, type ManagerHome } from './home.ts';
 import { sessionRecap, type RoleOptions } from './recap.ts';
 import type { ClaudeAdoptRequest, ClaudeBridgeRequest, ClaudeQuestionPort, ClaudeScreen, ClaudeSessionLocation } from './claude-screen.ts';
 import { terminalSession, type ProjectTerminal } from './terminal-cli.ts';
@@ -136,7 +136,8 @@ import { activeTaskRequestId } from '../runs/task-asks.ts';
 import { ManagerRecordError, ProjectManagerRecords, planStepOf } from './records.ts';
 import { discoverSteeringSkills } from '../skills.ts';
 import type { ManagerPlan, ManagerRecordCommand } from '@open-mercato/cezar-contract';
-import { attentionLine, heldWakePrompt, turnMarker } from './prompts.ts';
+import { attentionLine, heldWakePrompt, turnMarker, workspaceManagerGoal } from './prompts.ts';
+import { managerRecordsDir } from './plan-files.ts';
 import { claudeAutoMemory, memoryBytes, readMemory, removeMemoryEntry, setMemoryEntry, writeMemory, type MemoryFile } from './memory.ts';
 import { buildSnapshot, findRun, gateAttention, openTaskAskId, prTie, taskDetailRows, taskBudgetEvents, taskEventOf, type ManagerGithubFacts, type ManagerProjectSource, type TaskEvent } from './snapshot.ts';
 import {
@@ -221,6 +222,8 @@ export interface ManagerEngineDeps {
   autonomousDefault?: boolean;
   /** Every registered project with no manager of its own gets one, once (a deleted one stays gone). */
   autoProjectManagers?: boolean;
+  /** The Workspace manager always exists: created on start, recreated when missing. Absent = off. */
+  workspaceManager?: boolean;
   /** A manager was deactivated or reactivated: the Questions count leaves its cards out while inactive. */
   onActivityChange?: (managerId: string) => void;
   /** "Restart when idle": a session mid-turn blocks it, and while it is pending nothing is delivered. */
@@ -231,6 +234,10 @@ export interface ManagerEngineDeps {
    *  `external` for one in the owner's own terminal, which it cannot close; `start` opens one through **Start**. */
   managerSession?: { close: (id: string) => Promise<'closed' | 'external'>; start: (id: string) => Promise<{ opened: true } | { opened: false; reason: string }> };
 }
+
+/** Fixed copy (spec 2026-12-08-terminal-only-managers, rule 9). */
+export const WORKSPACE_UNDELETABLE = "The Workspace manager can't be deleted.";
+export const WORKSPACE_ALL_PROJECTS = 'The Workspace manager always covers all projects.';
 
 /** What `check`, a connector probe and the chat routes answer for a deactivated manager (spec 2026-11-19-manager-deactivate). */
 export const MANAGER_INACTIVE = 'manager inactive';
@@ -618,6 +625,7 @@ export class ManagerEngine {
       this.recoveryTimer.unref?.();
     }
     this.reschedule();
+    if (this.deps.workspaceManager) void this.ensureWorkspaceManager();
     if (this.deps.autoProjectManagers) {
       void this.ensureProjectManagers();
       // Projects added by another process (`cezar projects add`) are picked up within minutes.
@@ -668,6 +676,40 @@ export class ManagerEngine {
       this.ensuring = undefined;
     });
     return this.ensuring;
+  }
+
+  private ensuringWorkspace: Promise<string | undefined> | undefined;
+
+  /**
+   * The Workspace manager (spec 2026-12-08-terminal-only-managers, rule 9): one, always. Unlike a project's manager it
+   * comes back when it is missing. Its folder is made on demand and gets the folder hooks. Returns the id it created.
+   */
+  ensureWorkspaceManager(): Promise<string | undefined> {
+    if (this.disposed) return Promise.resolve(undefined);
+    // Every cockpit shares the manager store and may start together.
+    this.ensuringWorkspace ??= withLifecycleFileLock(join(managersDir(), 'workspace-manager.lock'), async () => {
+      if (this.disposed) return undefined;
+      const existing = this.deps.store.workspaceManager();
+      await ensureWorkspaceDir();
+      if (existing) {
+        await this.moveFolderHooks(existing.id, undefined, await this.homeOf(existing));
+        return undefined;
+      }
+      const result = await this.create({
+        name: 'Workspace', instructions: workspaceManagerGoal(), projects: 'all', autonomous: true, cronMinutes: 15, workspace: true,
+      });
+      if ('error' in result) {
+        console.warn(`[cezar] Workspace manager: ${result.error}`);
+        return undefined;
+      }
+      return result.id;
+    }, { wait: false }).catch((error: unknown) => {
+      if (error instanceof LifecycleConflictError) return undefined;
+      throw error;
+    }).finally(() => {
+      this.ensuringWorkspace = undefined;
+    });
+    return this.ensuringWorkspace;
   }
 
   private async ensureProjectManagersNow(): Promise<string[]> {
@@ -1406,7 +1448,8 @@ export class ManagerEngine {
     return undefined;
   }
 
-  async create(input: CreateManagerInput, ctx: ManagerTelemetryContext = {}): Promise<ManagerSummary | ManagerRefusal> {
+  /** `workspace` is only for `ensureWorkspaceManager`: no route can set it. */
+  async create(input: CreateManagerInput & { workspace?: true }, ctx: ManagerTelemetryContext = {}): Promise<ManagerSummary | ManagerRefusal> {
     const issue = await this.accountIssue(input.runner, input.agentProfile) ?? await this.taskAccountsIssue(input.taskAgents)
       ?? await this.backupsIssue(input.runner, input.agentProfile, input.backups)
       ?? await this.homeConflictRefusal('', input.projects);
@@ -1437,6 +1480,7 @@ export class ManagerEngine {
       ...(input.connectors !== undefined ? { connectors: input.connectors } : {}),
       ...((input.autonomous ?? this.deps.autonomousDefault === true) ? { autonomous: true } : {}),
       ...(input.cancelAnyTask !== undefined ? { cancelAnyTask: input.cancelAnyTask } : {}),
+      ...(input.workspace ? { workspace: true, followUp: true } : {}),
       cronMinutes: input.cronMinutes ?? MANAGER_DEFAULT_CRON_MINUTES,
       jobs: [],
       createdAt: at,
@@ -1455,6 +1499,9 @@ export class ManagerEngine {
   async update(id: string, input: UpdateManagerInput, ctx: ManagerTelemetryContext = {}): Promise<ManagerSummary | ManagerRefusal> {
     const current = this.deps.store.get(id);
     if (!current) return { error: 'manager not found', status: 404 };
+    if (current.workspace && ((input.projects !== undefined && input.projects !== 'all') || 'workspace' in input)) {
+      return { error: WORKSPACE_ALL_PROJECTS, status: 409 };
+    }
     const activityOnly = Object.keys(input).every(key => key === 'active' || key === 'catchUp');
     if (this.nativeChats.has(id) || (!activityOnly && this.hasNativeChat(id))) {
       return { error: 'Exit the manager terminal before changing settings.', status: 409 };
@@ -1621,9 +1668,11 @@ export class ManagerEngine {
     this.emitChange(id);
   }
 
-  async remove(id: string, ctx: ManagerTelemetryContext = {}): Promise<boolean> {
+  /** False when there is no such manager; the Workspace manager is never removed. */
+  async remove(id: string, ctx: ManagerTelemetryContext = {}): Promise<boolean | ManagerRefusal> {
     const existing = this.deps.store.get(id);
     if (!existing) return false;
+    if (existing.workspace) return { error: WORKSPACE_UNDELETABLE, status: 409 };
     const followup = this.followupTimers.get(id);
     if (followup) clearTimeout(followup);
     this.followupTimers.delete(id);
@@ -2035,7 +2084,7 @@ export class ManagerEngine {
     }));
     const home = managerHome(manager, projects);
     if (!home) return;
-    const data = join(home.root, '.ai', 'cezar');
+    const data = managerRecordsDir(manager, join(home.root, '.ai', 'cezar')) ?? join(home.root, '.ai', 'cezar');
     return sessionRecap(manager, {
       resumed: opts.resumed, held: this.takeHeld(id), messages: this.deps.store.messages(id), projects,
       planPaths: { plans: join(data, 'plans'), notes: join(data, 'notes') }, session: opts.session,
@@ -3295,8 +3344,11 @@ export class ManagerEngine {
     if (projectId !== undefined && !sources.some((source) => source.id === projectId)) {
       return { error: 'project is unavailable to this manager', status: 403 } as const;
     }
-    return { projects: sources.filter((source) => projectId === undefined || source.id === projectId)
-      .map((source) => ({ projectId: source.id, ...this.projectRecords(source).list(id) })) };
+    const projects = sources.filter((source) => projectId === undefined || source.id === projectId)
+      .map((source) => ({ projectId: source.id, ...this.projectRecords(source).list(id) }));
+    // The Workspace manager's own plans and notes live in its records folder, not in a project.
+    const homeDir = projectId === undefined ? managerRecordsDir(manager) : undefined;
+    return { projects, ...(homeDir ? { home: new ProjectManagerRecords(homeDir).list(id) } : {}) };
   }
 
   async changeRecord(id: string, projectId: string, command: ManagerRecordCommand) {

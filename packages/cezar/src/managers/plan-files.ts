@@ -1,11 +1,12 @@
 // Overlay the manager's plan and note files (spec 2026-12-05, section 4) on its JSON records.
 // The file is authoritative for what it shows; the record keeps Cezar-only state.
 import { readdirSync, readFileSync, realpathSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import {
   managerAccessOf, managerNoteSchema, managerPlanSchema,
-  type ManagerNote, type ManagerPlan, type ManagerRecords,
+  type Manager, type ManagerNote, type ManagerPlan, type ManagerRecords,
 } from '@open-mercato/cezar-contract';
+import { managersDir } from '../paths.ts';
 import { readWorkspaceConfigSync } from '../workspace/config.ts';
 import { parseNoteFile, parsePlanFile, type ParsedNoteFile, type ParsedPlanFile } from './plan-file.ts';
 import { ManagerStore } from './store.ts';
@@ -18,6 +19,28 @@ const MISSING = 'the file is missing; its last written record stays until the fi
 /** The project root of a `<root>/.ai/cezar` data dir; other layouts have no plan files. */
 export function planFileRoot(dataDir: string): string | undefined {
   return basename(dataDir) === 'cezar' && basename(dirname(dataDir)) === '.ai' ? dirname(dirname(dataDir)) : undefined;
+}
+
+/** Where a manager's plan and note files live: the Workspace manager's own folder under `~/.cezar/managers/<id>/records`
+ *  (its home is not a project), any other manager's project data dir. */
+export function managerRecordsDir(manager: Pick<Manager, 'id' | 'workspace'>, projectDataDir?: string): string | undefined {
+  return manager.workspace ? join(managersDir(), manager.id, 'records') : projectDataDir;
+}
+
+/** The Workspace manager whose records dir `dataDir` is. */
+function workspaceRecordsOwner(dataDir: string): string | undefined {
+  const dir = resolve(dataDir);
+  if (basename(dir) !== 'records' || dirname(dirname(dir)) !== resolve(managersDir())) return;
+  const id = basename(dirname(dir));
+  return new ManagerStore(() => {}).get(id)?.workspace ? id : undefined;
+}
+
+/** The manager whose plan and note files `dataDir` holds: the Workspace manager for its records dir, else the project's. */
+export function planFileOwner(dataDir: string): string | undefined {
+  const workspace = workspaceRecordsOwner(dataDir);
+  if (workspace) return workspace;
+  const root = planFileRoot(dataDir);
+  return root ? resolvePlanFileOwner(root) : undefined;
 }
 
 /** `scopedTerminalOwner`'s eligibility rule without the live-owner check, read synchronously. */

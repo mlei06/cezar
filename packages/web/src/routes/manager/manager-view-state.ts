@@ -7,7 +7,9 @@
  */
 import type { ManagerSummary } from '@open-mercato/cezar-api-client'
 
+import { createManagerShell, getManagerShell, managerNativeTerminalIo, stopManagerShell } from '@/api/client'
 import { clampDrawerHeight, DEFAULT_DRAWER_HEIGHT } from '../task-workspace/drawer-state'
+import { projectTerminalScope, type TerminalScope } from '../task-workspace/terminal-scope'
 
 export type ManagerTab = 'chat' | 'terminal'
 
@@ -88,4 +90,29 @@ export function managerShellProjectId(
   if (!Array.isArray(manager.projects)) return undefined
   const first = manager.projects[0]
   return first !== undefined && manager.connectedProjectIds.includes(first) ? first : undefined
+}
+
+/**
+ * The shell a manager docks, in its home: the Workspace manager's own folder through its manager-scoped
+ * shell route, any other manager's main project through the project terminal. Undefined when there is none.
+ */
+export function managerShellScope(
+  manager: Pick<ManagerSummary, 'id' | 'projects' | 'connectedProjectIds' | 'workspace'>,
+): TerminalScope | undefined {
+  if (manager.workspace) {
+    const { id } = manager
+    return {
+      key: `manager-shell:${id}`,
+      runId: null,
+      state: () => getManagerShell(id),
+      create: (body) => createManagerShell(id, body),
+      stop: (sessionId) => stopManagerShell(id, sessionId),
+      write: (sessionId, data) => managerNativeTerminalIo(id, sessionId).write(data),
+      io: (sessionId) => managerNativeTerminalIo(id, sessionId),
+      // The workspace folder is no project: it has no scripts to offer.
+      commands: async () => ({ commands: [] }),
+    }
+  }
+  const projectId = managerShellProjectId(manager)
+  return projectId === undefined ? undefined : projectTerminalScope(projectId)
 }

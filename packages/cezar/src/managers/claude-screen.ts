@@ -131,7 +131,7 @@ export class ClaudeScreen {
     if (where === 'cockpit') this.startToken = randomBytes(24).toString('hex');
     this.account = profileEnv.CLAUDE_CONFIG_DIR || process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude');
     this.binding = 'claude:' + createHash('sha256').update(JSON.stringify([
-      project.project.id, project.root, project.manager.agentProfile ?? '',
+      project.project?.id ?? '', project.root, project.manager.agentProfile ?? '',
       this.account,
     ])).digest('hex') + ':';
     this.wake = new ClaudeWakeInbox(project.manager.id, this.deliveryGeneration);
@@ -265,13 +265,16 @@ export class ClaudeScreen {
 
   private saveSession(session: string) {
     atomicWriteJsonSync(this.checkpoint, { binding: this.binding, session, resumable: this.resumable, generation: this.deliveryGeneration,
-      root: this.project.root, projectId: this.project.project.id, profile: this.project.manager.agentProfile });
+      root: this.project.root, projectId: this.project.project?.id ?? '', profile: this.project.manager.agentProfile });
   }
 
+  /** Still this manager's session: the same home (its main project, or the Workspace folder), agent and account. */
   matches(manager?: Manager) {
+    const projectId = this.project.project?.id;
     return !this.stopped && !existsSync(terminalOptOutFile(this.project.root)) && !!manager && !manager.inactive && !!manager.autonomous
-      && mainProjectId(manager) === this.project.project.id
-      && manager.runner === this.runner && manager.agentProfile === this.project.manager.agentProfile && managerAccessOf(manager, this.project.project.id) === 'write';
+      && mainProjectId(manager) === projectId && !!manager.workspace === !!this.project.manager.workspace
+      && manager.runner === this.runner && manager.agentProfile === this.project.manager.agentProfile
+      && (projectId === undefined || managerAccessOf(manager, projectId) === 'write');
   }
 
   async close() {
@@ -308,7 +311,7 @@ export class ClaudeScreen {
     }).catch(() => undefined);
     if (!inventory) return undefined;
     const registered = await terminalProject(this.project.root);
-    if (registered?.manager.id !== this.project.manager.id || registered.project?.id !== this.project.project.id) return false;
+    if (registered?.manager.id !== this.project.manager.id || registered.project?.id !== this.project.project?.id) return false;
     if (!this.switching && (registered.manager.runner ?? (await loadConfig(this.project.root)).defaultRunner) !== 'claude') return false;
     // Claude also lists background agents that have no terminal PID.
     const identity = z.object({ kind: z.literal('interactive'), pid: z.literal(pid) });

@@ -517,6 +517,39 @@ describe('the workspace terminal routes', () => {
     } finally { ptys[0]?.exit(); await engine.shutdown(); vi.unstubAllEnvs(); }
   });
 
+  it('shell route opens in the home; refused for project managers', async () => {
+    vi.stubEnv('CEZ_HOME', join(repoRoot, 'home'));
+    vi.stubEnv('CEZ_WORKSPACE_DIR', join(repoRoot, 'workspace'));
+    let engine!: ManagerEngine;
+    try {
+      const app = makeApp({ onManagerEngine: (created) => { engine = created; } });
+      const id = (await engine.ensureWorkspaceManager())!;
+      const path = `/api/v1/workspace/managers/${id}/shell`;
+      expect(await (await apiRequest(app, path)).json()).toMatchObject({ available: true, sessions: [] });
+      const opened = await apiRequest(app, path, { method: 'POST', body: JSON.stringify({}), headers: { 'content-type': 'application/json' } });
+      expect(opened.status).toBe(201);
+      const { id: sessionId } = await opened.json() as { id: string };
+      expect(spawned[0]?.cwd).toBe(join(repoRoot, 'workspace'));
+      expect((await (await apiRequest(app, path)).json() as { sessions: Array<{ id: string }> }).sessions.map((session) => session.id)).toEqual([sessionId]);
+      // Its output, input and resize go through the manager's terminal session routes.
+      ptys[0]?.emit('shell output');
+      const native = `/api/v1/workspace/managers/${id}/native-terminal/${sessionId}`;
+      expect(await (await apiRequest(app, `${native}/output`)).json()).toMatchObject({ data: 'shell output' });
+      // The shell is not the manager's session tab.
+      expect((await (await apiRequest(app, `/api/v1/workspace/managers/${id}/native-terminal`)).json() as { sessions: unknown[] }).sessions).toEqual([]);
+      expect(await (await apiRequest(app, `${path}/${sessionId}`, { method: 'DELETE' })).json()).toEqual({ stopped: true });
+      expect(ptys[0]?.killed).toBeGreaterThan(0);
+
+      const project = await engine.create({ instructions: 'Lead', projects: 'all', autonomous: true, cronMinutes: 0 });
+      if ('error' in project) throw project;
+      const refused = await apiRequest(app, `/api/v1/workspace/managers/${project.id}/shell`, { method: 'POST', body: JSON.stringify({}), headers: { 'content-type': 'application/json' } });
+      expect(refused.status).toBe(409);
+      expect(await refused.json()).toEqual({ error: "Only the Workspace manager has a shell here. Open a project manager's shell from its project." });
+      expect((await apiRequest(app, `/api/v1/workspace/managers/missing/shell`)).status).toBe(404);
+      expect(spawned).toHaveLength(1);
+    } finally { ptys[0]?.exit(); await engine?.shutdown(); vi.unstubAllEnvs(); }
+  });
+
   it('opens the saved manager chat in its own terminal and releases it on native exit', async () => {
     vi.stubEnv('CEZ_HOME', join(repoRoot, 'home'));
     try {
@@ -626,6 +659,23 @@ describe('the workspace terminal routes', () => {
       await once(first, 'exit');
       expect((await start(two, second.pid!)).context).toContain('You are "Manager"');
       expect(engine.sessionLocation(manager.id)).toEqual({ where: 'external', pid: second.pid });
+    });
+
+    it('a plain claude in workspaceDir adopts the Workspace manager', async () => {
+      const workspace = join(repoRoot, 'workspace');
+      vi.stubEnv('CEZ_WORKSPACE_DIR', workspace);
+      const { engine } = await cockpit();
+      const id = (await engine.ensureWorkspaceManager())!;
+      expect(readFileSync(join(workspace, '.claude', 'settings.local.json'), 'utf8')).toContain('manager hook claude adopt');
+      const claude = live();
+      const session = randomUUID();
+      writeFileSync(join(account, 'endpoints.json'), JSON.stringify([{ kind: 'interactive', pid: claude.pid, sessionId: session, cwd: workspace }]));
+      const { context } = await hook('adopt', { session_id: session, cwd: workspace, source: 'startup' }, claude.pid!);
+      expect(context).toContain('You are "Workspace", the Workspace manager.');
+      expect(context).toContain(`Plan files are in ${join(new ManagerStore().dir(id), 'records', 'plans')}`);
+      expect(engine.sessionLocation(id)).toEqual({ where: 'external', pid: claude.pid });
+      // Another folder is not the Workspace manager's home.
+      expect(await hook('adopt', { session_id: randomUUID(), cwd: join(workspace, '..'), source: 'startup' }, claude.pid!)).toEqual({ code: 0, context: undefined });
     });
 
     it('a claude session in a codex manager\'s home becomes its agent, and drops a model it cannot run', async () => {

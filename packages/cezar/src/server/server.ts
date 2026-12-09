@@ -85,7 +85,7 @@ import { OpenCodeScreens } from '../managers/opencode-screens.ts';
 import { eligibleTerminalOwner } from '../managers/terminal-delivery.ts';
 import { readColdRuns, type ManagerProjectSource } from '../managers/snapshot.ts';
 import { ManagerStore } from '../managers/store.ts';
-import { mainProjectId, managerHome } from '../managers/home.ts';
+import { ensureWorkspaceDir, mainProjectId, managerHome } from '../managers/home.ts';
 import { watchAutomationReports } from '../managers/automation-reports.ts';
 import { watchTaskReports } from '../managers/task-reports.ts';
 import { createManagerQuestionProvider, openAsk } from '../managers/questions.ts';
@@ -10256,6 +10256,8 @@ export function createAppParts(deps: ServerDeps) {
     // Every manager acts like the user's own agent, and every project gets one (opt out with 0).
     autonomousDefault: process.env.CEZ_MANAGER_AUTONOMOUS_DEFAULT !== '0',
     autoProjectManagers: process.env.CEZ_AUTO_PROJECT_MANAGERS !== '0',
+    // One manager over every project, in ~/cezar/workspace (opt out with 0). A one-project cockpit has nothing to oversee.
+    workspaceManager: process.env.CEZ_WORKSPACE_MANAGER !== '0' && !capabilities().singleProject,
     secrets: secretStore,
     emit: (event, data) => workspaceEvents.emit(event, data),
     projects: workspaceProjectSources,
@@ -10569,9 +10571,20 @@ export function createAppParts(deps: ServerDeps) {
   }
 
   function managerTerminalOwner(id: string) { return `manager-native:${id}`; }
+  /** The Workspace manager's docked shell in its home: a plain shell, never the manager's session. */
+  function managerShellOwner(id: string) { return `manager-shell:${id}`; }
   const managerTerminalParams = managerIdParamSchema.extend({ sessionId: projectTerminalSessionParamsSchema.shape.sessionId });
-  const managerTerminalFor = (id: string, sessionId: string) =>
-    terminalSessions.get(sessionId)?.runId === managerTerminalOwner(id);
+  /** Its session tab or its shell: both are read, written and resized through the manager's terminal routes. */
+  const managerTerminalFor = (id: string, sessionId: string) => {
+    const owner = terminalSessions.get(sessionId)?.runId;
+    return owner === managerTerminalOwner(id) || owner === managerShellOwner(id);
+  };
+  /** A project manager's shell is its project's terminal; only the Workspace manager, whose home is no project, has one here. */
+  const workspaceShellRefusal = (id: string) => {
+    const manager = managerStore.get(id);
+    if (!manager) return { error: MANAGER_NOT_FOUND.error, status: 404 as const };
+    if (!manager.workspace) return { error: 'Only the Workspace manager has a shell here. Open a project manager\'s shell from its project.', status: 409 as const };
+  };
   const screenTerminals = new Map<string, string>();
   async function screenProject(id: string) {
     const manager = managerStore.get(id);
@@ -10609,7 +10622,8 @@ export function createAppParts(deps: ServerDeps) {
     const { terminalProject, terminalOptOutFile } = await import('../managers/terminal-cli.ts');
     releaseEndedCodex(id);
     const project = await terminalProject(input.cwd).catch(() => undefined);
-    if (!project?.project || project.manager.id !== id || project.root !== input.cwd || existsSync(terminalOptOutFile(project.root))) return {};
+    // The Workspace manager's home is no project; every other home is its main project.
+    if (!project || project.manager.id !== id || project.root !== input.cwd || existsSync(terminalOptOutFile(project.root))) return {};
     const manager = project.manager;
     let screen = await liveClaudeScreen(id);
     let created: ClaudeScreen | undefined;
@@ -11126,6 +11140,34 @@ export function createAppParts(deps: ServerDeps) {
         const { cols, rows } = c.req.valid('json');
         return c.json({ resized: terminalSessions.resize(sessionId, cols, rows) });
       })
+    // The Workspace manager's docked shell, in its home (~/cezar/workspace). Read, write and resize go through the
+    // native-terminal session routes above; stopping is not policy-gated, as for every shell.
+    .get('/workspace/managers/:id/shell', paramZodValidator(managerIdParamSchema), async (c) => {
+      c.header('Cache-Control', 'no-store');
+      const { id } = c.req.valid('param');
+      const refused = workspaceShellRefusal(id);
+      if (refused) return c.json({ error: refused.error }, refused.status);
+      const refusal = operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
+      if (refusal) return c.json(terminalStateSchema.parse({ available: false, reason: refusal, sessions: [] }));
+      return c.json(await terminalStateFor(managerShellOwner(id)));
+    })
+    .post('/workspace/managers/:id/shell', paramZodValidator(managerIdParamSchema), jsonZodValidator(terminalCreateSchema), async (c) => {
+      const { id } = c.req.valid('param');
+      const refused = workspaceShellRefusal(id);
+      if (refused) return c.json({ error: refused.error }, refused.status);
+      const refusal = operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
+      if (refusal) return c.json({ error: refusal }, 409);
+      const created = await terminalSessions.create({ runId: managerShellOwner(id), cwd: await ensureWorkspaceDir(), ...c.req.valid('json') });
+      if (!created.ok) return c.json({ error: created.reason }, 409);
+      registerTerminalTopic(created.session.id);
+      return c.json(terminalSessionSchema.parse(withTopic(created.session)), 201);
+    })
+    .delete('/workspace/managers/:id/shell/:sessionId', paramZodValidator(managerTerminalParams), (c) => {
+      const { id, sessionId } = c.req.valid('param');
+      if (terminalSessions.get(sessionId)?.runId !== managerShellOwner(id)) return c.json({ error: 'terminal session not found' }, 404);
+      terminalSessions.kill(sessionId);
+      return c.json({ stopped: true });
+    })
     // The manager list also includes its attention counts.
     .get('/workspace/managers', async (c) => {
       const [managers, list] = await Promise.all([managerEngine.list(), attention.list().catch(() => undefined)]);
@@ -11159,7 +11201,9 @@ export function createAppParts(deps: ServerDeps) {
     .delete('/workspace/managers/:id', paramZodValidator(managerIdParamSchema), async (c) => {
       const { id } = c.req.valid('param');
       if (managerEngine.hasNativeChat(id)) return c.json({ error: 'Exit the manager terminal before removing the manager.' }, 409);
-      return (await managerEngine.remove(id, { sid: deviceSid(c.req.header('x-cezar-sid')) })) ? c.json({ ok: true as const }) : c.json(MANAGER_NOT_FOUND, 404);
+      const removed = await managerEngine.remove(id, { sid: deviceSid(c.req.header('x-cezar-sid')) });
+      if (typeof removed === 'object') return c.json({ error: removed.error }, removed.status);
+      return removed ? c.json({ ok: true as const }) : c.json(MANAGER_NOT_FOUND, 404);
     })
     .get('/workspace/managers/:id/messages', paramZodValidator(managerIdParamSchema), queryZodValidator(managerMessagesQuerySchema), (c) => {
       const { id } = c.req.valid('param');
