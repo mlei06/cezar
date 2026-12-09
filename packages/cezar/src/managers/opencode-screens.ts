@@ -248,7 +248,7 @@ export class OpenCodeScreens {
         { ...base, kind: 'assistant', turn: jobName ? 'job' : 'chat', ...(jobName ? { jobName } : {}), streaming: false, commands: [] });
     }
     if (costs.size && current()) store.observeTerminalCosts(id, sessionId, costs);
-    // Each finished input after the last one handled is a turn: the chat message it was, if any, and its last reply.
+    // Each completed input after the last one handled is a turn: the chat message it was, if any, and its last reply.
     // The mark only moves past finished inputs, so a running one is read again next time.
     if (onTurnEnd && current()) {
       const marks = store.state(id).openCodeTurnMarks ?? {};
@@ -257,6 +257,11 @@ export class OpenCodeScreens {
       for (const row of messages.slice(start)) {
         if (row.kind !== 'user') continue;
         if (!row.completed && !row.ended) break;
+        // An interrupted or failed input is over but answered nothing: passed, never reported.
+        if (!row.completed) {
+          mark = row.id;
+          continue;
+        }
         const reply = messages.filter(other => other.kind === 'assistant' && other.replyTo === row.id && other.text?.trim()).at(-1);
         const original = sent.get(row.id);
         onTurnEnd({ turnId: row.id, carried: original ? [original.id] : [], ...(reply ? { replyId: `terminal:${sessionId}:${reply.id}` } : {}) });

@@ -144,6 +144,40 @@ describe('managed OpenCode terminal', () => {
     }
   });
 
+  it('an interrupted input carrying a peer message moves the mark but is not reported, so the message keeps waiting', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'cez-open-ended-'));
+    dirs.push(home);
+    vi.stubEnv('CEZ_HOME', home);
+    try {
+      const store = new ManagerStore();
+      const now = new Date().toISOString();
+      store.mutate(() => [{ id: 'sales', name: 'Sales', instructions: '', avatar: 0, projects: ['sales'],
+        autonomous: true, runner: 'opencode', cronMinutes: 0, jobs: [], createdAt: now, updatedAt: now }]);
+      const generation = randomUUID();
+      store.persistMessage('sales', { id: 'peer-msg', seq: 0, at: now, kind: 'user', text: 'Status?',
+        from: { managerId: 'peer', name: 'Peer', workspace: false, hop: 1 }, terminalDelivery: { status: 'accepted', generation, threadId: 'ses_x' } });
+      store.updateState('sales', (state) => ({ ...state, inbound: [{ messageId: 'peer-msg', from: { managerId: 'peer', name: 'Peer', workspace: false, hop: 1 } }] }));
+      const input = openCodeInputId('peer-msg');
+      const rows = [
+        { id: input, kind: 'user', text: 'Status?', ended: true },
+        { id: 'partial', kind: 'assistant', text: 'Error: the provider failed', replyTo: input },
+      ];
+      const screens = new OpenCodeScreens(store);
+      const terminal = { sessionId: 'ses_x', messages: async () => rows, activity: () => 'idle', foreground: async () => true };
+      (screens as unknown as { screens: Map<string, unknown> }).screens.set('sales', {
+        projectId: 'sales', root: home, generation, retired: [], draining: new Set(), terminal, close: async () => {},
+      });
+      const ended = vi.fn();
+      await screens.sync('sales', (message) => { store.persistMessage('sales', message); }, () => true, Date.now(), ended);
+      expect(ended).not.toHaveBeenCalled();
+      expect(store.state('sales').openCodeTurnMarks).toEqual({ ses_x: input });
+      expect(store.state('sales').inbound).toEqual([expect.objectContaining({ messageId: 'peer-msg' })]);
+      expect(store.message('sales', 'peer-msg')).not.toHaveProperty('answeredBy');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   async function fixture(rows: object[] = []) {
     const dir = await mkdtemp(join(tmpdir(), 'cez-opencode-test-'));
     dirs.push(dir);
