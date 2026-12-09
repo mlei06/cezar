@@ -51,11 +51,18 @@ const waitingLabel: Record<HeldItem['kind'], string> = {
   message: 'client message', followup: 'task update', attention: 'attention', 'manager-message': 'manager message',
 };
 
+/** A held chat message another manager sent is a manager message, not the client's. */
+function labelOf(item: HeldItem, messages: readonly ManagerMessage[]): string {
+  const message = item.kind === 'message' && item.messageId ? messages.find((other) => other.id === item.messageId) : undefined;
+  return message?.kind === 'user' && message.from ? waitingLabel['manager-message'] : waitingLabel[item.kind];
+}
+
 /** The chat lines worth replaying: what the client said and what this manager answered. */
 function history(manager: Manager, messages: readonly ManagerMessage[], waiting: ReadonlySet<string>): string[] {
   return messages
     .flatMap((message) => {
-      if (message.kind === 'user' && !waiting.has(message.id)) return [{ seq: message.seq, line: `client: ${message.text}` }];
+      // Another manager's message carries its own "From the … manager" prefix: it is not the client's.
+      if (message.kind === 'user' && !waiting.has(message.id)) return [{ seq: message.seq, line: message.from ? message.text : `client: ${message.text}` }];
       if (message.kind === 'assistant' && message.text.trim()) return [{ seq: message.seq, line: `${manager.name}: ${message.text}` }];
       return [];
     })
@@ -77,7 +84,7 @@ export function sessionRecap(manager: Manager, opts: {
 }): { text: string; heldIds: string[] } {
   const held = [...opts.held].sort((a, b) => a.at.localeCompare(b.at));
   const waiting = held.length
-    ? ['Waiting for you, oldest first:', ...held.map((item) => `- ${item.at} ${waitingLabel[item.kind]}: ${item.text}`)].join('\n')
+    ? ['Waiting for you, oldest first:', ...held.map((item) => `- ${item.at} ${labelOf(item, opts.messages)}: ${item.text}`)].join('\n')
     : undefined;
   const files = `Plan files are in ${opts.planPaths.plans} and note files in ${opts.planPaths.notes}.`;
   const lines = opts.resumed ? [] : history(manager, opts.messages, new Set(held.flatMap((item) => item.messageId ?? [])));

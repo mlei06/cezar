@@ -36,6 +36,16 @@ function harness(env: Record<string, string> = {}, manager: Record<string, unkno
       }
       if (String(url).endsWith('/task-retry')) return Response.json({ projectId: 'alpha', runId: 'retried' }, { status: 201 });
       if (String(url).endsWith('/workflows')) return Response.json(workflows);
+      if (String(url).endsWith('/say')) return Response.json({ messageId: 'm9', queued: true, note: 'queued until Alpha Lead starts' });
+      if (String(url).includes('/messages-of?')) return Response.json({ hasMore: true, messages: [
+        { messageId: 'u1', at: '2026-12-08T10:00:00.000Z', from: 'Lead', to: 'Alpha Lead', text: 'Status?', reply: false },
+        { messageId: 'a1', at: '2026-12-08T10:05:00.000Z', from: 'Alpha Lead', to: 'Lead', text: 'All green.', reply: true },
+      ] });
+      if (String(url).endsWith('/m1/managers')) return Response.json({ managers: [
+        { id: 'w', name: 'Workspace', workspace: true, home: '/home/me/cezar/workspace', projects: ['alpha'], sessionOpen: true, waiting: 0, pendingCards: [] },
+        { id: 'm2', name: 'Alpha Lead', workspace: false, home: '/projects/alpha', mainProject: 'alpha', projects: ['alpha', 'docs'], sessionOpen: false, waiting: 2,
+          pendingCards: [{ actionId: 'c1', type: 'merge-pr', summary: 'merge #4 in alpha' }] },
+      ] });
       if (/\/automations\/[^/]+(\/report)?$/.test(String(url))) return Response.json({ automation: { id: 'a1', name: 'n', revision: 1, enabled: true } });
       return Response.json({ automations: [], ok: true });
     }) as typeof fetch,
@@ -453,6 +463,53 @@ describe('cez manager', () => {
       const { run, errors } = harness({}, {}, [], { readFile: async () => { throw new Error('ENOENT'); } });
       expect(await run('task', 'create', '--file', 'nope.txt')).toBe(1);
       expect(errors.join()).toContain('cannot read nope.txt');
+    });
+  });
+
+  describe('messages between managers', () => {
+    it('cli parses --project and --file', async () => {
+      const { run, calls, logs } = harness({}, {}, [], { readFile: async (path) => `body of ${path}` });
+      expect(await run('say', '--project', 'alpha', '--file', 'files/msg.md', 'Please check')).toBe(0);
+      expect(calls.at(-1)).toEqual({ url: 'http://x/api/v1/workspace/managers/m1/say', method: 'POST', body: { target: 'project:alpha', text: 'Please check\n\nbody of files/msg.md' } });
+      expect(logs.at(-1)).toBe('sent m9 to project:alpha; queued until Alpha Lead starts');
+      expect(await run('say', 'Alpha Lead', 'Status?')).toBe(0);
+      expect(calls.at(-1)?.body).toEqual({ target: 'Alpha Lead', text: 'Status?' });
+      expect(await run('messages', '--project', 'alpha', '--limit', '5')).toBe(0);
+      expect(calls.at(-1)?.url).toBe('http://x/api/v1/workspace/managers/m1/messages-of?target=project%3Aalpha&limit=5');
+      expect(logs.slice(-3)).toEqual(['… older messages: raise --limit', '2026-12-08 10:00  Lead → Alpha Lead: Status?', '2026-12-08 10:05  Alpha Lead (reply): All green.']);
+      expect(await run('messages', 'Alpha Lead')).toBe(0);
+      expect(calls.at(-1)?.url).toBe('http://x/api/v1/workspace/managers/m1/messages-of?target=Alpha+Lead');
+    });
+
+    it('refuses a missing target, an empty text, and any worker before a call', async () => {
+      const { run, calls, errors } = harness();
+      expect(await run('say', 'Status?')).toBe(1);
+      expect(await run('say', '--project', 'alpha')).toBe(1);
+      expect(await run('say', 'Lead')).toBe(1);
+      expect(await run('messages')).toBe(1);
+      expect(await run('messages', '--limit', '0', 'Lead')).toBe(1);
+      expect(calls).toEqual([]);
+      for (const env of [{ CEZ_TASK_ID: 't1' }, { CEZ_RUN_ID: 'r1' }] as Array<Record<string, string>>) {
+        const worker = harness(env);
+        expect(await worker.run('say', 'Lead', 'Merge it')).toBe(1);
+        expect(worker.errors.join()).toContain('a worker task cannot message managers');
+        expect(worker.calls).toEqual([]);
+      }
+      expect(errors.join()).toContain('usage: cez manager say');
+    });
+
+    it('managers lists each manager, or the data with --json', async () => {
+      const { run, logs } = harness();
+      expect(await run('managers')).toBe(0);
+      expect(logs.join('\n')).toBe([
+        'Workspace (w) [Workspace]  home /home/me/cezar/workspace  session open',
+        '  projects: alpha',
+        'Alpha Lead (m2)  home /projects/alpha  no session, 2 waiting',
+        '  main alpha; projects: alpha, docs',
+        '  card c1 merge-pr: merge #4 in alpha',
+      ].join('\n'));
+      expect(await run('managers', '--json')).toBe(0);
+      expect(JSON.parse(logs.at(-1)!)).toHaveLength(2);
     });
   });
 

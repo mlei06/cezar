@@ -3,7 +3,7 @@
  * them to tell routing from lookups (spec 2026-11-21-manager-short-sessions-and-memory § 2.3).
  */
 
-export const MANAGER_COMMANDS = ['status', 'attention', 'projects', 'tasks', 'prs', 'task', 'workflows', 'secrets', 'skills', 'models', 'agents', 'scores', 'artifacts', 'remove-artifact', 'improve', 'merge', 'automation', 'propose-action', 'rename', 'memory', 'history', 'records', 'guide'] as const;
+export const MANAGER_COMMANDS = ['status', 'attention', 'projects', 'tasks', 'prs', 'task', 'workflows', 'secrets', 'skills', 'models', 'agents', 'scores', 'artifacts', 'remove-artifact', 'improve', 'merge', 'automation', 'propose-action', 'rename', 'memory', 'history', 'records', 'guide', 'managers', 'say', 'messages'] as const;
 export const MANAGER_TASK_SUBCOMMANDS = ['create', 'say', 'answer', 'finish', 'switch', 'cancel', 'retry', 'budget', 'follow', 'unfollow'] as const;
 export const MANAGER_MEMORY_SUBCOMMANDS = ['list', 'set', 'remove'] as const;
 /** `cez automation`'s own subcommands, which `cez-manager automation` passes through. */
@@ -28,6 +28,7 @@ export const MANAGER_ROUTES: Partial<Record<Command, true | ReadonlySet<string>>
   'remove-artifact': true,
   'propose-action': true,
   rename: true,
+  say: true,
   task: new Set(['create', 'say', 'answer', 'finish', 'switch', 'follow', 'unfollow', 'cancel', 'retry', 'budget']),
   memory: new Set(['set', 'remove']),
   automation: new Set(['create', 'add', 'report', 'run', 'update', 'enable', 'pause', 'delete', 'import']),

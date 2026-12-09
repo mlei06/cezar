@@ -13,6 +13,10 @@ import type {
   managerRetryTaskInputSchema,
   managerSwitchTaskInputSchema,
   managerRestartOnInputSchema,
+  managerExchangeResponseSchema,
+  managerOverviewResponseSchema,
+  managerSayInputSchema,
+  managerSayResponseSchema,
   managerRestartOnResponseSchema,
   managerCreateTaskInputSchema,
   managerFollowTaskInputSchema,
@@ -99,6 +103,10 @@ describe('src/contract/managers.ts matches the managers routes exactly', () => {
     Assert<Mutual<z.input<typeof managerProposeActionInputSchema>, Body<InferRequestType<One['actions']['$post']>>>>,
     Assert<Mutual<z.input<typeof managerActivityInputSchema>, Body<InferRequestType<Managers['activity']['$post']>>>>,
     Assert<Mutual<z.input<typeof managerTerminalQuestionInputSchema>, Body<InferRequestType<One['terminal-questions']['$post']>>>>,
+    Assert<Mutual<z.infer<typeof managerOverviewResponseSchema>, InferResponseType<One['managers']['$get'], 200>>>,
+    Assert<Mutual<z.input<typeof managerSayInputSchema>, Body<InferRequestType<One['say']['$post']>>>>,
+    Assert<Mutual<z.infer<typeof managerSayResponseSchema>, InferResponseType<One['say']['$post'], 200>>>,
+    Assert<Mutual<z.infer<typeof managerExchangeResponseSchema>, InferResponseType<One['messages-of']['$get'], 200>>>,
   ];
 
   it('is enforced by tsc, not at runtime', () => {

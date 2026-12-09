@@ -55,6 +55,17 @@ describe('sessionRecap', () => {
     expect(text.match(/Ship it/g)).toHaveLength(1);
   });
 
+  it('a message from another manager is labelled a manager message, never the client', () => {
+    const from = { managerId: 'p', name: 'Peer', workspace: false, hop: 1 };
+    const peer = (seq: number, text: string): ManagerMessage => ({ ...user(seq, `From the Peer manager (not the client):\n\n${text}`), from }) as ManagerMessage;
+    const held: HeldItem[] = [{ id: 'h1', at: '2026-12-01T00:00:00.000Z', kind: 'message', text: 'From the Peer manager (not the client):\n\nStatus?', messageId: 'u2' }];
+    const { text } = sessionRecap(manager(['sales']), { ...base, held, messages: [peer(1, 'Earlier'), peer(2, 'Status?')] });
+    expect(text).toContain('manager message: From the Peer manager (not the client):\n\nStatus?');
+    expect(text).toContain('\nFrom the Peer manager (not the client):\n\nEarlier');
+    expect(text).not.toContain('client: From the Peer');
+    expect(text).not.toContain('client message: From the Peer');
+  });
+
   it('recap has the last 20 messages when fresh, none when resumed', () => {
     const messages = Array.from({ length: 25 }, (_, index) => (index % 2 ? reply(index, `reply ${index}`) : user(index, `ask ${index}`)));
     const fresh = sessionRecap(manager(['sales']), { ...base, messages }).text;

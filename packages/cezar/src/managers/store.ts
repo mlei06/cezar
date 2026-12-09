@@ -17,6 +17,7 @@ import { join } from 'node:path';
 import { z } from 'zod';
 import {
   managerMessageSchema,
+  managerOriginSchema,
   managerSchema,
   sanitizeAttachmentName,
   storedAttachmentExtension,
@@ -109,6 +110,14 @@ const stateSchema = z
     /** Work waiting for the manager's session, oldest first (spec 2026-12-08-terminal-only-managers § Holding work
      *  for the session). An item leaves only when a session acknowledges it. */
     held: z.array(heldItemSchema).optional().catch(undefined),
+    /** Messages from other managers this one has not answered yet (spec 2026-12-08-terminal-only-managers § Messages
+     *  between managers): `messageId` is the user message in this chat. Its next settled reply answers them. */
+    inbound: z.array(z.object({ messageId: z.string(), from: managerOriginSchema })).optional().catch(undefined),
+    /** Messages this manager sent: one unanswered per recipient (`messageId` set); later ones wait here without it.
+     *  `id` is the chat message id a waiting one gets once it is sent. */
+    outbound: z.array(z.object({
+      id: z.string(), to: z.string(), messageId: z.string().optional(), text: z.string(), hop: z.number().int().min(1),
+    })).optional().catch(undefined),
     /** A submitted batch remains owed until its native turn finishes. Other arrivals retain their own ledger. */
     terminalWake: z.object({
       id: z.string().uuid(), ledgers: z.array(z.string()), text: z.string(), generation: z.string(),

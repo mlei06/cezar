@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { eligibleTerminalOwner, nativeNoteRequest, requestsNoteAcknowledgement, scopedTerminalOwner, syncTerminalDelivery } from './terminal-delivery.ts';
 import { ensureWorkspaceDir, homeConflict, mainProjectId, managerHome, type ManagerHome } from './home.ts';
 import { sessionRecap, type RoleOptions } from './recap.ts';
+import { answersMessages, cardSummary, exchangeIn, reachedSession, replyLine } from './peer-messages.ts';
 import type { ClaudeAdoptRequest, ClaudeBridgeRequest, ClaudeQuestionPort, ClaudeScreen, ClaudeSessionLocation } from './claude-screen.ts';
 import { terminalSession, type ProjectTerminal } from './terminal-cli.ts';
 import { installFolderHooks, removeFolderHooks } from './folder-hooks.ts';
@@ -72,6 +73,12 @@ import {
   type ManagerMemoryResponse,
   type PutManagerMemoryInput,
   MANAGER_MEMORY_LIMITS,
+  MANAGER_MESSAGE_HOPS,
+  managerOriginPrefix,
+  type ManagerExchangeResponse,
+  type ManagerOrigin,
+  type ManagerOverviewEntry,
+  type ManagerSayResponse,
   supersededAskIds,
   questionCardPartlyReasked,
   questionCardSharedHeaders,
@@ -239,6 +246,10 @@ export interface ManagerEngineDeps {
 /** Fixed copy (spec 2026-12-08-terminal-only-managers, rule 9). */
 export const WORKSPACE_UNDELETABLE = "The Workspace manager can't be deleted.";
 export const WORKSPACE_ALL_PROJECTS = 'The Workspace manager always covers all projects.';
+
+/** Fixed copy for messages between managers (spec 2026-12-08-terminal-only-managers § Messages between managers). */
+export const MANAGER_HOP_LIMIT = 'This conversation between managers is already three messages deep. Ask the client instead.';
+export const MANAGER_SELF_MESSAGE = "A manager can't message itself.";
 
 /** What `check`, a connector probe and the chat routes answer for a deactivated manager (spec 2026-11-19-manager-deactivate). */
 export const MANAGER_INACTIVE = 'manager inactive';
@@ -1416,6 +1427,7 @@ export class ManagerEngine {
   private publish(id: string, message: ManagerMessage, persist: boolean): ManagerMessage {
     const written = persist ? this.deps.store.persistMessage(id, message) : this.deps.store.setLiveMessage(id, message);
     this.deps.emit('manager-message', { managerId: id, message: written });
+    if (persist) this.routeReply(id, written);
     return written;
   }
 
@@ -1874,7 +1886,7 @@ export class ManagerEngine {
   }
 
   /** No session open: the message is held for the next one (spec 2026-12-08-terminal-only-managers rule 6). */
-  send(id: string, text: string, attachments: AttachmentInput[] = [], askId?: string, messageId: string = randomUUID()): boolean {
+  send(id: string, text: string, attachments: AttachmentInput[] = [], askId?: string, messageId: string = randomUUID(), from?: ManagerOrigin): boolean {
     if (!this.deps.store.get(id)) return false;
     const messages = this.deps.store.messages(id);
     // A second answer to one card is a double submit: the first already woke the manager (#2293).
@@ -1908,7 +1920,8 @@ export class ManagerEngine {
       if (relayed.length > 0) this.addNote(id, `cezar already delivers the user's answer to «${cardHeaders(message.ask)}» to ${relayed.join(', ')}: do not pass it on with \`cez-manager task say\`.`.slice(0, 2_000));
       if (written.kind === 'assistant') this.askChanged(id, written, true);
     }
-    const replied = askId === undefined ? open.filter((message) => !superseded.has(message.id)) : [];
+    // Another manager's message is not the client replying to a card.
+    const replied = askId === undefined && !from ? open.filter((message) => !superseded.has(message.id)) : [];
     for (const message of replied) {
       this.flagAsk(id, message, { why: 'replied-in-chat', detail: `you replied in the chat ${ageLabel(this.now() - msOf(message.at))} after it was asked`, since: this.iso() });
     }
@@ -1927,6 +1940,7 @@ export class ManagerEngine {
       sourceTasks: [...answered, ...replied].flatMap((message) => message.sourceTasks ?? taskSources(message.text)),
       text,
       ...(files.length > 0 ? { attachments: files.map((file) => file.saved) } : {}),
+      ...(from ? { from } : {}),
     }, true);
     if (native) return true;
     if (destination) {
@@ -1954,6 +1968,144 @@ export class ManagerEngine {
     const generation = claude?.deliveryGeneration ?? openCode?.generation ?? (terminal ? terminal.generation : launching);
     if (!generation) return undefined;
     return { generation, ...(!claude && openCode ? { threadId: openCode.sessionId } : {}) };
+  }
+
+  // ---- messages between managers (spec 2026-12-08-terminal-only-managers § Messages between managers) ----
+
+  /** A manager by id, by name (any case), or `project:<id>`: the active manager whose main project it is. */
+  resolveTarget(target: string): Manager | ManagerRefusal {
+    const managers = this.deps.store.list();
+    const wanted = target.trim();
+    const byId = managers.find((manager) => manager.id === wanted);
+    if (byId) return byId;
+    if (wanted.startsWith('project:')) {
+      const projectId = wanted.slice('project:'.length);
+      const home = managers.filter((manager) => !manager.inactive && mainProjectId(manager) === projectId)
+        .sort((a, b) => a.createdAt.localeCompare(b.createdAt))[0];
+      return home ?? { error: `No manager lives in project ${projectId}. Run cez manager managers for the list.`, status: 404 };
+    }
+    const named = managers.filter((manager) => manager.name.toLowerCase() === wanted.toLowerCase());
+    if (named.length > 1) return { error: `More than one manager is named ${wanted}. Use its id from cez manager managers.`, status: 409 };
+    return named[0] ?? { error: `No manager is named ${wanted}. Run cez manager managers for the list.`, status: 404 };
+  }
+
+  /**
+   * `fromId` sends `text` to `target`, through `send`. `fromId` is the verified caller: the prefix and the
+   * client's authority come from its stored row alone, and the prefix always comes first.
+   */
+  sayFrom(fromId: string, target: string, text: string): ManagerSayResponse | ManagerRefusal {
+    const { store } = this.deps;
+    const sender = store.get(fromId);
+    if (!sender) return { error: 'manager not found', status: 404 };
+    const recipient = this.resolveTarget(target);
+    if ('error' in recipient) return recipient;
+    if (recipient.id === sender.id) return { error: MANAGER_SELF_MESSAGE, status: 409 };
+    if (recipient.inactive) return { error: `${recipient.name} is deactivated. Ask the client to reactivate it.`, status: 409 };
+    // One message deeper than the deepest one this manager has not answered yet.
+    const hop = Math.max(0, ...(store.state(fromId).inbound ?? []).map((entry) => entry.from.hop)) + 1;
+    if (hop > MANAGER_MESSAGE_HOPS) return { error: MANAGER_HOP_LIMIT, status: 409 };
+    const id = randomUUID();
+    if ((store.state(fromId).outbound ?? []).some((entry) => entry.to === recipient.id)) {
+      store.updateState(fromId, (state) => ({ ...state, outbound: [...(state.outbound ?? []), { id, to: recipient.id, text, hop }] }));
+      return { messageId: id, queued: true, note: `waiting until ${recipient.name} answers your earlier message` };
+    }
+    return this.deliverPeerMessage(sender, recipient, { id, text, hop });
+  }
+
+  private deliverPeerMessage(sender: Manager, recipient: Manager, entry: { id: string; text: string; hop: number }): ManagerSayResponse {
+    const { store } = this.deps;
+    // Opted out (`CEZ_WORKSPACE_MANAGER=0`), the Workspace manager is just another manager.
+    const from: ManagerOrigin = { managerId: sender.id, name: sender.name, workspace: sender.workspace === true && this.deps.workspaceManager !== false, hop: entry.hop };
+    store.updateState(sender.id, (state) => {
+      const outbound = state.outbound ?? [];
+      const sent = { id: entry.id, to: recipient.id, messageId: entry.id, text: entry.text, hop: entry.hop };
+      return { ...state, outbound: outbound.some((other) => other.id === entry.id)
+        ? outbound.map((other) => (other.id === entry.id ? sent : other))
+        : [...outbound, sent] };
+    });
+    store.updateState(recipient.id, (state) => ({ ...state, inbound: [...(state.inbound ?? []), { messageId: entry.id, from }] }));
+    this.send(recipient.id, `${managerOriginPrefix(from)}\n\n${entry.text}`, [], undefined, entry.id, from);
+    const held = (store.state(recipient.id).held ?? []).some((item) => item.messageId === entry.id);
+    return { messageId: entry.id, queued: held, ...(held ? { note: `queued until ${recipient.name} starts` } : {}) };
+  }
+
+  /**
+   * The recipient's first settled reply after a message its session has answers it: the sender's session gets
+   * the reply as a held item, never a chat message, and its next waiting message to the recipient goes out.
+   */
+  private routeReply(id: string, reply: ManagerMessage): void {
+    const { store } = this.deps;
+    if (!answersMessages(reply)) return;
+    const inbound = store.state(id).inbound ?? [];
+    if (inbound.length === 0) return;
+    const answered = inbound.filter((entry) => {
+      const message = store.message(id, entry.messageId);
+      return message !== undefined && message.seq < reply.seq && reachedSession(message);
+    });
+    if (answered.length === 0) return;
+    const settled = new Set(answered.map((entry) => entry.messageId));
+    store.updateState(id, (state) => ({ ...state, inbound: state.inbound?.filter((entry) => !settled.has(entry.messageId)) }));
+    const name = store.get(id)?.name ?? 'another manager';
+    for (const entry of answered) {
+      const senderId = entry.from.managerId;
+      if (!store.get(senderId)) continue;
+      store.updateState(senderId, (state) => ({ ...state, outbound: state.outbound?.filter((other) => other.messageId !== entry.messageId) }));
+      this.holdForSession(senderId, { kind: 'manager-message', text: replyLine(name, reply.text), ledger: `manager-reply:${entry.messageId}` });
+      this.sendNextWaiting(senderId, id);
+    }
+  }
+
+  /** The sender's oldest message waiting behind an answered one to the same recipient. */
+  private sendNextWaiting(senderId: string, recipientId: string): void {
+    const { store } = this.deps;
+    const outbound = store.state(senderId).outbound ?? [];
+    if (outbound.some((entry) => entry.to === recipientId && entry.messageId !== undefined)) return;
+    const next = outbound.find((entry) => entry.to === recipientId);
+    const sender = store.get(senderId);
+    const recipient = store.get(recipientId);
+    if (!next || !sender || !recipient) return;
+    this.deliverPeerMessage(sender, recipient, next);
+  }
+
+  /** The messages between `id` and `target`, both ways, each with the reply that answered it; the newest `limit`. */
+  messagesOf(id: string, target: string, limit = 20): ManagerExchangeResponse | ManagerRefusal {
+    const { store } = this.deps;
+    const self = store.get(id);
+    if (!self) return { error: 'manager not found', status: 404 };
+    const other = this.resolveTarget(target);
+    if ('error' in other) return other;
+    const seen = new Set<string>();
+    const all = [
+      ...exchangeIn(store.messages(other.id), self.id, { sender: self.name, owner: other.name }),
+      ...exchangeIn(store.messages(self.id), other.id, { sender: other.name, owner: self.name }),
+    ].filter((entry) => !seen.has(entry.messageId) && Boolean(seen.add(entry.messageId)))
+      .sort((a, b) => a.at.localeCompare(b.at));
+    return { messages: all.slice(-limit), hasMore: all.length > limit };
+  }
+
+  /** Every manager, as another manager sees it (`cez manager managers`). */
+  async managersOverview(): Promise<ManagerOverviewEntry[]> {
+    const { store } = this.deps;
+    const sources = await this.deps.projects();
+    const projects = sources.map((source) => ({ id: source.id, root: source.root, ...(source.available ? {} : { status: 'missing' }) }));
+    return store.list().map((manager) => {
+      const home = managerHome(manager, projects);
+      const main = mainProjectId(manager);
+      const pendingCards = store.messages(manager.id).flatMap((message) => (message.kind === 'action' && message.status === 'pending'
+        ? [{ actionId: message.id, type: message.action.type, summary: cardSummary(message.action, message.reason) }]
+        : []));
+      return {
+        id: manager.id,
+        name: manager.name,
+        workspace: manager.workspace === true,
+        ...(home ? { home: home.root } : {}),
+        ...(main ? { mainProject: main } : {}),
+        projects: manager.workspace || manager.projects === 'all' ? sources.map((source) => source.id) : manager.projects,
+        sessionOpen: this.deliveryTarget(manager) !== undefined,
+        waiting: store.state(manager.id).held?.length ?? 0,
+        pendingCards,
+      };
+    });
   }
 
   /** Nothing runs in the background any more (spec 2026-12-08-terminal-only-managers): a session stops itself. */

@@ -7,7 +7,7 @@ import { readFile, realpath } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { cezarHomeDir } from '../paths.ts';
 import { parseArgs } from 'node:util';
-import type { ManagerAgentsResponse, ManagerCancelTaskResponse, ManagerCreateTaskResponse, ManagerFollowTaskResponse, ManagerForwarded, ManagerMemoryResponse, ManagerMessage, ManagerSnapshot, ManagerSnapshotProject, ManagerTaskMessageResponse, WorkflowCatalogEntry } from '@open-mercato/cezar-contract';
+import type { ManagerAgentsResponse, ManagerCancelTaskResponse, ManagerExchangeResponse, ManagerOverviewResponse, ManagerSayResponse, ManagerCreateTaskResponse, ManagerFollowTaskResponse, ManagerForwarded, ManagerMemoryResponse, ManagerMessage, ManagerSnapshot, ManagerSnapshotProject, ManagerTaskMessageResponse, WorkflowCatalogEntry } from '@open-mercato/cezar-contract';
 import { managerWorkspaceRecordsSchema, managerRecordCommandSchema, managerProjectsResponseSchema, agentStepSecretsSchema, RUNNER_IDS, runnerSchema, runnerDiscoversModels, runnerModelCatalogResponseSchema, runBudgetSchema, secretsListSchema, skillSchema, managerAccessOf, managerMemoryKeySchema, managerMemoryKindSchema, managerTaskEffortSchema, MANAGER_MEMORY_LIMITS, type Manager } from '@open-mercato/cezar-contract';
 import { runAutomationCommand } from '../automations/automation-cli.ts';
 import { missingCockpitMessage } from '../cockpit-address.ts';
@@ -75,6 +75,12 @@ const USAGE = `cez manager — the tools of a cezar manager's agent (CEZ_MANAGER
   cez manager records --project <id> [--brief | --id <plan-or-note-id> | --ack-note <note-id>]
   cez manager records --project <id> --apply '<JSON command>'
   cez manager rename "<role>"                    a short role the client recognizes it by
+
+  cez manager managers [--json]                  every manager: home, projects, session, waiting work, cards
+  cez manager say <manager|--project id> "<text>" [--file path]
+                                                 message another manager; its reply comes back to you
+  cez manager messages <manager|--project id> [--limit n]
+                                                 the messages between you and that manager, with the replies
 
   cez manager history [--grep <text>] [--since <time>]    search this manager's past conversations
   cez manager artifacts --project <id>                    find published files and their paths
@@ -248,6 +254,24 @@ What you carry into every new session: the client's preferences, feedback on how
 Saves one entry; the same key replaces it. <key> is lowercase-with-dashes, e.g. full-prs-not-drafts.
 Text up to ${MANAGER_MEMORY_LIMITS.text} characters, why up to ${MANAGER_MEMORY_LIMITS.why}. A text another key already says, or a full memory, is refused with what to replace.`,
   'memory remove': 'cez manager memory remove <key>\n\nDrops an entry that no longer holds.',
+  managers: `cez manager managers [--json]
+
+Every manager: its home folder, main and other projects, whether its session is open, how many items wait for it, and its pending cards.
+  --json   the data, as JSON`,
+  say: `cez manager say <manager|--project id> "<text>" [--file path]
+
+Messages another manager. It reads "From the <your name> manager (not the client):" first, or, from the Workspace manager,
+"From the Workspace manager, acting for the client:". With no session open it waits until that manager starts.
+Its reply comes back to you as a follow-up. One message per manager is unanswered at a time; later ones wait behind it.
+A chain of messages between managers stops at three; then ask the client.
+  <manager>          its id or name (cez manager managers lists them)
+  --project <id>     the manager whose main project it is
+  --file <path>      append the text of a file in files/`,
+  messages: `cez manager messages <manager|--project id> [--limit n]
+
+The messages between you and that manager, both ways, oldest first, each with the reply that answered it.
+  --project <id>     the manager whose main project it is
+  --limit <n>        the newest n (default 20, at most 200)`,
   history: `cez manager history [--since 2h|1d|<iso>] [--grep <text>] [--limit <n>]
 
 Earlier messages of this chat, oldest first, ${HISTORY_CHARS} characters at most.
@@ -1125,6 +1149,54 @@ export async function runManagerCommand(
         let out = lines.reverse().join('\n\n');
         if (out.length > HISTORY_CHARS) out = `… (older matches cut; narrow with --since or --grep)\n${out.slice(-HISTORY_CHARS)}`;
         io.log(out);
+        return 0;
+      }
+
+      case 'managers': {
+        const { values } = parse('managers', rest, { json: { type: 'boolean' } });
+        const { managers } = await call<ManagerOverviewResponse>('/managers');
+        if (values.json) {
+          printJson(managers);
+          return 0;
+        }
+        for (const manager of managers) {
+          const waiting = manager.waiting ? `, ${manager.waiting} waiting` : '';
+          io.log(`${manager.name} (${manager.id})${manager.workspace ? ' [Workspace]' : ''}  home ${manager.home ?? 'missing'}  ${manager.sessionOpen ? 'session open' : 'no session'}${waiting}`);
+          io.log(`  ${manager.mainProject ? `main ${manager.mainProject}; ` : ''}projects: ${manager.projects.join(', ') || 'none'}`);
+          for (const card of manager.pendingCards) io.log(`  card ${card.actionId} ${card.type}: ${card.summary}`);
+        }
+        return 0;
+      }
+
+      case 'say': {
+        // A worker reports to the manager that started it; it never speaks to managers itself.
+        if (env.CEZ_TASK_ID || env.CEZ_RUN_ID) fail('a worker task cannot message managers: report to the manager that started it');
+        const { positionals, values } = parse('say', rest, { project: { type: 'string' }, file: { type: 'string' } }, true);
+        const [target, ...words] = values.project === undefined ? positionals : [`project:${values.project}`, ...positionals];
+        const { text } = await contentOf(words, { ...(values.file !== undefined ? { file: values.file } : {}) }, io, env);
+        if (!target || !text) fail('usage: cez manager say <manager|--project id> "<text>" [--file path]');
+        const said = await call<ManagerSayResponse>('/say', { method: 'POST', body: { target, text } });
+        io.log(`sent ${said.messageId} to ${target}${said.note ? `; ${said.note}` : ''}`);
+        return 0;
+      }
+
+      case 'messages': {
+        const { positionals, values } = parse('messages', rest, { project: { type: 'string' }, limit: { type: 'string' } }, true);
+        const target = values.project === undefined ? positionals[0] : `project:${values.project}`;
+        if (!target || positionals.length > (values.project === undefined ? 1 : 0)) fail('usage: cez manager messages <manager|--project id> [--limit n]');
+        const limit = values.limit === undefined ? undefined : Number(values.limit);
+        if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 200)) fail('--limit must be a whole number from 1 to 200');
+        const query = new URLSearchParams({ target, ...(limit !== undefined ? { limit: String(limit) } : {}) });
+        const exchange = await call<ManagerExchangeResponse>(`/messages-of?${query}`);
+        if (exchange.messages.length === 0) {
+          io.log(`No messages between you and ${target}.`);
+          return 0;
+        }
+        if (exchange.hasMore) io.log('… older messages: raise --limit');
+        for (const entry of exchange.messages) {
+          const at = entry.at.slice(0, 16).replace('T', ' ');
+          io.log(entry.reply ? `${at}  ${entry.from} (reply): ${entry.text}` : `${at}  ${entry.from} → ${entry.to}: ${entry.text}`);
+        }
         return 0;
       }
 

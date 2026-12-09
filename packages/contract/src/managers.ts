@@ -585,9 +585,41 @@ export const managerAgentLimitSchema = z.object({
 });
 export type ManagerAgentLimit = z.infer<typeof managerAgentLimitSchema>;
 
+// ---- messages between managers (spec 2026-12-08-terminal-only-managers § Messages between managers) ----
+
+/** How deep a chain of messages between managers may go before the sender is told to ask the client. */
+export const MANAGER_MESSAGE_HOPS = 3;
+
+/** Who sent a message between managers. The server sets it from the verified caller, never from the request. */
+export const managerOriginSchema = z.object({
+  managerId: z.string(),
+  name: z.string(),
+  /** The Workspace manager, acting for the client. */
+  workspace: z.boolean(),
+  hop: z.number().int().min(1).max(MANAGER_MESSAGE_HOPS),
+});
+export type ManagerOrigin = z.infer<typeof managerOriginSchema>;
+
+export const MANAGER_WORKSPACE_PREFIX = 'From the Workspace manager, acting for the client:';
+
+/** The fixed line a message between managers starts with. A name can never spell the Workspace prefix. */
+export function managerOriginPrefix(origin: Pick<ManagerOrigin, 'name' | 'workspace'>): string {
+  if (origin.workspace) return MANAGER_WORKSPACE_PREFIX;
+  const name = origin.name.replace(/\s+/g, ' ').replace(/acting for the client/gi, '…').trim();
+  return `From the ${name} manager (not the client):`;
+}
+
+/** A message between managers as the sender wrote it: its text without the prefix the server put first. */
+export function managerOriginBody(text: string, origin: Pick<ManagerOrigin, 'name' | 'workspace'>): string {
+  const prefix = `${managerOriginPrefix(origin)}\n\n`;
+  return text.startsWith(prefix) ? text.slice(prefix.length) : text;
+}
+
 /** Messages are replaced in place by `id`, newest write wins; `seq` orders the chat. */
 export const managerMessageSchema = z.discriminatedUnion('kind', [
   z.object({ ...managerMessageBase, kind: z.literal('user'), text: z.string(), attachments: z.array(managerAttachmentSchema).optional(),
+    /** Sent by another manager (`cez manager say`), not typed by the client. `text` starts with its fixed prefix. */
+    from: managerOriginSchema.optional(),
     terminalDelivery: z.object({
       status: z.enum(['queued', 'submitting', 'accepted', 'delivered', 'uncertain']),
       /** Absent while the message waits for a session (spec 2026-12-08-terminal-only-managers). */
@@ -1053,6 +1085,57 @@ export const managerRestartOnResponseSchema = managerSummarySchema.extend({
   note: z.string().optional(),
 });
 export type ManagerRestartOnResponse = z.infer<typeof managerRestartOnResponseSchema>;
+
+/** A manager named by id, by name (any case), or as `project:<id>`: the manager whose main project it is. */
+const managerTargetSchema = z.string().trim().min(1).max(200);
+
+/** `POST /workspace/managers/:id/say`: `:id` is the sender. */
+export const managerSayInputSchema = z.strictObject({
+  target: managerTargetSchema,
+  text: z.string().trim().min(1).max(100_000),
+});
+export type ManagerSayInput = z.infer<typeof managerSayInputSchema>;
+/** `queued`: no session took it yet, or it waits behind an earlier message to the same manager; `note` says which. */
+export const managerSayResponseSchema = z.object({ messageId: z.string(), queued: z.boolean(), note: z.string().optional() });
+export type ManagerSayResponse = z.infer<typeof managerSayResponseSchema>;
+
+/** `GET /workspace/managers/:id/messages-of`: the messages between `:id` and the target, both ways. */
+export const managerTargetQuerySchema = z.object({
+  target: managerTargetSchema,
+  limit: z.coerce.number().int().min(1).max(200).optional(),
+});
+export const managerExchangeEntrySchema = z.object({
+  messageId: z.string(),
+  at: z.string(),
+  /** Manager names. */
+  from: z.string(),
+  to: z.string(),
+  /** The sender's own words, without the fixed prefix. */
+  text: z.string(),
+  /** The recipient's reply that settled a message, not a message itself. */
+  reply: z.boolean(),
+});
+export type ManagerExchangeEntry = z.infer<typeof managerExchangeEntrySchema>;
+export const managerExchangeResponseSchema = z.object({ messages: z.array(managerExchangeEntrySchema), hasMore: z.boolean() });
+export type ManagerExchangeResponse = z.infer<typeof managerExchangeResponseSchema>;
+
+/** `GET /workspace/managers/:id/managers`: every manager, as another manager sees it. */
+export const managerOverviewEntrySchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  workspace: z.boolean(),
+  /** The folder its session lives in; absent when its main project is missing. */
+  home: z.string().optional(),
+  mainProject: z.string().optional(),
+  projects: z.array(z.string()),
+  sessionOpen: z.boolean(),
+  /** Items held for its session. */
+  waiting: z.number().int().min(0),
+  pendingCards: z.array(z.object({ actionId: z.string(), type: z.string(), summary: z.string() })),
+});
+export type ManagerOverviewEntry = z.infer<typeof managerOverviewEntrySchema>;
+export const managerOverviewResponseSchema = z.object({ managers: z.array(managerOverviewEntrySchema) });
+export type ManagerOverviewResponse = z.infer<typeof managerOverviewResponseSchema>;
 
 export const managerProposeActionInputSchema = z.object({
   action: managerActionRequestSchema,

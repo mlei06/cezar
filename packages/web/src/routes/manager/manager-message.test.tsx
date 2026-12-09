@@ -49,6 +49,15 @@ describe('ManagerMessageRow', () => {
   it('puts the user in a bubble, verbatim', () => {
     renderMessage(userMessage(1, '**not markdown**'))
     expect(screen.getByText('**not markdown**')).toBeTruthy()
+    expect(document.querySelector('[data-slot="manager-from"]')).toBeNull()
+  })
+
+  it('chip renders From <name>', () => {
+    const from = { managerId: 'peer', name: 'Release Lead', workspace: false, hop: 1 }
+    renderMessage({ ...userMessage(1, 'From the Release Lead manager (not the client):\n\nIs PR 7 green?'), from } as ManagerMessage)
+    expect(document.querySelector('[data-slot="manager-from"]')?.textContent).toBe('From Release Lead')
+    // The chip says who sent it; the bubble keeps only the sender's words.
+    expect(document.querySelector('[data-slot="manager-user-bubble"]')?.textContent).toBe('Is PR 7 green?')
   })
 
   it('renders a session card with live status and stats, leading into the task with the way home', async () => {

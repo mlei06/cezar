@@ -35,6 +35,7 @@ import { AskAnswerSummary, askAnswerLines } from '@/routes/task-thread/ask-answe
 import { DismissingNote, QuietClosedAsk, StaleNote } from '@/routes/questions/question-states'
 import {
   isImageAttachmentName,
+  managerOriginBody,
   questionKey,
   type QuestionClosed,
   type QuestionStale,
@@ -584,8 +585,14 @@ function MessageBody({
     case 'user':
       return (
         <div data-slot="manager-user" data-message-id={message.id} className="flex flex-col items-end gap-2">
+          {/* Sent by another manager (spec 2026-12-08-terminal-only-managers): the chip names it, the bubble keeps its words. */}
+          {message.from ? (
+            <span data-slot="manager-from" className="rounded-full border px-2 py-0.5 text-xs text-muted-foreground">From {message.from.name}</span>
+          ) : null}
           {message.text ? (
-            <p data-slot="manager-user-bubble" className="max-w-[80%] rounded-xl bg-muted px-4 py-2.5 text-sm break-words whitespace-pre-wrap">{message.text}</p>
+            <p data-slot="manager-user-bubble" className="max-w-[80%] rounded-xl bg-muted px-4 py-2.5 text-sm break-words whitespace-pre-wrap">
+              {message.from ? managerOriginBody(message.text, message.from) : message.text}
+            </p>
           ) : null}
           {message.terminalDelivery && message.terminalDelivery.status !== 'delivered' ? (
             <span className="text-xs text-muted-foreground" role="status">{{

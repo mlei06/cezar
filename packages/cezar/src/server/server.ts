@@ -51,6 +51,8 @@ import {
   putManagerMemoryInputSchema,
   managerMessagesQuerySchema,
   managerProposeActionInputSchema,
+  managerSayInputSchema,
+  managerTargetQuerySchema,
   managerTaskDetailQuerySchema,
   managerTaskMessageInputSchema,
   managerTaskAnswerInputSchema,
@@ -11392,6 +11394,22 @@ export function createAppParts(deps: ServerDeps) {
     .post('/workspace/managers/:id/actions', paramZodValidator(managerIdParamSchema), jsonZodValidator(managerProposeActionInputSchema), async (c) => {
       const proposed = await managerEngine.propose(c.req.valid('param').id, c.req.valid('json'));
       return 'error' in proposed ? c.json({ error: proposed.error }, proposed.status) : c.json(proposed, 201);
+    })
+    // Messages between managers (spec 2026-12-08-terminal-only-managers § Messages between managers). `:id` is the
+    // calling manager, as on every tool route; the body never names a sender, so the prefix is the server's.
+    .get('/workspace/managers/:id/managers', paramZodValidator(managerIdParamSchema), async (c) => {
+      if (!managerStore.get(c.req.valid('param').id)) return c.json(MANAGER_NOT_FOUND, 404);
+      return c.json({ managers: await managerEngine.managersOverview() });
+    })
+    .post('/workspace/managers/:id/say', paramZodValidator(managerIdParamSchema), jsonZodValidator(managerSayInputSchema), (c) => {
+      const { target, text } = c.req.valid('json');
+      const said = managerEngine.sayFrom(c.req.valid('param').id, target, text);
+      return 'error' in said ? c.json({ error: said.error }, said.status) : c.json(said);
+    })
+    .get('/workspace/managers/:id/messages-of', paramZodValidator(managerIdParamSchema), queryZodValidator(managerTargetQuerySchema), (c) => {
+      const { target, limit } = c.req.valid('query');
+      const exchange = managerEngine.messagesOf(c.req.valid('param').id, target, limit);
+      return 'error' in exchange ? c.json({ error: exchange.error }, exchange.status) : c.json(exchange);
     });
 
   // ---- chained family: phones (workspace-level, spec 2026-11-01-relay-qr-pairing) ----
