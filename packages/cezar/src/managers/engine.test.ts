@@ -1841,6 +1841,16 @@ describe('ManagerEngine', () => {
       expect(store.state(a).replyHops).toEqual([]);
     });
 
+    it('a turn that answers nothing and carried no reply writes no state', async () => {
+      const engine = makeEngine();
+      const b = await named(engine, 'B');
+      engine.turnEnded(b);
+      const writes = vi.spyOn(store, 'updateState');
+      engine.turnEnded(b, { turnId: 'old', carried: [] });
+      engine.turnEnded(b);
+      expect(writes).not.toHaveBeenCalled();
+    });
+
     it('a re-persisted older message does not settle', async () => {
       const engine = makeEngine();
       const lead = await named(engine, 'Alpha Lead', ['alpha']);

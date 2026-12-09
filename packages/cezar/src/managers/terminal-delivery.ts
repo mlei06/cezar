@@ -62,10 +62,10 @@ export async function nativeNoteRequest(store: ManagerStore, id: string, noteId:
   return echo && echo.kind === 'user' && echo.terminalDelivery?.threadId === threadId ? echo.id : `terminal:${threadId}:${user.id}`;
 }
 
-/** Resolve Cezar message IDs against the harness's own transcript before making any retry decision. */
 /** A session turn that completed: the chat messages it took (`carried`) and its last settled reply. */
 export type EndedTurn = { turnId: string; carried: string[]; replyId?: string };
 
+/** Resolve Cezar message IDs against the harness's own transcript before making any retry decision. */
 export async function syncTerminalDelivery(
   store: ManagerStore, id: string, publish: (message: ManagerMessage) => void,
   prepareTranscript?: () => Promise<void>, maySubmit: () => boolean = () => true, now = Date.now,

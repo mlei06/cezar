@@ -129,6 +129,8 @@ const stateSchema = z
     replyHops: salvaged(z.object({ heldId: z.string(), hop: z.number().int().min(1) })),
     /** The native turns (Codex, OpenCode) already handled as ended, newest last. */
     endedTurns: z.array(z.string()).optional().catch(undefined),
+    /** Per OpenCode session, the newest input already handled as an ended turn. */
+    openCodeTurnMarks: z.record(z.string(), z.string()).optional().catch(undefined),
     /** The newest chat `seq` when the last Claude turn ended: that turn's reply comes after it. */
     turnEndSeq: z.number().int().optional().catch(undefined),
     /** A submitted batch remains owed until its native turn finishes. Other arrivals retain their own ledger. */

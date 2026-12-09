@@ -107,6 +107,43 @@ describe('managed OpenCode terminal', () => {
     }
   });
 
+  it('reports each finished input once: a second sync over 60 finished inputs writes no state', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'cez-open-marks-'));
+    dirs.push(home);
+    vi.stubEnv('CEZ_HOME', home);
+    try {
+      const store = new ManagerStore();
+      const now = new Date().toISOString();
+      store.mutate(() => [{ id: 'sales', name: 'Sales', instructions: '', avatar: 0, projects: ['sales'],
+        autonomous: true, runner: 'opencode', cronMinutes: 0, jobs: [], createdAt: now, updatedAt: now }]);
+      const rows: Array<Record<string, unknown>> = Array.from({ length: 60 }, (_, index) => [
+        { id: `in${index}`, kind: 'user', text: `ask ${index}`, completed: true },
+        { id: `out${index}`, kind: 'assistant', text: `answer ${index}`, replyTo: `in${index}` },
+      ]).flat();
+      rows.push({ id: 'running', kind: 'user', text: 'still going' });
+      const screens = new OpenCodeScreens(store);
+      const terminal = { sessionId: 'ses_x', messages: async () => rows, activity: () => 'idle', foreground: async () => true };
+      (screens as unknown as { screens: Map<string, unknown> }).screens.set('sales', {
+        projectId: 'sales', root: home, generation: randomUUID(), retired: [], draining: new Set(), terminal, close: async () => {},
+      });
+      const ended = vi.fn();
+      const publish = (message: Parameters<ManagerStore['persistMessage']>[1]) => { store.persistMessage('sales', message); };
+      await screens.sync('sales', publish, () => true, Date.now(), ended);
+      expect(ended).toHaveBeenCalledTimes(60);
+      const writes = vi.spyOn(store, 'updateState');
+      ended.mockClear();
+      await screens.sync('sales', publish, () => true, Date.now(), ended);
+      expect(ended).not.toHaveBeenCalled();
+      expect(writes).not.toHaveBeenCalled();
+      // The running input finishes: only it is reported.
+      rows[rows.length - 1] = { id: 'running', kind: 'user', text: 'still going', completed: true };
+      await screens.sync('sales', publish, () => true, Date.now(), ended);
+      expect(ended.mock.calls.map(([turn]) => turn.turnId)).toEqual(['running']);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   async function fixture(rows: object[] = []) {
     const dir = await mkdtemp(join(tmpdir(), 'cez-opencode-test-'));
     dirs.push(dir);

@@ -2106,13 +2106,16 @@ export class ManagerEngine {
       return reply?.kind === 'assistant' ? [{ entry, message, reply }] : [];
     });
     const settled = new Set(answered.map(({ entry }) => entry.messageId));
+    const turnEndSeq = turn ? undefined : Math.max(-1, ...messages.map((message) => message.seq));
+    // A turn that answers nothing and carried no reply changes nothing: no write.
+    if (settled.size === 0 && taken.length === 0 && (turn || turnEndSeq === state.turnEndSeq)) return;
     store.updateState(id, (current) => ({
       ...current,
       inbound: current.inbound?.filter((entry) => !settled.has(entry.messageId)),
       replyHops: current.replyHops?.filter((entry) => !taken.includes(entry.heldId)),
       ...(turn
         ? { endedTurns: [...(current.endedTurns ?? []), turn.turnId].slice(-ENDED_TURNS_KEPT) }
-        : { turnEndSeq: Math.max(-1, ...messages.map((message) => message.seq)) }),
+        : { turnEndSeq }),
     }));
     for (const { entry, message, reply } of answered) {
       this.publish(id, { ...message, answeredBy: reply.id }, true);
