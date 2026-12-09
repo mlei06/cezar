@@ -63,14 +63,18 @@ export async function nativeNoteRequest(store: ManagerStore, id: string, noteId:
 }
 
 /** Resolve Cezar message IDs against the harness's own transcript before making any retry decision. */
+/** A session turn that completed: the chat messages it took (`carried`) and its last settled reply. */
+export type EndedTurn = { turnId: string; carried: string[]; replyId?: string };
+
 export async function syncTerminalDelivery(
   store: ManagerStore, id: string, publish: (message: ManagerMessage) => void,
   prepareTranscript?: () => Promise<void>, maySubmit: () => boolean = () => true, now = Date.now,
   paused?: { generation: string; rollback?: true },
   /** The manager's own Codex hit a usage limit or lost its login: the caller posts the Restart on another agent card. */
   onAgentLimit?: (event: AgentLimitEvent) => void,
-  /** A turn completed and its messages are projected: messages from other managers it carried are answered. */
-  onTurnEnd?: () => void,
+  /** A turn completed and its messages are projected: the chat messages it carried and its last reply. Called again
+   *  for a turn a later sync reads again; the engine answers each turn once. */
+  onTurnEnd?: (turn: EndedTurn) => void,
 ) {
   const dir = store.dir(id);
   const current = () => {
@@ -146,7 +150,15 @@ export async function syncTerminalDelivery(
       const latest = pages[0]?.completedTurns[0];
       for (const page of pages.reverse()) {
         for (const turn of [...page.turnIds].reverse()) {
-          for (const item of page.messages) if (item.turnId === turn) await project(sourceThread, item);
+          const carried: string[] = [];
+          let replyId: string | undefined;
+          for (const item of page.messages) {
+            if (item.turnId !== turn) continue;
+            await project(sourceThread, item);
+            if (item.kind === 'user' && item.clientId && store.message(id, item.clientId)?.kind === 'user') carried.push(item.clientId);
+            if (item.kind === 'assistant' && item.text.trim()) replyId = `terminal:${sourceThread}:${item.id}`;
+          }
+          if (page.completedTurns.includes(turn)) onTurnEnd?.({ turnId: turn, carried, ...(replyId ? { replyId } : {}) });
           const failure = page.failedTurns.find(item => item.id === turn);
           if (failure) {
             const wake = store.state(id).terminalWake;
@@ -183,7 +195,6 @@ export async function syncTerminalDelivery(
       if (latest && latest !== cursors[sourceThread]) {
         cursors[sourceThread] = latest;
         atomicWriteJsonSync(cursorPath, cursors);
-        onTurnEnd?.();
       }
     };
     await withCodexTerminal(async (terminal) => {

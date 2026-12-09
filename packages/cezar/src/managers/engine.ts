@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, rmSync, watch, writeFileSync, type FSWatcher } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { tmpdir } from 'node:os';
-import { eligibleTerminalOwner, nativeNoteRequest, requestsNoteAcknowledgement, scopedTerminalOwner, syncTerminalDelivery } from './terminal-delivery.ts';
+import { eligibleTerminalOwner, nativeNoteRequest, requestsNoteAcknowledgement, scopedTerminalOwner, syncTerminalDelivery, type EndedTurn } from './terminal-delivery.ts';
 import { ensureWorkspaceDir, homeConflict, mainProjectId, managerHome, type ManagerHome } from './home.ts';
 import { sessionRecap, type RoleOptions } from './recap.ts';
 import { answersMessages, cardSummary, exchangeIn, reachedSession, replyLine } from './peer-messages.ts';
@@ -250,6 +250,15 @@ export const WORKSPACE_ALL_PROJECTS = 'The Workspace manager always covers all p
 /** Fixed copy for messages between managers (spec 2026-12-08-terminal-only-managers § Messages between managers). */
 export const MANAGER_HOP_LIMIT = 'This conversation between managers is already three messages deep. Ask the client instead.';
 export const MANAGER_SELF_MESSAGE = "A manager can't message itself.";
+/** How many ended native turns a manager remembers, so a turn a later sync reads again is not handled twice. */
+const ENDED_TURNS_KEPT = 50;
+
+/** A wake whose turn is running: Claude read it, OpenCode shows it, Codex started its turn. Merely queued is not. */
+function wakeRunning(wake: NonNullable<ManagerState['terminalWake']>): boolean {
+  if (wake.turnId !== undefined) return true;
+  const native = wake.generation.startsWith('claude:') || wake.threadId?.startsWith('ses_') === true;
+  return native && wake.status === 'accepted';
+}
 
 /** What `check`, a connector probe and the chat routes answer for a deactivated manager (spec 2026-11-19-manager-deactivate). */
 export const MANAGER_INACTIVE = 'manager inactive';
@@ -1543,10 +1552,10 @@ export class ManagerEngine {
     if (activityOnly) {
       if (input.active !== undefined) this.applyActivity(id, input.active, input.catchUp === true);
       if (input.active === false) {
-      await this.retractPausedInputs(id);
-      // Messages other managers sent it stop waiting for an answer.
-      this.releaseStuckMessages();
-    }
+        await this.retractPausedInputs(id);
+        // Messages other managers sent it stop waiting for an answer.
+        this.releaseStuckMessages();
+      }
       const generation = this.nextChange(id);
       const summary = await this.summarize(this.deps.store.get(id) ?? current);
       this.emitSummary(id, generation, summary);
@@ -1618,7 +1627,10 @@ export class ManagerEngine {
     if (!updated) return { error: 'manager not found', status: 404 };
     if (input.clearBashDenials) this.deps.store.updateState(id, (state) => ({ ...state, bashDenials: [] }));
     if (input.active !== undefined && this.applyActivity(id, input.active, input.catchUp === true)) updated = this.deps.store.get(id) ?? updated;
-    if (input.active === false) await this.retractPausedInputs(id);
+    if (input.active === false) {
+      await this.retractPausedInputs(id);
+      this.releaseStuckMessages();
+    }
     // "Use another account" (spec 2026-11-18-inline-account-reconnect): the chat the old login failed waits for the session.
     if ((current.agentProfile !== updated.agentProfile || current.runner !== updated.runner) && !updated.inactive) this.retryAuthFailedChat(id);
     // Follow-up switched off: the task events it held stop waiting for the session.
@@ -1863,7 +1875,7 @@ export class ManagerEngine {
         const sources = await this.sources(manager);
         if (!sources.some(s => s.available && s.id === screen.projectId && s.root === screen.root)) return;
         await this.agentSecretEnv(sources);
-        await openCode.sync(id, message => this.publishTerminal(id, message), maySubmit, this.now());
+        await openCode.sync(id, message => this.publishTerminal(id, message), maySubmit, this.now(), turn => this.turnEnded(id, turn));
         const state = this.deps.store.state(id);
         if (state.followups.length && !state.terminalWake) this.scheduleFollowup(id);
       })();
@@ -1883,7 +1895,7 @@ export class ManagerEngine {
     this.syncingTerminals.add(id);
     const sync = (async () => {
       await syncTerminalDelivery(this.deps.store, id, message => this.publishTerminal(id, message), async () => { await this.agentSecretEnv(await this.sources(manager)); }, maySubmit, () => this.now(),
-        undefined, event => { void this.reportAgentLimit(id, event); }, () => this.turnEnded(id));
+        undefined, event => { void this.reportAgentLimit(id, event); }, turn => this.turnEnded(id, turn));
       const state = this.deps.store.state(id);
       if (state.followups.length && !state.terminalWake) this.scheduleFollowup(id);
     })();
@@ -2034,9 +2046,16 @@ export class ManagerEngine {
     return Math.max(0, ...inbound, ...replies);
   }
 
-  /** A routed reply's held item the session has: confirmed and gone, or carried by the wake now running. */
-  private replyTaken(state: ManagerState, heldId: string): boolean {
-    return !(state.held ?? []).some((item) => item.id === heldId) || (state.terminalWake?.held ?? []).includes(heldId);
+  /**
+   * A routed reply's held item the session has: confirmed and gone, or carried by a wake whose turn is running.
+   * A wake only staged (queued, or queued natively behind a running turn) does not count yet.
+   */
+  private replyTaken(state: ManagerState, heldId: string, turnId?: string): boolean {
+    if (!(state.held ?? []).some((item) => item.id === heldId)) return true;
+    const wake = state.terminalWake;
+    if (!wake?.held?.includes(heldId)) return false;
+    if (turnId !== undefined) return wake.turnId === turnId || wake.receiptId === turnId;
+    return wakeRunning(wake);
   }
 
   private deliverPeerMessage(sender: Manager, recipient: Manager, entry: { id: string; text: string; hop: number }): ManagerSayResponse {
@@ -2057,28 +2076,44 @@ export class ManagerEngine {
   }
 
   /**
-   * The manager's session finished a turn (Claude's Stop, a completed Codex turn). Each message from another manager
-   * that turn carried is answered by the turn's last settled reply: the sender's session gets it as a held item,
-   * never a chat message, and the sender's next waiting message to this manager goes out. The replies this manager
-   * took leave its carried hop.
+   * The manager's session finished a turn. Each message from another manager that turn carried is answered by its
+   * last settled reply: the sender's session gets it as a held item, never a chat message, and the sender's next
+   * waiting message to this manager goes out. The replies the turn carried leave the manager's carried hop.
+   *
+   * With `turn` (Codex, OpenCode), the native session says which messages the turn took and its last reply; a turn
+   * is handled once. Without it (Claude's Stop), the turn took the messages delivered to it, and its reply is the
+   * last one written since the previous turn ended: a turn with no text leaves them waiting.
    */
-  turnEnded(id: string): void {
+  turnEnded(id: string, turn?: EndedTurn): void {
     const { store } = this.deps;
     const recipient = store.get(id);
     if (!recipient) return;
     const state = store.state(id);
-    const taken = (state.replyHops ?? []).filter((entry) => this.replyTaken(state, entry.heldId)).map((entry) => entry.heldId);
-    if (taken.length > 0) store.updateState(id, (current) => ({ ...current, replyHops: current.replyHops?.filter((entry) => !taken.includes(entry.heldId)) }));
+    if (turn && (state.endedTurns ?? []).includes(turn.turnId)) return;
     const messages = store.messages(id);
+    const taken = (state.replyHops ?? []).filter((entry) => this.replyTaken(state, entry.heldId, turn?.turnId)).map((entry) => entry.heldId);
+    const floor = turn ? undefined : state.turnEndSeq ?? -1;
     const answered = (state.inbound ?? []).flatMap((entry) => {
       const message = messages.find((other) => other.id === entry.messageId);
       if (message?.kind !== 'user' || !reachedSession(message)) return [];
-      const reply = messages.filter((other) => other.seq > message.seq && answersMessages(other)).sort((a, b) => b.seq - a.seq)[0];
+      if (turn) {
+        if (!turn.carried.includes(message.id)) return [];
+        const reply = turn.replyId === undefined ? undefined : messages.find((other) => other.id === turn.replyId);
+        return reply && answersMessages(reply) ? [{ entry, message, reply }] : [];
+      }
+      const after = Math.max(message.seq, floor ?? -1);
+      const reply = messages.filter((other) => other.seq > after && answersMessages(other)).sort((a, b) => b.seq - a.seq)[0];
       return reply?.kind === 'assistant' ? [{ entry, message, reply }] : [];
     });
-    if (answered.length === 0) return;
     const settled = new Set(answered.map(({ entry }) => entry.messageId));
-    store.updateState(id, (current) => ({ ...current, inbound: current.inbound?.filter((entry) => !settled.has(entry.messageId)) }));
+    store.updateState(id, (current) => ({
+      ...current,
+      inbound: current.inbound?.filter((entry) => !settled.has(entry.messageId)),
+      replyHops: current.replyHops?.filter((entry) => !taken.includes(entry.heldId)),
+      ...(turn
+        ? { endedTurns: [...(current.endedTurns ?? []), turn.turnId].slice(-ENDED_TURNS_KEPT) }
+        : { turnEndSeq: Math.max(-1, ...messages.map((message) => message.seq)) }),
+    }));
     for (const { entry, message, reply } of answered) {
       this.publish(id, { ...message, answeredBy: reply.id }, true);
       const senderId = entry.from.managerId;

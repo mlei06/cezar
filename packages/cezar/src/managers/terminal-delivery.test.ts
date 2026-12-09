@@ -301,17 +301,26 @@ linux('reconciles a lost receipt after restart and projects a single reply, excl
   expect(JSON.stringify(store.messages(id))).not.toContain('private tool detail');
 });
 
-linux('says when a turn completes, once its messages are projected', async () => {
-  const ended = vi.fn(() => {
-    expect(store.messages(id).some(row => row.kind === 'assistant' && row.text === 'Answered')).toBe(true);
+linux('a completed turn names the chat messages it carried and its own last reply, never a later turn\'s', async () => {
+  const ended = vi.fn((turn: { turnId: string; replyId?: string }) => {
+    if (turn.replyId) expect(store.message(id, turn.replyId)).toBeDefined();
   });
   const poll = () => syncTerminalDelivery(store, id, m => { store.persistMessage(id, m); }, undefined, () => true, Date.now, undefined, undefined, ended);
+  const input = chat('From the Peer manager (not the client):\n\nStatus?');
   await poll();
-  expect(ended).not.toHaveBeenCalled();
-  turns.push({ id: 'turn-a', status: 'completed', items: [{ type: 'agentMessage', id: 'r1', phase: 'final_answer', text: 'Answered' }] });
+  // T1 was running when the message was queued natively; Codex starts it as T2 once T1 completes.
+  turns.push({ id: 't1', status: 'completed', items: [{ type: 'agentMessage', id: 'r1', phase: 'final_answer', text: 'T1 answer' }] });
+  turns.push({ id: 't2', status: 'inProgress', items: [{ type: 'userMessage', id: 'u2', clientId: input, content: [{ type: 'text', text: 'Status?' }] }] });
   await poll();
+  expect(store.message(id, input)).toMatchObject({ terminalDelivery: { status: 'delivered' } });
+  expect(ended.mock.calls.map(([turn]) => turn)).toEqual([{ turnId: 't1', carried: [], replyId: `terminal:${threadId}:r1` }]);
+  turns[1] = { id: 't2', status: 'completed', items: [
+    { type: 'userMessage', id: 'u2', clientId: input, content: [{ type: 'text', text: 'Status?' }] },
+    { type: 'agentMessage', id: 'r2a', phase: 'commentary', text: 'Checking.' },
+    { type: 'agentMessage', id: 'r2', phase: 'final_answer', text: 'All green.' },
+  ] };
   await poll();
-  expect(ended).toHaveBeenCalledTimes(1);
+  expect(ended.mock.calls.map(([turn]) => turn).filter((turn) => turn.turnId === 't2')).toContainEqual({ turnId: 't2', carried: [input], replyId: `terminal:${threadId}:r2` });
 });
 
 linux('a release hold retains the accepted client input and submits it when released', async () => {

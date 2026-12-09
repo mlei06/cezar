@@ -1770,6 +1770,77 @@ describe('ManagerEngine', () => {
       expect(ended).toHaveBeenCalledWith(lead);
     });
 
+    it('a native turn settles only the messages it carried, with its own last reply, once', async () => {
+      const engine = makeEngine();
+      const a = await named(engine, 'A');
+      const b = await named(engine, 'B');
+      const asked = engine.sayFrom(a, b, 'Status?');
+      if ('error' in asked) throw new Error(asked.error);
+      sessionTakes(engine, b);
+      // T1 was running when the message arrived: it completes without having carried it.
+      const t1 = reply(engine, b, 'T1 answer');
+      engine.turnEnded(b, { turnId: 't1', carried: [], replyId: t1.id });
+      expect(store.state(b).inbound).toHaveLength(1);
+      expect(store.state(a).held ?? []).toEqual([]);
+      // T2 carried it, and ended without text: it keeps waiting.
+      engine.turnEnded(b, { turnId: 't2', carried: [asked.messageId] });
+      expect(store.state(b).inbound).toHaveLength(1);
+      const t3 = reply(engine, b, 'T3 answer');
+      engine.turnEnded(b, { turnId: 't3', carried: [asked.messageId], replyId: t3.id });
+      expect(store.state(a).held).toEqual([expect.objectContaining({ text: 'Reply from B: T3 answer' })]);
+      // A sync that reads T3 again does not answer the next message with it.
+      const again = engine.sayFrom(a, b, 'And now?');
+      if ('error' in again) throw new Error(again.error);
+      sessionTakes(engine, b);
+      engine.turnEnded(b, { turnId: 't3', carried: [again.messageId], replyId: t3.id });
+      expect(store.state(b).inbound).toEqual([expect.objectContaining({ messageId: again.messageId })]);
+    });
+
+    it('a Claude turn with no text leaves the message waiting rather than answering with an earlier turn', async () => {
+      const engine = makeEngine();
+      const a = await named(engine, 'A');
+      const b = await named(engine, 'B');
+      engine.sayFrom(a, b, 'Status?');
+      // T1 was answering the client when the message came in, and ends before taking it.
+      reply(engine, b, 'Busy with the client.');
+      engine.turnEnded(b);
+      // T2 takes it and ends with no text.
+      sessionTakes(engine, b);
+      engine.turnEnded(b);
+      expect(store.state(b).inbound).toHaveLength(1);
+      expect(store.state(a).held ?? []).toEqual([]);
+      reply(engine, b, 'All green.');
+      engine.turnEnded(b);
+      expect(store.state(a).held).toEqual([expect.objectContaining({ text: 'Reply from B: All green.' })]);
+    });
+
+    it('a reply that reaches a busy sender counts only in the turn that runs it', async () => {
+      const engine = makeEngine();
+      const a = await named(engine, 'A');
+      const b = await named(engine, 'B');
+      const c = await named(engine, 'C');
+      engine.sayFrom(a, b, 'Status?');
+      sessionTakes(engine, b);
+      reply(engine, b, 'All green.');
+      engine.turnEnded(b);
+      const heldId = store.state(a).held![0]!.id;
+      // A is mid-turn (T1): the reply is staged into a wake Codex queues natively behind T1.
+      store.updateState(a, (state) => ({ ...state, terminalWake: {
+        id: randomUUID(), ledgers: [], text: 'Reply from B: All green.', generation: randomUUID(), held: [heldId], status: 'accepted', threadId: 'thread',
+      } }));
+      expect(engine.sayFrom(a, c, 'In T1')).toMatchObject({ queued: true });
+      expect(users(c).at(-1)?.from?.hop).toBe(1);
+      engine.turnEnded(a, { turnId: 't1', carried: [] });
+      expect(store.state(a).replyHops).toEqual([{ heldId, hop: 1 }]);
+      // T2 runs the wake: a say in it goes one hop deeper.
+      store.updateState(a, (state) => ({ ...state, terminalWake: { ...state.terminalWake!, turnId: 't2' } }));
+      const deeper = engine.sayFrom(a, b, 'In T2');
+      expect(deeper).toMatchObject({ queued: true });
+      expect(users(b).at(-1)?.from?.hop).toBe(2);
+      engine.turnEnded(a, { turnId: 't2', carried: [] });
+      expect(store.state(a).replyHops).toEqual([]);
+    });
+
     it('a re-persisted older message does not settle', async () => {
       const engine = makeEngine();
       const lead = await named(engine, 'Alpha Lead', ['alpha']);

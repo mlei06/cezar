@@ -127,6 +127,10 @@ const stateSchema = z
     /** Replies from other managers routed to this one, by held item, with their hop: the turn that takes one carries
      *  its hop, so a message sent in that turn goes one deeper. Cleared when that turn ends. */
     replyHops: salvaged(z.object({ heldId: z.string(), hop: z.number().int().min(1) })),
+    /** The native turns (Codex, OpenCode) already handled as ended, newest last. */
+    endedTurns: z.array(z.string()).optional().catch(undefined),
+    /** The newest chat `seq` when the last Claude turn ended: that turn's reply comes after it. */
+    turnEndSeq: z.number().int().optional().catch(undefined),
     /** A submitted batch remains owed until its native turn finishes. Other arrivals retain their own ledger. */
     terminalWake: z.object({
       id: z.string().uuid(), ledgers: z.array(z.string()), text: z.string(), generation: z.string(),

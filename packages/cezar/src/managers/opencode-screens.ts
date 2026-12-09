@@ -14,6 +14,7 @@ import { OpenCodeForegroundError, openCodeInputId, prepareOpenCodeTerminal, type
 import { managerHookCheck, syncOpenCodeManagerSkills, terminalOptOutFile, terminalRole, writeTerminalTool, terminalProject, type ProjectTerminal } from './terminal-cli.ts';
 import { takeManagerLease } from './terminal-owner.ts';
 import { finishTerminalWake, interruptClientDelivery, obsoletePlanWake, terminalWakeEnabled } from './terminal-wake.ts';
+import type { EndedTurn } from './terminal-delivery.ts';
 import type { ManagerStore } from './store.ts';
 
 // Only queued work is known never to have reached the old conversation.
@@ -186,7 +187,7 @@ export class OpenCodeScreens {
     }
   }
 
-  async sync(id: string, publish: (m: ManagerMessage) => void, maySubmit: () => boolean, now = Date.now()) {
+  async sync(id: string, publish: (m: ManagerMessage) => void, maySubmit: () => boolean, now = Date.now(), onTurnEnd?: (turn: EndedTurn) => void) {
     const { store } = this;
     const current = () => this.get(store.get(id));
     const screen = current();
@@ -197,16 +198,17 @@ export class OpenCodeScreens {
       if (!screen.draining.has(old.id)) continue;
       moveQueuedWork(store, id, old.id, sessionId, screen.generation, publish);
       // A temporarily unreadable archive must not interrupt current conversation delivery.
-      const settled = await this.syncSession(id, screen, old.id, publish, stillCurrent, maySubmit, now, old)
+      const settled = await this.syncSession(id, screen, old.id, publish, stillCurrent, maySubmit, now, old, onTurnEnd)
         .catch(() => false);
       if (!stillCurrent()) return;
       if (settled) screen.draining.delete(old.id);
     }
-    await this.syncSession(id, screen, sessionId, publish, stillCurrent, maySubmit, now);
+    await this.syncSession(id, screen, sessionId, publish, stillCurrent, maySubmit, now, undefined, onTurnEnd);
   }
 
   private async syncSession(id: string, screen: Screen, sessionId: string,
-    publish: (m: ManagerMessage) => void, current: () => boolean, maySubmit: () => boolean, now: number, retired?: RetiredSession) {
+    publish: (m: ManagerMessage) => void, current: () => boolean, maySubmit: () => boolean, now: number, retired?: RetiredSession,
+    onTurnEnd?: (turn: EndedTurn) => void) {
     const { store } = this;
     const { terminal, generation } = screen;
     if (retired) await terminal.retireRole(sessionId);
@@ -246,6 +248,13 @@ export class OpenCodeScreens {
         { ...base, kind: 'assistant', turn: jobName ? 'job' : 'chat', ...(jobName ? { jobName } : {}), streaming: false, commands: [] });
     }
     if (costs.size && current()) store.observeTerminalCosts(id, sessionId, costs);
+    // Each completed input is a turn: the chat message it was, if any, and the last reply to it.
+    for (const row of messages) {
+      if (row.kind !== 'user' || !row.completed || !current()) continue;
+      const reply = messages.filter(other => other.kind === 'assistant' && other.replyTo === row.id && other.text?.trim()).at(-1);
+      const original = sent.get(row.id);
+      onTurnEnd?.({ turnId: row.id, carried: original ? [original.id] : [], ...(reply ? { replyId: `terminal:${sessionId}:${reply.id}` } : {}) });
+    }
     for (const m of store.messages(id)) {
       if (m.kind !== 'user' || m.terminalDelivery?.threadId !== sessionId) continue;
       if (m.terminalDelivery.status !== 'queued' && m.terminalDelivery.status !== 'submitting') continue;

@@ -74,6 +74,39 @@ describe('managed OpenCode terminal', () => {
     }
   });
 
+  it('sync names each completed input as an ended turn with its last reply', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'cez-open-turns-'));
+    dirs.push(home);
+    vi.stubEnv('CEZ_HOME', home);
+    try {
+      const store = new ManagerStore();
+      const now = new Date().toISOString();
+      store.mutate(() => [{ id: 'sales', name: 'Sales', instructions: '', avatar: 0, projects: ['sales'],
+        autonomous: true, runner: 'opencode', cronMinutes: 0, jobs: [], createdAt: now, updatedAt: now }]);
+      const generation = randomUUID();
+      store.persistMessage('sales', { id: 'peer-msg', seq: 0, at: now, kind: 'user', text: 'Status?',
+        terminalDelivery: { status: 'accepted', generation, threadId: 'ses_x' } });
+      const input = openCodeInputId('peer-msg');
+      const rows = [
+        { id: input, kind: 'user', text: 'Status?', completed: true },
+        { id: 'a1', kind: 'assistant', text: 'Checking.', replyTo: input },
+        { id: 'a2', kind: 'assistant', text: 'All green.', replyTo: input },
+        { id: 'later', kind: 'user', text: 'Next', completed: false },
+      ];
+      const screens = new OpenCodeScreens(store);
+      const terminal = { sessionId: 'ses_x', messages: async () => rows, activity: () => 'idle', foreground: async () => true };
+      (screens as unknown as { screens: Map<string, unknown> }).screens.set('sales', {
+        projectId: 'sales', root: home, generation, retired: [], draining: new Set(), terminal, close: async () => {},
+      });
+      const ended = vi.fn();
+      await screens.sync('sales', (message) => { store.persistMessage('sales', message); }, () => true, Date.now(), ended);
+      expect(store.message('sales', 'peer-msg')).toMatchObject({ terminalDelivery: { status: 'delivered' } });
+      expect(ended.mock.calls).toEqual([[{ turnId: input, carried: ['peer-msg'], replyId: 'terminal:ses_x:a2' }]]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   async function fixture(rows: object[] = []) {
     const dir = await mkdtemp(join(tmpdir(), 'cez-opencode-test-'));
     dirs.push(dir);
