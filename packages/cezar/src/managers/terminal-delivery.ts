@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { nativeMessageUnchanged } from './native-reply.ts';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { managerAccessOf, type Manager, type ManagerMessage } from '@open-mercato/cezar-contract';
@@ -9,6 +9,7 @@ import { atomicWriteJsonSync } from '../workspace/config.ts';
 import { withCodexTerminal, type CodexTerminal, type CodexTerminalMessage } from './codex-terminal.ts';
 import { hasTerminalHook } from './terminal-hook.ts';
 import { mainProjectId } from './home.ts';
+import { workspaceDir } from '../paths.ts';
 import { liveTerminalOwner, terminalOwner, type TerminalOwner } from './terminal-owner.ts';
 import { finishTerminalWake, interruptClientDelivery, obsoletePlanWake, terminalWakeEnabled } from './terminal-wake.ts';
 import type { ManagerStore } from './store.ts';
@@ -28,11 +29,18 @@ export function scopedTerminalOwner(
   manager: Manager, dir: string, includeClosed?: 'recoverable' | 'registered',
 ): TerminalOwner | undefined {
   const mainId = mainProjectId(manager);
-  if (!manager.autonomous || mainId === undefined) return;
+  if (!manager.autonomous || (mainId === undefined && !manager.workspace)) return;
   const live = liveTerminalOwner(dir);
   const owner = live ?? (includeClosed && terminalOwner(dir));
   if (!live && (!owner || !hasTerminalHook(owner.root) || (includeClosed === 'recoverable' && !owner.recovery?.policy))) return;
-  if (owner && mainId === owner.projectId && managerAccessOf(manager, owner.projectId) === 'write') return owner;
+  if (!owner) return;
+  // The Workspace manager's lease is keyed by its folder: it has no project.
+  if (manager.workspace) return owner.projectId === '' && owner.root === workspaceRoot() ? owner : undefined;
+  if (mainId === owner.projectId && managerAccessOf(manager, owner.projectId) === 'write') return owner;
+}
+
+function workspaceRoot(): string {
+  try { return realpathSync(workspaceDir()); } catch { return workspaceDir(); }
 }
 
 /** Native clients can reserve slash commands, so the ordinary sentence is also accepted. */

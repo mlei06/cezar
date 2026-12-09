@@ -129,15 +129,11 @@ const pinSandboxHome = (): void => {
 pinSandboxHome()
 beforeEach(pinSandboxHome)
 
-// The Workspace manager's folder defaults to the developer's own `~/cezar/workspace`, and creating
-// that manager writes its folder and hook files. Pinned like `CEZ_HOME`; a case may set its own.
-const sandboxWorkspace = join(sandboxHome, 'workspace')
-const pinSandboxWorkspace = (): void => {
-  if (!process.env.CEZ_WORKSPACE_DIR) process.env.CEZ_WORKSPACE_DIR = sandboxWorkspace
-}
-
-pinSandboxWorkspace()
-beforeEach(pinSandboxWorkspace)
+// The Workspace manager's folder follows the pinned `CEZ_HOME` (`<CEZ_HOME>/workspace`) unless
+// `CEZ_WORKSPACE_DIR` names one, so a developer's exported value must not reach the suite. A case
+// that wants its own sets it (with `vi.stubEnv`); `assertWorkspaceWriteIsSandboxed` catches leaks.
+delete process.env.CEZ_WORKSPACE_DIR
+beforeEach(() => { delete process.env.CEZ_WORKSPACE_DIR })
 
 // Gemini CLI has no `auth status`: cezar reads its credentials from the environment and from
 // `<GEMINI_CLI_HOME or ~>/.gemini/.env` (`src/core/gemini-credentials.ts`). Pin that home to the

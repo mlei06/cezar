@@ -1,16 +1,25 @@
 import { mkdir } from 'node:fs/promises';
 import type { Manager } from '@open-mercato/cezar-contract';
-import { workspaceDir } from '../paths.ts';
+import { assertWorkspaceWriteIsSandboxed, workspaceDir } from '../paths.ts';
+import { installFolderHooks } from './folder-hooks.ts';
 
 /** The folder a manager's terminal session lives in, and the other project folders it may reach. */
 export type ManagerHome = { root: string; projectId?: string; extraRoots: string[] };
 
 type HomeProject = { id: string; root: string; status?: string };
 
-export async function ensureWorkspaceDir(): Promise<string> {
+/** Made on demand. Given the Workspace manager's state dir, the folder also gets its Claude and Codex hooks. */
+export async function ensureWorkspaceDir(managerDir?: string): Promise<string> {
   const dir = workspaceDir();
+  assertWorkspaceWriteIsSandboxed(dir);
   await mkdir(dir, { recursive: true });
+  if (managerDir) for (const agent of ['claude', 'codex'] as const) await installFolderHooks({ root: dir, extraRoots: [] }, agent, managerDir);
   return dir;
+}
+
+/** The key a session's lease records for its home: the main project's id, or `''` for the Workspace manager's folder. */
+export function homeLeaseKey(home: Pick<ManagerHome, 'projectId'>): string {
+  return home.projectId ?? '';
 }
 
 /** The project a manager lives in: its first listed one. The workspace manager and `all` have none. */

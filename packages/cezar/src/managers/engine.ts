@@ -222,7 +222,8 @@ export interface ManagerEngineDeps {
   autonomousDefault?: boolean;
   /** Every registered project with no manager of its own gets one, once (a deleted one stays gone). */
   autoProjectManagers?: boolean;
-  /** The Workspace manager always exists: created on start, recreated when missing. Absent = off. */
+  /** The Workspace manager always exists: created on start, recreated when missing, never deleted. Absent: not created,
+   *  still not deletable. `false` (`CEZ_WORKSPACE_MANAGER=0`, a one-project cockpit): an existing one may be deleted and gets no hooks. */
   workspaceManager?: boolean;
   /** A manager was deactivated or reactivated: the Questions count leaves its cards out while inactive. */
   onActivityChange?: (managerId: string) => void;
@@ -632,8 +633,9 @@ export class ManagerEngine {
       this.autoTimer = setInterval(() => void this.ensureProjectManagers(), AUTO_PROJECT_MANAGERS_MS);
       this.autoTimer.unref?.();
     }
-    // Managers made before folder hooks get them too, so a plain launch in any home works.
-    void Promise.all(this.deps.store.list().map(async (manager) => this.moveFolderHooks(manager.id, undefined, await this.homeOf(manager))));
+    // Managers made before folder hooks get them too, so a plain launch in any home works. An opted-out Workspace manager gets none.
+    void Promise.all(this.deps.store.list().filter((manager) => !manager.workspace || this.deps.workspaceManager !== false)
+      .map(async (manager) => this.moveFolderHooks(manager.id, undefined, await this.homeOf(manager))));
     // Events that happened while cezar was down: their cards, then the work still owed to a session.
     void this.checkPendingPlans();
     void this.reconcileFollows().catch((error) => console.warn(`[cezar] manager follows: ${error instanceof Error ? error.message : String(error)}`));
@@ -690,7 +692,6 @@ export class ManagerEngine {
     this.ensuringWorkspace ??= withLifecycleFileLock(join(managersDir(), 'workspace-manager.lock'), async () => {
       if (this.disposed) return undefined;
       const existing = this.deps.store.workspaceManager();
-      await ensureWorkspaceDir();
       if (existing) {
         await this.moveFolderHooks(existing.id, undefined, await this.homeOf(existing));
         return undefined;
@@ -962,6 +963,18 @@ export class ManagerEngine {
   /** The folder hooks follow the home (spec 2026-12-08-terminal-only-managers § Folder hooks). A failure costs plain launches, never the change. */
   private async moveFolderHooks(id: string, from: ManagerHome | undefined, to: ManagerHome | undefined): Promise<void> {
     const warn = (error: unknown) => console.warn(`[cezar] manager folder hooks: ${error instanceof Error ? error.message : String(error)}`);
+    if (to && to.projectId === undefined && !from) {
+      // The Workspace folder: made on demand with its hooks; a folder it used before (CEZ_WORKSPACE_DIR changed) loses them.
+      const record = join(this.deps.store.dir(id), 'workspace-home.json');
+      let previous: string | undefined;
+      try { previous = z.object({ root: z.string() }).parse(JSON.parse(readFileSync(record, 'utf8'))).root; } catch { /* first install */ }
+      if (previous && previous !== to.root) {
+        for (const agent of ['claude', 'codex'] as const) await removeFolderHooks({ root: previous, extraRoots: [] }, agent).catch(warn);
+      }
+      await ensureWorkspaceDir(this.deps.store.dir(id)).catch(warn);
+      try { atomicWriteJsonSync(record, { root: to.root }); } catch (error) { warn(error); }
+      return;
+    }
     for (const agent of ['claude', 'codex'] as const) {
       if (from && from.root !== to?.root) await removeFolderHooks(from, agent).catch(warn);
       if (to) await installFolderHooks(to, agent, this.deps.store.dir(id)).catch(warn);
@@ -1672,7 +1685,8 @@ export class ManagerEngine {
   async remove(id: string, ctx: ManagerTelemetryContext = {}): Promise<boolean | ManagerRefusal> {
     const existing = this.deps.store.get(id);
     if (!existing) return false;
-    if (existing.workspace) return { error: WORKSPACE_UNDELETABLE, status: 409 };
+    // `CEZ_WORKSPACE_MANAGER=0` opts out of it, so it may then be deleted like any other.
+    if (existing.workspace && this.deps.workspaceManager !== false) return { error: WORKSPACE_UNDELETABLE, status: 409 };
     const followup = this.followupTimers.get(id);
     if (followup) clearTimeout(followup);
     this.followupTimers.delete(id);

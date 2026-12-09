@@ -30,7 +30,7 @@ import { hookAdapter, type HookReply } from './harness-adapter.ts';
 import { managerRole, type RoleOptions } from './recap.ts';
 import { ProjectManagerRecords, boundedManagerRecords, managerRecordPointers } from './records.ts';
 import { ManagerStore } from './store.ts';
-import { managerForHome, managerHome } from './home.ts';
+import { homeLeaseKey, managerForHome, managerHome } from './home.ts';
 import { claimTerminalOwner, liveTerminalOwner, managerLeaseHeld, terminalOwner, terminalRecoveryArgs } from './terminal-owner.ts';
 
 const help = [
@@ -75,7 +75,7 @@ export async function terminalToolEnvironment(root: string, env: NodeJS.ProcessE
   const threadId = openCode || env.CODEX_THREAD_ID;
   if (!threadId || env.CEZ_TASK_ID || env.CEZ_RUN_ID) return;
   const project = await terminalProject(root);
-  if (!project?.project) return;
+  if (!project) return;
   if (!openCode) {
     const owner = terminalOwner(project.dir);
     if (!owner || owner.endedAt || owner.root !== project.root || owner.threadId !== threadId
@@ -85,7 +85,7 @@ export async function terminalToolEnvironment(root: string, env: NodeJS.ProcessE
   if (!generation) return;
   const origin = await localCockpitOrigin(env);
   if (!origin) throw new Error('Start the local cockpit to use manager commands.');
-  const query = new URLSearchParams({ generation, threadId, projectId: project.project.id });
+  const query = new URLSearchParams({ generation, threadId, projectId: homeLeaseKey(project.home) });
   const url = new URL(`/api/v1/workspace/managers/${encodeURIComponent(project.manager.id)}/terminal-owner`, origin);
   url.search = query.toString();
   const response = await fetch(url, { signal: AbortSignal.timeout(5000), redirect: 'error' }).catch(() => {
@@ -277,7 +277,7 @@ async function emitContext(): Promise<number> {
   if (!event.success) return 0;
   const project = await terminalProject(event.data.cwd).catch(() => undefined);
   // Bring records.json up to date with the plan files; a failed sync still leaves the files readable.
-  if (project?.project) await new ProjectManagerRecords(join(project.root, '.ai', 'cezar')).syncFiles().catch(() => undefined);
+  if (project) await new ProjectManagerRecords(homeRecordsDir(project)).syncFiles().catch(() => undefined);
   return (await import('./codex-adopt.ts')).codexSessionStart(event.data);
 }
 
@@ -436,9 +436,8 @@ ${bare('claude')}`);
 
 export async function openCodexManager(project: ProjectTerminal,
   args: string[], prior: ReturnType<typeof terminalOwner>, env: NodeJS.ProcessEnv, onLost: () => void) {
-  // A Codex manager's terminal lease names its main project; the Workspace manager has none.
-  if (!project.project) throw new Error('The Workspace manager has no project terminal.');
-  const projectId = project.project.id;
+  // The lease names the main project, or the Workspace manager's folder.
+  const projectId = homeLeaseKey(project.home);
   if (prior && (!prior.recovery || prior.root !== project.root || prior.projectId !== projectId
     || !terminalRecoveryArgs(prior.recovery.args))) throw new Error('The saved Codex manager or account has changed.');
   const supplied = prior?.recovery?.args ?? args;

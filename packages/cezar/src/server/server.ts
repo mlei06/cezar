@@ -85,7 +85,7 @@ import { OpenCodeScreens } from '../managers/opencode-screens.ts';
 import { eligibleTerminalOwner } from '../managers/terminal-delivery.ts';
 import { readColdRuns, type ManagerProjectSource } from '../managers/snapshot.ts';
 import { ManagerStore } from '../managers/store.ts';
-import { ensureWorkspaceDir, mainProjectId, managerHome } from '../managers/home.ts';
+import { ensureWorkspaceDir, homeLeaseKey, mainProjectId, managerHome } from '../managers/home.ts';
 import { watchAutomationReports } from '../managers/automation-reports.ts';
 import { watchTaskReports } from '../managers/task-reports.ts';
 import { createManagerQuestionProvider, openAsk } from '../managers/questions.ts';
@@ -10701,7 +10701,7 @@ export function createAppParts(deps: ServerDeps) {
   async function adoptCodexNow(id: string, input: CodexAdoptInput): Promise<CodexAdoptReply> {
     const { terminalProject, terminalOptOutFile, writeTerminalTool, writeCodexToolRule } = await import('../managers/terminal-cli.ts');
     const project = await terminalProject(input.cwd).catch(() => undefined);
-    if (!project?.project || project.manager.id !== id || project.root !== input.cwd || existsSync(terminalOptOutFile(project.root))) return {};
+    if (!project || project.manager.id !== id || project.root !== input.cwd || existsSync(terminalOptOutFile(project.root))) return {};
     const manager = project.manager;
     // A plain `codex` beside a manager on Claude becomes its agent, once nobody holds the manager; any other agent stays ordinary.
     const configured = manager.runner ?? (await loadConfig(project.root)).defaultRunner;
@@ -10762,7 +10762,7 @@ export function createAppParts(deps: ServerDeps) {
       if (!found || !pid || !birth) return {};
       let claim: ReturnType<typeof claimTerminalOwner>;
       try {
-        claim = claimTerminalOwner(dir, project.project.id, project.root, found.socket, lost, undefined, undefined, { pid, birth });
+        claim = claimTerminalOwner(dir, homeLeaseKey(project.home), project.root, found.socket, lost, undefined, undefined, { pid, birth });
         await claim.ready;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === 'ELOCKED') return {};
@@ -10831,8 +10831,7 @@ export function createAppParts(deps: ServerDeps) {
     const runner = configured;
     if (!root || process.platform !== 'linux' || (runner !== 'codex' && runner !== 'opencode' && runner !== 'claude')) return { kind: 'ordinary' as const };
     const { terminalProject, configureTerminalHook, terminalOptOutFile, openCodexManager } = await import('../managers/terminal-cli.ts');
-    const found = await terminalProject(root);
-    const project = found?.project ? found : undefined;
+    const project = await terminalProject(root);
     if (project?.manager.id !== id || existsSync(terminalOptOutFile(root))) return { kind: 'ordinary' as const };
     if (runner === 'claude') {
       // A plain `claude` in the owner's own terminal already is this manager.
@@ -11157,12 +11156,14 @@ export function createAppParts(deps: ServerDeps) {
       if (refused) return c.json({ error: refused.error }, refused.status);
       const refusal = operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
       if (refusal) return c.json({ error: refusal }, 409);
-      const created = await terminalSessions.create({ runId: managerShellOwner(id), cwd: await ensureWorkspaceDir(), ...c.req.valid('json') });
+      const created = await terminalSessions.create({ runId: managerShellOwner(id), cwd: await ensureWorkspaceDir(managerStore.dir(id)), ...c.req.valid('json') });
       if (!created.ok) return c.json({ error: created.reason }, 409);
       registerTerminalTopic(created.session.id);
       return c.json(terminalSessionSchema.parse(withTopic(created.session)), 201);
     })
     .delete('/workspace/managers/:id/shell/:sessionId', paramZodValidator(managerTerminalParams), (c) => {
+      // Not policy-gated, as stopping any shell is not, but still the owner's alone: never a phone or a manager's tool.
+      if (inRelayScope() || c.req.header(MANAGER_AGENT_HEADER)) return c.json({ error: 'Terminals are only available to the workspace owner.' }, 409);
       const { id, sessionId } = c.req.valid('param');
       if (terminalSessions.get(sessionId)?.runId !== managerShellOwner(id)) return c.json({ error: 'terminal session not found' }, 404);
       terminalSessions.kill(sessionId);

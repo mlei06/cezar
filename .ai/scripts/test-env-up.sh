@@ -62,6 +62,8 @@ export CEZ_DRY_RUN=1
 # developer's real ~/.cezar. Kept stable (not per-boot) so the reuse path
 # attaches to the same workspace the running instance was booted with.
 export CEZ_HOME="$QA_DIR/cez-home"
+# The Workspace manager writes its folder and hook files at boot: keep them in the QA home too.
+export CEZ_WORKSPACE_DIR="$QA_DIR/cez-home/workspace"
 
 FORCE=0
 FORCE_REBUILD=0

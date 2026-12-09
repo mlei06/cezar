@@ -1620,8 +1620,7 @@ describe('ManagerEngine', () => {
   });
 
   describe('the Workspace manager', () => {
-    beforeEach(() => { process.env.CEZ_WORKSPACE_DIR = join(home, 'workspace'); });
-    afterEach(() => { delete process.env.CEZ_WORKSPACE_DIR; });
+    // CEZ_HOME is this case's `home`, so the Workspace folder is `<home>/workspace`.
 
     it('ensureWorkspaceManager creates once with the defaults, recreates when missing, respects the opt-out', async () => {
       const engine = makeEngine();
@@ -1658,6 +1657,31 @@ describe('ManagerEngine', () => {
       expect(store.get(id)).toMatchObject({ projects: 'all', workspace: true });
       // Everything else, and a form that sends `all` again, still saves.
       expect(await engine.update(id, { projects: 'all', cronMinutes: 30 })).toMatchObject({ cronMinutes: 30 });
+    });
+
+    it('CEZ_WORKSPACE_MANAGER=0 lets an existing Workspace manager be deleted and gives it no hooks', async () => {
+      const id = (await makeEngine().ensureWorkspaceManager())!;
+      const hooks = join(home, 'workspace', '.claude', 'settings.local.json');
+      rmSync(hooks);
+      const optedOut = makeEngine({ workspaceManager: false });
+      optedOut.start();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(existsSync(hooks)).toBe(false);
+      expect(await optedOut.remove(id)).toBe(true);
+      expect(store.workspaceManager()).toBeUndefined();
+    });
+
+    it('a moved workspace folder takes the hooks with it', async () => {
+      const id = (await makeEngine().ensureWorkspaceManager())!;
+      const before = join(home, 'workspace', '.claude', 'settings.local.json');
+      expect(existsSync(before)).toBe(true);
+      vi.stubEnv('CEZ_WORKSPACE_DIR', join(home, 'moved'));
+      try {
+        expect(await makeEngine().ensureWorkspaceManager()).toBeUndefined();
+        expect(readFileSync(join(home, 'moved', '.claude', 'settings.local.json'), 'utf8')).toContain('manager hook claude adopt');
+        expect(existsSync(before)).toBe(false);
+        expect(store.workspaceManager()?.id).toBe(id);
+      } finally { vi.unstubAllEnvs(); }
     });
 
     it('keeps its plans and notes in its own records folder and names that folder in the recap', async () => {

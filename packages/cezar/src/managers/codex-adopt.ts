@@ -96,8 +96,8 @@ export async function codexSessionStart(input: { session_id: string; cwd: string
   options: { pids?: (root: string) => number[] } = {}): Promise<number> {
   if (process.env.CEZ_TASK_ID || process.env.CEZ_RUN_ID) return 0;
   const project = await terminalProject(input.cwd).catch(() => undefined);
-  // A subfolder, a task worktree or another folder: nothing to do.
-  if (!project?.project) return 0;
+  // A subfolder, a task worktree or another folder: nothing to do. The Workspace folder is a home too.
+  if (!project) return 0;
   const { runningCockpit, sessionStart } = await import('./claude-bridge.ts');
   const origin = await runningCockpit();
   if (!origin) {

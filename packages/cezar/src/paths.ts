@@ -31,9 +31,22 @@ export function cezarHomeDir(env: NodeJS.ProcessEnv = process.env): string {
   return (env.CEZ_HOME || undefined) ?? join(homedir(), '.cezar');
 }
 
-/** The Workspace manager's folder: `CEZ_WORKSPACE_DIR`, else `~/cezar/workspace`. */
+/**
+ * The Workspace manager's folder: `CEZ_WORKSPACE_DIR`; else `<CEZ_HOME>/workspace` when `CEZ_HOME` is set, so a
+ * sandboxed cockpit (tests, QA boots, containers) never takes over the real one; else `~/cezar/workspace`.
+ */
 export function workspaceDir(env: NodeJS.ProcessEnv = process.env): string {
-  return (env.CEZ_WORKSPACE_DIR || undefined) ?? join(homedir(), 'cezar', 'workspace');
+  if (env.CEZ_WORKSPACE_DIR) return env.CEZ_WORKSPACE_DIR;
+  if (env.CEZ_HOME) return join(env.CEZ_HOME, 'workspace');
+  return join(homedir(), 'cezar', 'workspace');
+}
+
+/** `assertCezarHomeWriteIsSandboxed` for the real `~/cezar/workspace`: under vitest a write there is a leaked test. */
+export function assertWorkspaceWriteIsSandboxed(path: string, env: NodeJS.ProcessEnv = process.env): void {
+  if (!env.VITEST) return;
+  const real = join(homedir(), 'cezar', 'workspace');
+  if (path !== real && !path.startsWith(real + sep)) return;
+  throw new Error(`[cez] refusing to write ${path} from a test run — the Workspace manager's folder is not pinned to a sandbox.`);
 }
 
 /**

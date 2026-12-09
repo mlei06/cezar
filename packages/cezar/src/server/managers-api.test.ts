@@ -185,8 +185,7 @@ describe('the managers routes', () => {
   });
 
   describe('the Workspace manager', () => {
-    beforeEach(() => { process.env.CEZ_WORKSPACE_DIR = join(home, 'workspace'); });
-    afterEach(() => { delete process.env.CEZ_WORKSPACE_DIR; });
+    // CEZ_HOME is this case's `home`, so the Workspace folder is `<home>/workspace`.
 
     it('delete and projects patch are refused', async () => {
       const id = (await engine.ensureWorkspaceManager())!;

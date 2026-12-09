@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import { z } from 'zod';
 import { shellQuote } from '../core/shell-env.ts';
-import { cezarHomeDir } from '../paths.ts';
+import { assertWorkspaceWriteIsSandboxed, cezarHomeDir } from '../paths.ts';
 import { excludeFromGit, unexcludeFromGit } from '../skills-remote.ts';
 import { atomicWriteJsonSync } from '../workspace/config.ts';
 import { withLifecycleFileLock } from '../worktree-lifecycle/store.ts';
@@ -115,6 +115,7 @@ async function gitIgnores(root: string, file: string): Promise<boolean> {
 
 export async function installFolderHooks(home: ManagerHome, agent: FolderHookAgent, managerDir: string): Promise<void> {
   const root = home.root;
+  assertWorkspaceWriteIsSandboxed(root);
   if (!(await lstat(root).catch(() => undefined))?.isDirectory()) return;
   const spec = FILES[agent];
   const path = join(root, spec.file);

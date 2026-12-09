@@ -1,9 +1,10 @@
-import { mkdtemp, rm, stat } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { Manager } from '@open-mercato/cezar-contract';
 import { ensureWorkspaceDir, homeConflict, mainProjectId, managerForHome, managerHome } from './home.ts';
+import { assertWorkspaceWriteIsSandboxed, workspaceDir } from '../paths.ts';
 
 const manager = (id: string, projects: Manager['projects'], extra: Partial<Manager> = {}): Manager => ({
   id, name: id, instructions: '', avatar: 0, projects, cronMinutes: 15, jobs: [],
@@ -81,6 +82,24 @@ describe('homeConflict', () => {
 });
 
 describe('workspaceDir', () => {
+  it('is CEZ_WORKSPACE_DIR, else <CEZ_HOME>/workspace, else ~/cezar/workspace', () => {
+    expect(workspaceDir({ CEZ_WORKSPACE_DIR: '/w', CEZ_HOME: '/h' })).toBe('/w');
+    expect(workspaceDir({ CEZ_HOME: '/h' })).toBe(join('/h', 'workspace'));
+    expect(workspaceDir({})).toBe(join(homedir(), 'cezar', 'workspace'));
+  });
+
+  it('refuses a test write into the real ~/cezar/workspace', () => {
+    expect(() => assertWorkspaceWriteIsSandboxed(join(homedir(), 'cezar', 'workspace', '.claude'), { VITEST: 'true' })).toThrow('not pinned to a sandbox');
+    expect(() => assertWorkspaceWriteIsSandboxed(join(dir, 'workspace'), { VITEST: 'true' })).not.toThrow();
+    expect(() => assertWorkspaceWriteIsSandboxed(join(homedir(), 'cezar', 'workspace'), {})).not.toThrow();
+  });
+
+  it('ensureWorkspaceDir with the manager dir installs the folder hooks', async () => {
+    const root = await ensureWorkspaceDir(join(dir, 'managers', 'ws'));
+    expect(await readFile(join(root, '.claude', 'settings.local.json'), 'utf8')).toContain('manager hook claude adopt');
+    expect(await readFile(join(root, '.codex', 'hooks.json'), 'utf8')).toContain('manager terminal');
+  });
+
   it('CEZ_WORKSPACE_DIR honoured', async () => {
     expect(await ensureWorkspaceDir()).toBe(join(dir, 'workspace'));
     expect((await stat(join(dir, 'workspace'))).isDirectory()).toBe(true);

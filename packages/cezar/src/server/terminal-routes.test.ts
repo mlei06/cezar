@@ -537,6 +537,9 @@ describe('the workspace terminal routes', () => {
       expect(await (await apiRequest(app, `${native}/output`)).json()).toMatchObject({ data: 'shell output' });
       // The shell is not the manager's session tab.
       expect((await (await apiRequest(app, `/api/v1/workspace/managers/${id}/native-terminal`)).json() as { sessions: unknown[] }).sessions).toEqual([]);
+      // A manager's own tool never stops it.
+      expect((await apiRequest(app, `${path}/${sessionId}`, { method: 'DELETE', headers: { 'x-cezar-manager-agent': 'x' } })).status).toBe(409);
+      expect(ptys[0]?.killed).toBe(0);
       expect(await (await apiRequest(app, `${path}/${sessionId}`, { method: 'DELETE' })).json()).toEqual({ stopped: true });
       expect(ptys[0]?.killed).toBeGreaterThan(0);
 
@@ -1025,6 +1028,34 @@ describe('the workspace terminal routes', () => {
       const again = (await start(codex.thread, [codex.pid], 'resume')).context!;
       expect(again).toContain('You are "Manager"');
       expect(again).not.toContain('Recent chat');
+    });
+
+    it('a plain codex in workspaceDir adopts the Workspace manager', async () => {
+      const workspace = join(repoRoot, 'workspace');
+      vi.stubEnv('CEZ_WORKSPACE_DIR', workspace);
+      const { app, engine } = await cockpit();
+      const id = (await engine.ensureWorkspaceManager())!;
+      expect(readFileSync(join(workspace, '.codex', 'hooks.json'), 'utf8')).toContain(hookCommand('context'));
+      const pid = live().pid!;
+      const thread = randomUUID();
+      daemon.threads.set(thread, { cwd: workspace, createdAt: now() + 1 });
+      let stdout = '';
+      const log = vi.spyOn(console, 'log').mockImplementation((text: string) => { stdout += text + '\n'; });
+      try {
+        expect(await codexSessionStart({ session_id: thread, cwd: workspace, source: 'startup' }, { pids: () => [pid] })).toBe(0);
+      } finally { log.mockRestore(); }
+      const context = JSON.parse(stdout).hookSpecificOutput.additionalContext as string;
+      expect(context).toContain('You are "Workspace", the Workspace manager.');
+      // The lease is keyed by the folder: the Workspace manager has no project.
+      const owner = liveTerminalOwner(new ManagerStore().dir(id))!;
+      expect(owner).toMatchObject({ plain: true, pid, threadId: thread, projectId: '', root: workspace });
+      expect(engine.sessionLocation(id)).toEqual({ where: 'external', pid });
+      const screen = await apiRequest(app, '/api/v1/workspace/managers/' + id + '/connect-terminal', { method: 'POST',
+        headers: { 'content-type': 'application/json' }, body: '{}' });
+      expect(await screen.json()).toEqual({ kind: 'waiting', reason: `Running in your terminal (pid ${pid})` });
+      // The session's cez-manager passes the ownership check.
+      const query = new URLSearchParams({ generation: owner.generation, threadId: thread, projectId: '' });
+      expect((await apiRequest(app, `/api/v1/workspace/managers/${id}/terminal-owner?${query}`)).status).toBe(204);
     });
 
     it('a plain codex in a claude manager\'s home becomes its agent; the model survives only if codex can run it', async () => {
