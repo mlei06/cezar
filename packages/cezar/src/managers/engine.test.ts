@@ -2103,6 +2103,124 @@ describe('ManagerEngine', () => {
     });
   });
 
+  describe('Workspace-only commands (spec 2026-12-08-terminal-only-managers rule 9)', () => {
+    const named = async (engine: ManagerEngine, name: string, projects: 'all' | string[] = 'all') => {
+      const created = await engine.create({ name, instructions: 'Lead', projects, cronMinutes: 0 });
+      if ('error' in created) throw new Error(created.error);
+      return created.id;
+    };
+    const mergeCard = (id: string, cardId = 'card') => store.persistMessage(id, {
+      id: cardId, seq: store.nextSeq(id), at: new Date().toISOString(), kind: 'action', status: 'pending',
+      action: { type: 'merge-pr', projectId: 'alpha', number: 7, title: 'Ship', method: 'squash' }, sourceTasks: [],
+    } as ManagerMessage);
+    const START_REFUSAL = 'Only the Workspace manager can start another manager. Ask the Workspace manager or the client.';
+    const DECIDE_REFUSAL = "Only the Workspace manager can decide another manager's cards. Message the Workspace manager or ask the client.";
+    const CREATE_REFUSAL = 'Only the Workspace manager creates projects. Ask the Workspace manager.';
+
+    it('each command refuses a peer with its message', async () => {
+      const managerSession = { close: vi.fn(async () => 'closed' as const), start: vi.fn(async () => ({ opened: true as const })) };
+      const engine = makeEngine({ managerSession });
+      const workspace = (await engine.ensureWorkspaceManager())!;
+      const lead = await named(engine, 'Alpha Lead', ['alpha']);
+      const peer = await named(engine, 'Peer');
+      mergeCard(lead);
+      expect(await engine.startManager(peer, 'Alpha Lead')).toEqual({ error: START_REFUSAL, status: 403 });
+      expect(await engine.decideFor(peer, 'Alpha Lead', 'card', 'approve')).toEqual({ error: DECIDE_REFUSAL, status: 403 });
+      expect(await engine.createProjectFor(peer, { name: 'beta' })).toEqual({ error: CREATE_REFUSAL, status: 403 });
+      expect(await engine.startManager('missing', 'Alpha Lead')).toMatchObject({ status: 404 });
+      // Opted out (`CEZ_WORKSPACE_MANAGER=0`), no manager is the Workspace manager.
+      const optedOut = makeEngine({ workspaceManager: false, managerSession });
+      expect(await optedOut.startManager(workspace, 'Alpha Lead')).toEqual({ error: START_REFUSAL, status: 403 });
+      expect(await optedOut.decideFor(workspace, 'Alpha Lead', 'card', 'reject')).toEqual({ error: DECIDE_REFUSAL, status: 403 });
+      expect(await optedOut.createProjectFor(workspace, { name: 'beta' })).toEqual({ error: CREATE_REFUSAL, status: 403 });
+      expect(managerSession.start).not.toHaveBeenCalled();
+      expect(actions(lead)[0]).toMatchObject({ status: 'pending' });
+      expect(requests.some((request) => request.path.endsWith('/projects/create'))).toBe(false);
+    });
+
+    it('decide-other by workspace merges through decide and records decidedBy', async () => {
+      const engine = makeEngine();
+      const workspace = (await engine.ensureWorkspaceManager())!;
+      const lead = await named(engine, 'Alpha Lead', ['alpha']);
+      await engine.update(lead, { projectAccess: { alpha: 'write' } });
+      mergeCard(lead);
+      expect(await engine.decideFor(workspace, 'alpha lead', 'card', 'approve')).toEqual({ status: 'done', result: expect.any(String) });
+      expect(requests.some((request) => request.path.endsWith('/merge') && request.method === 'POST')).toBe(true);
+      expect(actions(lead)[0]).toMatchObject({ status: 'done', decidedBy: { managerId: workspace, name: 'Workspace' } });
+      mergeCard(lead, 'card-2');
+      expect(await engine.decideFor(workspace, lead, 'card-2', 'reject', 'CI is red')).toEqual({ status: 'rejected', result: 'Rejected: CI is red' });
+      expect(actions(lead).find((message) => message.id === 'card-2')).toMatchObject({ status: 'rejected', decidedBy: { managerId: workspace, name: 'Workspace' } });
+      expect(store.state(lead).notes.at(-1)).toContain('Rejected: CI is red');
+      // Its own cards are the client's to decide.
+      mergeCard(workspace, 'own');
+      expect(await engine.decideFor(workspace, workspace, 'own', 'approve')).toMatchObject({ status: 409 });
+      expect(await engine.decideFor(workspace, lead, 'card-2', 'approve')).toMatchObject({ status: 409 });
+      expect(await engine.decideFor(workspace, lead, 'nope', 'approve')).toMatchObject({ status: 404 });
+    });
+
+    it('start-manager creates and starts a missing project manager; already-running answer', async () => {
+      const managerSession = { close: vi.fn(async () => 'closed' as const), start: vi.fn(async () => ({ opened: true as const })) };
+      let live: string | undefined;
+      const screen = { deliveryGeneration: 'claude:binding:screen-1', generation: 'screen-1', matches: () => true };
+      const engine = makeEngine({ managerSession, claudeScreen: ((manager: { id: string }) => (manager.id === live ? screen : undefined)) as never });
+      const workspace = (await engine.ensureWorkspaceManager())!;
+      expect(engine.resolveTarget('project:alpha')).toMatchObject({ status: 404 });
+      const started = await engine.startManager(workspace, 'project:alpha');
+      if ('error' in started) throw new Error(started.error);
+      expect(started).toMatchObject({ status: 'started', manager: { name: 'alpha', projects: ['alpha'], autonomous: true } });
+      expect(started).not.toHaveProperty('note');
+      expect(store.get(started.manager.id)).toMatchObject({ instructions: 'Lead alpha from the client\'s brief through verified delivery.', cancelAnyTask: true });
+      expect(managerSession.start).toHaveBeenCalledWith(started.manager.id);
+      // A live session is not opened twice.
+      live = started.manager.id;
+      expect(await engine.startManager(workspace, 'alpha')).toMatchObject({ status: 'already-running', manager: { id: live } });
+      expect(managerSession.start).toHaveBeenCalledTimes(1);
+      expect(store.list().filter((manager) => manager.projects !== 'all' && manager.projects[0] === 'alpha')).toHaveLength(1);
+      // Start that opened nothing says so.
+      live = undefined;
+      managerSession.start.mockResolvedValueOnce({ opened: false, reason: 'another terminal already holds the manager' } as never);
+      expect(await engine.startManager(workspace, 'alpha')).toMatchObject({ status: 'not-started',
+        note: "alpha's session didn't open: another terminal already holds the manager. Open it from the Terminal tab." });
+      // A turned-off manager stays off.
+      await engine.update(started.manager.id, { active: false });
+      expect(await engine.startManager(workspace, 'alpha')).toEqual({ error: 'alpha is turned off. Turn it on first.', status: 409 });
+      expect(await engine.startManager(workspace, 'project:alpha')).toEqual({ error: 'alpha is turned off. Turn it on first.', status: 409 });
+      expect(await engine.startManager(workspace, 'project:nowhere')).toMatchObject({ status: 404 });
+      expect(managerSession.start).toHaveBeenCalledTimes(2);
+    });
+
+    it('create-project registers the project and its manager gets folder hooks', async () => {
+      const betaRoot = mkdtempSync(join(tmpdir(), 'cez-beta-'));
+      try {
+        const beta: ManagerProjectSource = { id: 'beta', name: 'beta', root: betaRoot, available: true, runs: () => [], automationFailures: () => [] };
+        let registered = false;
+        const engine = makeEngine({
+          projects: async () => (registered ? [connected, beta] : [connected]),
+          request: async (path, init) => {
+            requests.push({ path, method: init?.method ?? 'GET', ...(typeof init?.body === 'string' ? { body: JSON.parse(init.body) } : {}) });
+            if (path === '/api/v1/projects/create' && typeof init?.body === 'string' && JSON.parse(init.body).name === 'beta') {
+              registered = true;
+              return Response.json({ project: { id: 'beta', name: 'beta', root: betaRoot, addedAt: 't', lastOpenedAt: 't', source: 'local', status: 'ok' } });
+            }
+            return Response.json({ error: 'beta already exists' }, { status: 409 });
+          },
+        });
+        const workspace = (await engine.ensureWorkspaceManager())!;
+        const created = await engine.createProjectFor(workspace, { name: 'beta', github: { owner: 'acme' } });
+        if (!('project' in created)) throw new Error(created.error);
+        expect(requests.at(-1)).toEqual({ path: '/api/v1/projects/create', method: 'POST', body: { name: 'beta', github: { owner: 'acme' } } });
+        expect(created.project).toMatchObject({ id: 'beta', root: betaRoot });
+        const manager = store.get(created.managerId!);
+        expect(manager).toMatchObject({ name: 'beta', projects: ['beta'], autonomous: true });
+        expect(readFileSync(join(betaRoot, '.claude', 'settings.local.json'), 'utf8')).toContain('manager hook claude adopt');
+        // A refusal from the route comes back as it is.
+        expect(await engine.createProjectFor(workspace, { name: 'gamma' })).toEqual({ error: 'beta already exists', status: 409 });
+      } finally {
+        rmSync(betaRoot, { recursive: true, force: true });
+      }
+    });
+  });
+
   describe('jobs', () => {
     it('starts new managers autonomous when the cockpit says so, unless asked not to', async () => {
       const engine = makeEngine({ autonomousDefault: true });

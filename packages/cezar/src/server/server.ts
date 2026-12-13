@@ -52,6 +52,9 @@ import {
   managerMessagesQuerySchema,
   managerProposeActionInputSchema,
   managerSayInputSchema,
+  managerStartInputSchema,
+  managerDecideOtherInputSchema,
+  managerCreateProjectInputSchema,
   managerTargetQuerySchema,
   managerTaskDetailQuerySchema,
   managerTaskMessageInputSchema,
@@ -11410,6 +11413,20 @@ export function createAppParts(deps: ServerDeps) {
       const { target, limit } = c.req.valid('query');
       const exchange = managerEngine.messagesOf(c.req.valid('param').id, target, limit);
       return 'error' in exchange ? c.json({ error: exchange.error }, exchange.status) : c.json(exchange);
+    })
+    // Workspace-only commands (same spec, rule 9): `:id` is the caller and must be the Workspace manager.
+    .post('/workspace/managers/:id/start-manager', paramZodValidator(managerIdParamSchema), jsonZodValidator(managerStartInputSchema), async (c) => {
+      const started = await managerEngine.startManager(c.req.valid('param').id, c.req.valid('json').target);
+      return 'error' in started ? c.json({ error: started.error }, started.status) : c.json(started);
+    })
+    .post('/workspace/managers/:id/decide-other', paramZodValidator(managerIdParamSchema), jsonZodValidator(managerDecideOtherInputSchema), async (c) => {
+      const { managerId, actionId, decision, reason } = c.req.valid('json');
+      const decided = await managerEngine.decideFor(c.req.valid('param').id, managerId, actionId, decision, reason);
+      return 'error' in decided ? c.json({ error: decided.error }, decided.status) : c.json(decided);
+    })
+    .post('/workspace/managers/:id/create-project', paramZodValidator(managerIdParamSchema), jsonZodValidator(managerCreateProjectInputSchema), async (c) => {
+      const created = await managerEngine.createProjectFor(c.req.valid('param').id, c.req.valid('json'));
+      return 'project' in created ? c.json(created) : c.json({ error: created.error }, created.status);
     });
 
   // ---- chained family: phones (workspace-level, spec 2026-11-01-relay-qr-pairing) ----

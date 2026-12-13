@@ -17,6 +17,12 @@ import type {
   managerOverviewResponseSchema,
   managerSayInputSchema,
   managerSayResponseSchema,
+  managerStartInputSchema,
+  managerStartResponseSchema,
+  managerDecideOtherInputSchema,
+  managerDecideOtherResponseSchema,
+  managerCreateProjectInputSchema,
+  managerCreateProjectResponseSchema,
   managerRestartOnResponseSchema,
   managerCreateTaskInputSchema,
   managerFollowTaskInputSchema,
@@ -107,6 +113,12 @@ describe('src/contract/managers.ts matches the managers routes exactly', () => {
     Assert<Mutual<z.input<typeof managerSayInputSchema>, Body<InferRequestType<One['say']['$post']>>>>,
     Assert<Mutual<z.infer<typeof managerSayResponseSchema>, InferResponseType<One['say']['$post'], 200>>>,
     Assert<Mutual<z.infer<typeof managerExchangeResponseSchema>, InferResponseType<One['messages-of']['$get'], 200>>>,
+    Assert<Mutual<z.input<typeof managerStartInputSchema>, Body<InferRequestType<One['start-manager']['$post']>>>>,
+    Assert<Mutual<z.infer<typeof managerStartResponseSchema>, InferResponseType<One['start-manager']['$post'], 200>>>,
+    Assert<Mutual<z.input<typeof managerDecideOtherInputSchema>, Body<InferRequestType<One['decide-other']['$post']>>>>,
+    Assert<Mutual<z.infer<typeof managerDecideOtherResponseSchema>, InferResponseType<One['decide-other']['$post'], 200>>>,
+    Assert<Mutual<z.input<typeof managerCreateProjectInputSchema>, Body<InferRequestType<One['create-project']['$post']>>>>,
+    Assert<Mutual<z.infer<typeof managerCreateProjectResponseSchema>, InferResponseType<One['create-project']['$post'], 200>>>,
   ];
 
   it('is enforced by tsc, not at runtime', () => {

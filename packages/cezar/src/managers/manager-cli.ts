@@ -7,7 +7,7 @@ import { readFile, realpath } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { cezarHomeDir } from '../paths.ts';
 import { parseArgs } from 'node:util';
-import type { ManagerAgentsResponse, ManagerCancelTaskResponse, ManagerExchangeResponse, ManagerOverviewResponse, ManagerSayResponse, ManagerCreateTaskResponse, ManagerFollowTaskResponse, ManagerForwarded, ManagerMemoryResponse, ManagerMessage, ManagerSnapshot, ManagerSnapshotProject, ManagerTaskMessageResponse, WorkflowCatalogEntry } from '@open-mercato/cezar-contract';
+import type { ManagerAgentsResponse, ManagerCancelTaskResponse, ManagerCreateProjectResponse, ManagerDecideOtherResponse, ManagerStartResponse, ManagerExchangeResponse, ManagerOverviewResponse, ManagerSayResponse, ManagerCreateTaskResponse, ManagerFollowTaskResponse, ManagerForwarded, ManagerMemoryResponse, ManagerMessage, ManagerSnapshot, ManagerSnapshotProject, ManagerTaskMessageResponse, WorkflowCatalogEntry } from '@open-mercato/cezar-contract';
 import { managerWorkspaceRecordsSchema, managerRecordCommandSchema, managerProjectsResponseSchema, agentStepSecretsSchema, RUNNER_IDS, runnerSchema, runnerDiscoversModels, runnerModelCatalogResponseSchema, runBudgetSchema, secretsListSchema, skillSchema, managerAccessOf, managerMemoryKeySchema, managerMemoryKindSchema, managerTaskEffortSchema, MANAGER_MEMORY_LIMITS, type Manager } from '@open-mercato/cezar-contract';
 import { runAutomationCommand } from '../automations/automation-cli.ts';
 import { missingCockpitMessage } from '../cockpit-address.ts';
@@ -81,6 +81,13 @@ const USAGE = `cez manager — the tools of a cezar manager's agent (CEZ_MANAGER
                                                  message another manager; its reply comes back to you
   cez manager messages <manager|--project id> [--limit n]
                                                  the messages between you and that manager, with the replies
+
+  Only the Workspace manager:
+  cez manager start <manager|--project id>      open that manager's session, as Start does
+  cez manager decide <manager> --action <id> approve|reject [--reason "…"]
+                                                 decide another manager's approval card
+  cez manager projects create <name> [--github <owner>]
+                                                 create a project; it gets its own manager
 
   cez manager history [--grep <text>] [--since <time>]    search this manager's past conversations
   cez manager artifacts --project <id>                    find published files and their paths
@@ -156,7 +163,7 @@ Starts a task.
   --effort <e>       ${EFFORTS.join(' | ')}; refused when the runner or model has no such level
   --dispatch         start it as the root of a dispatch tree, only for work worth splitting;
                      ignored in a trunk-based project, whose tasks work in its checkout${CONTENT_HELP}`,
-  projects: 'cez manager projects [--all] [--json] — list connected or registered projects and their managers. Use projects attach <id> [--access read|write] or projects detach <id> to propose a scope change. Use projects add <repo URL or folder> to onboard a project.',
+  projects: 'cez manager projects [--all] [--json] — list connected or registered projects and their managers. Use projects attach <id> [--access read|write] or projects detach <id> to propose a scope change. Use projects add <repo URL or folder> to onboard a project. The Workspace manager alone uses projects create <name> [--github <owner>] to make a new one.',
   artifacts: 'cez manager artifacts --project <id> lists published files by ID. Read baseDir/relativePath from publishedFile. Edit workingFile when present and publish a new version. Pass --artifact <id> to task create to stage the published copy.',
   'remove-artifact': 'cez manager remove-artifact --project <id> <artifact-id> [--reason "…"]',
   scores: 'cez manager scores [--project <id>] [--since <date|7d>] [--group-by scorer|category|target]',
@@ -267,6 +274,18 @@ A chain of messages between managers stops at three; then ask the client.
   <manager>          its id or name (cez manager managers lists them)
   --project <id>     the manager whose main project it is
   --file <path>      append the text of a file in files/`,
+  start: `cez manager start <manager|--project id>
+
+Only the Workspace manager. Opens that manager's session as the client's Start does, with a fresh recap. A project with no
+manager gets one first. A session already open is left alone.
+  <manager>          its id or name (cez manager managers lists them)
+  --project <id>     the manager whose main project it is`,
+  decide: `cez manager decide <manager> --action <id> approve|reject [--reason "…"]
+
+Only the Workspace manager. Approves or rejects another manager's pending card (cez manager managers lists them).
+The card then reads "Approved by Workspace" or "Rejected by Workspace".
+  --action <id>      the card's action id
+  --reason <text>    why, for a rejection`,
   messages: `cez manager messages <manager|--project id> [--limit n]
 
 The messages between you and that manager, both ways, oldest first, each with the reply that answered it.
@@ -580,6 +599,16 @@ export async function runManagerCommand(
             action: { type: 'add-project', target },
             ...(values.reason ? { reason: values.reason } : {}),
           }, 'adding a project and drafting its charter');
+          return 0;
+        }
+        if (operation === 'create') {
+          if (env.CEZ_TASK_ID || env.CEZ_RUN_ID) fail('a worker task cannot create projects');
+          const { positionals, values } = parse('projects', args, { github: { type: 'string' } }, true);
+          const [name] = positionals;
+          if (!name || positionals.length !== 1) fail('usage: cez manager projects create <name> [--github <owner>]');
+          const created = await call<ManagerCreateProjectResponse>('/create-project', { method: 'POST',
+            body: { name, ...(values.github !== undefined ? { github: { owner: values.github } } : {}) } });
+          io.log(`created ${created.project.id} at ${created.project.root}${created.managerId ? `; its manager is ${created.managerId}` : ''}`);
           return 0;
         }
         if (operation === 'attach' || operation === 'detach') {
@@ -1177,6 +1206,30 @@ export async function runManagerCommand(
         if (!target || !text) fail('usage: cez manager say <manager|--project id> "<text>" [--file path]');
         const said = await call<ManagerSayResponse>('/say', { method: 'POST', body: { target, text } });
         io.log(`sent ${said.messageId} to ${target}${said.note ? `; ${said.note}` : ''}`);
+        return 0;
+      }
+
+      case 'start': {
+        if (env.CEZ_TASK_ID || env.CEZ_RUN_ID) fail('a worker task cannot start managers: report to the manager that started it');
+        const { positionals, values } = parse('start', rest, { project: { type: 'string' } }, true);
+        const target = values.project === undefined ? positionals[0] : `project:${values.project}`;
+        if (!target || positionals.length > (values.project === undefined ? 1 : 0)) fail('usage: cez manager start <manager|--project id>');
+        const started = await call<ManagerStartResponse>('/start-manager', { method: 'POST', body: { target } });
+        const name = started.manager.name;
+        io.log(started.status === 'started' ? `started ${name}` : started.status === 'already-running' ? `${name} is already running` : started.note ?? `${name} did not start`);
+        return started.status === 'not-started' ? 1 : 0;
+      }
+
+      case 'decide': {
+        if (env.CEZ_TASK_ID || env.CEZ_RUN_ID) fail('a worker task cannot decide cards: report to the manager that started it');
+        const { positionals, values } = parse('decide', rest, { action: { type: 'string' }, reason: { type: 'string' } }, true);
+        const [managerId, decision] = positionals;
+        if (!managerId || !values.action || (decision !== 'approve' && decision !== 'reject') || positionals.length !== 2) {
+          fail('usage: cez manager decide <manager> --action <id> approve|reject [--reason "…"]');
+        }
+        const decided = await call<ManagerDecideOtherResponse>('/decide-other', { method: 'POST',
+          body: { managerId, actionId: values.action, decision, ...(values.reason ? { reason: values.reason } : {}) } });
+        io.log(`${values.action}: ${decided.status}${decided.result ? ` — ${decided.result}` : ''}`);
         return 0;
       }
 

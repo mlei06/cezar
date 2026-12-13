@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -681,6 +681,71 @@ describe('the managers routes', () => {
       const exchange = await request(`${BASE}/${lead.id}/messages-of?target=Peer&limit=5`);
       expect(await exchange.json()).toEqual({ hasMore: false, messages: [expect.objectContaining({ from: 'Peer', to: 'Lead', text: 'Status?', reply: false })] });
       expect((await request(`${BASE}/${lead.id}/messages-of?target=Peer&limit=0`)).status).toBe(400);
+    });
+  });
+
+  describe('Workspace-only commands', () => {
+    it('each command refuses a peer with its message, and takes no caller from the body', async () => {
+      const workspace = (await engine.ensureWorkspaceManager())!;
+      const peer = await createManager({ name: 'Peer', instructions: '', projects: 'all', cronMinutes: 0 });
+      const post = (id: string, route: string, body: unknown) => request(`${BASE}/${id}/${route}`, { method: 'POST', body });
+      const refusals = [
+        ['start-manager', { target: 'Workspace' }, 'Only the Workspace manager can start another manager. Ask the Workspace manager or the client.'],
+        ['decide-other', { managerId: 'Workspace', actionId: 'a1', decision: 'approve' }, "Only the Workspace manager can decide another manager's cards. Message the Workspace manager or ask the client."],
+        ['create-project', { name: 'beta' }, 'Only the Workspace manager creates projects. Ask the Workspace manager.'],
+      ] as const;
+      for (const [route, body, error] of refusals) {
+        const refused = await post(peer.id, route, body);
+        expect(refused.status, route).toBe(403);
+        expect(await refused.json()).toEqual({ error });
+        // A body naming a caller is refused outright.
+        expect((await post(peer.id, route, { ...body, from: workspace })).status, route).toBe(400);
+        expect((await post('missing', route, body)).status, route).toBe(404);
+      }
+      expect((await post(workspace, 'decide-other', { managerId: peer.id, actionId: 'a1', decision: 'dismiss' })).status).toBe(400);
+      expect((await post(workspace, 'decide-other', { managerId: peer.id, actionId: 'a1', decision: 'approve' })).status).toBe(404);
+    });
+
+    it('decide-other by workspace rejects through decide and records decidedBy', async () => {
+      const workspace = (await engine.ensureWorkspaceManager())!;
+      const peer = await createManager({ name: 'Peer', instructions: '', projects: 'all', cronMinutes: 0 });
+      new ManagerStore(() => undefined).persistMessage(peer.id, { id: 'card', seq: 1, at: new Date().toISOString(), kind: 'action', status: 'pending',
+        action: { type: 'merge-pr', projectId: 'alpha', number: 7, title: 'Ship', method: 'squash' } } as ManagerMessage);
+      const decided = await request(`${BASE}/${workspace}/decide-other`, { method: 'POST', body: { managerId: 'peer', actionId: 'card', decision: 'reject', reason: 'Not yet' } });
+      expect(await decided.json()).toEqual({ status: 'rejected', result: 'Rejected: Not yet' });
+      const { messages } = (await (await request(`${BASE}/${peer.id}/messages`)).json()) as { messages: ManagerMessage[] };
+      expect(messages.find((message) => message.id === 'card')).toMatchObject({ status: 'rejected', decidedBy: { managerId: workspace, name: 'Workspace' } });
+    });
+
+    it('start-manager refuses a turned-off manager, and needs a target', async () => {
+      const workspace = (await engine.ensureWorkspaceManager())!;
+      const peer = await createManager({ name: 'Peer', instructions: '', projects: 'all', cronMinutes: 0 });
+      await request(`${BASE}/${peer.id}`, { method: 'PATCH', body: { active: false } });
+      const refused = await request(`${BASE}/${workspace}/start-manager`, { method: 'POST', body: { target: 'Peer' } });
+      expect(refused.status).toBe(409);
+      expect(await refused.json()).toEqual({ error: 'Peer is turned off. Turn it on first.' });
+      expect((await request(`${BASE}/${workspace}/start-manager`, { method: 'POST', body: {} })).status).toBe(400);
+      expect((await request(`${BASE}/${workspace}/start-manager`, { method: 'POST', body: { target: 'nobody' } })).status).toBe(404);
+    });
+
+    it('create-project registers the project and its manager gets folder hooks', async () => {
+      const projectsDir = mkdtempSync(join(tmpdir(), 'cez-managers-projects-'));
+      const previous = process.env.CEZ_PROJECTS_DIR;
+      process.env.CEZ_PROJECTS_DIR = projectsDir;
+      try {
+        const workspace = (await engine.ensureWorkspaceManager())!;
+        const created = await request(`${BASE}/${workspace}/create-project`, { method: 'POST', body: { name: 'beta' } });
+        expect(created.status).toBe(200);
+        const body = (await created.json()) as { project: { id: string; root: string }; managerId?: string };
+        expect(body.project.root).toContain(join(projectsDir, 'beta'));
+        expect(body.managerId).toEqual(expect.any(String));
+        expect(await (await request(`${BASE}/${body.managerId}`)).json()).toMatchObject({ projects: [body.project.id], autonomous: true });
+        expect(readFileSync(join(body.project.root, '.claude', 'settings.local.json'), 'utf8')).toContain('manager hook claude adopt');
+        expect((await request(`${BASE}/${workspace}/create-project`, { method: 'POST', body: { name: 'bad name' } })).status).toBe(400);
+      } finally {
+        if (previous === undefined) delete process.env.CEZ_PROJECTS_DIR; else process.env.CEZ_PROJECTS_DIR = previous;
+        rmSync(projectsDir, { recursive: true, force: true });
+      }
     });
   });
 

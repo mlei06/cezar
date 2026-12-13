@@ -79,6 +79,10 @@ import {
   type ManagerOrigin,
   type ManagerOverviewEntry,
   type ManagerSayResponse,
+  type ManagerStartResponse,
+  type ManagerDecideOtherResponse,
+  type ManagerCreateProjectInput,
+  type ManagerCreateProjectResponse,
   supersededAskIds,
   questionCardPartlyReasked,
   questionCardSharedHeaders,
@@ -250,6 +254,10 @@ export const WORKSPACE_ALL_PROJECTS = 'The Workspace manager always covers all p
 /** Fixed copy for messages between managers (spec 2026-12-08-terminal-only-managers § Messages between managers). */
 export const MANAGER_HOP_LIMIT = 'This conversation between managers is already three messages deep. Ask the client instead.';
 export const MANAGER_SELF_MESSAGE = "A manager can't message itself.";
+/** Fixed copy for the Workspace-only commands (same spec, rule 9). */
+export const WORKSPACE_ONLY_START = 'Only the Workspace manager can start another manager. Ask the Workspace manager or the client.';
+export const WORKSPACE_ONLY_DECIDE = "Only the Workspace manager can decide another manager's cards. Message the Workspace manager or ask the client.";
+export const WORKSPACE_ONLY_CREATE = 'Only the Workspace manager creates projects. Ask the Workspace manager.';
 /** How many ended native turns a manager remembers, so a turn a later sync reads again is not handled twice. */
 const ENDED_TURNS_KEPT = 50;
 
@@ -733,7 +741,18 @@ export class ManagerEngine {
     return this.ensuringWorkspace;
   }
 
-  private async ensureProjectManagersNow(): Promise<string[]> {
+  /**
+   * The Workspace manager asked for `projectId`'s manager (`cez manager start`, `projects create`): the automatic
+   * creation path for that one project, even one it would skip on its own (offered before, a temp folder). Returns
+   * the new manager's id, or `undefined` when the project already has one or is not available.
+   */
+  async ensureProjectManagerFor(projectId: string): Promise<string | undefined> {
+    if (this.disposed) return undefined;
+    const made = await withLifecycleFileLock(join(managersDir(), 'auto-projects.lock'), () => this.ensureProjectManagersNow(projectId));
+    return made[0];
+  }
+
+  private async ensureProjectManagersNow(only?: string): Promise<string[]> {
     if (this.disposed) return [];
     const path = join(managersDir(), 'auto-projects.json');
     let seen: string[] = [];
@@ -762,6 +781,7 @@ export class ManagerEngine {
     const made: string[] = [];
     let changed = false;
     for (const source of sources) {
+      if (only !== undefined && source.id !== only) continue;
       const recordsDir = source.dataDir ?? join(source.root, '.ai/cezar');
       const autoId = created[source.id];
       if (autoId && recordDirs[source.id] !== recordsDir) {
@@ -777,9 +797,9 @@ export class ManagerEngine {
             : current);
         }
       }
-      if (known.has(source.id)) continue;
-      // A throwaway project (a test sandbox under the temp folder, a task worktree) gets no manager.
-      if (isScratchRoot(source.root)) continue;
+      if (known.has(source.id) && only === undefined) continue;
+      // A throwaway project (a test sandbox under the temp folder, a task worktree) gets no manager unless asked for.
+      if (isScratchRoot(source.root) && only === undefined) continue;
       if (named.has(source.id)) {
         known.add(source.id);
         changed = true;
@@ -803,7 +823,7 @@ export class ManagerEngine {
     }
     // A terminal may have claimed the project or written its brief without ever using cockpit chat.
     const present = new Set(sources.map((source) => source.id));
-    for (const [projectId, managerId] of Object.entries(created)) {
+    for (const [projectId, managerId] of only === undefined ? Object.entries(created) : []) {
       if (present.has(projectId)) continue;
       if (this.deps.store.get(managerId) && this.deps.store.messages(managerId).length === 0) {
         const free = this.tryLease(managerId);
@@ -2214,6 +2234,82 @@ export class ManagerEngine {
         pendingCards,
       };
     });
+  }
+
+  // ---- Workspace-only commands (spec 2026-12-08-terminal-only-managers rule 9) ----
+
+  /** The caller, when it is the Workspace manager; opted out (`CEZ_WORKSPACE_MANAGER=0`) no manager is. */
+  private workspaceCaller(callerId: string, refusal: string): Manager | ManagerRefusal {
+    const caller = this.deps.store.get(callerId);
+    if (!caller) return { error: 'manager not found', status: 404 };
+    return caller.workspace === true && this.deps.workspaceManager !== false ? caller : { error: refusal, status: 403 };
+  }
+
+  /** A live session holds the manager: a Start terminal or a plain one, on any agent. */
+  private sessionLive(manager: Manager): boolean {
+    return this.deps.claudeScreen?.(manager) !== undefined
+      || eligibleTerminalOwner(manager, this.deps.store.dir(manager.id)) !== undefined
+      || this.deps.openCodeScreens?.get(manager) !== undefined;
+  }
+
+  /**
+   * `cez manager start <target>`: an explicit launch, like the client pressing **Start** (rule 6), so the session is
+   * fresh and gets the recap. `project:<id>` with no manager first gets one from automatic creation.
+   */
+  async startManager(callerId: string, target: string): Promise<ManagerStartResponse | ManagerRefusal> {
+    const caller = this.workspaceCaller(callerId, WORKSPACE_ONLY_START);
+    if ('error' in caller) return caller;
+    let manager = this.resolveTarget(target);
+    const projectId = target.trim().startsWith('project:') ? target.trim().slice('project:'.length) : undefined;
+    if ('error' in manager && projectId !== undefined && manager.status === 404) {
+      // `resolveTarget` skips a turned-off manager; its project still has it.
+      const off = this.deps.store.list().find((entry) => entry.inactive && mainProjectId(entry) === projectId);
+      const made = off ? undefined : await this.ensureProjectManagerFor(projectId);
+      const found = off ?? (made ? this.deps.store.get(made) : undefined);
+      if (found) manager = found;
+    }
+    if ('error' in manager) return manager;
+    if (manager.inactive) return { error: `${manager.name} is turned off. Turn it on first.`, status: 409 };
+    const session = this.deps.managerSession;
+    if (!session) return { error: 'Starting a manager needs the local cockpit.', status: 409 };
+    const live = this.sessionLive(manager);
+    const started = live ? undefined : await session.start(manager.id);
+    const summary = await this.summary(manager.id);
+    if (!summary) return { error: 'manager not found', status: 404 };
+    if (!started) return { status: 'already-running', manager: summary };
+    if (started.opened) return { status: 'started', manager: summary };
+    return { status: 'not-started', manager: summary,
+      note: `${manager.name}'s session didn't open: ${started.reason.replace(/\.$/, '')}. Open it from the Terminal tab.` };
+  }
+
+  /** `cez manager decide`: another manager's card, decided through `decide` with the Workspace manager named on it. */
+  async decideFor(callerId: string, target: string, actionId: string, decision: 'approve' | 'reject', reason?: string): Promise<ManagerDecideOtherResponse | ManagerRefusal> {
+    const caller = this.workspaceCaller(callerId, WORKSPACE_ONLY_DECIDE);
+    if ('error' in caller) return caller;
+    const owner = this.resolveTarget(target);
+    if ('error' in owner) return owner;
+    // Its own cards are the client's.
+    if (owner.id === caller.id) return { error: 'The Workspace manager\'s own cards are the client\'s to decide.', status: 409 };
+    const decided = await this.decide(owner.id, actionId, decision, { by: { managerId: caller.id, name: caller.name }, ...(reason ? { reason } : {}) });
+    if ('error' in decided) return decided;
+    const card = this.deps.store.message(owner.id, actionId);
+    if (card?.kind !== 'action') return { error: 'action not found', status: 404 };
+    return { status: card.status, ...(card.result !== undefined ? { result: card.result } : {}) };
+  }
+
+  /** `cez manager projects create`: forwards to `POST /projects/create`; the manager comes from automatic creation. */
+  async createProjectFor(callerId: string, input: ManagerCreateProjectInput): Promise<ManagerCreateProjectResponse | ManagerRefusal> {
+    const caller = this.workspaceCaller(callerId, WORKSPACE_ONLY_CREATE);
+    if ('error' in caller) return caller;
+    const response = await this.forward('/projects/create', { method: 'POST', body: input });
+    if (!response.ok) return ManagerEngine.refusalOf(response);
+    const registered = registerProjectResponseSchema.safeParse(await response.json().catch(() => undefined));
+    if (!registered.success) return { error: 'Could not register that project.', status: 502 };
+    const projectId = registered.data.project.id;
+    // The background pass may have made it first.
+    const home = (await this.ensureProjectManagerFor(projectId)) ?? this.resolveTarget(`project:${projectId}`);
+    const managerId = typeof home === 'string' ? home : 'id' in home ? home.id : undefined;
+    return { ...registered.data, ...(managerId ? { managerId } : {}) };
   }
 
   /** Nothing runs in the background any more (spec 2026-12-08-terminal-only-managers): a session stops itself. */
@@ -4751,10 +4847,11 @@ export class ManagerEngine {
     id: string,
     actionId: string,
     decision: 'approve' | 'reject' | 'dismiss',
-    ctx: ManagerTelemetryContext = {},
+    decideCtx: ManagerTelemetryContext & { by?: { managerId: string; name: string }; reason?: string } = {},
     onlyIfStale = false,
     autonomous = false,
   ): Promise<{ ok: true } | ManagerRefusal> {
+    const { by, reason, ...ctx } = decideCtx;
     const manager = this.deps.store.get(id);
     if (!manager) return { error: 'manager not found', status: 404 };
     let message = this.deps.store.message(id, actionId);
@@ -4781,9 +4878,11 @@ export class ManagerEngine {
     this.deps.telemetry?.track('manager_action_decided', `${type}:${decision}`, ctx);
     const proposedAt = Date.parse(message.at);
     if (Number.isFinite(proposedAt)) this.deps.telemetry?.timing('manager_action_decision', Math.max(0, this.now() - proposedAt), { operation: type, target: decision, outcome: 'ok' });
+    // Another manager's decision shows on the card: "Approved by Workspace".
+    if (by) message = { ...message, decidedBy: by };
     const settle = (status: ManagerActionStatus, result: string) => this.settleAction(id, message, status, result);
     if (decision === 'reject') {
-      settle('rejected', 'Rejected');
+      settle('rejected', reason ? `Rejected: ${reason}` : 'Rejected');
       return { ok: true as const };
     }
     this.publish(id, { ...message, status: 'running' }, true);

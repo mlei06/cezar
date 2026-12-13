@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { MAX_SELECTED_ARTIFACTS, publishedArtifactIdSchema } from './artifacts.ts';
 import { attachmentListSchema, runBudgetSchema } from './runs.ts';
 import { agentStepSecretsSchema } from './workflows.ts';
-import { projectListEntrySchema } from './projects.ts';
+import { createProjectInputSchema, projectListEntrySchema, registerProjectResponseSchema } from './projects.ts';
 import { runnerSchema } from './runners.ts';
 import { questionAboutSchema, questionCardReplaces, questionClosedSchema, questionStaleSchema } from './questions.ts';
 
@@ -692,6 +692,8 @@ export const managerMessageSchema = z.discriminatedUnion('kind', [
     status: managerActionStatusSchema,
     /** The outcome sentence once it left `pending`. */
     result: z.string().optional(),
+    /** Another manager decided it (the Workspace manager); absent when the client did. */
+    decidedBy: z.object({ managerId: z.string(), name: z.string() }).optional(),
   }),
   /** A quiet system line: "Connected to meblohand", "Merged #12". */
   z.object({
@@ -1236,3 +1238,32 @@ export const putManagerMemoryInputSchema = z.object({
   source: z.enum(['user', 'manager']),
 });
 export type PutManagerMemoryInput = z.infer<typeof putManagerMemoryInputSchema>;
+
+/** Workspace-only commands (spec 2026-12-08-terminal-only-managers rule 9). In each, `:id` is the caller, which must be
+ *  the Workspace manager; the body never names it. */
+/** `POST /workspace/managers/:id/start-manager`: opens the target's session through **Start**. */
+export const managerStartInputSchema = z.strictObject({ target: managerTargetSchema });
+export type ManagerStartInput = z.infer<typeof managerStartInputSchema>;
+/** `already-running`: a session was open, none was opened. `not-started`: Start opened none, and `note` says why. */
+export const managerStartResponseSchema = z.object({
+  status: z.enum(['started', 'already-running', 'not-started']),
+  manager: managerSummarySchema,
+  note: z.string().optional(),
+});
+export type ManagerStartResponse = z.infer<typeof managerStartResponseSchema>;
+/** `POST /workspace/managers/:id/decide-other`: approves or rejects another manager's card through `decision`'s path. */
+export const managerDecideOtherInputSchema = z.strictObject({
+  managerId: managerTargetSchema,
+  actionId: z.string().trim().min(1).max(200),
+  decision: z.enum(['approve', 'reject']),
+  reason: z.string().trim().min(1).max(2000).optional(),
+});
+export type ManagerDecideOtherInput = z.infer<typeof managerDecideOtherInputSchema>;
+export const managerDecideOtherResponseSchema = z.object({ status: managerActionStatusSchema, result: z.string().optional() });
+export type ManagerDecideOtherResponse = z.infer<typeof managerDecideOtherResponseSchema>;
+/** `POST /workspace/managers/:id/create-project`: `POST /projects/create`'s body, strict. */
+export const managerCreateProjectInputSchema = z.strictObject(createProjectInputSchema.shape);
+export type ManagerCreateProjectInput = z.infer<typeof managerCreateProjectInputSchema>;
+/** The registered project, and `managerId` of the manager automatic creation gave it, when it made one. */
+export const managerCreateProjectResponseSchema = registerProjectResponseSchema.extend({ managerId: z.string().optional() });
+export type ManagerCreateProjectResponse = z.infer<typeof managerCreateProjectResponseSchema>;

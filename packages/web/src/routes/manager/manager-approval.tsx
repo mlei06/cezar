@@ -501,6 +501,12 @@ export function ActionCard({ origin, message, onDecide }: { origin: ManagerOrigi
         </div>
       ) : null}
       {message.reason ? <p className="text-sm"><ManagerReferenceText text={message.reason} origin={origin} /></p> : null}
+      {/* The Workspace manager decided it, not the client (spec 2026-12-08-terminal-only-managers rule 9). */}
+      {message.decidedBy && message.status !== 'pending' && message.status !== 'dismissed' ? (
+        <p data-slot="manager-action-decided-by" className="text-xs text-muted-foreground">
+          {message.status === 'rejected' ? 'Rejected' : 'Approved'} by {message.decidedBy.name}
+        </p>
+      ) : null}
       {/* Always mounted, so the outcome replacing the buttons is announced ('Merged #128'). */}
       <div role="status" data-slot="manager-action-outcome" className="empty:hidden">
         {message.status === 'pending' ? null : (

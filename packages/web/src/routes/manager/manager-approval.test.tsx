@@ -193,6 +193,16 @@ describe('ActionCard', () => {
     await waitFor(() => expect(onDecide).toHaveBeenCalledWith('a1', 'approve'))
   })
 
+  it('names the Workspace manager that decided the card, and no one for the client', () => {
+    const by = { managerId: 'w', name: 'Workspace' }
+    const { rerender } = renderCard(actionMessage(1, { action: merge, status: 'done', result: 'Merged #12', decidedBy: by }))
+    expect(screen.getByText('Approved by Workspace')).toBeTruthy()
+    rerender(actionMessage(1, { action: merge, status: 'rejected', result: 'Rejected: CI is red', decidedBy: by }))
+    expect(screen.getByText('Rejected by Workspace')).toBeTruthy()
+    rerender(actionMessage(1, { action: merge, status: 'rejected', result: 'Rejected' }))
+    expect(document.querySelector('[data-slot="manager-action-decided-by"]')).toBeNull()
+  })
+
   it('shows a connector call\'s result once done', () => {
     renderCard(actionMessage(1, { action: call, status: 'done', result: 'Sent.' }))
     expect(screen.getByText('Sent.')).toBeTruthy()

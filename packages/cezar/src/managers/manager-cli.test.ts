@@ -36,6 +36,9 @@ function harness(env: Record<string, string> = {}, manager: Record<string, unkno
       }
       if (String(url).endsWith('/task-retry')) return Response.json({ projectId: 'alpha', runId: 'retried' }, { status: 201 });
       if (String(url).endsWith('/workflows')) return Response.json(workflows);
+      if (String(url).endsWith('/start-manager')) return Response.json({ status: body?.target === 'Beta' ? 'already-running' : 'started', manager: { id: 'm2', name: body?.target === 'Beta' ? 'Beta' : 'Alpha Lead' } });
+      if (String(url).endsWith('/decide-other')) return Response.json({ status: 'rejected', result: 'Rejected: CI is red' });
+      if (String(url).endsWith('/create-project')) return Response.json({ project: { id: 'beta', root: '/projects/beta' }, managerId: 'm3' });
       if (String(url).endsWith('/say')) return Response.json({ messageId: 'm9', queued: true, note: 'queued until Alpha Lead starts' });
       if (String(url).includes('/messages-of?')) return Response.json({ hasMore: true, messages: [
         { messageId: 'u1', at: '2026-12-08T10:00:00.000Z', from: 'Lead', to: 'Alpha Lead', text: 'Status?', reply: false },
@@ -496,6 +499,38 @@ describe('cez manager', () => {
         expect(worker.calls).toEqual([]);
       }
       expect(errors.join()).toContain('usage: cez manager say');
+    });
+
+    it('Workspace commands: start, decide and projects create call their routes', async () => {
+      const { run, calls, logs } = harness();
+      expect(await run('start', '--project', 'alpha')).toBe(0);
+      expect(calls.at(-1)).toEqual({ url: 'http://x/api/v1/workspace/managers/m1/start-manager', method: 'POST', body: { target: 'project:alpha' } });
+      expect(logs.at(-1)).toBe('started Alpha Lead');
+      expect(await run('start', 'Beta')).toBe(0);
+      expect(logs.at(-1)).toBe('Beta is already running');
+      expect(await run('decide', 'Alpha Lead', '--action', 'c1', 'reject', '--reason', 'CI is red')).toBe(0);
+      expect(calls.at(-1)).toEqual({ url: 'http://x/api/v1/workspace/managers/m1/decide-other', method: 'POST',
+        body: { managerId: 'Alpha Lead', actionId: 'c1', decision: 'reject', reason: 'CI is red' } });
+      expect(logs.at(-1)).toBe('c1: rejected — Rejected: CI is red');
+      expect(await run('projects', 'create', 'beta', '--github', 'acme')).toBe(0);
+      expect(calls.at(-1)).toEqual({ url: 'http://x/api/v1/workspace/managers/m1/create-project', method: 'POST', body: { name: 'beta', github: { owner: 'acme' } } });
+      expect(logs.at(-1)).toBe('created beta at /projects/beta; its manager is m3');
+    });
+
+    it('Workspace commands refuse bad usage and any worker before a call', async () => {
+      const { run, calls } = harness();
+      expect(await run('start')).toBe(1);
+      expect(await run('decide', 'Alpha Lead', 'approve')).toBe(1);
+      expect(await run('decide', 'Alpha Lead', '--action', 'c1', 'dismiss')).toBe(1);
+      expect(await run('projects', 'create')).toBe(1);
+      expect(calls).toEqual([]);
+      for (const env of [{ CEZ_TASK_ID: 't1' }, { CEZ_RUN_ID: 'r1' }] as Array<Record<string, string>>) {
+        const worker = harness(env);
+        expect(await worker.run('start', 'Lead')).toBe(1);
+        expect(await worker.run('decide', 'Lead', '--action', 'c1', 'approve')).toBe(1);
+        expect(await worker.run('projects', 'create', 'beta')).toBe(1);
+        expect(worker.calls).toEqual([]);
+      }
     });
 
     it('managers lists each manager, or the data with --json', async () => {
