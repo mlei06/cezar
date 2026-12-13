@@ -1,16 +1,52 @@
 # Claude Code manager adapter
 
-Tested version: Claude Code 2.1.337 (`~/.local/share/claude/versions/2.1.337`), checked on 2026-12-05.
+Tested version: Claude Code 2.1.337 (`~/.local/share/claude/versions/2.1.337`), checked on 2026-12-05. Folder hooks checked live on 2.1.339 on 2026-12-13 (see Known gaps).
 
 This note follows Firstmate's harness reference notes (`.agents/skills/harness-adapters/references/harness/*.md` at `23e5584714e6765cc223a1740d385d0e85f8ad8e`, MIT).
 
 ## Mechanism
 
-Cezar launches the Claude manager terminal with `--settings <manager terminal>/<generation>-claude-settings.json`. Every hook runs `manager terminal claude-bridge <origin> <manager> <generation> <action>`, which posts to `POST /api/v1/workspace/managers/:id/claude-bridge` with the screen's capability token.
+Any Claude session started in a manager's home becomes that manager (spec `docs/superpowers/specs/2026-12-08-terminal-only-managers-design.md`, § Folder hooks). No shell setup and no `--settings` file are involved.
+
+### Folder hooks
+
+When a manager is created or its home changes, Cezar merges its entries into `<home>/.claude/settings.local.json` (`installFolderHooks` in `packages/cezar/src/managers/folder-hooks.ts`):
+
+- Every hook runs one static command, `CEZ_HOME=<home> cezar manager hook claude <event>`, for `SessionStart` (`adopt`, plus the `wait` wake as `asyncRewake`), `Stop` (`stop`, plus `wait`), `PreToolUse` (`pretool`), `PermissionRequest` (`question`) and `PostToolUse` (`question-closed`), the last three with matcher `AskUserQuestion`.
+- `permissions.allow` gains `Bash(<manager dir>/terminal/cez-manager inbox * *)`, the stable tool path every adopted session uses.
+- The file holds nothing session-specific. Lease, generation and token come from the cockpit when it adopts a session.
+- Entries are merged by key and never overwrite the owner's. The file is excluded from git through `.git/info/exclude` unless git already ignores it. The Workspace home is not a repository, so nothing is excluded there.
+- `removeFolderHooks` strips only Cezar's entries when the manager is removed or its home changes. When the owner had no file, the file and a `.claude` folder Cezar created go too. When the owner has not changed it since, their original bytes come back exactly.
+- Cezar never writes into `~/.claude` and never edits `~/.claude/settings.json`.
+
+### Adoption
+
+`SessionStart` runs `adopt` (`runClaudeHook` in `claude-bridge.ts`):
+
+1. A worker session (`CEZ_TASK_ID` or `CEZ_RUN_ID` set) exits at once. So does a session whose `cwd` is not exactly a manager's home: a subfolder, a task worktree, another folder.
+2. With no running cockpit (no live runtime record, or `/api/v1/health` silent for 1.5 seconds), the hook prints `Cezar isn't running, so this session is not the <name> manager. Start Cezar and relaunch.` and the session stays ordinary.
+3. Otherwise it posts `{ action: 'adopt', session, cwd, pid, transcript, source }` to `POST /api/v1/workspace/managers/:id/claude-bridge`. `pid` is the Claude process found up the hook's parent chain, by its session record in `<config>/sessions/<pid>.json`, else the nearest `claude`.
+4. The cockpit takes the manager's lease for that session, or answers with the holder copy `This session is not the <name> manager: <holder> holds it (pid <n>).` (`<holder>` is `the Terminal tab` or `another terminal`). A **Start** launch carries `CEZ_START_TOKEN` in its environment, so its own `SessionStart` joins the screen the cockpit opened instead of counting as a second session. `CLAUDE_CONFIG_DIR` comes from the manager's account on the server, never from the request.
+5. The reply is the recap (role, waiting items, plan and note paths, the last 20 chat messages; no history for `resume` or `compact`), printed as `hookSpecificOutput.additionalContext`. The hook then confirms with a `recap` call, and only that confirmation acknowledges the waiting items. A recap printed but never confirmed within 60 seconds is offered again as a wake.
+
+A session in the owner's own terminal is tracked by its session id and pid, not by a pty, and the Terminal tab reads `Running in your terminal (pid <n>)`. When the holder's process ends, the lease is free for the next launch. After a cockpit restart, the next hook event or delivery re-adopts the open session (`readopt`).
+
+Whichever agent starts becomes the manager's agent: a plain `claude` in the home of a Codex manager switches the manager to Claude and clears a model Claude can't run.
+
+### Start and `--add-dir`
+
+**Start** opens a plain `claude` in the home, in a cockpit-owned pty. It uses the same folder file and adds only `--add-dir <root>` for each of the manager's other projects, plus `--model` and `--effort`. **Continue last conversation** adds `--resume <session>`. A plain launch reaches the other projects by path, because the role lists each project with its path. Skills come through the role's skill index and `cez manager guide <name>`, not `--plugin-dir`.
+
+**Start** launches only Claude Code 2.1.333, 2.1.336 or 2.1.337 automatically (`ClaudeScreen.supportsAutomaticLaunch`). Any other version gets **Open experimental Claude project terminal**. A plain launch does not go through that check.
+
+### Identity
+
+The cockpit trusts the tool for identity (owner decision). `<manager dir>/terminal/cez-manager` runs `cezar manager hook claude tool <manager> …`, which checks that its `CLAUDE_CODE_SESSION_ID` is the adopted session in that manager's session map, then runs the command with `CEZ_MANAGER_ID` set. A `cez manager say` is sent as that manager, on loopback, with no per-manager secret. A local process could impersonate a manager the same way it could post as the client.
+
+### Checks and questions
 
 | Operation | Mechanism |
 | --- | --- |
-| Session start | `SessionStart` runs `register`. It returns the role with the mode line and plan paths as `hookSpecificOutput.additionalContext` for every `source` (`startup`, `resume`, `clear`, `compact`). `/clear` arrives as a new `session_id` and replaces the old session. |
 | Question check | `PreToolUse` with matcher `AskUserQuestion` runs `pretool`. The bridge reads the turn key from the transcript and the cockpit runs `questionCheck`. A push back exits 2 with the reason on stderr. |
 | Turn-end check | The `stop` hook itself runs the check. The bridge sends the turn key with `last_assistant_message`, and the cockpit runs `turnEndCheck` before it finishes the turn. A push back exits 2 with the reason on stderr and leaves the turn open: no reply, wake result or awaited answer is recorded until the stop that really ends the turn. Hooks in one group run in parallel, so a separate check hook could not hold back `stop`. |
 | Question mirroring | `PermissionRequest` with matcher `AskUserQuestion` runs `question`. Claude shows its question dialog and runs this hook at the same time. The hook opens the cockpit card and long-polls for its answer. A cockpit answer returns `{ hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'allow', updatedInput: { ...tool_input, answers } } } }`, which closes the dialog and gives the model the answer. `PostToolUse` with matcher `AskUserQuestion` runs `question-closed`, which closes the card when the terminal answered first. |

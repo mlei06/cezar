@@ -6,6 +6,8 @@ This note follows Firstmate's harness reference notes (`.agents/skills/harness-a
 
 ## Mechanism
 
+OpenCode is outside the terminal-only managers design (spec `docs/superpowers/specs/2026-12-08-terminal-only-managers-design.md`, Non-goals). It gets no folder hook file, so a plain `opencode` in a manager's home stays ordinary. **Start** still opens an OpenCode manager terminal as described below, without `--add-dir` and without **Continue last conversation**.
+
 The OpenCode manager runs in the shared background service. Cezar links a project server plugin, `<root>/.opencode/plugins/cezar-manager-session.ts`, to a copy of `opencode-admission-plugin.ts` in the manager's terminal folder (`openCodeResetHook`). The plugin talks to the owning cockpit over a private Unix socket. The socket's address is in `opencode-reset-socket.json`.
 
 | Operation | Mechanism |

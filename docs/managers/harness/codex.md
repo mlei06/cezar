@@ -15,6 +15,26 @@ This note follows Firstmate's harness reference notes (`.agents/skills/harness-a
 
 All three hooks fail open. They allow when the input is unreadable, the project is not enrolled, the session is not the live terminal owner, or the plan files cannot be read.
 
+### Folder hooks and adoption
+
+Cezar writes `<home>/.codex/hooks.json` itself (`installFolderHooks(home, 'codex', …)` in `packages/cezar/src/managers/folder-hooks.ts`) when a manager is created or its home changes, and in the Workspace folder when it is created. The groups are the ones enrollment always wrote (`SessionStart` → `manager terminal context`, `PreToolUse` → `pretool`, `Stop` → `stop`), so a hook the owner already trusted stays trusted. Entries are merged by key, the file is excluded from git through `.git/info/exclude` (not in the Workspace folder, which is not a repository), and only Cezar's entries are removed with the manager, together with `.codex/rules/cezar.rules`. Cezar never writes `~/.codex`. Codex still asks the owner to review the hooks once per folder and keeps that trust in `~/.codex/config.toml`; until then the hooks do not run and the session stays ordinary.
+
+Adoption happens at the thread's first turn, because that is when the daemon runs `SessionStart`. A message sent before the owner's first prompt therefore arrives in the recap, not live. The rules a plain `codex` follows:
+
+- `cwd` must be exactly the home; a worker session (`CEZ_TASK_ID`) is never adopted.
+- With the cockpit down, the hook prints `Cezar isn't running, so this session is not the <name> manager. Start Cezar and relaunch.`
+- When another session holds the manager, it prints `This session is not the <name> manager: <holder> holds it (pid <n>).`
+- With more than one `codex` in the home and no proof of which one owns the thread, it prints `Cezar can't tell which codex here is the <name> manager. Close the other codex sessions in this folder and start again.`
+- After a cockpit restart, a sweep re-adopts the open thread (`readopt`).
+
+### `--add-dir`
+
+Codex 0.172.0 refuses `--add-dir` together with `--remote` ("--add-dir is not supported with --remote. Configure additional workspace roots on the server."), and **Start** launches Codex with `--remote unix://<proxy>`. So no Codex session gets `--add-dir`: it reaches the manager's other projects by path, because the role lists each project with its path. **Start** runs with `--sandbox danger-full-access` by default, which already allows writes there. A client who keeps Codex sandboxed reaches the other projects read-only.
+
+### Identity
+
+The cockpit trusts the tool for identity (owner decision). Each generation's `cez-manager` wrapper carries its manager id and posts on loopback, with no per-manager secret. A `cez manager say` is sent as that manager, and a worker's session cannot send one.
+
 ## Evidence
 
 No Codex model turns were run, because the account's usage limit is exhausted until 2026-12-11. The checks below used three sources:

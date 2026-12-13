@@ -1,46 +1,63 @@
 ---
 title: "Managers"
-description: "Chat with one long-lived agent that watches your repositories, runs tasks, and asks before it merges."
+description: "One Claude or Codex session per manager, started in its home folder, that runs your projects' tasks and asks before it merges."
 related:
   links:
     - features/tasks-and-sessions/task-dispatch
     - features/git-and-github/github-merge
     - features/workflows-and-skills/scheduled-automations
 sources:
+  - label: "Specification: terminal-only managers"
+    path: docs/superpowers/specs/2026-12-08-terminal-only-managers-design.md
+    commit: c57b6e36d8f32b2b9f2a13c7c20a4ff4dfacb77f
+  - label: "Home folder"
+    path: packages/cezar/src/managers/home.ts
+    commit: c57b6e36d8f32b2b9f2a13c7c20a4ff4dfacb77f
+  - label: "Folder hooks"
+    path: packages/cezar/src/managers/folder-hooks.ts
+    commit: c57b6e36d8f32b2b9f2a13c7c20a4ff4dfacb77f
+  - label: "Session recap"
+    path: packages/cezar/src/managers/recap.ts
+    commit: c57b6e36d8f32b2b9f2a13c7c20a4ff4dfacb77f
+  - label: "Messages between managers"
+    path: packages/cezar/src/managers/peer-messages.ts
+    commit: c57b6e36d8f32b2b9f2a13c7c20a4ff4dfacb77f
+  - label: "Start, Continue last conversation and Running in your terminal"
+    path: packages/web/src/routes/manager/manager-start.tsx
+    commit: c57b6e36d8f32b2b9f2a13c7c20a4ff4dfacb77f
+  - label: "Restart on another agent"
+    path: packages/web/src/routes/manager/manager-agent-limit.tsx
+    commit: c57b6e36d8f32b2b9f2a13c7c20a4ff4dfacb77f
   - label: "Workspace approvals"
     path: packages/web/src/routes/manager/manager-approvals.tsx
     line: 116
     commit: f8f7b54bab158e5ca6e1a848862194fa5ee381dc
   - label: "Chat and Terminal tabs, project shell and composer"
     path: packages/web/src/routes/manager/manager-chat.tsx
-    line: 657
-    commit: 6617ff92460a9e3cef126087c63258f1349e8144
+    commit: c57b6e36d8f32b2b9f2a13c7c20a4ff4dfacb77f
   - label: "Remembered tab and project shell"
     path: packages/web/src/routes/manager/manager-view-state.ts
     line: 71
     commit: 6617ff92460a9e3cef126087c63258f1349e8144
   - label: "Manager agent dialog"
     path: packages/web/src/routes/manager/manager-agent-dialog.tsx
-    line: 12
-    commit: d7bdf3ac510844e5e38873e8ad1fcdd64524fd6a
-  - label: "Specification"
+    commit: c57b6e36d8f32b2b9f2a13c7c20a4ff4dfacb77f
+  - label: "Managers specification"
     path: .ai/specs/2026-10-31-managers.md
     commit: 0efe2ba515c68a6df4279f6984073c594155b3cd
-  - label: "Manager system prompt"
+  - label: "Manager role"
     path: packages/cezar/src/managers/prompts.ts
-    line: 10
-    commit: 0efe2ba515c68a6df4279f6984073c594155b3cd
-  - label: "Turns, watch checks, and approvals"
+    commit: c57b6e36d8f32b2b9f2a13c7c20a4ff4dfacb77f
+  - label: "Waiting items and the attention check"
     path: packages/cezar/src/managers/engine.ts
-    line: 605
-    commit: 0efe2ba515c68a6df4279f6984073c594155b3cd
+    commit: c57b6e36d8f32b2b9f2a13c7c20a4ff4dfacb77f
   - label: "Attention items"
     path: packages/cezar/src/managers/snapshot.ts
     line: 85
     commit: 0efe2ba515c68a6df4279f6984073c594155b3cd
   - label: "The agent's commands"
     path: packages/cezar/src/managers/manager-cli.ts
-    commit: 0efe2ba515c68a6df4279f6984073c594155b3cd
+    commit: c57b6e36d8f32b2b9f2a13c7c20a4ff4dfacb77f
   - label: "Connectors specification"
     path: .ai/specs/2026-11-12-manager-connectors.md
     commit: 86158b12ea6d5ac2d68cd469d2701e46c5e562f5
@@ -48,345 +65,302 @@ sources:
     path: packages/web/src/routes/manager/manager-new.tsx
     line: 51
     commit: 0efe2ba515c68a6df4279f6984073c594155b3cd
-  - label: "Settings menu and jobs"
+  - label: "Settings menu"
     path: packages/web/src/routes/manager/manager-settings.tsx
-    line: 186
-    commit: 0efe2ba515c68a6df4279f6984073c594155b3cd
-  - label: "Tool limits on Claude"
-    path: packages/cezar/src/core/claude-cli-runner.ts
-    line: 506
-    commit: 0efe2ba515c68a6df4279f6984073c594155b3cd
-  - label: "Tool limits on Pi"
-    path: packages/cezar/src/core/pi-runner.ts
-    line: 293
-    commit: 0efe2ba515c68a6df4279f6984073c594155b3cd
-  - label: "Agent, account and task agent pickers"
+    commit: c57b6e36d8f32b2b9f2a13c7c20a4ff4dfacb77f
+  - label: "Agent, account, main project and task agent pickers"
     path: packages/web/src/routes/manager/manager-pickers.tsx
-    line: 308
-    commit: f2f0ea8aeae718382c7bb6720401639711150192
+    commit: c57b6e36d8f32b2b9f2a13c7c20a4ff4dfacb77f
 ---
-You are the client. Your project manager owns delivery. Agree on the outcome, how you will check it, and anything the manager needs from you before work starts. After your go-ahead, the manager directs its workers, resolves blockers and checks the result. Cezar gives an automatically created project manager permission to cancel or switch tasks throughout its project, including tasks already underway. You can also create a workspace manager to coordinate several projects.
+You are the client. Your project manager owns delivery. Agree on the outcome, how you will check it, and anything the manager needs from you before work starts. After your go-ahead, the manager directs its workers, resolves blockers and checks the result. Cezar creates a manager for each project, and one **Workspace** manager over all of them.
 
-## Work with a project manager
+Every manager is a Claude or Codex session in a terminal. Cezar never runs a manager in the background. While no session is open, everything meant for the manager waits for the next one.
 
-### Open the project manager’s terminal
+## How a manager runs
 
-On desktop, an active, autonomous manager has **Chat** and **Terminal** tabs. The **Terminal** tab shows the running project terminal. On a Linux cockpit host, the first visit to an eligible Codex, OpenCode or Claude Code 2.1.333, 2.1.336 or 2.1.337 manager starts its agent in the project folder. Opening two screens joins the same terminal. Closing either screen leaves the manager running. Where the project terminal cannot start, the tab shows the `cezar manager attach` command for the manager and the controls to open a native session instead.
+### Home folder
 
-The page opens on **Terminal** once the terminal is connected. It opens on **Chat** instead when a decision waits, a draft exists, or a link points into the chat, even if you last chose **Terminal**. After you pick a tab, the page opens on it the next time you visit that manager. The **Chat** tab shows how many items wait on you. On a phone or in the CezarBot app, **Manager terminal** opens the terminal on tap, as before.
+Each manager has one home folder:
 
-**Project shell**, or the `` ` `` key, docks a plain shell under either tab. It shares the shell on the project’s Terminal page, and your commands there never reach the manager. The button appears when the manager has a list of named projects, not all projects, and the first project on that list is registered. The shell opens in that first project. The key does nothing while you type or when a dialog or menu is open.
+- A project manager's home is its **main project**, the first project in its list. Its other projects are reachable from the session as extra folders.
+- The Workspace manager's home is `~/cezar/workspace`. Cezar creates that folder when it needs it. It is not a git repository and never becomes a project. `CEZ_WORKSPACE_DIR` moves it. With `CEZ_HOME` set and no `CEZ_WORKSPACE_DIR`, it is `<CEZ_HOME>/workspace`.
 
-> **Good to know**: The tabs and the shell button need an active, autonomous manager and the cockpit’s terminal turned on. They do not appear in a single-project cockpit.
+The chat header shows the home folder. Two managers never share a home. Choosing a main project that another manager already uses is refused with that manager's name, and Cezar does not create a per-project manager for a project that is already some manager's main project.
 
-While Claude Code (2.1.333, 2.1.336 or 2.1.337) or OpenCode 2.3.2 is answering, the manager screen shows **Working** and a pending cockpit restart waits. You can interrupt the turn in the terminal. As soon as the manager goes idle, the cockpit can restart even if the terminal is open. **Terminal status unavailable** means Cezar is waiting to confirm that session’s activity before restarting.
+Cezar writes hook files into each home: `.claude/settings.local.json` for Claude and `.codex/hooks.json` for Codex. It merges its entries with what the file already holds, keeps the files out of git through `.git/info/exclude`, and removes its entries when the manager is removed or its home changes. Cezar never writes into `~/.claude` or `~/.codex`.
 
-Other Claude Code versions offer **Open experimental Claude project terminal** in the **Terminal** tab for a first launch. On a phone or in the CezarBot app, it sits under **Manager terminal**. Questions you submit in the Claude terminal and its replies also appear in manager chat. Drafts stay in the terminal until you send them. After Claude finishes its first turn, the cockpit can reopen the same conversation for a client message, worker report or scheduled job, even with the browser closed. If the cockpit stops after Claude reads a report, Cezar keeps that report pending when it cannot confirm the outcome.
+### Three ways to start
 
-In OpenCode 2.3.2, use `/new` to start a fresh conversation in the same manager terminal. Your first input can be a message, a native skill or a custom slash command. The new conversation receives the project manager’s role before it answers. A command can also run without a model or delegate to a child agent. The parent conversation owns the project. Queued chat and later worker reports reach it even after you close the screen.
+All three open the same manager, with the same role, skills, hooks and cockpit connection:
 
-### Join the manager from your shell
+- Type `claude` or `codex` in the home folder, in any terminal. No shell setup is needed.
+- Press **Start** in the manager's chat. The session opens in its **Terminal** tab, in a terminal the cockpit server owns, so it keeps running after you close the browser.
+- The Workspace manager runs `cez manager start <manager>`. It opens like **Start**.
 
-Run `cezar manager terminal open` in the registered project root with the local cockpit running. This joins the same terminal that you see on the manager screen. It works for a project with one active, autonomous manager that has write access. The command starts or joins the configured Codex, OpenCode or experimental Claude session.
+A session you start in your own terminal is still the manager. Cockpit chat delivers to it and mirrors its replies, and the **Terminal** tab reads `Running in your terminal (pid <n>)`.
 
-If two local cockpits share your projects, **Open terminal in its cockpit** takes you to the one running the manager. If both screens open a new Codex manager at once, one starts the terminal and the other links to it. You can send the first chat messages from either cockpit while the terminal opens. Running `cezar manager terminal open` from the project folder joins the existing terminal directly, including when your shell points at the second cockpit.
+Whichever agent you start becomes the manager's agent. Running `codex` in the home of a manager set to Claude makes that session the manager and switches the manager to Codex. A model the new agent can't use is cleared.
 
-A new Codex manager starts with full access and no approval prompts, the same access Cezar gives its own Codex tasks. Pass your own `--sandbox`, `--ask-for-approval` or `--profile` option to keep Codex's permission settings instead. A resumed conversation keeps the permissions it started with. In a sandboxed manager, a project rule in `.codex/rules/cezar.rules` still lets the manager's Cezar commands reach the local cockpit. Codex asks you to review the project hooks the first time they appear. Approve them once (see [Plans, notes and questions in the terminal](#plans-notes-and-questions-in-the-terminal)). The session-start hook restores the manager's role after `/clear`. With the local cockpit running, a message you send from manager chat reaches this terminal, and both surfaces show the reply.
+For a manager with more than one project, **Start** passes the other projects to Claude as `--add-dir`. A plain launch, and every Codex session, reaches them by path, because the role lists each project with its path.
 
-Add `eval "$(cezar manager terminal shell)"` to your Bash or Zsh startup file. In the registered project root, start the configured agent by typing `codex`, `opencode` or `claude`. The first eligible launch becomes the project manager. A second ordinary launch opens an independent session. Use `cezar manager terminal open` when you want to join the first session.
+> **Good to know**: The hooks act only in the exact home folder. A session in a subfolder, a task worktree or a worker's session is never the manager.
 
-Codex prompts you to review its project hooks and supports native model, profile, sandbox and approval options. Run `codex --no-alt-screen` to keep the conversation in your shell’s scrollback. The cockpit joins that same manager. OpenCode and Claude enroll when launched with no arguments and the local cockpit is running. Run `cezar manager terminal remove` in the root to opt that project out. Use `cezar manager terminal install` there to opt back in.
+### One session holds the manager
 
-### Use manager chat from a shell
+The first live session in the home holds the manager. A second `claude` or `codex` in the same folder is an ordinary session, and it prints which session holds the manager, for example `This session is not the <name> manager: the Terminal tab holds it (pid <n>).` When the holder's process ends, the next launch becomes the manager.
 
-Run `cezar manager attach <name-or-id>` on the cockpit host. The terminal and cockpit share the same manager conversation. Type a message and press Enter. Use `/answer <id> <text>` for a question, or `/approve <id>` and `/reject <id>` for an action card. For a question with several fields, use `Header: answer` for each field and separate them with a literal `\n`.
+Cezar must be running. A launch while the cockpit is down is an ordinary session and prints `Cezar isn't running, so this session is not the <name> manager. Start Cezar and relaunch.` When the cockpit restarts while a manager session is open, it takes that session back at its next hook event or delivery.
 
-Use `/quit` or Ctrl+C to detach. The manager keeps following its tasks and running its watches and jobs. Use `/stop` to interrupt the current manager turn. From the cockpit, the **Terminal** tab (**Manager terminal** on a phone or in the CezarBot app) opens the coding agent itself.
+### Every session starts fresh, with a recap
+
+A new manager session starts a new conversation. Its first context holds:
+
+- its role, with the home and every project it covers;
+- the items waiting for it, oldest first;
+- the paths of its plan and note files;
+- the manager's last 20 chat messages.
+
+To continue an earlier conversation instead, choose **Continue last conversation** under **Start**, or run `claude --resume` or `codex resume` in the home. A resumed session is the manager too and gets the waiting items.
+
+### Waiting items
+
+Cezar never starts a manager session on its own. Everything that needs the manager goes into its open session: your chat messages, a message from your phone or another manager, a worker that finishes, fails or asks something, and a new attention item. With no session open, each of these waits.
+
+While no session holds the manager, the chat shows **Start** and a count such as `3 waiting`. The waiting items reach the next session in order, in its recap. The **Start** menu also starts the manager on another agent or account you have set up.
+
+A plain Codex session becomes the manager at its first turn, because Codex runs its hooks then. A message you send before you type anything in that Codex window arrives with the recap.
+
+### Usage limits: Restart on another agent
+
+When the manager's own agent runs out of usage or loses its sign-in, the chat posts a card: `<agent> is out of usage until <time>` or `<agent> needs you to sign in again`. The card has a `Restart on <agent>` button for each other agent and account you have set up. A click ends the current session, starts a new one on that agent, and switches the manager's agent setting to it. The new session's first message is a handoff Cezar writes: the last 20 chat messages, the open cards and questions, and the plan file paths. Nothing restarts without your click.
+
+For a task, the manager switches the agent itself with `cez manager task switch`.
+
+## The Workspace manager
+
+Cezar always has one manager named **Workspace**. It covers every project, its home is `~/cezar/workspace`, and it can't be deleted. It replaces the workspace operator, which was removed: `cezar operator` now says so and exits 1. `CEZ_WORKSPACE_MANAGER=0` opts out. A one-project cockpit (`CEZ_SINGLE_PROJECT=1`) and `CEZ_MANAGERS=0` have no Workspace manager.
+
+The **Workspace** button sits in the sidebar and in the phone's bottom bar, and the Workspace manager is pinned first in the managers list. It spends nothing until a session is open in its folder.
+
+Only the Workspace manager can:
+
+- decide any manager's approval cards, of every type, connector calls included, with `cez manager decide <manager> --action <id> approve|reject`. It decides its own cards the same way. The card then reads `Approved by Workspace` or `Rejected by Workspace`;
+- create a project with `cez manager projects create <name> [--github <owner>]`. A GitHub repository it creates is private, and the new project gets its own manager;
+- start another manager's session with `cez manager start <manager|--project id>`. A project with no manager gets one first. A session already open is left alone.
+
+## Messages between managers
+
+Any manager can talk to any other:
+
+| Command | What it does |
+| --- | --- |
+| `cez manager managers [--json]` | Lists every manager with its home, projects, whether a session is open, its waiting count and pending cards. |
+| `cez manager say <manager> "<text>"` | Messages that manager. `--project <id>` names the manager whose main project it is. |
+| `cez manager messages <manager> [--limit n]` | Shows the messages between the two managers, each with its reply. |
+
+A message goes into the recipient's open session, or waits for its next one. The recipient's reply comes back to the sender's session as a follow-up.
+
+- A Workspace message starts with `From the Workspace manager, acting for the client:` and carries your authority.
+- Any other manager's message starts with `From the <name> manager (not the client):`. The recipient acts on it, knowing it is not your word.
+- In the chat, such a message carries a `From <name>` chip.
+
+A manager has one unanswered message per recipient at a time, and later ones wait behind it. A manager can't message itself, and a worker's session can't send one. There is no limit on how long a chain of messages can run, so two managers that keep answering each other keep spending tokens. Cezar takes the sender's identity from the `cez manager` tool the session runs.
+
+## Work in the manager's terminal
+
+On desktop, a manager has **Chat** and **Terminal** tabs. The **Terminal** tab shows the session **Start** opened, or `Running in your terminal (pid <n>)` for one you started yourself. Visiting a manager never opens a session. Opening two screens joins the same terminal, and closing either leaves the manager running. On a phone or in the CezarBot app, **Manager terminal** opens the terminal on tap.
+
+The page opens on **Terminal** once the terminal is connected. It opens on **Chat** instead when a decision waits, a draft exists, or a link points into the chat. After you pick a tab, the page opens on it the next time you visit that manager.
+
+**Project shell**, or the `` ` `` key, docks a plain shell under either tab, opened in the manager's home. Your commands there never reach the manager. The key does nothing while you type or when a dialog or menu is open.
+
+**Start** launches Claude Code 2.1.333, 2.1.336 or 2.1.337 directly. With another Claude Code version, **Start** offers **Open experimental Claude project terminal**. A plain `claude` in the home needs no such check.
+
+### Join from your shell
+
+`cezar manager terminal open` in the home joins the terminal **Start** opened. `cezar manager attach <name-or-id>` gives you manager chat in a shell: type a message and press Enter. Use `/answer <id> <text>` for a question, or `/approve <id>` and `/reject <id>` for an action card. Use `/quit` or Ctrl+C to detach.
+
+A Codex session **Start** opens has full access and no approval prompts, the same access Cezar gives its own Codex tasks. Codex asks you to review the project hooks the first time it sees them in a folder, and again when a hook command changes. Approve them once, or nothing is checked and the session is not the manager.
+
+`eval "$(cezar manager terminal shell)"` in your shell startup file still works for anyone who used it before, but nothing needs it.
 
 ### Read the project brief
 
-Open **Project brief** in the project sidebar for the agreed plan and notes from your manager. An unread-note link in manager chat takes you to the same brief. Choose **Mark as read** to acknowledge a note. In the manager terminal or its cockpit chat, enter `Mark note <id> as read` using the ID from the project brief. Asking to see unread notes leaves them unread. Earlier notes and completed plans remain available there. Each task's **Handoff** holds technical details for the next person or agent working on that task.
+Open **Project brief** in the project sidebar for the agreed plan and notes from your manager. An unread-note link in manager chat takes you to the same brief. Choose **Mark as read** to acknowledge a note, or tell the manager `Mark note <id> as read`. Earlier notes and completed plans remain available there. Each task's **Handoff** holds technical details for the next person or agent working on that task.
 
-### Plans, notes and questions in the terminal
+### Plans, notes and questions
 
-In a project terminal, the manager works from plain markdown files in `.ai/cezar/`. Cezar reads them and never writes them. They are ignored by git, so they stay out of your commits.
+The manager works from plain markdown files in `.ai/cezar/` in its home. The Workspace manager keeps them under `~/.cezar/managers/<id>/records`. Cezar reads them and never writes them. They are ignored by git, so they stay out of your commits.
 
-- **Plans** are `.ai/cezar/plans/<plan-id>.md`. The first line under the title is `Status: draft`, `approved`, `done` or `withdrawn`. The file holds the goal, prerequisites, checkbox steps and the final check. When the manager flips `draft` to `approved`, Cezar makes the plan active. Setting `withdrawn` cancels that plan's workers at the manager's next turn end or task event, even on an otherwise idle project. Adding a `Finish running work: yes` line under the status line lets running workers finish instead. A plan file that is broken, or missing after approval, is named in the manager's session context, and the plan Cezar already stored stays as it was.
+- **Plans** are `.ai/cezar/plans/<plan-id>.md`. The first line under the title is `Status: draft`, `approved`, `done` or `withdrawn`. The file holds the goal, prerequisites, checkbox steps and the final check. When the manager flips `draft` to `approved`, Cezar makes the plan active. Setting `withdrawn` cancels that plan's workers at the manager's next turn end or task event. Adding a `Finish running work: yes` line under the status line lets running workers finish instead. A plan file that is broken, or missing after approval, is named in the manager's session context, and the plan Cezar already stored stays as it was.
 - **Notes** are `.ai/cezar/notes/<note-id>.md`: a heading and a sentence or two on what changed for you. They appear in **Project brief** like any other note.
-- **Steps** are linked to tasks with `--request-id <plan-id>.<step-id>`. A request ID starts one task only, so another task on the same step (a retry after a failed task, say) adds `.2`, then `.3`: `<plan-id>.<step-id>.2`. When a linked task finishes, its step shows as awaiting verification. Only the manager checking the box marks it done, after it has verified the result. Each worker's brief includes the plan's path.
+- **Steps** are linked to tasks with `--request-id <plan-id>.<step-id>`. Another task on the same step adds `.2`, then `.3`: `<plan-id>.<step-id>.2`. When a linked task finishes, its step shows as awaiting verification. Only the manager checking the box marks it done, after it has verified the result.
 
-The manager is told its mode in plain words. With no approved plan it is told "No plan is approved. You are planning with the client." While a plan is approved it is told it is delivering, and that new work from you goes through intake. In Claude Code it is told at every session start, including after `/clear` and after context compaction. Codex does the same at the start of the next turn after `/clear` or a compaction, as checked with a test stand-in. A live check, and automatic mid-turn compaction, are not yet confirmed. OpenCode gets the role again when a new session replaces the old one, and its check messages carry the mode line.
+The manager is told its mode in plain words. With no approved plan it is told "No plan is approved. You are planning with the client." While a plan is approved it is told it is delivering, and that new work from you goes through intake.
 
-Two new skills shape this. `client-intake` turns what you bring into a plan, asks as many questions as it needs while you are there, and checks every prerequisite (credentials, access, accounts) before you leave. `escalate-to-client` decides what is worth asking you once you have gone. During delivery the manager is expected to resolve a blocker it can reach itself, and to leave you a note when that changes what you get. The existing `manage-project`, `verify-task-result`, `recover-task` and `manage-harness` skills cover the rest.
+Two skills shape this. `client-intake` turns what you bring into a plan, asks as many questions as it needs while you are there, and checks every prerequisite before you leave. `escalate-to-client` decides what is worth asking you once you have gone. The `manage-project`, `verify-task-result`, `recover-task` and `manage-harness` skills cover the rest. The role lists them, and the manager reads one with `cez manager guide <name>`.
 
-While a plan is approved, two checks push back once per turn. One catches a native question to you. The other catches a turn that ends waiting on you. The manager then gets a message telling it to resolve the blocker itself. If it asks the same thing again in that turn, it goes through. During planning nothing is checked. Every check allows when it cannot read the plan files. Claude Code and Codex decide from those local files, so their checks keep working while the cockpit restarts. OpenCode's checks run through the cockpit and pause while it restarts.
+While a plan is approved, two checks push back once per turn. One catches a native question to you. The other catches a turn that ends waiting on you. The manager then gets a message telling it to resolve the blocker itself. If it asks the same thing again in that turn, it goes through. During planning nothing is checked. Every check allows when it cannot read the plan files.
 
-A question that passes the check appears as a card in manager chat and on a paired phone. Answer it in either place and the terminal continues. In Claude Code, worker reports and cockpit messages that arrive while a question waits reach the session after the answer.
-
-Where the manager's skills come from depends on the agent:
-
-- **Claude Code**: a plugin that lasts only for the session, so they show as `cezar-manager:<name>` and nothing is written to your project. Questions are mirrored through a permission hook.
-- **Codex and OpenCode**: Cezar links them into `.agents/skills` in the project root, and keeps the links out of git. Codex gets them when you enroll the project; OpenCode gets them each time its manager terminal opens. `cezar manager terminal remove` removes them. These links never appear in the project's task skills, so workers do not get them. Their descriptions begin "For this project's Cezar manager only", so an ordinary session in the same folder ignores them. An OpenCode worker has these skills hidden.
-
-> **Good to know**: Codex asks you to review the two new project hooks (the question check and the turn-end check) the first time it opens a project that has them. Until you approve them in Codex's hook review, they do not run and nothing is checked. A moved Cezar install changes the hook command and asks again. In Codex, a question reaches the cockpit and phone only in Plan mode. In Default mode Codex has no question tool for you. OpenCode checks questions and sends the manager one follow-up when a turn ends waiting on you, but it does not copy its questions to the cockpit.
+A question that passes the check appears as a card in manager chat and on a paired phone. Answer it in either place and the terminal continues. In Codex, a question reaches the cockpit only in Plan mode.
 
 ## Where to find it
 
-Sidebar → Tasks | Manager switch → Manager
+Sidebar → Tasks | Manager switch → Manager, or the **Workspace** button.
 
 The switch sits under the brand in the sidebar, and the mode comes from the URL:
 
 | Mode | What the sidebar shows |
 | --- | --- |
 | Tasks | Your projects and tasks. |
-| Manager | One row per manager with its latest message, and **New manager**. |
+| Manager | One row per manager with its latest message, the Workspace manager first, and **New manager**. |
 
 A dot on **Manager** and on each manager's row means it wants you: amber when an approval or a question waits on you, blue when there is only an unread message. **Manager** takes you back to the chat or list you left in that browser tab, and the tab's title names the manager you have open. The command palette also lists **Manager**, **New manager**, and each manager by name.
 
-Choose **Workspace → Approvals** in the Manager sidebar to review pending approval cards from all managers, grouped by manager. You can also open `/manager/approvals` directly. The count includes pending approvals; questions have their own page, **Questions**. The page stays available when there are no pending approvals. **Open chat** jumps to that manager’s waiting cards. On a phone, open the menu to reach **Approvals**.
+Choose **Workspace → Approvals** in the Manager sidebar to review pending approval cards from all managers, grouped by manager. You can also open `/manager/approvals` directly. The count includes pending approvals; questions have their own page, **Questions**. **Open chat** jumps to that manager's waiting cards. On a phone, open the menu to reach **Approvals**.
 
 After you decide, the card stays visible while the action runs and shows its final result, including a refusal. Choose **Clear results** to remove completed cards from the view. If the result could not be loaded, **Retry result** reads it again without repeating your decision.
 
-## How to use it
+## Set up a manager
 
 1. Open **Manager**. With no manager yet, Cezar shows **Set up your first manager**.
 2. Describe the job in **What should this manager do?**, or pick a preset: **Watch my repositories**, **Keep PRs moving**, or **Run big tasks**.
 3. Choose the projects, manager agent, model, account, and agent for new tasks, then select **Create**.
 
-Your text becomes the manager's standing instructions and its first message, so it starts working right away. Each manager gets its own character in the sidebar. To change its character, name or instructions later, open the gear and select **Persona…**.
+Your text becomes the manager's standing instructions. Each manager gets its own character in the sidebar. To change its character, name or instructions later, open the gear and select **Persona…**.
 
 Type `/` in the chat for commands:
 
 | Command | What it does |
 | --- | --- |
-| `/status` | Gives a short status of the connected projects. |
-| `/attention` | Lists what needs you now. |
-| `/tasks` | Lists running and recently finished tasks. |
-| `/prs` | Lists open pull requests and what each one waits for. |
-| `/check` | Runs a watch check now. |
+| `/status` | Asks for a short status of the connected projects. |
+| `/attention` | Asks what needs you now. |
+| `/tasks` | Asks for running and recently finished tasks. |
+| `/prs` | Asks for open pull requests and what each one waits for. |
+| `/check` | Runs the attention check now. |
 | `/stop` | Stops the current turn. |
 
-A project terminal stays available between turns. Closing its screen leaves the agent running. For managers using the chat runner, Cezar starts one turn at a time, groups messages that arrive during a turn into the next turn, and stops a turn after 30 minutes. Their chat history survives a restart.
+A message you send goes into the open session. With no session open it waits, and the chat shows **Start**.
 
-If a turn fails, the chat says what happened and what to do, for example *Sign in to Claude Code again* or *Usage limit reached until 14:00*, with **Try again** to send your message again. A passing failure, such as a dropped connection or busy servers, is retried once after a short pause before you see anything, and a conversation the agent can no longer resume restarts fresh with a recap. A turn that already ran a command is never retried, so nothing runs twice.
-
-If a turn hits a provider usage limit and the provider gives a reset time, the chat shows when the manager resumes instead of an error. Until then, the manager runs no watch checks or jobs. When the limit resets, it sends your message again, and any job the limit stopped runs again. A message you send before then runs right away, together with the waiting one. **Don't resume**, or `/stop`, cancels the replay. Turning off **Auto-resume after a usage limit** in Settings → Resources makes a usage limit show as a normal error again.
-
-On a desktop, Enter sends and Shift+Enter starts a new line.
-
-The prompt sits above the attachment and send controls in one rounded composer. Open the settings gear in the chat's top bar and select **Manager agent**. The dialog groups the agent, account, model and effort choices, with a separate section for agents allowed to start new tasks. Changes save as you choose. The composer has no **Options** button, configuration pickers or status row beneath it; **Stop** stays inside the composer while the Manager works. Manager chat and setup have no dictation control.
+On a desktop, Enter sends and Shift+Enter starts a new line. Open the settings gear in the chat's top bar and select **Manager agent…** to change the agent, account, model and effort. Changes save as you choose. Manager chat and setup have no dictation control.
 
 ### On a phone
 
 A phone opens on Manager when you load the cockpit's address with nothing after it, in a browser tab or from the home screen. Tablets and desktops keep returning to your last page, and so does a server with Manager off or a first run that isn't finished. Links keep working as they are, and **Tasks** in the menu takes you to your last project page.
 
-With one manager you land in its chat. With several you get the list: a card per manager with its device, status, latest message and what waits on you, managers holding an approval first. Search filters by manager or device name, and **Needs you** keeps only the managers waiting on you. Once installed on your home screen, a bar at the bottom gives you **Manager**, **Tasks** and **More**, which opens the menu. It hides while you type and inside a task.
+With one manager you land in its chat. With several you get the list: a card per manager with its device, status, latest message and what waits on you, managers holding an approval first. Search filters by manager or device name, and **Needs you** keeps only the managers waiting on you. Once installed on your home screen, a bar at the bottom holds **Now**, **Tasks**, **Manager**, **Workspace** and **More**, which opens the menu. It hides while you type and inside a task.
 
 Below tablet width the chat keeps to one header row, with back, the manager's name and the gear. The arrow opens the list of managers, where the menu button is. The projects picker moves into the gear.
 
 On a phone, the keyboard's return key starts a new line and only **Send** sends. With a hardware keyboard attached to a phone or tablet, ⌘+Enter or Ctrl+Enter sends. This applies to task threads too.
 
-On a phone, Refresh lives in the gear menu, and a spinner beside the manager's name shows while it works.
-
 ### Prompt buttons
 
-**Prompt buttons…** in the gear menu holds up to six buttons of your own, each a short label and the prompt it sends. They sit above the composer while the draft is empty and nothing waits on you, and a tap sends that prompt right away. A prompt that spells a `/` command, such as `/check`, runs that command. A manager has none until you add some, and with none there is no button row at all. Prompt buttons belong to the manager, like its jobs, because a manager spans projects.
+**Prompt buttons…** in the gear menu holds up to six buttons of your own, each a short label and the prompt it sends. They sit above the composer while the draft is empty and nothing waits on you, and a tap sends that prompt right away. A prompt that spells a `/` command, such as `/check`, runs that command. A manager has none until you add some. Prompt buttons belong to the manager, because a manager spans projects.
 
-The desktop's **Watching** panel is a sheet on a phone and a narrow window: the tasks the manager started come first, then the projects it watches, its last check and its jobs. Open it from the list icon beside the gear or, once a reply has started tasks, the **Tasks** chip above the composer. **Close**, a downward drag on its header, Back, or the edge swipe on iOS closes it. On a phone it opens at medium height and grows when larger text or the keyboard needs the room; on a wider screen it is a centered dialog. **View all tasks** stays pinned at the bottom. Opening a task or **View all tasks** replaces the sheet in your history, so going back returns to the chat with the sheet closed.
+The desktop's **Watching** panel is a sheet on a phone and a narrow window: the tasks the manager started come first, then the projects it watches and its last check. Open it from the list icon beside the gear or, once a reply has started tasks, the **Tasks** chip above the composer. **View all tasks** stays pinned at the bottom.
 
-The tasks list shows the most recent few. **View all (N)** below it opens the global Tasks table filtered to every task the manager started or follows, across its projects, as a **Started by** facet you can share by URL or clear like any other. Archived ones are behind the table's **Archived** view.
+The tasks list shows the most recent few. **View all (N)** below it opens the global Tasks table filtered to every task the manager started or follows, across its projects, as a **Started by** facet you can share by URL or clear like any other.
 
-In the CezarBot app the phone navigation holds at every size, an iPad included: the bottom bar replaces the sidebar, **More** opens what the sidebar held, and inside a manager **Tasks** opens the tasks it started, with their count. A task thread keeps the bottom bar too: a task opened from a manager keeps **Manager** highlighted, a tap goes back to that chat where you left it, and another tap opens the managers list. A desktop browser keeps the sidebar.
+In the CezarBot app the phone navigation holds at every size, an iPad included: the bottom bar replaces the sidebar, **More** opens what the sidebar held, and inside a manager **Tasks** opens the tasks it started, with their count. A desktop browser keeps the sidebar.
 
 ## Connect repositories
 
-A manager starts with **All projects**, which covers every project registered in Cezar, including projects you add later. To limit it, open the projects picker under the manager's name, or in the gear on a phone, and select individual projects. The chat records each change, for example *Connected to api, web*.
+Open the projects picker under the manager's name, or in the gear on a phone, and select its projects. The chat records each change, for example *Connected to api, web*. The picker also sets the **Main project**, which is the manager's home. The main project can't be unticked or detached: choose another main project first. The Workspace manager always covers every project, and its picker is locked.
 
-Cezar refuses any `cez-manager` command that targets a project the manager is not connected to. An approval also fails if you disconnected its project after the manager proposed it.
+Cezar refuses any `cez manager` command that targets a project the manager is not connected to. An approval also fails if you disconnected its project after the manager proposed it.
 
-## Refresh
+## Attention check
 
-**Refresh** sets how often a manager checks its connected projects. The default is 15 minutes. Change it in the top-bar settings gear: **Off**, 5, 15, or 30 minutes, 1 or 4 hours, or 1 day.
-
-A check reads the task stores and the same GitHub data the GitHub tab uses, then looks for attention items:
+Every 15 minutes by default, Cezar checks a manager's connected projects. Change the interval with the **Attention check every …** control in the gear, or turn it off. The check reads the task stores and the same GitHub data the GitHub tab uses, and makes **no model call**:
 
 | Source | Attention item |
 | --- | --- |
 | Tasks | A task, including a dispatched subtask, waits on you: a question, a gate, a finished turn, a budget stop, or worktree scripts that need a recovery action. |
 | Tasks | A task failed in the last 7 days, or reached review, and you have not opened it since. |
-| Tasks | A running task has shown no activity for two hours. This includes a task in a project this Cezar has not opened: a manager reads it as running or waiting on you, as it really is, never as failed. |
+| Tasks | A running task has shown no activity for two hours. |
 | Pull requests | A pull request that is not a draft has a conflict or failing checks, is ready to merge, or waits on a review. |
 | Automations | An enabled automation's newest log line is an error. |
 
-**A quiet check costs nothing.** With no new attention item, Cezar makes no model call and leaves no message. A new item starts one model turn. The manager then tells you what deserves your attention, or decides that nothing does and stays silent. You pay for that turn in both cases.
+A new item goes into the open session as one wake, or waits for the next session. Cezar reports each item once. The same task failing again is a new item, and so is a pull request problem that cleared and came back. **Check now** in the gear menu and `/check` run the check at once. When nothing is new, the chat shows *Checked: nothing needs you right now.*
 
-The manager's instructions decide what a check raises. A manager whose instructions are about something else, such as reviewing your own work, mentions only what serves them and stays silent about unrelated pull requests and failed tasks. A manager with no instructions raises every attention item. To widen or narrow what a manager watches, change its instructions in **Persona…**.
-
-Cezar reports each item once. The same task failing again is a new item, and so is a pull request problem that cleared and came back.
-
-**Check now** in the gear menu and `/check` skip that gate, so they always run a model turn. When nothing needs you, the chat shows *Checked: nothing needs you right now.*
-
-> **Good to know**:
->
-> - Checks run while Cezar runs. Checks missed while it was closed collapse into one.
-> - After a failed check, the interval doubles, up to 16 times the Refresh setting. A failed check stays out of the chat: the cause goes to the cockpit log and the manager's `state.json`. After three failed checks in a row, the chat shows one line saying what to do, for example *Background checks keep failing. Sign in to Claude Code again…*, and keeps that one line for the whole run of failures.
-> - Connected projects with no GitHub access still get task checks.
-
-## Jobs
-
-A job is a saved prompt the manager runs on its own interval, for example a morning summary of open pull requests. Open the gear, select **Jobs…**, then add a name, a prompt, and an interval from 5 to 10,080 minutes. You can also ask the manager in chat to add one, and it proposes the job as a card you approve. A manager holds up to 32 jobs.
-
-Replies from a job carry a *Job:* label with its name in the chat. Jobs ignore the attention gate and keep running with **Refresh** set to **Off**, so **every due job spends a model turn**. Use the switch in **Jobs…** to pause a job.
+> **Good to know**: A wake into an open session is a model turn in that session, which you pay for. With no session open, nothing is spent.
 
 ## Task updates
 
-A manager hears about its tasks as soon as they change, without waiting for the next refresh. When a task it started finishes, fails, is cancelled or waits on you, Cezar posts a *Task update* to the chat within seconds, without a model turn: the task card, its state, and for a finished task its last message. A long message shows its first lines, and **Show the whole message** opens the rest. A failed task and a task that waits on you are important, so they raise a notification unless you turned **Notify me when important** off.
+A manager hears about its tasks as soon as they change. When a task it started finishes, fails, is cancelled or waits on you, Cezar posts a *Task update* to the chat within seconds: the task card, its state, and for a finished task its last message. A failed task and a task that waits on you raise a notification unless you turned **Notify me when important** off.
 
-Then the manager takes one turn of its own to act on the result. It summarizes what matters, follows up with the task, starts the next one, or proposes what needs your approval. When a task waits on you with questions or for your approval, the manager asks them on a question card, and it passes your answers back to the task. Updates that arrive within a couple of seconds of each other share one turn, and the turn waits while the manager is answering you. If you write first, that reply covers the update and no extra turn runs.
+The update also goes to the manager's session, which acts on it: it checks the result, follows up with the task, starts the next one, or proposes what needs your approval. With no session open, the update waits. To keep the cards and skip the session wakes, turn off **Follow up on its tasks** in the gear menu.
 
-A dispatched task tree reports once, when its root settles, plus any subtask that waits on you. Tasks you start yourself report nothing unless the manager follows them. Ask it to keep an eye on one, and it runs `cez-manager task follow <run>`, or `task unfollow` to stop.
-
-**Each follow-up is a model turn you pay for.** To keep the cards and skip the turns, turn off **Follow up on its tasks** in the gear menu. The manager then reads the updates with your next message. A cancelled task, and a failed one that resumes on its own after a usage limit, never start a turn. **Refresh** does not affect updates: with Refresh set to **Off**, the cards and follow-ups still come.
-
-> **Good to know**: A task update is posted once, also across restarts. A task that changed while Cezar was closed reports when Cezar starts again, and the next refresh does not report the same change.
+A dispatched task tree reports once, when its root settles, plus any subtask that waits on you. Tasks you start yourself report nothing unless the manager follows them. Ask it to keep an eye on one, and it runs `cez manager task follow <run>`, or `task unfollow` to stop.
 
 ## Automation results
 
-An automation the manager creates reports to it. Each time one of its runs finishes, Cezar posts the task's last message to the chat word for word, with a card that opens the task, within seconds and without a model turn. The message carries an *Automation:* label with the automation's name and an unread dot. A failed run is posted as an important message: one short line with the reason, such as an expired login or a usage limit, plus the task card, and it raises a notification. Each run is posted once, also across restarts, and a later refresh does not report the same run again.
+An automation the manager creates reports to it. Each time one of its runs finishes, Cezar posts the task's last message to the chat word for word, with a card that opens the task. The message carries an *Automation:* label with the automation's name and an unread dot. A failed run is posted as an important message: one short line with the reason, plus the task card, and it raises a notification. Each run is posted once, also across restarts.
 
-The new automation still starts paused, and you enable it from its approval card. Open the automation's page to see which manager it reports to. Under **Reports to**, pick **Every result**, **Failures only** or **Nothing**, or select **Unlink**. An automation you made yourself can report to a manager from the same card.
+The new automation still starts paused, and you enable it from its approval card. Open the automation's page to see which manager it reports to. Under **Reports to**, pick **Every result**, **Failures only** or **Nothing**, or select **Unlink**.
 
-From the command line, `cez automation add … --report-to-manager --manager <id> [--report-mode post-result|failure-only|none]` links a new automation, and `cez automation report <id> --mode <mode>` or `--unlink` changes an existing one. `cez automation show <id>` and `cez automation list --json` include the link. A manager links what it creates to itself unless it passes `--no-report`.
-
-> **Good to know**: Automations that don't report to a manager behave as before. When you delete a manager, its automations drop the link on their next run.
+From the command line, `cez automation add … --report-to-manager --manager <id> [--report-mode post-result|failure-only|none]` links a new automation, and `cez automation report <id> --mode <mode>` or `--unlink` changes an existing one.
 
 ## Deactivate a manager
 
-Deactivating a manager stops its work without deleting it. Its chat, memory, jobs, settings and automation links stay as they are. Open the gear and select **Deactivate…**, or right-click the manager in the sidebar. The dialog lists what stops and what keeps going. To switch every manager off at once, for example before a laptop sleeps, open the **⋯** menu next to *Managers* in the sidebar and select **Deactivate all…**. **Settings → Manager** has the same controls.
+Deactivating a manager stops its work without deleting it. Its chat, memory, settings and automation links stay as they are. Open the gear and select **Deactivate…**, or right-click the manager in the sidebar. To switch every manager off at once, open the **⋯** menu next to *Managers* in the sidebar and select **Deactivate all…**. **Settings → Manager** has the same controls.
 
 While a manager is inactive:
 
-- It makes **no model calls**. Checks, jobs and follow-up turns stop, and so do its notifications. **Check now** is off.
-- Tasks it started keep running, and their *Task update* cards still post to its chat. The manager hears those updates on its next turn after you reactivate it.
+- Attention checks and session wakes stop, and so do its notifications. **Start** and **Check now** are off.
+- Tasks it started keep running, and their *Task update* cards still post to its chat.
 - Automations that report to it keep running and keep posting their results.
-- You can still decide its approvals. Its questions stay listed with a *Manager inactive* label but leave the Questions count. **Dismiss** closes a question without reactivating the manager. Answering a question needs the manager, so the cockpit asks you to reactivate it first.
-- Its avatar turns grey with a pause badge, and it moves below the active managers under *Inactive*.
+- You can still decide its approvals. Answering a question needs the manager, so the cockpit asks you to reactivate it first.
 
-You can still type in the chat of an inactive manager. **Reactivate and send** asks you to confirm, then reactivates it and sends your message.
+To bring a manager back, select **Reactivate…** in the chat banner, the gear or the sidebar menu. Checks restart from that moment, so overdue ones don't all run at once. Tick **Catch me up** to run one check right away.
 
-To bring a manager back, select **Reactivate…** in the chat banner, the gear or the sidebar menu. Reactivating spends nothing by default: checks and jobs restart from that moment, so overdue ones don't all run at once. The chat shows one line that counts what happened while the manager was off. Tick **Catch me up** to run one check right away. That check is one model turn.
+## Approvals
 
-## What a manager can do
+Every manager is autonomous and has write access to its projects. It starts, cancels and retries tasks, merges the reviewed commit of a pull request, enables an automation and makes a connector's write call itself. Each merge, enable and connector call still posts a card to the chat, as the record of what it did.
 
-| Action | Chat and job turns | Watch checks |
-| --- | --- | --- |
-| Read tasks, pull requests, workflows, and automations | Does it | Does it |
-| Start a task, with a workflow or Dispatch | Does it | Refused |
-| Message a running task, or continue a finished one | Does it | Refused |
-| Cancel a task it started, with everything that task dispatched | Does it | Refused |
-| Retry a failed or cancelled task | Does it | Refused |
-| Create or edit an automation, which always leaves it paused | Does it | Refused |
-| Add a job | Proposes it | Refused |
-| Remove a job | Does it | Refused |
-| Merge a pull request | An autonomous manager merges the reviewed commit. Other managers propose the merge for approval. | Refused |
-| Enable an automation | Proposes it | Refused |
+A manager created with autonomy off, on an older install, proposes those actions instead, and the card waits for a decision. You decide it in the chat, or the Workspace manager decides it with `cez manager decide`. The Workspace manager can decide any manager's card, its own included.
 
-A watch check reads text that anyone can write in a pull request, so Cezar keeps it read-only. It can ask you to act, and you then ask for the action in chat.
+The card shows the manager's reason. **Reject** acts at once. **Approve** opens a summary of what will happen, as a sheet on a phone and a dialog on a desktop, and you confirm there. The manager learns the outcome in its session. When a card is out of view, an **N approvals waiting** pill sits above the composer.
 
-Merging, enabling an automation and adding a job happen only when you approve. The manager puts a card in the chat with its reason. **Reject** acts at once. **Approve** opens a summary of what will happen, as a sheet on a phone and a dialog on a desktop, and you confirm there. The manager learns the outcome on its next turn.
+To skip the summary, open **Settings → Manager**, pick the manager, and turn off **Merges**, **Automations** or **Connector calls**. With a switch off, **Approve** sends the decision straight away. The card still needs your tap.
 
-The summary shows the project, pull request, title, method, head commit and a link for a merge, the name, revision and definition for an automation, and the name, interval and full prompt for a job. On the card, a job's prompt and an automation's definition stop at three lines. Select **Show all** to read the rest. If Cezar refuses a decision, the reason appears on the card.
-
-When a card is out of view, an **N approvals waiting** pill sits above the composer. Select it to jump to the oldest one, even if it is further back than the loaded messages.
-
-To skip the summary, open **Settings → Manager**, pick the manager, and turn off **Merges**, **Automations**, **Jobs** or **Connector calls**. All four are on by default, each manager keeps its own choice, and it applies to every device on that server. With a switch off, **Approve** sends the decision straight away. The card still appears and still needs your tap, so a manager never acts on its own.
-
-**Dismiss** closes a card without deciding, for a proposal that no longer applies. A merge card whose pull request was already merged or closed is dismissed on its own: as soon as cezar sees the pull request merged or closed (its chip on the card, the merge box, an automation poll), when you open the chat, at the manager's next watch check, or when you approve it.
-
-A merge card also lists the tasks behind its pull request, the one that opened it first, then tasks that review or mention it, up to three plus a count. Select one to open that task.
-
-Approving a merge goes through the same merge route as the GitHub tab, with the method the manager proposed or the repository's default. The card is tied to the commit you were shown. If someone pushes after the proposal, the merge fails instead of landing code you never saw. An automation card shows the definition and is tied to it the same way, so an edit after the proposal fails too.
+**Dismiss** closes a card without deciding. A merge card whose pull request was already merged or closed is dismissed on its own. An approved merge goes through the same merge route as the GitHub tab, and is tied to the commit you were shown: if someone pushes after the proposal, the merge fails. An automation card is tied to its definition the same way.
 
 ## Connectors
 
-A connector is an MCP server your Claude session already has: a claude.ai connector such as Gmail, Google Calendar or Google Drive, or an MCP server from your own Claude config. Every connector starts at **Off**, so a manager cannot use one until you grant it. Open the manager's gear menu and select **Connectors…** to see them; select **Refresh** when the list is empty or out of date.
-
-Give each connector one of three levels:
+A manager's session is an ordinary Claude or Codex session, so it has the MCP servers in your own agent config. The **Connectors…** dialog in the gear decides which connector calls a Claude manager can make through Cezar with `cez manager propose-action`. Every connector starts at **Off**.
 
 | Level | What the manager can do |
 | --- | --- |
-| Off | Nothing. Every tool is denied. |
-| Read | Calls the connector's read tools directly. |
-| Read+write | Calls read tools directly, and proposes each write tool for your approval. |
+| Off | Nothing through Cezar. |
+| Read | Calls the connector's read tools. |
+| Read+write | Calls read tools, and each write tool through a card. |
 
-Cezar classifies a tool by its name. A tool that starts with a read verb such as `get_`, `list_`, `search_`, `read_` or `find_` is a read tool, and every other tool is a write tool. A tool with an unfamiliar name counts as a write tool.
+Cezar classifies a tool by its name. A tool that starts with a read verb such as `get_`, `list_`, `search_`, `read_` or `find_` is a read tool, and every other tool is a write tool. You can override a single tool with **deny**, **ask**, or **allow without asking**.
 
-You can override a single tool with **deny**, **ask**, or **allow without asking**. **ask** puts the call on an approval card, and **allow without asking** lets the manager call the tool directly. Use **allow without asking** on a write tool only when you trust every call the manager can make with it.
+A write produces a card that shows the connector, the tool and the exact arguments. When it runs, Cezar makes that call and nothing else: it checks the arguments against the card and refuses any difference. Cezar does not pass connector grants to tasks the manager starts.
 
-A write produces an approval card, like a merge. The card shows the connector, the tool and the exact arguments. When you approve, Cezar runs that call and nothing else: it checks the arguments against what you approved and refuses any difference, so the manager cannot change a recipient or a message body afterward. The result appears in the chat and reaches the manager on its next turn.
+## Memory
 
-> **Good to know**:
->
-> - A grant applies from the manager's next turn, and so does a revoke. A card that waits when you revoke its tool fails on approval.
-> - Only Claude managers can use connectors. Other agents have their own MCP configuration.
-> - Watch checks never get connector tools, because they read text anyone can write.
-> - A manager with no connector granted does not load any, so their tool lists never take up its context. The Connectors dialog looks them up when you open it.
-> - Connectors disconnect and reconnect on their own. When one is down, the manager tells you it is temporarily unavailable, and a write card for it fails with the same message.
-> - Cezar does not pass connector grants to tasks the manager starts.
+Open the manager's gear menu and select **Memory…** to see, edit, add or delete entries: lasting preferences and decisions such as "open full PRs, not drafts". The manager saves an entry with `cez manager memory set` when you tell it something it should keep, and reads them with `cez manager memory list`. Memory holds at most 40 entries and 6 KB.
 
-## Memory and sessions
+Older chat stays searchable from the session with `cez manager history --grep <text>`, and a task's details with `cez manager task <run>`.
 
-A manager does not keep one endless conversation. A chat continues the same session only while it is active: within 55 minutes of the last turn, under 100,000 tokens of context, and less than 12 hours after the session started. Otherwise the next turn starts a new session. Scheduled checks and jobs always start a new one. Your chat stays one thread; only what the model carries changes.
+## Agents, accounts and tasks
 
-A new session starts from:
+**Manager agent…** in the gear sets the manager's agent, account, model and effort, used the next time a session starts through **Start**. When the header shows a model the agent can't use, **Use default** clears it. Switching agent clears a model the new agent can't use.
 
-- **Memory**: what you asked the manager to remember, such as "open full PRs, not drafts" or "HTML design before UI work".
-- The open question cards, the notes since its last turn, and the tasks it follows with their status.
-- The last few messages between you and the manager.
+Under **For new tasks**, choose the agent accounts the manager may use for tasks it starts. You can select several, including two Claude accounts and one Codex account. Main accounts share new tasks, and Backup accounts are used top to bottom when every Main account is out of limits or busy. **Automatic** lets the manager choose an agent and account for each task. An explicit `--account` from the manager always wins.
 
-The manager can read older messages with `cez-manager history` and a task's details with `cez-manager task`.
+A manager picks the model and effort of a task it starts, for example `cez manager task create --model opus --effort max`. Cezar checks the choice against the task's agent and the models it discovered on this machine, and refuses an unknown model or an effort the model lacks with the valid choices.
 
-Open the manager's gear menu and select **Memory…** to see, edit, add or delete entries. The manager saves an entry when you tell it something it should keep. Memory holds at most 40 entries and 6 KB. A Claude manager's earlier Claude Code memory is imported once, and Claude Code's own memory is then switched off for it, so there is one memory, the same on every agent.
+- `cez manager task cancel <run> --reason "…"` stops a task and every task it dispatched. The worktree and branch stay for you to inspect.
+- `cez manager task switch --project <id> <run> --runner codex` changes an existing task's agent, account, model or effort, and keeps its ID, conversation, worktree and branch.
+- `cez manager task retry <run>` retries a failed or cancelled task in place.
+- `cez manager task say <run> --fresh "<text>"` continues a finished task in a new agent session with no earlier conversation.
 
-> **Good to know**: Memory is for lasting preferences and decisions, not task results. Tasks keep their own reports, and the manager looks them up when it needs them.
-
-## Agents, accounts, model and cancelling
-
-Open the chat's settings gear → **Manager agent** to change the manager's agent, account, model and effort in one dialog. **This Manager** is a numbered list: #1 answers whenever it can, and **Add backup agent** adds up to three backups, each with its own agent, account, model and effort. When #1 runs out of usage limits, can't sign in, runs out of credits or its CLI fails to start, the same message goes to the next backup, and a notice in the chat says so. Backups also take watch checks and jobs. While a backup answers, an **(i)** next to the Manager's name says which one and when #1 is back, with **Switch back now**. **After a switch, go back to #1** chooses **When it's available** (the first message after its reset) or **Only when I switch**. Drag a row, or use **Move up** and **Make primary**, to reorder. A busy or unreachable server never switches.
-
-Under **For new tasks**, once you choose accounts they are listed with a **Main / Backup** switch. Main accounts share new tasks: each goes to the Main with the fewest running tasks. Backup accounts are used top to bottom (drag to reorder). **Start new tasks on Backup accounts when every Main account is…** chooses **Out of limits** (the default) or **Out of limits or busy**, where busy is a number of running tasks you set. A queued task moves to an account that frees up, and waits labelled *Waiting for a free account* while every account is busy. **If a task runs out of limits mid-way…** chooses to finish it on another account from the list (the default), on the same agent only, or to wait for the reset. An explicit `--account` from the manager always wins, and `--runner` keeps the choice on that agent. To keep an account free for the Manager itself, leave it out of this list. The account field lists accounts for the selected agent. Changing agents clears the previous model and account. **Use workspace default** follows your workspace's account setting; **Default** explicitly selects the agent's discovered account. During setup, **Model and effort** also offers agent and account choices.
-
-> **Good to know**: A manager's shell is limited to `cez-manager` and read-only `gh` commands. Claude Code enforces that with a hook. On Codex, the manager runs in Codex's isolated read-only mode and cezar runs each command itself, only after the same check, so Codex needs 0.169.0 or newer. A Codex manager cannot write files and cannot use connectors. Its `gh` commands run directly on your machine, outside any Claude Code Bash sandbox, and `CEZ_CODEX_NETWORK=0` blocks them (user-allowed `gh` patterns included) while `cez-manager` keeps working.
-
-Use **Agent for new tasks** during setup or in the dialog's **For new tasks** section to check the agent accounts available for tasks the manager starts. You can select several, including two Claude accounts and one Codex account. The manager chooses from those pairs for each new task; requests for an unselected runner or account are refused. Your choices stay saved for later messages. The manager itself keeps its own agent and account.
-
-**Automatic** clears the account selection and lets the manager choose an agent and account for each task, including when you ask it to use a particular one. If the manager makes no choice, the task uses the manager's own agent. For example, a Claude Code manager's task runs on Claude Code even when the project's default is Codex. Existing tasks keep their agent. A workflow with agents selected for individual steps keeps those step choices.
-
-When the manager names no account, the task takes your selection as its default: the first selected account with usage capacity. An account waiting out a usage limit is skipped for the next one, and the task's timeline records which account was picked and why, for example "claude Work out of limits until …, used claude Home". If every selected account is out of limits, the task waits in the queue and starts when the first one resets. The manager is told in the command's output. A task that reaches a usage limit while it works moves to another selected account with capacity, keeping the same task, history and branch. This works even when Settings → Agents → Automatic fallback is off, and the task never moves to an account you did not select. `cez-manager status` lists the selected accounts and which are out of limits.
-
-> **Good to know**: Mid-task moves follow the same rules as automatic fallback. A graph workflow, or a step with more steps after it, waits for the reset instead.
-
-The manager can still name an account with `cez-manager task create --runner claude --account <id>`. If that account is out of limits, the output warns and names a selected account with capacity. The task records the requested account and the account that actually ran; open its agent badge to see the account label. If a selected account was deleted, task creation is refused instead of using another account.
-
-A manager can pick the model and reasoning effort of a task it starts, for example `cez-manager task create --model opus --effort max`, and of a finished task it continues with `task say`. Cezar checks the choice against the task's agent and the models it discovered on this machine. An unknown model, another agent's model, or an effort the model lacks is refused with the valid choices, instead of quietly running on the default. Antigravity has no effort setting of its own: its models come in variants such as `gemini-4-neon-low`, `-medium` and `-high`, so `--effort` picks the variant of the task's model family from the list `agy models` returns, and `max` picks the family's highest one. The output names the model it chose, for example `effort max -> gemini-4-neon-xhigh`. With `--model`, pass the family (`--model gemini-4-neon --effort high`); when you ask for antigravity with `--runner antigravity` or an antigravity `--model`, a full model id whose variant disagrees with `--effort`, a model without variants, or an effort with no matching variant is refused with the valid choices. A task that lands on antigravity only because the agents before it were out of limits (at start or mid-run) is never refused: it uses the closest variant, the lower one on a tie, or drops the effort when the model has no variants, and a note on the task says which, for example `effort max: no exact variant on antigravity, using gemini-4-neon-high`. `cez-manager task <run>` and `tasks --json` show each task's agent, model and effort.
-
-A manager keeps one review task and one fix task per pull request. To review a pull request again, it continues the existing review task instead of starting a new one. With `cez-manager task say <run> --fresh "<text>"` the task continues in a new agent session with no earlier conversation: the task, its worktree, branch and pull request stay the same, but the re-review is not anchored on the previous verdict. `--fresh` is optional and works only on a finished task: a manager keeps the earlier context for a re-review of a small, targeted fix, and clears it when an unanchored read is worth it, such as a large rewrite, a risky area, or doubt about the earlier review. Without the flag, `task say` continues the task with its conversation as before.
-
-`cez-manager task cancel <run> --reason "…"` stops a task and every task it dispatched. They become **cancelled**, the task thread shows who cancelled it and why, and the worktree and branch stay for you to inspect. A manager may cancel only the tasks it started. To let it cancel other tasks in its write repositories, yours included, turn on **Cancel or switch any task** in its settings menu. A read-only repository never allows it.
-
-`cez-manager task switch --project <id> <run> --runner codex --account default --model gpt-6.2-sol` changes an existing task's agent and keeps its ID, conversation, worktree and branch. Supply any of `--runner`, `--account`, `--model` or `--effort`. The manager can switch tasks it started in its write repositories. **Cancel or switch any task** also lets it switch other tasks there. The same **Agent for new tasks** account selections and model validation apply.
-
-A queued task keeps its place. A live agent turn stops before its replacement starts. The new session receives the prior conversation and continues in the same worktree. In an unfinished workflow, the switch applies to steps that use the replaced runner, including unpinned steps that use it. An account-only switch keeps each step's model and effort. A cancelled workflow resumes at its remaining step. When a check failed, the selected agent gets a turn to fix it before verification runs again with a fresh retry budget and the remaining workflow continues. Settled tasks without a workflow checkpoint use the same Continue path as the cockpit. The task timeline and manager status record who switched it and which agent was selected.
-
-`cez-manager task retry <run> --runner codex` retries a failed or cancelled task in place using the switch permissions. A retry without agent flags starts a new task with the original objective, workflow, model and effort. With **Automatic**, it keeps the original agent. A selected **Agent for new tasks** also applies to retries. An incompatible model or effort is refused with the valid choices when available.
-
-Tasks you start yourself also appear in the manager's task list and attention, marked as started by the user, and each task lists the pull request it opened. So a manager can see work that already exists before it starts more. `cez-manager workflows` marks what each workflow can do (push, open a pull request, post to GitHub, or read-only), and shows the models and budget set in the workflow. The manager uses a read-only workflow when you ask only for a review.
-
-Use `cez-manager secrets` for project and workspace secret names, audiences and descriptions, `skills` for task skills, `models --runner codex` for a runner's models and effort levels, and `agents` for task accounts and their usage-limit state. Each list command accepts `--project <id>` and `--json`.
-
-On `cez-manager task create`, `--secrets NAME,OTHER` sets the agent secret allowlist for the task. Pass `--secrets ""` to grant none. Check steps keep their own bindings. `--budget-tokens`, `--budget-minutes` and `--budget-usd` record per-task limits and take precedence over workflow budget values for the same metric. Budget accounting is planned for M2.
-
-> **Good to know**: Every `cez-manager` command takes `--help`, and `task create --help` lists the project's workflows. A mistyped subcommand such as `task foo` fails with the valid ones instead of being read as a task id.
+A manager may cancel or switch only the tasks it started, unless you turn on **Cancel or switch any task** in its settings menu. Every `cez manager` command takes `--help`.
 
 ## Send screenshots and files
 
@@ -396,7 +370,7 @@ Paste a screenshot, drop a file on the chat, or select **+** in the composer, in
 
 Paste a transcript, notes or a log into the chat and ask the manager to file it or pass it to a task. The manager never retypes the text. It names your message, and Cezar copies it into the task word for word on the server, with the files you attached. The task's objective holds the manager's instruction, then your message between two marker lines.
 
-A manager does this with `--attach-last-user-message` on `cez-manager task create` or `task say`, or `--from-message <id>` for an earlier message. For text it wrote itself, it saves a file under `files/` in its working folder and passes `--file`. Claude managers may write only in that folder, and `--file` reads only from it or the manager's attachments.
+A manager does this with `--attach-last-user-message` on `cez manager task create` or `task say`, or `--from-message <id>` for an earlier message. For text it wrote itself, it saves a file and passes `--file`.
 
 Cezar refuses a task or message whose text is a placeholder such as `[transcript here]`, `PASTE` or `<<<…>>>` where content belongs, and the manager tells you so in its reply.
 
@@ -420,9 +394,9 @@ The count beside **Questions** includes only questions that still need you. A ca
 
 ## Choose read-only or write access
 
-Each repository a manager connects to has its own access, which you set in the projects picker. **All projects** sets it for everything the manager reaches, and a project's own setting overrides that. New managers have write access.
+Each repository a manager connects to has its own access, which you set in the projects picker. New managers have write access.
 
-On a read-only repository, the manager still sees its tasks and pull requests, and can start tasks that answer questions. Cezar keeps those tasks read-only with each agent's own read-only mode: they can't change files, have no GitHub login or git credentials, so can't push or open pull requests, and get none of the project's private MCP servers. Kimi, omp and Antigravity have no read-only mode, so a read-only task won't start on them; pick another agent. The manager can message only these tasks there, not your own Ask tasks. The manager can't dispatch, merge, enable or set up automations there, and an approval card already waiting fails once you lower access. Tasks already running keep the access they started with.
+On a read-only repository, the manager still sees its tasks and pull requests, and can start tasks that answer questions. Cezar keeps those tasks read-only with each agent's own read-only mode. The manager can't dispatch, merge, enable or set up automations there, and an approval card already waiting fails once you lower access. Read-only access limits what Cezar does for the manager. The manager's own session still has its agent's normal access to the folders it can reach.
 
 ## Notifications
 
@@ -451,42 +425,11 @@ Select a card to open that task's own thread and keep working there. The task th
 
 Pull requests and issues become chips in replies, question cards and on the Questions page when the manager names the project: a `[[pr:…]]` marker, a GitHub link, or a connected project's id or name followed by `/` or `#` and the number (`frontends/2902`). A bare `#12` resolves to the project a marker in the same reply or card names, else to the only connected project, and a number with no `#` and no project stays plain text. Card headers are always plain text.
 
-## Tool limits by agent
-
-A project terminal uses the tools and permissions of its native agent. For a restricted manager running in the cockpit, Cezar requests a smaller toolset. The table describes how each agent handles that request.
-
-| Agent | What limits the manager |
-| --- | --- |
-| Claude | The agent CLI denies every tool and command outside the list, and any command over about 10,000 characters. A hook checks every `Bash` call against Cezar's read-only policy (below). Writing is allowed only under the manager's own `files/` folder, never during a watch check. |
-| Pi | Pi has no per-command allowlist, so Cezar removes `Bash`. The manager can read files but cannot run `cez-manager`, so it has no tasks, proposals, or status commands. |
-| Every other agent | In a chat or a job, the system prompt is the only limit. These agents ignore the tool list and can run any command the agent allows. A watch check, which reads pull requests nobody vetted, runs in the agent's read-only mode instead, with no `gh` login. It works from the snapshot Cezar puts in its prompt. Kimi, omp, and Antigravity have no read-only mode, so their watch checks keep the full shell. |
-
-Cezar checks project access and the type of turn for each manager command. An autonomous manager can merge the reviewed commit in a project where it has write access. A restricted manager needs client approval for the merge. The native agent controls shell commands run directly in the terminal.
-
-### What a Claude manager can run
-
-A Claude manager's `Bash` call runs only when it is one of these commands:
-
-- `cez-manager …`, whose server enforces every approval.
-- `gh pr view|list|diff|checks|status`, `gh issue view|list`, `gh run view|list`, `gh release view|list`, `gh repo view` and `gh search code|commits|issues|prs|repos`, without `--web`, with `--repo` only as `OWNER/REPO`, with no URL or host path to a server other than github.com, and with no `--jq` filter that reads the environment or files.
-- `gh api <path>` as a GET: `-X GET`, `--paginate`, `--jq`, `--template`, `--cache` and `Accept` or `X-GitHub-Api-Version` headers only. `-f`, `-F`, `--field`, `--input`, any other method, `graphql`, `--hostname` and full URLs are refused.
-- Any of those piped into `jq`, `grep`, `head`, `tail`, `wc`, `sort`, `uniq` or `cut`, which read the pipe only: no file arguments, and no jq filter that reads the environment or files.
-- A `gh <group> <verb>` pattern you allowed in the manager's **Shell access** settings (below).
-
-Always refused, even if you allow a pattern: `gh pr merge|review|comment|edit|close|ready`, `gh issue comment|edit|close`, `gh workflow run`, `gh run rerun`, `git push` and every `gh api` write. Also refused: `;`, `&&`, `||`, `&`, `$(…)`, backticks, `$VAR`, redirects, subshells, loops, globs, unquoted newlines, and a pipe into any other program, such as `sh` or `xargs`. Newlines inside quotes are fine, so a long multi-line objective passes as one argument, and so does a `cez-manager … --stdin <<'EOF'` heredoc with a quoted delimiter, which expands nothing. A `cez-manager` command the policy still cannot read falls back to Claude's own `cez-manager` allow rule. Where the hook cannot run (on Windows), only the fixed `cez-manager` and `gh` prefixes are allowed, with no `gh api` and no pipes.
-
-The manager's system prompt lists exactly these rules: Cezar builds that part of the prompt from the same tables the hook checks.
-
-### Shell access
-
-Open the manager's settings menu and choose **Shell access** to see the commands it was refused lately, with the reason for each. When a refused command is a read-only `gh <group> <verb>` (`view`, `list`, `status`, `diff` or `checks`), the row offers **Allow … (read-only)**: one click lets the manager run that pattern from its next turn, with the same `--web`, `--repo`, host and `--jq` checks as the built-in reads. Only gh's own command groups qualify: a write, a `gh auth`, `config`, `secret` or `variable` command, a gh extension or alias, and anything that is not `gh` cannot be allowed. Remove a pattern or clear the log from the same dialog.
 
 > **Good to know**:
 >
-> - By default, Cezar creates a manager for each eligible project. The default 15-minute refresh spends tokens only when a check finds new work.
+> - By default, Cezar creates a manager for each eligible project, plus the Workspace manager. A manager spends tokens only while a session is open in its home.
 > - `CEZ_MANAGERS=0` turns managers off. It removes the Manager mode and Settings → Manager, stops the timers, and makes the API answer `409`. Cezar reads it at boot, only the exact value `0` opts out, and your managers stay in `~/.cezar/` for when you turn the feature back on.
-> - Definitions live in `~/.cezar/managers.json` and chats in `~/.cezar/managers/`. Deleting a manager removes its chat and jobs. Tasks it started stay where they are.
-> - Choose the reasoning effort for Claude and Codex under **Manager agent → Model and effort**. The next new manager terminal uses that choice. Select **Default effort** to use the agent’s own setting.
+> - Definitions live in `~/.cezar/managers.json` and chats in `~/.cezar/managers/`. Deleting a manager removes its chat and its hook entries in its home. Tasks it started stay where they are.
+> - Scheduled jobs were removed. A saved list of jobs still loads and is ignored. Use an automation that reports to the manager instead.
 > - With usage telemetry turned on, Cezar counts how Manager mode is used (entering it, creating a manager, sending a message, deciding a proposal) with fixed labels only. It never sends a manager's name, instructions, messages, or projects. See `docs/telemetry.md` for the full list. With telemetry off, nothing is sent.
-> - You can set a budget for each delegated task.
-> - A read-only task drops the project's private MCP servers, not the MCP servers in your own agent config (for example `~/.codex/config.toml`). Keep tools that can write out of your user-level agent config if a manager's read-only tasks must stay read-only.
