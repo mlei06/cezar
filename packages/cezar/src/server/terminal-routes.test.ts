@@ -269,6 +269,10 @@ describe('the workspace terminal routes', () => {
       // Its hooks come from the home's folder file.
       const settings = JSON.parse(readFileSync(join(repoRoot, '.claude', 'settings.local.json'), 'utf8'));
       expect(settings.hooks.SessionStart[0].hooks[0].command).toMatch(/ manager hook claude adopt$/);
+      // Closing the Start terminal republishes the summary at once, not on the next 2 s tick.
+      const ended = vi.spyOn(engine, 'sessionEnded');
+      ptys[0]?.exit();
+      await vi.waitFor(() => expect(ended).toHaveBeenCalledWith(manager.id));
     } finally { ptys[0]?.exit(); await engine.shutdown(); vi.unstubAllEnvs(); }
   });
 
@@ -632,6 +636,31 @@ describe('the workspace terminal routes', () => {
       expect(summary?.session).toBeUndefined();
       expect(summary?.waiting).toBe(1);
     });
+
+    it('the sweep reaps an adopted claude whose process died: lease freed, session ended, a stale busy record is not a turn', async () => {
+      const { engine, stop } = await cockpit();
+      try {
+        const manager = await created(engine);
+        const holder = live();
+        const session = randomUUID();
+        foreground([holder.pid!, session]);
+        expect((await start(session, holder.pid!)).context).toContain('You are "Manager"');
+        mkdirSync(join(account, 'sessions'), { recursive: true });
+        writeFileSync(join(account, 'sessions', `${holder.pid}.json`),
+          JSON.stringify({ pid: holder.pid, kind: 'interactive', cwd: repoRoot, sessionId: session, status: 'busy' }));
+        expect(engine.activeTurnCount()).toBe(1);
+        const dir = new ManagerStore().dir(manager.id);
+        expect(managerLeaseHeld(dir)).toBe(true);
+        const ended = vi.spyOn(engine, 'sessionEnded');
+        holder.kill('SIGKILL');
+        await once(holder, 'exit');
+        // The record still reads busy, but a dead process has no turn in flight.
+        expect(engine.activeTurnCount()).toBe(0);
+        engine.start();
+        await vi.waitFor(() => expect(ended).toHaveBeenCalledWith(manager.id), { timeout: 8_000, interval: 200 });
+        expect(managerLeaseHeld(dir)).toBe(false);
+      } finally { await stop(); }
+    }, 15_000);
 
     it('a plain claude in workspaceDir adopts the Workspace manager', async () => {
       const workspace = join(repoRoot, 'workspace');

@@ -1831,6 +1831,13 @@ export class ManagerEngine {
     if (manager) this.syncTerminal(manager);
   }
 
+  /** A manager session ended (its process exited or its pty closed): resync, and republish the summary so the page shows Start at once. */
+  sessionEnded(id: string): void {
+    if (this.disposed) return;
+    this.terminalChanged(id);
+    if (this.deps.store.get(id)) this.emitChange(id);
+  }
+
   private finishedTerminalSync(id: string, sync: Promise<unknown>) {
     this.syncingTerminals.delete(id);
     this.settling.delete(sync);

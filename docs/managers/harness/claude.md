@@ -12,7 +12,7 @@ Any Claude session started in a manager's home becomes that manager (spec `docs/
 
 When a manager is created or its home changes, Cezar merges its entries into `<home>/.claude/settings.local.json` (`installFolderHooks` in `packages/cezar/src/managers/folder-hooks.ts`):
 
-- Every hook runs one static command, `CEZ_HOME=<home> cezar manager hook claude <event>`, for `SessionStart` (`adopt`, plus the `wait` wake as `asyncRewake`), `Stop` (`stop`, plus `wait`), `PreToolUse` (`pretool`), `PermissionRequest` (`question`) and `PostToolUse` (`question-closed`), the last three with matcher `AskUserQuestion`.
+- Every hook runs one static command, `CEZ_HOME=<cezar home> cezar manager hook claude <event>`, for `SessionStart` (`adopt`, plus the `wait` wake as `asyncRewake`), `Stop` (`stop`, plus `wait`), `PreToolUse` (`pretool`), `PermissionRequest` (`question`) and `PostToolUse` (`question-closed`), the last three with matcher `AskUserQuestion`.
 - `permissions.allow` gains `Bash(<manager dir>/terminal/cez-manager inbox * *)`, the stable tool path every adopted session uses.
 - The file holds nothing session-specific. Lease, generation and token come from the cockpit when it adopts a session.
 - Entries are merged by key and never overwrite the owner's. The file is excluded from git through `.git/info/exclude` unless git already ignores it. The Workspace home is not a repository, so nothing is excluded there.

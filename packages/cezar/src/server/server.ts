@@ -10114,7 +10114,11 @@ export function createAppParts(deps: ServerDeps) {
   const openCodeScreens = new OpenCodeScreens(managerStore);
   deps.onDispose?.(() => { void openCodeScreens.dispose(); });
   const managerEngine = new ManagerEngine({
-    terminalActivity: id => claudeScreens.get(id)?.activity() ?? openCodeScreens.activity(id),
+    // A crashed claude's session record can still read busy: only a live process has activity.
+    terminalActivity: id => {
+      const screen = claudeScreens.get(id);
+      return (screen?.alive() ? screen.activity() : undefined) ?? openCodeScreens.activity(id);
+    },
     store: managerStore, openCodeScreens, claudeScreen: manager => {
       const screen = claudeScreens.get(manager.id);
       // A plain `claude` that exited holds nothing: its messages wait for the next session (rule 6).
@@ -10149,7 +10153,7 @@ export function createAppParts(deps: ServerDeps) {
     answerTaskQuestion: (key, text, options) => taskQuestions.answer(key, text, options),
     costVisible: () => capabilities().costMetrics,
     releaseHoldActive: () => deps.semaphore?.releaseHold?.current() !== undefined,
-    sweep: () => sweepCodex(),
+    sweep: () => { sweepCodex(); sweepClaude(); },
     notifySystem: (title, body) => {
       if (capabilities().managerSystemNotifications) sendSystemNotification(title, body);
     },
@@ -10471,7 +10475,11 @@ export function createAppParts(deps: ServerDeps) {
     if (!screen || screen.alive()) return screen;
     claudeScreens.delete(id);
     await screen.close();
-    managerEngine.terminalChanged(id);
+    managerEngine.sessionEnded(id);
+  }
+  /** An adopted plain `claude` has no pty to report its exit: the five-second sweep reaps it and frees the lease. */
+  function sweepClaude() {
+    for (const id of [...claudeScreens.keys()]) void liveClaudeScreen(id).catch(() => undefined);
   }
   const holderCopy = (name: string, where: 'cockpit' | 'external', pid: number | undefined) =>
     `This session is not the ${name} manager: ${where === 'cockpit' ? 'the Terminal tab' : 'another terminal'} holds it (pid ${pid ?? 'unknown'}).`;
@@ -10540,7 +10548,7 @@ export function createAppParts(deps: ServerDeps) {
     if (!claim || (manager && eligibleTerminalOwner(manager, managerStore.dir(id))?.generation === claim.generation)) return;
     codexClaims.delete(id);
     claim.close();
-    managerEngine.terminalChanged(id);
+    managerEngine.sessionEnded(id);
   }
   function sweepCodex() {
     for (const id of [...codexClaims.keys()]) releaseEndedCodex(id);
@@ -10739,7 +10747,7 @@ export function createAppParts(deps: ServerDeps) {
         claudeScreens.set(id, screen);
         terminalSessions.onClose(pty, () => {
           if (claudeScreens.get(id) === screen) claudeScreens.delete(id);
-          void screen.close();
+          void screen.close().finally(() => managerEngine.sessionEnded(id));
         });
         screenTerminals.set(id, pty);
         registerTerminalTopic(pty);
@@ -10784,7 +10792,7 @@ export function createAppParts(deps: ServerDeps) {
         terminalSessions.kill(pty);
         throw new Error('The project terminal closed during launch.');
       }
-      terminalSessions.onClose(pty, () => { void owner.close(); });
+      terminalSessions.onClose(pty, () => { void owner.close().finally(() => managerEngine.sessionEnded(id)); });
       screenTerminals.set(id, pty);
       registerTerminalTopic(pty);
       return { kind: 'terminal' as const, session: withTopic(result.session), created: true };
