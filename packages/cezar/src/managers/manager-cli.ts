@@ -85,7 +85,7 @@ const USAGE = `cez manager — the tools of a cezar manager's agent (CEZ_MANAGER
   Only the Workspace manager:
   cez manager start <manager|--project id>      open that manager's session, as Start does
   cez manager decide <manager> --action <id> approve|reject [--reason "…"]
-                                                 decide another manager's card (--reason only with reject)
+                                                 decide any manager's card, yours included (--reason only with reject)
   cez manager projects create <name> [--github <owner>]
                                                  create a project; it gets its own manager
 
@@ -270,7 +270,6 @@ Every manager: its home folder, main and other projects, whether its session is 
 Messages another manager. It reads "From the <your name> manager (not the client):" first, or, from the Workspace manager,
 "From the Workspace manager, acting for the client:". With no session open it waits until that manager starts.
 Its reply comes back to you as a follow-up. One message per manager is unanswered at a time; later ones wait behind it.
-A chain of messages between managers stops at three; then ask the client.
   <manager>          its id or name (cez manager managers lists them)
   --project <id>     the manager whose main project it is
   --file <path>      append the text of a file in files/`,
@@ -282,7 +281,7 @@ manager gets one first. A session already open is left alone.
   --project <id>     the manager whose main project it is`,
   decide: `cez manager decide <manager> --action <id> approve|reject [--reason "…"]
 
-Only the Workspace manager. Approves or rejects another manager's pending card (cez manager managers lists them).
+Only the Workspace manager. Approves or rejects any manager's pending card, its own included (cez manager managers lists them).
 The card then reads "Approved by Workspace" or "Rejected by Workspace".
   --action <id>      the card's action id
   --reason <text>    why; only with reject`,

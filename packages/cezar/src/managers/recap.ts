@@ -15,6 +15,15 @@ function connectedProjects(manager: Manager, projects: readonly RecapProject[]):
   return ids.flatMap((id) => available.find((project) => project.id === id) ?? []);
 }
 
+// Spec 2026-12-08-terminal-only-managers § Workspace-only powers.
+const workspaceCommands = [
+  'Only you can run these:',
+  '- cez manager start <manager|--project id> opens another manager\'s session, as the client\'s Start does.',
+  '- cez manager decide <manager> --action <id> approve|reject [--reason "…"] decides any manager\'s card, your own included.',
+  '- cez manager projects create <name> [--github <owner>] makes a new project; it gets its own manager.',
+  'cez manager managers, say and messages reach the other managers.',
+].join('\n');
+
 /** Names the home, the main project and every other project with its id and path. */
 function homeSection(manager: Manager, projects: readonly RecapProject[]): string {
   const listed = connectedProjects(manager, projects);
@@ -23,7 +32,7 @@ function homeSection(manager: Manager, projects: readonly RecapProject[]): strin
   const you = `You are "${manager.name}"`;
   if (manager.workspace) {
     return [`${you}, the Workspace manager. Your home is ${home?.root}, a folder that is not a project. Registered projects:`,
-      ...(listed.length ? listed.map(line) : ['- none yet']), 'Run cez manager projects for the current list.'].join('\n');
+      ...(listed.length ? listed.map(line) : ['- none yet']), 'Run cez manager projects for the current list.', workspaceCommands].join('\n');
   }
   const main = listed.find((project) => project.id === mainProjectId(manager));
   if (!home || !main) return [`${you}. Projects:`, ...(listed.length ? listed.map(line) : ['- none yet'])].join('\n');

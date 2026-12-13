@@ -88,4 +88,15 @@ describe('sessionRecap', () => {
     expect(text).toContain('Run cez manager projects for the current list.');
     expect(text).not.toContain('Main project');
   });
+
+  it('the Workspace manager role names its own commands; a project manager role does not', () => {
+    const workspace = sessionRecap(manager('all', { workspace: true }), { ...base, planPaths: { plans: 'p', notes: 'n' } }).text;
+    expect(workspace).toContain('cez manager start <manager|--project id>');
+    expect(workspace).toContain('cez manager decide <manager> --action <id> approve|reject');
+    expect(workspace).toContain('cez manager projects create <name> [--github <owner>]');
+    const project = sessionRecap(manager(['sales']), base).text;
+    expect(project).not.toContain('cez manager start');
+    expect(project).not.toContain('cez manager decide');
+    expect(project).not.toContain('projects create');
+  });
 });
