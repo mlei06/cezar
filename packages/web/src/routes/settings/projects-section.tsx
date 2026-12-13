@@ -4,7 +4,9 @@ import { useMemo, useRef, useState, type ReactElement } from 'react'
 import { Link as RouterLink } from 'react-router'
 
 import { putWorkspaceConfig } from '@/api/client'
+import { useManagers } from '@/api/managers'
 import {
+  useHealth,
   useProjects,
   useRegisterProject,
   useUpdateProject,
@@ -30,7 +32,6 @@ import { LoadingState, SettingsSkeleton } from '@/components/loading-state'
 import { allProjectTags, suggestTags } from '@/lib/project-tags'
 import { cn } from '@/lib/utils'
 import { CardNote, FormRow, SettingsCard, isCommitKey, useSavedFlash } from './form-row'
-import { WorkspaceOperatorCard } from './workspace-operator-card'
 import { RemoveProjectDialog, useProjectRemoval } from './remove-project'
 
 /**
@@ -131,8 +132,25 @@ function ProjectsPane({
         />
       </SettingsCard>
       <RegistryTable registry={registry} workspaceMax={config.resources.maxParallel} />
-      <WorkspaceOperatorCard defaultFullAccess={config.operatorFullAccess === true} />
+      <WorkspaceManagerRow />
     </div>
+  )
+}
+
+/** Settings' door to the Workspace manager (spec 2026-12-08-terminal-only-managers): the button waits for the manager to exist, so a cockpit that opted out keeps only the text. */
+function WorkspaceManagerRow() {
+  const managersOn = useHealth().data?.capabilities?.managers === true
+  const workspace = useManagers(managersOn).data?.managers.find((manager) => manager.workspace === true)
+  return (
+    <SettingsCard id="workspace-manager" title="Workspace">
+      <FormRow label="Workspace manager — one manager over all your projects.">
+        {workspace ? (
+          <Button asChild size="sm" variant="outline">
+            <RouterLink to={`/manager/${encodeURIComponent(workspace.id)}`}>Open Workspace</RouterLink>
+          </Button>
+        ) : null}
+      </FormRow>
+    </SettingsCard>
   )
 }
 

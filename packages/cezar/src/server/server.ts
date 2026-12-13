@@ -212,9 +212,6 @@ import {
   uploadIdParamSchema,
   modelDiscoveryRunnerSchema,
   openProjectInSchema,
-  workspaceOperatorOpenInputSchema,
-  workspaceOperatorPermissionsInputSchema,
-  type WorkspaceOperatorOpenInput,
   perRunner,
   startTodoInputSchema,
   registerProjectInputSchema,
@@ -528,7 +525,6 @@ import { ensureLaunchKey } from './launch-key.ts';
 import { resolveClaudeExecutable } from '../core/claude-cli-runner.ts';
 import { resolveCodexExecutable } from '../core/codex-app-server-transport.ts';
 import { findHostedManagerTerminal, localCockpitOrigin, localCockpitRuntimes } from '../workspace/local-cockpit.ts';
-import { prepareWorkspaceOperator } from '../workspace/operator.ts';
 import { openInTerminal } from './open-in-terminal.ts';
 import { AGENT_SETUP_OWNER, agentSetupRoutes, withoutHostPaths } from './agent-setup-routes.ts';
 import { countActiveRuns } from './agent-active-runs.ts';
@@ -4303,37 +4299,6 @@ export function createAppParts(deps: ServerDeps) {
   // setting) is deliberately omitted.
   // ---- chained family: workspace settings + GUI prefs (workspace-level) ----
   const workspaceConfigRoutes = new Hono<ProjectApiEnv>()
-    .post('/workspace/operator/open', jsonZodValidator(workspaceOperatorOpenInputSchema), async (c) => {
-      const caps = capabilities();
-      if (inRelayScope() || !caps.localHandoff || !caps.terminal || caps.singleProject || c.req.header(MANAGER_AGENT_HEADER)) {
-        return c.json({ error: 'Open the workspace operator from an owner terminal on this machine.' }, 409);
-      }
-      const { runner, profile, fullAccess, resume } = c.req.valid('json');
-      if (runner === 'opencode' && (fullAccess || (profile && profile !== DEFAULT_AGENT_ACCOUNT_ID))) {
-        return c.json({ error: 'Configure permissions and sign-in in OpenCode.' }, 400);
-      }
-      if (profile) {
-        const account = await resolveWorkspaceProfile(runner, profile);
-        if ('error' in account) return c.json({ error: account.error }, 400);
-      }
-      const args = ['operator', '--runner', runner];
-      if (profile) args.push('--profile', profile);
-      if (fullAccess === true) args.push('--full-access');
-      if (fullAccess === false) args.push('--harness-permissions');
-      if (resume) args.push('--resume', resume);
-      const node = quoteResumeBin(process.execPath);
-      const entry = process.env.CEZ_BIN ? quoteResumeBin(process.env.CEZ_BIN) : null;
-      const command = [node && entry ? `${node} ${entry}` : 'cezar', ...args].join(' ');
-      const env = {
-        ...(process.env.CEZ_HOME ? { CEZ_HOME: process.env.CEZ_HOME } : {}),
-        ...(process.env.CEZ_API_URL ? { CEZ_API_URL: process.env.CEZ_API_URL } : {}),
-      };
-      let opened = false;
-      try { opened = await openTerminal(homedir(), command, env); } catch { /* Return the same manual fallback. */ }
-      if (opened) return c.json({ opened: true as const });
-      const fallback = withEnvPrefix(['cezar', ...args].join(' '), env, process.platform);
-      return c.json({ error: 'No terminal emulator could be opened.', ...(fallback ? { command: fallback } : {}) }, 409);
-    })
     .get('/workspace/config', async (c): Promise<Response & TypedResponse<WorkspaceConfigBody, 200, 'json'>> =>
       c.json(workspaceConfigBody(await loadWorkspaceConfig(), phonePairing.computerName()), 200))
 
@@ -4361,10 +4326,6 @@ export function createAppParts(deps: ServerDeps) {
     )> => {
       const parsed = { data: c.req.valid('json') };
       const { browseRoot, projectsDir, skillsAutoUpdate, orgSkillsRepos, systemPrompt, composerDefaults, resources, agentDefaults, branding } = parsed.data;
-      if (parsed.data.operatorFullAccess !== undefined &&
-        (inRelayScope() || c.req.header(MANAGER_AGENT_HEADER) || capabilities().singleProject || !capabilities().terminal)) {
-        return c.json({ error: 'Operator permissions are managed by the workspace owner.' }, 403);
-      }
       // The browse containment reads `browseRoot`, so a phone could otherwise move its own boundary.
       if (parsed.data.factory && inRelayScope()) return c.json({ error: 'Factory settings are managed from the computer' }, 403);
       if (inRelayScope() && (browseRoot !== undefined || projectsDir !== undefined)) {
@@ -4410,8 +4371,6 @@ export function createAppParts(deps: ServerDeps) {
       let written: WorkspaceConfig;
       try {
         written = await mergeWriteWorkspaceConfig((config) => {
-          if (parsed.data.operatorFullAccess === true) config.operatorFullAccess = true;
-          if (parsed.data.operatorFullAccess === false) delete config.operatorFullAccess;
           if (branding?.name === null) delete config.branding.name;
           else if (branding?.name !== undefined) config.branding.name = branding.name;
           if (parsed.data.factory) {
@@ -9642,112 +9601,12 @@ export function createAppParts(deps: ServerDeps) {
       return c.json({ stopped: true });
     });
 
-  const operatorOwner = 'workspace-operator';
-  const operatorTerminalRefusal = (header: string | undefined) => {
+  const ownerTerminalRefusal = (header: string | undefined) => {
     const caps = capabilities();
     return inRelayScope() || caps.singleProject || header
-      ? 'The workspace operator is only available to the workspace owner.'
+      ? 'Terminals are only available to the workspace owner.'
       : terminalPolicyRefusal(caps);
   };
-  const operatorTerminal = (id: string) => terminalSessions.get(id)?.runId === operatorOwner;
-  const operatorLaunches = new Map<string, WorkspaceOperatorOpenInput>();
-  const launchOperator = async (input: WorkspaceOperatorOpenInput) => {
-    let launch: Awaited<ReturnType<typeof prepareWorkspaceOperator>>;
-    try {
-      launch = await prepareWorkspaceOperator(input);
-    } catch (error) {
-      return { ok: false as const, status: 400 as const, error: error instanceof Error ? error.message : String(error) };
-    }
-    const env = Object.fromEntries(Object.entries(launch.env).filter((entry): entry is [string, string] =>
-      entry[1] !== undefined && entry[1] !== process.env[entry[0]]));
-    env.CEZ_API_URL = launch.env.CEZ_API_URL ?? '';
-    env.CEZ_PROJECT_ID = '';
-    const result = await terminalSessions.create({
-      runId: operatorOwner, cwd: homedir(), label: `Operator · ${input.runner} · ${launch.fullAccess ? 'Full access' : 'Harness permissions'}`,
-      program: { file: launch.command, args: launch.args }, env,
-    });
-    if (!result.ok) return { ok: false as const, status: 409 as const, error: result.reason };
-    const id = result.session.id;
-    operatorLaunches.set(id, input);
-    terminalSessions.subscribe(id, () => {
-      if (!terminalSessions.get(id)) operatorLaunches.delete(id);
-    });
-    registerTerminalTopic(id);
-    return { ok: true as const, session: terminalSessionSchema.parse(withTopic(result.session)) };
-  };
-  const operatorTerminalRoutes = new Hono<ProjectApiEnv>()
-    .get('/workspace/operator/terminal', async (c) => {
-      c.header('Cache-Control', 'no-store');
-      const refusal = operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
-      if (refusal) return c.json(terminalStateSchema.parse({ available: false, reason: refusal, sessions: [] }));
-      return c.json(await terminalStateFor(operatorOwner));
-    })
-    .post('/workspace/operator/terminal', jsonZodValidator(workspaceOperatorOpenInputSchema), async (c) => {
-      const refusal = operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
-      if (refusal) return c.json({ error: refusal }, 409);
-      const result = await launchOperator(c.req.valid('json'));
-      return result.ok ? c.json(result.session, 201) : c.json({ error: result.error }, result.status);
-    })
-    .post('/workspace/operator/terminal/:sessionId/permissions', paramZodValidator(projectTerminalSessionParamsSchema),
-      jsonZodValidator(workspaceOperatorPermissionsInputSchema), async (c) => {
-        const refusal = operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
-        if (refusal) return c.json({ error: refusal }, 409);
-        const { sessionId } = c.req.valid('param');
-        const prior = operatorLaunches.get(sessionId);
-        const session = terminalSessions.get(sessionId);
-        if (!session || !prior) return c.json({ error: 'operator session not found' }, 404);
-        if (session.exitCode === null) return c.json({ error: 'Exit the native harness before resuming with different permissions.' }, 409);
-        if (prior.runner === 'opencode') return c.json({ error: 'Configure permissions in OpenCode.' }, 400);
-        // Consume the old session's launch options while resuming so two tabs cannot resume it twice.
-        operatorLaunches.delete(sessionId);
-        let result: Awaited<ReturnType<typeof launchOperator>>;
-        try {
-          result = await launchOperator({ ...prior, ...c.req.valid('json') });
-        } finally {
-          if (terminalSessions.get(sessionId)) operatorLaunches.set(sessionId, prior);
-        }
-        if (!result.ok) return c.json({ error: result.error }, result.status);
-        if (!terminalSessions.get(sessionId)) {
-          terminalSessions.kill(result.session.id);
-          return c.json({ error: 'The original operator session was closed.' }, 409);
-        }
-        terminalSessions.kill(sessionId);
-        return c.json(result.session, 201);
-      })
-    .get('/workspace/operator/terminal/:sessionId/output', paramZodValidator(projectTerminalSessionParamsSchema),
-      queryZodValidator(terminalOutputQuerySchema), (c) => {
-        const refusal = operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
-        if (refusal) return c.json({ error: refusal }, 409);
-        const { sessionId } = c.req.valid('param');
-        const result = operatorTerminal(sessionId) ? terminalSessions.read(sessionId, c.req.valid('query').cursor ?? 0) : null;
-        if (!result) return c.json({ error: 'terminal session not found' }, 404);
-        c.header('Cache-Control', 'no-store');
-        return c.json(terminalOutputSchema.parse(result));
-      })
-    .post('/workspace/operator/terminal/:sessionId/input', paramZodValidator(projectTerminalSessionParamsSchema),
-      jsonZodValidator(terminalInputSchema), (c) => {
-        const refusal = operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
-        if (refusal) return c.json({ error: refusal }, 409);
-        const { sessionId } = c.req.valid('param');
-        if (!operatorTerminal(sessionId)) return c.json({ error: 'terminal session not found' }, 404);
-        return c.json({ delivered: terminalSessions.write(sessionId, c.req.valid('json').data) });
-      })
-    .post('/workspace/operator/terminal/:sessionId/resize', paramZodValidator(projectTerminalSessionParamsSchema),
-      jsonZodValidator(terminalResizeSchema), (c) => {
-        const refusal = operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
-        if (refusal) return c.json({ error: refusal }, 409);
-        const { sessionId } = c.req.valid('param');
-        if (!operatorTerminal(sessionId)) return c.json({ error: 'terminal session not found' }, 404);
-        const { cols, rows } = c.req.valid('json');
-        return c.json({ resized: terminalSessions.resize(sessionId, cols, rows) });
-      })
-    .delete('/workspace/operator/terminal/:sessionId', paramZodValidator(projectTerminalSessionParamsSchema), (c) => {
-      if (inRelayScope() || c.req.header(MANAGER_AGENT_HEADER)) return c.json({ error: 'Owner access required' }, 403);
-      const { sessionId } = c.req.valid('param');
-      if (!operatorTerminal(sessionId)) return c.json({ error: 'terminal session not found' }, 404);
-      terminalSessions.kill(sessionId);
-      return c.json({ stopped: true });
-    });
 
   const browserSessionAccess = createMiddleware<ProjectApiEnv>(async (c, next) => {
     if (process.env.CEZ_PROJECT_BROWSER !== '1' || inRelayScope() || c.req.header(MANAGER_AGENT_HEADER)) {
@@ -10820,7 +10679,7 @@ export function createAppParts(deps: ServerDeps) {
     }
   }
   async function connectManagerScreen(id: string, { shell, experimentalClaude, fresh }: ScreenRequest) {
-    if (operatorTerminalRefusal(undefined)) return { kind: 'ordinary' as const };
+    if (ownerTerminalRefusal(undefined)) return { kind: 'ordinary' as const };
     const selection = await screenProject(id);
     if (!selection || (shell && selection.configured !== shell.runner)) return { kind: 'ordinary' as const };
     const { manager, root, configured } = selection;
@@ -10955,7 +10814,7 @@ export function createAppParts(deps: ServerDeps) {
       home: z.string().max(4096), root: z.string().max(4096), codexArgs: z.array(z.string().max(200)).max(32),
     })), async c => {
       const { home, root, codexArgs } = c.req.valid('json');
-      if (!isLoopbackHostHeader(c.req.header('host')) || operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER))) return c.json({ managerId: null });
+      if (!isLoopbackHostHeader(c.req.header('host')) || ownerTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER))) return c.json({ managerId: null });
       if (home !== resolve(cezarHomeDir())) return c.json({ error: 'Different Cezar home.' }, 409);
       if (!isAbsolute(root) || !terminalRecoveryArgs(codexArgs)) return c.json({ error: 'Unsupported project launch.' }, 400);
       const { terminalProject } = await import('../managers/terminal-cli.ts');
@@ -10972,7 +10831,7 @@ export function createAppParts(deps: ServerDeps) {
       }
     })
     .post('/workspace/managers/:id/claude-bridge', paramZodValidator(managerIdParamSchema), jsonZodValidator(claudeBridgeRequest), async c => {
-      if (operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER))) return c.json({ error: 'Claude terminal unavailable' }, 409);
+      if (ownerTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER))) return c.json({ error: 'Claude terminal unavailable' }, 409);
       const input = c.req.valid('json');
       if (input.action === 'adopt') {
         if (!isLoopbackHostHeader(c.req.header('host'))) return c.json({ error: 'Claude terminal unavailable' }, 409);
@@ -10983,7 +10842,7 @@ export function createAppParts(deps: ServerDeps) {
       return result ? c.json(result) : c.json({ error: 'The Claude terminal session or inbox ticket changed.' }, 409);
     })
     .post('/workspace/managers/:id/codex-adopt', paramZodValidator(managerIdParamSchema), jsonZodValidator(codexAdoptRequest), async c => {
-      if (!isLoopbackHostHeader(c.req.header('host')) || operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER))) return c.json({ error: 'Codex terminal unavailable' }, 409);
+      if (!isLoopbackHostHeader(c.req.header('host')) || ownerTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER))) return c.json({ error: 'Codex terminal unavailable' }, 409);
       const { id } = c.req.valid('param');
       const input = c.req.valid('json');
       if (input.action === 'adopt') return c.json(await adoptCodex(id, input));
@@ -11029,7 +10888,7 @@ export function createAppParts(deps: ServerDeps) {
       })
     .post('/workspace/managers/:id/connect-terminal', paramZodValidator(managerIdParamSchema),
       jsonZodValidator(z.object({ codexArgs: z.array(z.string().max(200)).max(32).optional(), shellRunner: z.enum(['opencode', 'claude']).optional(), experimentalClaude: z.literal(true).optional() })), async (c) => {
-      const refusal = operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
+      const refusal = ownerTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
       if (refusal) return c.json({ kind: 'ordinary' as const });
       const { id } = c.req.valid('param');
       const { codexArgs, shellRunner, experimentalClaude } = c.req.valid('json');
@@ -11051,7 +10910,7 @@ export function createAppParts(deps: ServerDeps) {
     .post('/workspace/managers/:id/restart-on', paramZodValidator(managerIdParamSchema), jsonZodValidator(managerRestartOnInputSchema), async (c) => {
       const { id } = c.req.valid('param');
       if (!managerStore.get(id)) return c.json(MANAGER_NOT_FOUND, 404);
-      const refusal = operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
+      const refusal = ownerTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
       if (refusal) return c.json({ error: refusal }, 409);
       const { runner, agentProfile } = c.req.valid('json');
       let restarted;
@@ -11061,7 +10920,7 @@ export function createAppParts(deps: ServerDeps) {
     })
     .get('/workspace/managers/:id/native-terminal', paramZodValidator(managerIdParamSchema), async (c) => {
       c.header('Cache-Control', 'no-store');
-      const refusal = operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
+      const refusal = ownerTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
       if (refusal) return c.json(terminalStateSchema.parse({ available: false, reason: refusal, sessions: [] }));
       const { id } = c.req.valid('param');
       const state = await terminalStateFor(managerTerminalOwner(id));
@@ -11073,7 +10932,7 @@ export function createAppParts(deps: ServerDeps) {
     })
     .post('/workspace/managers/:id/native-terminal', paramZodValidator(managerIdParamSchema),
       queryZodValidator(z.object({ fullAccess: z.literal('1').optional() })), async (c) => {
-      const refusal = operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
+      const refusal = ownerTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
       if (refusal) return c.json({ error: refusal }, 409);
       const { id } = c.req.valid('param');
       const claim = await managerEngine.claimNativeChat(id);
@@ -11114,7 +10973,7 @@ export function createAppParts(deps: ServerDeps) {
     })
     .get('/workspace/managers/:id/native-terminal/:sessionId/output', paramZodValidator(managerTerminalParams),
       queryZodValidator(terminalOutputQuerySchema.extend({ wait: z.literal('1').optional() })), async (c) => {
-        const refusal = operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
+        const refusal = ownerTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
         if (refusal) return c.json({ error: refusal }, 409);
         const { id, sessionId } = c.req.valid('param');
         if (!managerTerminalFor(id, sessionId)) return c.json({ error: 'terminal session not found' }, 404);
@@ -11129,7 +10988,7 @@ export function createAppParts(deps: ServerDeps) {
       })
     .post('/workspace/managers/:id/native-terminal/:sessionId/input', paramZodValidator(managerTerminalParams),
       jsonZodValidator(terminalInputSchema), (c) => {
-        const refusal = operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
+        const refusal = ownerTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
         if (refusal) return c.json({ error: refusal }, 409);
         const { id, sessionId } = c.req.valid('param');
         if (!managerTerminalFor(id, sessionId)) return c.json({ error: 'terminal session not found' }, 404);
@@ -11137,7 +10996,7 @@ export function createAppParts(deps: ServerDeps) {
       })
     .post('/workspace/managers/:id/native-terminal/:sessionId/resize', paramZodValidator(managerTerminalParams),
       jsonZodValidator(terminalResizeSchema), (c) => {
-        const refusal = operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
+        const refusal = ownerTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
         if (refusal) return c.json({ error: refusal }, 409);
         const { id, sessionId } = c.req.valid('param');
         if (!managerTerminalFor(id, sessionId)) return c.json({ error: 'terminal session not found' }, 404);
@@ -11151,7 +11010,7 @@ export function createAppParts(deps: ServerDeps) {
       const { id } = c.req.valid('param');
       const refused = workspaceShellRefusal(id);
       if (refused) return c.json({ error: refused.error }, refused.status);
-      const refusal = operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
+      const refusal = ownerTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
       if (refusal) return c.json(terminalStateSchema.parse({ available: false, reason: refusal, sessions: [] }));
       return c.json(await terminalStateFor(managerShellOwner(id)));
     })
@@ -11159,7 +11018,7 @@ export function createAppParts(deps: ServerDeps) {
       const { id } = c.req.valid('param');
       const refused = workspaceShellRefusal(id);
       if (refused) return c.json({ error: refused.error }, refused.status);
-      const refusal = operatorTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
+      const refusal = ownerTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
       if (refusal) return c.json({ error: refusal }, 409);
       const created = await terminalSessions.create({ runId: managerShellOwner(id), cwd: await ensureWorkspaceDir(managerStore.dir(id)), ...c.req.valid('json') });
       if (!created.ok) return c.json({ error: created.reason }, 409);
@@ -11638,7 +11497,6 @@ export function createAppParts(deps: ServerDeps) {
     .route('/', starCountRoutes)
     .route('/', previewRoutes)
     .route('/', workspaceConfigRoutes)
-    .route('/', operatorTerminalRoutes)
     .route('/', workspaceSecretsRoutes)
     .route('/', transferRoutes)
     .route('/', githubLoginRoutes)
@@ -11719,7 +11577,6 @@ export function createApp(deps: ServerDeps): ServerApp {
 
 // Deliberately UNannotated: contract-parity compares the schema to this inferred shape (#1234).
 const workspaceConfigBody = (config: WorkspaceConfig, computerName: string) => ({
-  ...(config.operatorFullAccess ? { operatorFullAccess: true } : {}),
   ...(config.factory?.improvement ? { factory: { improvement: factoryImprovementOverridesSchema.parse(config.factory.improvement) } } : {}),
   branding: {
     name: config.branding.name ?? 'cezar',

@@ -186,26 +186,10 @@ cezar projects tag api storefront backend   # set the grouping tags (no tags cle
 These read and write `~/.cezar/config.json` directly, so they work with the
 server stopped, and `CEZ_HOME` selects which workspace they operate on.
 
-Settings → Projects → Workspace operator opens a native terminal on the local
-cockpit host, with harness, account, permission and resume controls. The shell
-launcher opens the harness in your current directory. On authenticated hosted
-cockpits with `CEZ_TERMINAL=1`, the same card opens or reattaches to a workspace
-terminal in the browser. The operator receives the registered project paths and the local
-cockpit URL when Cezar can identify one.
-
-```bash
-cezar operator --runner codex
-cezar operator --runner claude --profile work
-cezar operator --runner codex --full-access --resume <native-session-id>
-```
-
-The workspace operator uses the harness’s configured permissions unless you
-save Full access as the default. Use `--full-access` or `--harness-permissions`
-to override the saved default for one Codex or Claude launch. For
-OpenCode, configure permissions in OpenCode. Use the same harness, account
-and directory when resuming a native session. In a hosted operator terminal,
-copy the native session ID, exit the harness, and use **Resume with different
-permissions** to reopen it on the same account.
+Settings → Projects → Workspace has an **Open Workspace** button that opens
+the Workspace manager, which covers every project. The workspace operator and
+`cezar operator` were removed; the command now says so and exits 1. To work
+from your own terminal, run `claude` (or `codex`) in `~/cezar/workspace`.
 
 When project browsers are enabled, a running writable task can use
 `node "$CEZ_BIN" browser --help` to list, start, navigate, inspect, click, type,

@@ -117,75 +117,26 @@ describe('the workspace terminal routes', () => {
       ...over,
     });
 
-  it('launches the workspace operator only for a local owner and accepts only typed options', async () => {
+  it('answers 404 on every workspace operator route', async () => {
     const openTerminal = vi.fn(async () => false);
     const app = makeApp({ openTerminal });
-    const launch = (body: unknown, extra?: Record<string, string>) => apiRequest(app, '/api/v1/workspace/operator/open', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', ...extra },
-      body: JSON.stringify(body),
+    const call = (method: string, url: string) => apiRequest(app, url, {
+      method, headers: { 'content-type': 'application/json' }, body: method === 'GET' || method === 'DELETE' ? undefined : '{"runner":"codex"}',
     });
-    expect((await launch({ runner: 'codex', resume: 'session;echo x' })).status).toBe(400);
-    expect((await launch({ runner: 'codex' }, { 'x-cezar-manager-agent': 'fixture' })).status).toBe(409);
-    expect((await launch({ runner: 'opencode', fullAccess: true })).status).toBe(400);
-    expect((await launch({ runner: 'codex', profile: 'missing-profile' })).status).toBe(400);
-    process.env.CEZ_REMOTE = '1';
-    expect((await launch({ runner: 'codex' })).status).toBe(409);
+    for (const [method, url] of [
+      ['POST', '/api/v1/workspace/operator/open'],
+      ['GET', '/api/v1/workspace/operator/terminal'],
+      ['POST', '/api/v1/workspace/operator/terminal'],
+      ['POST', '/api/v1/workspace/operator/terminal/s1/permissions'],
+      ['GET', '/api/v1/workspace/operator/terminal/s1/output'],
+      ['POST', '/api/v1/workspace/operator/terminal/s1/input'],
+      ['POST', '/api/v1/workspace/operator/terminal/s1/resize'],
+      ['DELETE', '/api/v1/workspace/operator/terminal/s1'],
+    ] as const) {
+      expect([method, url, (await call(method, url)).status]).toEqual([method, url, 404]);
+    }
     expect(openTerminal).not.toHaveBeenCalled();
-    delete process.env.CEZ_REMOTE;
-
-    const response = await launch({ runner: 'claude', fullAccess: true, resume: 'session-1' });
-    expect(response.status).toBe(409);
-    expect(await response.json()).toMatchObject({ command: expect.stringContaining('cezar operator --runner claude --full-access --resume session-1') });
-    expect(openTerminal.mock.calls).toHaveLength(1);
-  });
-
-  it('keeps hosted operator PTYs behind the terminal opt-in and scoped to the workspace', async () => {
-    const app = makeApp();
-    const path = '/api/v1/workspace/operator/terminal';
-    const send = (url: string, body: unknown, headers?: Record<string, string>) => apiRequest(app, url, {
-      method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body),
-    });
-    process.env.CEZ_REMOTE = '1';
-    expect((await send(path, { runner: 'codex' })).status).toBe(409);
-    process.env.CEZ_TERMINAL = '1';
-    expect((await send(path, { runner: 'codex' }, { 'x-cezar-manager-agent': 'fixture' })).status).toBe(409);
-    const opened = await send(path, { runner: 'codex', fullAccess: true, resume: 'native-1' });
-    expect(opened.status).toBe(201);
-    const { id } = await opened.json() as { id: string };
-    expect(commands[0]?.args.slice(0, 6)).toEqual(['--sandbox', 'danger-full-access', '--ask-for-approval', 'never', 'resume', 'native-1']);
-    expect(commands[0]?.args.at(-1)).toContain('Cezar workspace operator');
-
-    ptys[0]?.emit('operator output');
-    const output = await apiRequest(app, `${path}/${id}/output`);
-    expect(output.headers.get('cache-control')).toBe('no-store');
-    expect(await output.json()).toMatchObject({ data: 'operator output' });
-    expect((await apiRequest(app, `/api/v1/terminal/${id}/output`)).status).toBe(404);
-    expect((await send(`${path}/${id}/input`, { data: 'input' })).status).toBe(200);
-    expect(ptys[0]?.written).toContain('input');
-    expect((await send(`${path}/${id}/resize`, { cols: 90, rows: 30 })).status).toBe(200);
-    expect(ptys[0]?.resized).toContainEqual([90, 30]);
-    expect((await apiRequest(app, `${path}/${id}`, { method: 'DELETE' })).status).toBe(200);
-    expect((await apiRequest(app, `${path}/${id}/output`)).status).toBe(404);
-  });
-
-  it('resumes an exited operator terminal with explicit permissions and its original harness', async () => {
-    const app = makeApp();
-    const path = '/api/v1/workspace/operator/terminal';
-    const send = (url: string, body: unknown) => apiRequest(app, url, {
-      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
-    });
-    const opened = await send(path, { runner: 'codex', fullAccess: true });
-    expect(opened.status).toBe(201);
-    const { id } = await opened.json() as { id: string };
-    const resume = () => send(`${path}/${id}/permissions`, { resume: 'native-1', fullAccess: false });
-    expect((await resume()).status).toBe(409);
-    ptys[0]?.exit();
-    const resumed = await resume();
-    expect(resumed.status).toBe(201);
-    expect(await resumed.json()).toMatchObject({ label: 'Operator · codex · Harness permissions' });
-    expect(commands[1]?.args.slice(0, 2)).toEqual(['resume', 'native-1']);
-    expect((await resume()).status).toBe(404);
+    expect(commands).toHaveLength(0);
   });
 
   it.runIf(process.platform === 'linux')('checks terminal command ownership on the cockpit host across a reset and exit', async () => {
@@ -526,6 +477,8 @@ describe('the workspace terminal routes', () => {
       const id = (await engine.ensureWorkspaceManager())!;
       const path = `/api/v1/workspace/managers/${id}/shell`;
       expect(await (await apiRequest(app, path)).json()).toMatchObject({ available: true, sessions: [] });
+      expect(await (await apiRequest(app, path, { headers: { 'x-cezar-manager-agent': 'x' } })).json())
+        .toMatchObject({ available: false, reason: 'Terminals are only available to the workspace owner.' });
       const opened = await apiRequest(app, path, { method: 'POST', body: JSON.stringify({}), headers: { 'content-type': 'application/json' } });
       expect(opened.status).toBe(201);
       const { id: sessionId } = await opened.json() as { id: string };

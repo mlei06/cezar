@@ -135,6 +135,14 @@ describe('workspace config', () => {
     expect(raw.futureTopLevelKey).toEqual({ keep: true });
   });
 
+  it('loads a config that still carries the removed operatorFullAccess key, and keeps it on merge', async () => {
+    write({ operatorFullAccess: true, projectsDir: '/tmp/projects' });
+    expect((await loadWorkspaceConfig()).projectsDir).toBe('/tmp/projects');
+    await mergeWriteWorkspaceConfig((config) => { config.browseRoot = '/tmp'; });
+    const raw = JSON.parse(readFileSync(workspaceConfigPath(), 'utf8')) as Record<string, unknown>;
+    expect(raw).toMatchObject({ operatorFullAccess: true, browseRoot: '/tmp' });
+  });
+
   it('keeps the global model lock optional and degrades a non-boolean value per key', async () => {
     expect(defaultWorkspaceConfig().modelsLocked).toBeUndefined();
     write({ modelsLocked: true, projectsDir: '/tmp/projects' });

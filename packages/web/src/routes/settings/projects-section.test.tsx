@@ -5,9 +5,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { queryKeys, workspaceQueryKeys } from '@/api/queries'
 import { createQueryClient } from '@/api/query-client'
-import type { ProjectListEntry, ProjectsResponse, WorkspaceConfigResponse } from '@open-mercato/cezar-api-client'
+import type { ManagerSummary, ProjectListEntry, ProjectsResponse, WorkspaceConfigResponse } from '@open-mercato/cezar-api-client'
 import { Toaster, resetToasts } from '@/components/ui/toaster'
 import { AppRoutes } from '@/routes'
+import { managerFixture } from '@/routes/manager/manager-fixtures'
 import { ThemeProvider } from '@/components/theme-provider'
 
 /**
@@ -87,6 +88,8 @@ type Answers = {
   notAddable?: boolean
   /** What `POST /api/v1/projects` answers — the unregistered row's Add button. */
   post?: { status: number; payload: unknown }
+  /** What `GET /api/v1/workspace/managers` lists. Unset: the request never settles. */
+  managers?: ManagerSummary[]
 }
 
 function serve(answers: Answers = {}) {
@@ -148,6 +151,7 @@ function serve(answers: Answers = {}) {
         registry.projects = [added, ...registry.projects.filter((p) => !p.unregistered)]
         return json({ project: added })
       }
+      if (url === '/api/v1/workspace/managers' && method === 'GET' && answers.managers) return json({ managers: answers.managers })
       if (url === '/api/v1/workspace/config' && method === 'GET') return json(config)
       if (url === '/api/v1/workspace/config' && method === 'PUT') {
         if (answers.putConfig) return json(answers.putConfig.payload, answers.putConfig.status)
@@ -196,7 +200,7 @@ function serve(answers: Answers = {}) {
 function gateSeededClient(unregisteredBoot = false, notAddable = false) {
   const client = createQueryClient()
   const bootProject = unregisteredBoot ? UNREGISTERED_BOOT.id : 'cezar'
-  client.setQueryData(queryKeys.health, { bootProject })
+  client.setQueryData(queryKeys.health, { bootProject, capabilities: { managers: true } })
   client.setQueryData(workspaceQueryKeys.projects, {
     projects: unregisteredBoot
       ? [notAddable ? { ...UNREGISTERED_BOOT, notAddable: true as const } : UNREGISTERED_BOOT, ...PROJECTS]
@@ -254,6 +258,23 @@ afterEach(() => {
 })
 
 describe('Global settings → Projects', () => {
+  it('replaces the operator card with a Workspace manager row that opens the manager', async () => {
+    serve({ managers: [managerFixture({ id: 'p1', name: 'Shop' }), managerFixture({ id: 'ws-1', name: 'Workspace', workspace: true })] })
+    renderProjects()
+    expect(await screen.findByText('Workspace manager — one manager over all your projects.')).not.toBeNull()
+    const link = await screen.findByRole('link', { name: 'Open Workspace' })
+    expect(link.getAttribute('href')).toBe('/manager/ws-1')
+    expect(screen.queryByText(/Workspace operator/i)).toBeNull()
+  })
+
+  it('keeps the Workspace manager row without the button when there is no Workspace manager', async () => {
+    serve({ managers: [managerFixture({ id: 'p1', name: 'Shop' })] })
+    renderProjects()
+    expect(await screen.findByText('Workspace manager — one manager over all your projects.')).not.toBeNull()
+    await waitFor(() => expect(requests.some((r) => r.url === '/api/v1/workspace/managers')).toBe(true))
+    expect(screen.queryByRole('link', { name: 'Open Workspace' })).toBeNull()
+  })
+
   it('lists every registered project with its status, source and path', async () => {
     serve()
     renderProjects()

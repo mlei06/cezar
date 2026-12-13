@@ -47,7 +47,6 @@ import { runSelfUpdateCommand, runVersionsPruneCommand } from './self-update/cli
 import { writeLaunchers } from './self-update/launcher.ts';
 import { initServeWorkspace, initWorkspace } from './workspace/boot.ts';
 import { loadWorkspaceConfig } from './workspace/config.ts';
-import { runWorkspaceOperator } from './workspace/operator.ts';
 import { runProjectsCommand } from './workspace/projects-cli.ts';
 import { WorkspaceSemaphore } from './workspace/semaphore.ts';
 import { flushTelemetry, initTelemetry, installCrashReporter, registerDailyInventory, registerTelemetryContext, reportError, startDailyPing, telemetryEnvelope, telemetryRuntime, track } from './telemetry.ts';
@@ -103,7 +102,6 @@ Usage:
   cezar manager attach <name-or-id>    open the live manager conversation in your terminal
   cezar manager <status|tasks|merge|…>  the tools a manager's agent calls on a running cockpit (needs CEZ_MANAGER_ID)
   cezar browser <command>   control project browser sessions from an authorized task
-  cezar operator [--runner <id>]  open a native workspace operator session
   cezar handoff <log|resume>  update a running task's handoff file (CEZ_HANDOFF_FILE)
   cezar runs list           list a running cockpit's tasks from a shell (CEZ_API_URL=http://127.0.0.1:4321)
   cezar worktrees <list|reclaim|prune|remove>  task worktrees on disk: sizes, reclaim idle ones
@@ -220,8 +218,10 @@ async function main(): Promise<void> {
       : await runManagerCommand(process.argv.slice(3));
     return;
   }
+  // The operator became the Workspace manager (spec 2026-12-08-terminal-only-managers); a script that still calls it learns why.
   if (process.argv[2] === 'operator') {
-    process.exitCode = await runWorkspaceOperator(process.argv.slice(3));
+    console.error('The workspace operator was replaced by the Workspace manager. Open it from the cockpit, or run claude in ~/cezar/workspace.');
+    process.exitCode = 1;
     return;
   }
   // `cez handoff …`: an agent's own handoff file (CEZ_HANDOFF_FILE), no server involved.
