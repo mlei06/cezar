@@ -56,7 +56,7 @@ describe('sessionRecap', () => {
   });
 
   it('a message from another manager is labelled a manager message, never the client', () => {
-    const from = { managerId: 'p', name: 'Peer', workspace: false, hop: 1 };
+    const from = { managerId: 'p', name: 'Peer', workspace: false };
     const peer = (seq: number, text: string): ManagerMessage => ({ ...user(seq, `From the Peer manager (not the client):\n\n${text}`), from }) as ManagerMessage;
     const held: HeldItem[] = [{ id: 'h1', at: '2026-12-01T00:00:00.000Z', kind: 'message', text: 'From the Peer manager (not the client):\n\nStatus?', messageId: 'u2' }];
     const { text } = sessionRecap(manager(['sales']), { ...base, held, messages: [peer(1, 'Earlier'), peer(2, 'Status?')] });

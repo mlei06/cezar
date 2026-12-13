@@ -53,7 +53,7 @@ describe('ManagerMessageRow', () => {
   })
 
   it('chip renders From <name>', () => {
-    const from = { managerId: 'peer', name: 'Release Lead', workspace: false, hop: 1 }
+    const from = { managerId: 'peer', name: 'Release Lead', workspace: false }
     renderMessage({ ...userMessage(1, 'From the Release Lead manager (not the client):\n\nIs PR 7 green?'), from } as ManagerMessage)
     expect(document.querySelector('[data-slot="manager-from"]')?.textContent).toBe('From Release Lead')
     // The chip says who sent it; the bubble keeps only the sender's words.

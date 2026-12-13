@@ -587,16 +587,14 @@ export type ManagerAgentLimit = z.infer<typeof managerAgentLimitSchema>;
 
 // ---- messages between managers (spec 2026-12-08-terminal-only-managers § Messages between managers) ----
 
-/** How deep a chain of messages between managers may go before the sender is told to ask the client. */
-export const MANAGER_MESSAGE_HOPS = 3;
-
 /** Who sent a message between managers. The server sets it from the verified caller, never from the request. */
 export const managerOriginSchema = z.object({
   managerId: z.string(),
   name: z.string(),
   /** The Workspace manager, acting for the client. */
   workspace: z.boolean(),
-  hop: z.number().int().min(1).max(MANAGER_MESSAGE_HOPS),
+  /** Old messages carry how deep their chain was; nothing limits or sets it now. */
+  hop: z.number().int().min(1).optional(),
 });
 export type ManagerOrigin = z.infer<typeof managerOriginSchema>;
 

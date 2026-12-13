@@ -1634,7 +1634,7 @@ describe('ManagerEngine', () => {
     /** The recipient's session starts: the recap takes the held message and confirms it. */
     const sessionTakes = (engine: ManagerEngine, id: string) => engine.acknowledgeHeld(id, engine.takeHeld(id).map((item) => item.id));
 
-    it('peer say stores from{workspace:false,hop:1} and prefixes "(not the client)"', async () => {
+    it('peer say stores from{workspace:false} and prefixes "(not the client)"', async () => {
       const engine = makeEngine();
       const lead = await named(engine, 'Alpha Lead', ['alpha']);
       const peer = await named(engine, 'Peer');
@@ -1645,11 +1645,11 @@ describe('ManagerEngine', () => {
       const [message] = users(lead);
       expect(message).toMatchObject({
         id: said.messageId,
-        from: { managerId: peer, name: 'Peer', workspace: false, hop: 1 },
+        from: { managerId: peer, name: 'Peer', workspace: false },
         text: 'From the Peer manager (not the client):\n\nCan you check PR 7?',
       });
-      expect(store.state(lead).inbound).toEqual([{ messageId: said.messageId, from: { managerId: peer, name: 'Peer', workspace: false, hop: 1 } }]);
-      expect(store.state(peer).outbound).toEqual([expect.objectContaining({ to: lead, messageId: said.messageId, hop: 1 })]);
+      expect(store.state(lead).inbound).toEqual([{ messageId: said.messageId, from: { managerId: peer, name: 'Peer', workspace: false } }]);
+      expect(store.state(peer).outbound).toEqual([expect.objectContaining({ to: lead, messageId: said.messageId })]);
       // Another manager's message is not the client replying in the chat.
       expect(assistants(lead).find((message) => message.id === 'card')?.askStale).toBeUndefined();
       expect(backend.specs).toHaveLength(0);
@@ -1680,7 +1680,7 @@ describe('ManagerEngine', () => {
       const said = engine.sayFrom(workspace, 'project:alpha', 'The client wants the release today.');
       if ('error' in said) throw new Error(said.error);
       expect(users(lead)[0]).toMatchObject({
-        from: { managerId: workspace, name: 'Workspace', workspace: true, hop: 1 },
+        from: { managerId: workspace, name: 'Workspace', workspace: true },
         text: 'From the Workspace manager, acting for the client:\n\nThe client wants the release today.',
       });
       // Opted out, the Workspace manager carries no client authority.
@@ -1738,7 +1738,7 @@ describe('ManagerEngine', () => {
       expect(backend.specs).toHaveLength(0);
     });
 
-    it('the reply is the last settled message of the turn, and a say inside that turn goes one hop deeper', async () => {
+    it('the reply is the last settled message of the turn, and a say inside that turn is not held back', async () => {
       const engine = makeEngine();
       const [a, b, c] = [await named(engine, 'A'), await named(engine, 'B'), await named(engine, 'C')];
       const asked = engine.sayFrom(a, b, 'Can we ship?');
@@ -1746,7 +1746,6 @@ describe('ManagerEngine', () => {
       sessionTakes(engine, b);
       reply(engine, b, 'Let me ask C first.');
       expect(engine.sayFrom(b, c, 'Is your part done?')).toMatchObject({ queued: true });
-      expect(users(c)[0]?.from?.hop).toBe(2);
       const last = reply(engine, b, 'Yes, ship it.');
       engine.turnEnded(b);
       expect(store.state(a).held).toEqual([expect.objectContaining({ text: 'Reply from B: Yes, ship it.' })]);
@@ -1814,34 +1813,7 @@ describe('ManagerEngine', () => {
       expect(store.state(a).held).toEqual([expect.objectContaining({ text: 'Reply from B: All green.' })]);
     });
 
-    it('a reply that reaches a busy sender counts only in the turn that runs it', async () => {
-      const engine = makeEngine();
-      const a = await named(engine, 'A');
-      const b = await named(engine, 'B');
-      const c = await named(engine, 'C');
-      engine.sayFrom(a, b, 'Status?');
-      sessionTakes(engine, b);
-      reply(engine, b, 'All green.');
-      engine.turnEnded(b);
-      const heldId = store.state(a).held![0]!.id;
-      // A is mid-turn (T1): the reply is staged into a wake Codex queues natively behind T1.
-      store.updateState(a, (state) => ({ ...state, terminalWake: {
-        id: randomUUID(), ledgers: [], text: 'Reply from B: All green.', generation: randomUUID(), held: [heldId], status: 'accepted', threadId: 'thread',
-      } }));
-      expect(engine.sayFrom(a, c, 'In T1')).toMatchObject({ queued: true });
-      expect(users(c).at(-1)?.from?.hop).toBe(1);
-      engine.turnEnded(a, { turnId: 't1', carried: [] });
-      expect(store.state(a).replyHops).toEqual([{ heldId, hop: 1 }]);
-      // T2 runs the wake: a say in it goes one hop deeper.
-      store.updateState(a, (state) => ({ ...state, terminalWake: { ...state.terminalWake!, turnId: 't2' } }));
-      const deeper = engine.sayFrom(a, b, 'In T2');
-      expect(deeper).toMatchObject({ queued: true });
-      expect(users(b).at(-1)?.from?.hop).toBe(2);
-      engine.turnEnded(a, { turnId: 't2', carried: [] });
-      expect(store.state(a).replyHops).toEqual([]);
-    });
-
-    it('a turn that answers nothing and carried no reply writes no state', async () => {
+    it('a turn that answers nothing writes no state', async () => {
       const engine = makeEngine();
       const b = await named(engine, 'B');
       engine.turnEnded(b);
@@ -1875,7 +1847,7 @@ describe('ManagerEngine', () => {
       expect(users(lead).map((message) => message.text)).toEqual(['From the Peer manager (not the client):\n\nFirst question']);
       expect(store.state(peer).outbound).toEqual([
         expect.objectContaining({ to: lead, messageId: first.messageId }),
-        { id: second.messageId, to: lead, text: 'Second question', hop: 1 },
+        { id: second.messageId, to: lead, text: 'Second question' },
       ]);
       sessionTakes(engine, lead);
       reply(engine, lead, 'Answer one');
@@ -1888,47 +1860,31 @@ describe('ManagerEngine', () => {
       expect(store.state(lead).inbound).toEqual([expect.objectContaining({ messageId: second.messageId })]);
     });
 
-    it('fourth hop refused', async () => {
+    it('a long chain between managers is not refused', async () => {
       const engine = makeEngine();
-      const [a, b, c, d] = [await named(engine, 'A'), await named(engine, 'B'), await named(engine, 'C'), await named(engine, 'D')];
-      expect(engine.sayFrom(a!, b!, 'one')).toMatchObject({ queued: true });
-      sessionTakes(engine, b!);
-      expect(engine.sayFrom(b!, c!, 'two')).toMatchObject({ queued: true });
-      sessionTakes(engine, c!);
-      expect(engine.sayFrom(c!, d!, 'three')).toMatchObject({ queued: true });
-      expect(users(d!)[0]?.from?.hop).toBe(3);
-      sessionTakes(engine, d!);
-      expect(engine.sayFrom(d!, a!, 'four')).toEqual({ error: 'This conversation between managers is already three messages deep. Ask the client instead.', status: 409 });
-      // Answered, the chain is shorter again.
-      reply(engine, d!, 'done');
-      engine.turnEnded(d!);
-      expect(engine.sayFrom(d!, a!, 'fresh')).toMatchObject({ queued: true });
-      expect(users(a!).at(-1)?.from?.hop).toBe(1);
+      const chain = [await named(engine, 'A'), await named(engine, 'B'), await named(engine, 'C'), await named(engine, 'D'), await named(engine, 'E')];
+      for (let i = 0; i < chain.length - 1; i += 1) {
+        expect(engine.sayFrom(chain[i]!, chain[i + 1]!, `to ${i + 1}`)).toMatchObject({ queued: true });
+        sessionTakes(engine, chain[i + 1]!);
+      }
+      // The last one answers back to the first: the fifth message of the chain.
+      expect(engine.sayFrom(chain[4]!, chain[0]!, 'back to the start')).toMatchObject({ queued: true });
+      expect(users(chain[0]!).at(-1)?.text).toContain('back to the start');
     });
 
-    it('a say in the turn that took a reply goes one hop deeper, so ping-pong stops at three', async () => {
+    it('ping-pong between two managers is not refused after any number of rounds', async () => {
       const engine = makeEngine();
       const a = await named(engine, 'A');
       const b = await named(engine, 'B');
-      const round = () => {
+      for (let round = 1; round <= 6; round += 1) {
+        expect(engine.sayFrom(a, b, `message ${round}`)).toMatchObject({ queued: true });
         sessionTakes(engine, b);
         reply(engine, b, 'noted');
         engine.turnEnded(b);
         sessionTakes(engine, a);
-      };
-      expect(engine.sayFrom(a, b, 'one')).toMatchObject({ queued: true });
-      round();
-      expect(engine.sayFrom(a, b, 'two')).toMatchObject({ queued: true });
-      expect(users(b).at(-1)?.from?.hop).toBe(2);
-      round();
-      expect(engine.sayFrom(a, b, 'three')).toMatchObject({ queued: true });
-      expect(users(b).at(-1)?.from?.hop).toBe(3);
-      round();
-      expect(engine.sayFrom(a, b, 'four')).toMatchObject({ status: 409 });
-      // Its turn over, A starts a fresh conversation.
-      engine.turnEnded(a);
-      expect(engine.sayFrom(a, b, 'new topic')).toMatchObject({ queued: true });
-      expect(users(b).at(-1)?.from?.hop).toBe(1);
+      }
+      expect(users(b)).toHaveLength(6);
+      expect(users(b).every((message) => message.from?.hop === undefined)).toBe(true);
     });
 
     it('routing a reply publishes no user message', async () => {
@@ -1987,9 +1943,13 @@ describe('ManagerEngine', () => {
       const peer = await named(engine, 'Peer');
       await engine.update(peer, { active: false });
       expect(engine.sayFrom(peer, lead, 'Hi')).toEqual({ error: 'Peer is deactivated.', status: 409 });
-      const from = { managerId: peer, name: 'Peer', workspace: false, hop: 1 };
+      const from = { managerId: peer, name: 'Peer', workspace: false };
       store.updateState(lead, (state) => ({ ...state, inbound: [{ messageId: 'ok', from }, { messageId: 7 }] as never }));
       expect(store.state(lead).inbound).toEqual([{ messageId: 'ok', from }]);
+      // Data written while a hop limit existed still reads, whatever its depth was.
+      const old = { managerId: peer, name: 'Peer', workspace: false, hop: 7 };
+      store.updateState(lead, (state) => ({ ...state, inbound: [{ messageId: 'old', from: old }] }));
+      expect(store.state(lead).inbound).toEqual([{ messageId: 'old', from: old }]);
     });
 
     it('managersOverview lists each manager with its home, projects, session and waiting work', async () => {
@@ -2156,9 +2116,11 @@ describe('ManagerEngine', () => {
         action: { type: 'connector-call', connector: 'claude_ai_Gmail', tool: 'send_message', args: { to: 'a@example.com' } }, sourceTasks: [] } as ManagerMessage);
       expect(await engine.decideFor(workspace, lead, 'call', 'reject')).toEqual({ status: 'rejected', result: 'Rejected' });
       expect(actions(lead).find((message) => message.id === 'call')).toMatchObject({ status: 'rejected', decidedBy: { managerId: workspace, name: 'Workspace' } });
-      // Its own cards are the client's to decide.
-      mergeCard(workspace, 'own');
-      expect(await engine.decideFor(workspace, workspace, 'own', 'approve')).toMatchObject({ status: 409 });
+      // The Workspace manager decides its own cards too (owner, 2026-12-13).
+      store.persistMessage(workspace, { id: 'own', seq: store.nextSeq(workspace), at: new Date().toISOString(), kind: 'action', status: 'pending',
+        action: { type: 'connector-call', connector: 'claude_ai_Gmail', tool: 'send_message', args: {} }, sourceTasks: [] } as ManagerMessage);
+      expect(await engine.decideFor(workspace, workspace, 'own', 'reject')).toEqual({ status: 'rejected', result: 'Rejected' });
+      expect(actions(workspace).find((message) => message.id === 'own')).toMatchObject({ status: 'rejected', decidedBy: { managerId: workspace, name: 'Workspace' } });
       expect(await engine.decideFor(workspace, lead, 'card-2', 'approve')).toMatchObject({ status: 409 });
       expect(await engine.decideFor(workspace, lead, 'nope', 'approve')).toMatchObject({ status: 404 });
     });

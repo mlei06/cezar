@@ -73,7 +73,6 @@ import {
   type ManagerMemoryResponse,
   type PutManagerMemoryInput,
   MANAGER_MEMORY_LIMITS,
-  MANAGER_MESSAGE_HOPS,
   managerOriginPrefix,
   type ManagerExchangeResponse,
   type ManagerOrigin,
@@ -214,6 +213,8 @@ export interface ManagerEngineDeps {
   answerTaskQuestion?: (key: string, text: string, options: AnswerOptions) => Promise<QuestionResult>;
   costVisible: () => boolean;
   releaseHoldActive?: () => boolean;
+  /** Host work on a five-second beat while the engine runs (the plain-Codex lease sweep): started by `start`, stopped by `dispose`. */
+  sweep?: () => void;
   /** Raises the OS notification; absent where there is nobody at the machine. */
   notifySystem?: (title: string, body: string) => void;
   /** Wakes a sleeping phone (spec relay R5). The manager's id and the kind, which each phone's
@@ -252,7 +253,6 @@ export const WORKSPACE_UNDELETABLE = "The Workspace manager can't be deleted.";
 export const WORKSPACE_ALL_PROJECTS = 'The Workspace manager always covers all projects.';
 
 /** Fixed copy for messages between managers (spec 2026-12-08-terminal-only-managers § Messages between managers). */
-export const MANAGER_HOP_LIMIT = 'This conversation between managers is already three messages deep. Ask the client instead.';
 export const MANAGER_SELF_MESSAGE = "A manager can't message itself.";
 /** Fixed copy for the Workspace-only commands (same spec, rule 9). */
 export const WORKSPACE_ONLY_START = 'Only the Workspace manager can start another manager. Ask the Workspace manager or the client.';
@@ -260,13 +260,6 @@ export const WORKSPACE_ONLY_DECIDE = "Only the Workspace manager can decide anot
 export const WORKSPACE_ONLY_CREATE = 'Only the Workspace manager creates projects. Ask the Workspace manager.';
 /** How many ended native turns a manager remembers, so a turn a later sync reads again is not handled twice. */
 const ENDED_TURNS_KEPT = 50;
-
-/** A wake whose turn is running: Claude read it, OpenCode shows it, Codex started its turn. Merely queued is not. */
-function wakeRunning(wake: NonNullable<ManagerState['terminalWake']>): boolean {
-  if (wake.turnId !== undefined) return true;
-  const native = wake.generation.startsWith('claude:') || wake.threadId?.startsWith('ses_') === true;
-  return native && wake.status === 'accepted';
-}
 
 /** What `check`, a connector probe and the chat routes answer for a deactivated manager (spec 2026-11-19-manager-deactivate). */
 export const MANAGER_INACTIVE = 'manager inactive';
@@ -563,6 +556,7 @@ export class ManagerEngine {
   private timer?: NodeJS.Timeout;
   private recoveryTimer?: NodeJS.Timeout;
   private terminalTimer?: NodeJS.Timeout;
+  private sweepTimer?: NodeJS.Timeout;
   private readonly projectsWithPlanWaits = new Set<string>();
   private checkingPlanWaits = false;
   private discoverPlanWaits = true;
@@ -648,17 +642,21 @@ export class ManagerEngine {
       }
     }, 2_000);
     this.terminalTimer.unref();
+    if (this.deps.sweep) {
+      this.sweepTimer = setInterval(() => this.deps.sweep?.(), 5_000);
+      this.sweepTimer.unref();
+    }
     // A SIGKILL leaves the lease until it goes stale, so a quick restart has to look again.
     if (!this.recover()) {
       this.recoveryTimer = setTimeout(() => this.recover(), MANAGER_LEASE_STALE_MS + 5_000);
       this.recoveryTimer.unref?.();
     }
     this.reschedule();
-    if (this.deps.workspaceManager) void this.ensureWorkspaceManager();
+    if (this.deps.workspaceManager) this.ensureInBackground(this.ensureWorkspaceManager());
     if (this.deps.autoProjectManagers) {
-      void this.ensureProjectManagers();
+      this.ensureInBackground(this.ensureProjectManagers());
       // Projects added by another process (`cezar projects add`) are picked up within minutes.
-      this.autoTimer = setInterval(() => void this.ensureProjectManagers(), AUTO_PROJECT_MANAGERS_MS);
+      this.autoTimer = setInterval(() => this.ensureInBackground(this.ensureProjectManagers()), AUTO_PROJECT_MANAGERS_MS);
       this.autoTimer.unref?.();
     }
     // Managers made before folder hooks get them too, so a plain launch in any home works. An opted-out Workspace manager gets none.
@@ -687,6 +685,13 @@ export class ManagerEngine {
   }
 
   private autoTimer: ReturnType<typeof setInterval> | undefined;
+
+  /** A creation pass nobody awaits: a failure is a warning, and none at all once the engine is disposed (its home may be gone). */
+  private ensureInBackground(pass: Promise<unknown>): void {
+    void pass.catch((error: unknown) => {
+      if (!this.disposed) console.warn(`[cezar] managers: ${error instanceof Error ? error.message : String(error)}`);
+    });
+  }
   private ensuring: Promise<string[]> | undefined;
 
   /**
@@ -950,6 +955,7 @@ export class ManagerEngine {
     if (this.recoveryTimer) clearTimeout(this.recoveryTimer);
     if (this.autoTimer) clearInterval(this.autoTimer);
     if (this.terminalTimer) clearInterval(this.terminalTimer);
+    if (this.sweepTimer) clearInterval(this.sweepTimer);
     for (const timer of this.alerts) clearTimeout(timer);
     this.alerts.clear();
     for (const timer of this.followupTimers.values()) clearTimeout(timer);
@@ -960,7 +966,8 @@ export class ManagerEngine {
   /** `dispose`, then wait for the in-flight syncs and checks to settle. */
   async shutdown(): Promise<void> {
     this.dispose();
-    await Promise.allSettled([...this.settling]);
+    // A creation pass takes its lock and writes after dispose otherwise.
+    await Promise.allSettled([...this.settling, this.ensuringWorkspace, this.ensuring]);
   }
 
   /** Terminal syncs, staged wakes and attention checks in flight. */
@@ -2043,48 +2050,21 @@ export class ManagerEngine {
     if ('error' in recipient) return recipient;
     if (recipient.id === sender.id) return { error: MANAGER_SELF_MESSAGE, status: 409 };
     if (recipient.inactive) return { error: `${recipient.name} is deactivated. Ask the client to reactivate it.`, status: 409 };
-    // One deeper than the deepest message or reply the sender's current turn carries.
-    const hop = this.carriedHop(fromId) + 1;
-    if (hop > MANAGER_MESSAGE_HOPS) return { error: MANAGER_HOP_LIMIT, status: 409 };
     const id = randomUUID();
     if ((store.state(fromId).outbound ?? []).some((entry) => entry.to === recipient.id)) {
-      store.updateState(fromId, (state) => ({ ...state, outbound: [...(state.outbound ?? []), { id, to: recipient.id, text, hop }] }));
+      store.updateState(fromId, (state) => ({ ...state, outbound: [...(state.outbound ?? []), { id, to: recipient.id, text }] }));
       return { messageId: id, queued: true, note: `waiting until ${recipient.name} answers your earlier message` };
     }
-    return this.deliverPeerMessage(sender, recipient, { id, text, hop });
+    return this.deliverPeerMessage(sender, recipient, { id, text });
   }
 
-  /**
-   * The deepest hop the manager's current turn carries: the messages from other managers its session has and has
-   * not answered, and the replies it has taken since its last turn ended. 0 when it carries none.
-   */
-  private carriedHop(id: string): number {
-    const { store } = this.deps;
-    const state = store.state(id);
-    const inbound = (state.inbound ?? []).filter((entry) => reachedSession(store.message(id, entry.messageId))).map((entry) => entry.from.hop);
-    const replies = (state.replyHops ?? []).filter((entry) => this.replyTaken(state, entry.heldId)).map((entry) => entry.hop);
-    return Math.max(0, ...inbound, ...replies);
-  }
-
-  /**
-   * A routed reply's held item the session has: confirmed and gone, or carried by a wake whose turn is running.
-   * A wake only staged (queued, or queued natively behind a running turn) does not count yet.
-   */
-  private replyTaken(state: ManagerState, heldId: string, turnId?: string): boolean {
-    if (!(state.held ?? []).some((item) => item.id === heldId)) return true;
-    const wake = state.terminalWake;
-    if (!wake?.held?.includes(heldId)) return false;
-    if (turnId !== undefined) return wake.turnId === turnId || wake.receiptId === turnId;
-    return wakeRunning(wake);
-  }
-
-  private deliverPeerMessage(sender: Manager, recipient: Manager, entry: { id: string; text: string; hop: number }): ManagerSayResponse {
+  private deliverPeerMessage(sender: Manager, recipient: Manager, entry: { id: string; text: string }): ManagerSayResponse {
     const { store } = this.deps;
     // Opted out (`CEZ_WORKSPACE_MANAGER=0`), the Workspace manager is just another manager.
-    const from: ManagerOrigin = { managerId: sender.id, name: sender.name, workspace: sender.workspace === true && this.deps.workspaceManager !== false, hop: entry.hop };
+    const from: ManagerOrigin = { managerId: sender.id, name: sender.name, workspace: sender.workspace === true && this.deps.workspaceManager !== false };
     store.updateState(sender.id, (state) => {
       const outbound = state.outbound ?? [];
-      const sent = { id: entry.id, to: recipient.id, messageId: entry.id, text: entry.text, hop: entry.hop };
+      const sent = { id: entry.id, to: recipient.id, messageId: entry.id, text: entry.text };
       return { ...state, outbound: outbound.some((other) => other.id === entry.id)
         ? outbound.map((other) => (other.id === entry.id ? sent : other))
         : [...outbound, sent] };
@@ -2098,7 +2078,7 @@ export class ManagerEngine {
   /**
    * The manager's session finished a turn. Each message from another manager that turn carried is answered by its
    * last settled reply: the sender's session gets it as a held item, never a chat message, and the sender's next
-   * waiting message to this manager goes out. The replies the turn carried leave the manager's carried hop.
+   * waiting message to this manager goes out.
    *
    * With `turn` (Codex, OpenCode), the native session says which messages the turn took and its last reply; a turn
    * is handled once. Without it (Claude's Stop), the turn took the messages delivered to it, and its reply is the
@@ -2111,7 +2091,6 @@ export class ManagerEngine {
     const state = store.state(id);
     if (turn && (state.endedTurns ?? []).includes(turn.turnId)) return;
     const messages = store.messages(id);
-    const taken = (state.replyHops ?? []).filter((entry) => this.replyTaken(state, entry.heldId, turn?.turnId)).map((entry) => entry.heldId);
     const floor = turn ? undefined : state.turnEndSeq ?? -1;
     const answered = (state.inbound ?? []).flatMap((entry) => {
       const message = messages.find((other) => other.id === entry.messageId);
@@ -2127,12 +2106,11 @@ export class ManagerEngine {
     });
     const settled = new Set(answered.map(({ entry }) => entry.messageId));
     const turnEndSeq = turn ? undefined : Math.max(-1, ...messages.map((message) => message.seq));
-    // A turn that answers nothing and carried no reply changes nothing: no write.
-    if (settled.size === 0 && taken.length === 0 && (turn || turnEndSeq === state.turnEndSeq)) return;
+    // A turn that answers nothing changes nothing: no write.
+    if (settled.size === 0 && (turn || turnEndSeq === state.turnEndSeq)) return;
     store.updateState(id, (current) => ({
       ...current,
       inbound: current.inbound?.filter((entry) => !settled.has(entry.messageId)),
-      replyHops: current.replyHops?.filter((entry) => !taken.includes(entry.heldId)),
       ...(turn
         ? { endedTurns: [...(current.endedTurns ?? []), turn.turnId].slice(-ENDED_TURNS_KEPT) }
         : { turnEndSeq }),
@@ -2142,17 +2120,9 @@ export class ManagerEngine {
       const senderId = entry.from.managerId;
       if (!store.get(senderId)) continue;
       store.updateState(senderId, (current) => ({ ...current, outbound: current.outbound?.filter((other) => other.messageId !== entry.messageId) }));
-      this.holdReplyItem(senderId, replyLine(recipient.name, reply.text), `manager-reply:${entry.messageId}`, entry.from.hop);
+      this.holdForSession(senderId, { kind: 'manager-message', text: replyLine(recipient.name, reply.text), ledger: `manager-reply:${entry.messageId}` });
       this.sendNextWaiting(senderId, id);
     }
-  }
-
-  /** A routed line for the sender's session, carrying `hop` into the turn that takes it. */
-  private holdReplyItem(senderId: string, text: string, ledger: string, hop: number): void {
-    const { store } = this.deps;
-    this.holdForSession(senderId, { kind: 'manager-message', text, ledger });
-    const heldId = (store.state(senderId).held ?? []).find((item) => item.ledger === ledger)?.id;
-    if (heldId) store.updateState(senderId, (state) => ({ ...state, replyHops: [...(state.replyHops ?? []), { heldId, hop }] }));
   }
 
   /** The sender's oldest message waiting behind an answered one to the same recipient, while that one can take it. */
@@ -2288,8 +2258,6 @@ export class ManagerEngine {
     if ('error' in caller) return caller;
     const owner = this.resolveTarget(target);
     if ('error' in owner) return owner;
-    // Its own cards are the client's.
-    if (owner.id === caller.id) return { error: 'The Workspace manager\'s own cards are the client\'s to decide.', status: 409 };
     const decided = await this.decide(owner.id, actionId, decision, { by: { managerId: caller.id, name: caller.name }, ...(reason ? { reason } : {}) });
     if ('error' in decided) return decided;
     const card = this.deps.store.message(owner.id, actionId);

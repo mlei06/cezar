@@ -14,7 +14,7 @@ const terminalBookkeeping = 'Keep each plan in .ai/cezar/plans/<plan-id>.md and 
 
 /** The Workspace manager's default goal (spec 2026-12-08-terminal-only-managers, rule 9). */
 export function workspaceManagerGoal(): string {
-  return 'Run the whole workspace for the client: every project and every other manager. Keep each project manager moving, decide their approval cards when the client has agreed, and set up new projects. Bring the client only what needs them: secrets, logins, payments and decisions they have not made.';
+  return 'Run the whole workspace for the client: every project and every other manager. Keep each project manager moving, decide their approval cards when the client has agreed, and set up new projects. Bring the client only the decisions they have not made.';
 }
 
 /** A watch reply meaning "nothing deserves the user"; that turn leaves no message. */

@@ -71,13 +71,13 @@ This design targets exactly one setup. Cases outside it are not designed for. Th
    - It always exists. It is named **Workspace**, covers `projects: 'all'`, and its home is `~/cezar/workspace`.
    - It can't be deleted.
    - It replaces the workspace operator, which is removed.
-   - Only it can decide another manager's approval cards (any type, connector calls included; owner, 2026-12-13), create projects, and start another manager's session without being asked.
+   - Only it can decide another manager's approval cards (any type, connector calls included; owner, 2026-12-13), create projects, and start another manager's session without being asked. It may decide its own cards the same way (owner, 2026-12-13).
 10. **A first-class Workspace button (owner).** It is pinned first in the managers list, and there is a button in the main navigation on desktop and phone.
 11. **Any manager can talk to any other (owner).**
     - Commands: list managers, read one's recent chat, and message one. Messages are delivered into the recipient's session, or wait for it. Replies come back to the sender's session.
     - A Workspace message carries the client's authority.
     - Any other manager's message is marked as coming from that manager, not the client. The recipient still acts on it without the client's go-ahead.
-    - Secrets, logins and payments asked for in a message between managers still go to the client. This does not limit the Workspace manager's card decisions (rule 9).
+    - No topic is reserved for the client (owner, 2026-12-13).
     - Identity is trusted from the `cez manager` tool (owner).
 12. **The stale model is fixed.**
     - Switching agent clears a model the new agent can't use.
@@ -156,11 +156,11 @@ This design targets exactly one setup. Cases outside it are not designed for. Th
   - `manager say <manager|--project id> "<text>" [--file path]`.
   - `manager messages <manager|--project id> [--limit n]`.
   - `manager start <manager|--project id>` is Workspace-only. It opens the session like **Start**, creating a project's manager first if none exists.
-- **Origin.** A message carries `from: { managerId, name, workspace, hop }`. The terminal prefix is either "From the Workspace manager, acting for the client:" or "From the <name> manager (not the client):". The chat chip reads "From <name>".
+- **Origin.** A message carries `from: { managerId, name, workspace }`. The terminal prefix is either "From the Workspace manager, acting for the client:" or "From the <name> manager (not the client):". The chat chip reads "From <name>".
 - **Replies.** The recipient's next settled reply to that message is delivered to the sender's session as a follow-up. It is clipped, and points to `manager messages`.
 - **Loop bounds** *(call)*.
   - A sender has one unanswered message per recipient; more are queued behind it.
-  - A chain is limited to 3 hops, after which the sender is told to ask the client.
+  - A chain of messages has no depth limit (owner, 2026-12-13).
   - A routed reply never starts anything by itself.
   - A manager can't message itself.
 

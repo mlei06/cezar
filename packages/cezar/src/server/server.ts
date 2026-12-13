@@ -10146,6 +10146,7 @@ export function createAppParts(deps: ServerDeps) {
     answerTaskQuestion: (key, text, options) => taskQuestions.answer(key, text, options),
     costVisible: () => capabilities().costMetrics,
     releaseHoldActive: () => deps.semaphore?.releaseHold?.current() !== undefined,
+    sweep: () => sweepCodex(),
     notifySystem: (title, body) => {
       if (capabilities().managerSystemNotifications) sendSystemNotification(title, body);
     },
@@ -10538,7 +10539,7 @@ export function createAppParts(deps: ServerDeps) {
     claim.close();
     managerEngine.terminalChanged(id);
   }
-  const codexSweep = setInterval(() => {
+  function sweepCodex() {
     for (const id of [...codexClaims.keys()]) releaseEndedCodex(id);
     // A restarted cockpit re-adopts a plain session still open, even before its next turn hook (rule 5b).
     for (const manager of managerStore.list()) {
@@ -10548,10 +10549,9 @@ export function createAppParts(deps: ServerDeps) {
         void adoptCodex(manager.id, { action: 'adopt', session: owner.threadId, cwd: owner.root, pids: [], readopt: true }).catch(() => undefined);
       }
     }
-  }, 5_000);
-  codexSweep.unref();
+  }
   // A stopping cockpit only lets go: the open session stays the manager, and the next cockpit re-adopts it.
-  deps.onDispose?.(() => { clearInterval(codexSweep); for (const claim of codexClaims.values()) claim.detach(); codexClaims.clear(); });
+  deps.onDispose?.(() => { for (const claim of codexClaims.values()) claim.detach(); codexClaims.clear(); });
   function adoptCodex(id: string, input: CodexAdoptInput) {
     const run = (adopting.get(id) ?? Promise.resolve()).catch(() => undefined).then(() => adoptCodexNow(id, input));
     adopting.set(id, run);

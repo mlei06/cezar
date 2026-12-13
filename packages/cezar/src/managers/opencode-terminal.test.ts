@@ -155,8 +155,8 @@ describe('managed OpenCode terminal', () => {
         autonomous: true, runner: 'opencode', cronMinutes: 0, jobs: [], createdAt: now, updatedAt: now }]);
       const generation = randomUUID();
       store.persistMessage('sales', { id: 'peer-msg', seq: 0, at: now, kind: 'user', text: 'Status?',
-        from: { managerId: 'peer', name: 'Peer', workspace: false, hop: 1 }, terminalDelivery: { status: 'accepted', generation, threadId: 'ses_x' } });
-      store.updateState('sales', (state) => ({ ...state, inbound: [{ messageId: 'peer-msg', from: { managerId: 'peer', name: 'Peer', workspace: false, hop: 1 } }] }));
+        from: { managerId: 'peer', name: 'Peer', workspace: false }, terminalDelivery: { status: 'accepted', generation, threadId: 'ses_x' } });
+      store.updateState('sales', (state) => ({ ...state, inbound: [{ messageId: 'peer-msg', from: { managerId: 'peer', name: 'Peer', workspace: false } }] }));
       const input = openCodeInputId('peer-msg');
       const rows = [
         { id: input, kind: 'user', text: 'Status?', ended: true },
