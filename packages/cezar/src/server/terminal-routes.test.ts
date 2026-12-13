@@ -793,6 +793,41 @@ describe('the workspace terminal routes', () => {
       vi.stubEnv('CEZ_START_TOKEN', spawned[0]!.env.CEZ_START_TOKEN!);
       expect((await start(launched, 777)).context).toContain('You are "Manager"');
       expect(engine.sessionLocation(manager.id)).toEqual({ where: 'cockpit', pid: 777 });
+      expect((await engine.summary(manager.id))?.session).toEqual({ where: 'cockpit', pid: 777 });
+      ptys[0]?.exit();
+    });
+
+    it('Continue last conversation resumes the saved Claude session; with none saved it opens nothing', async () => {
+      const { app, engine } = await cockpit();
+      const manager = await created(engine);
+      const connect = (body: object) => apiRequest(app, '/api/v1/workspace/managers/' + manager.id + '/connect-terminal', { method: 'POST',
+        headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+      expect((await connect({ fresh: true, resume: true })).status).toBe(400);
+      expect(await (await connect({ experimentalClaude: true, resume: true })).json())
+        .toEqual({ kind: 'waiting', reason: 'There is no earlier conversation to continue. Press Start for a new one.' });
+      expect(commands).toHaveLength(0);
+      const saved = randomUUID();
+      const dir = new ManagerStore().dir(manager.id);
+      mkdirSync(join(dir, 'terminal'), { recursive: true });
+      writeFileSync(join(dir, 'terminal/claude-session.json'), JSON.stringify({ binding: 'b', session: saved, resumable: true, generation: 'g',
+        root: repoRoot, projectId: 'sales' }));
+      expect(await (await connect({ experimentalClaude: true, resume: true })).json()).toMatchObject({ kind: 'terminal', created: true });
+      expect(commands[0]?.args).toEqual(expect.arrayContaining(['--resume', saved]));
+      ptys[0]?.exit();
+    });
+
+    it('Start opens a fresh Claude conversation even with one saved', async () => {
+      const { app, engine } = await cockpit();
+      const manager = await created(engine);
+      const dir = new ManagerStore().dir(manager.id);
+      mkdirSync(join(dir, 'terminal'), { recursive: true });
+      writeFileSync(join(dir, 'terminal/claude-session.json'), JSON.stringify({ binding: 'b', session: randomUUID(), resumable: true, generation: 'g',
+        root: repoRoot, projectId: 'sales' }));
+      const screen = await apiRequest(app, '/api/v1/workspace/managers/' + manager.id + '/connect-terminal', { method: 'POST',
+        headers: { 'content-type': 'application/json' }, body: JSON.stringify({ experimentalClaude: true, fresh: true }) });
+      expect(await screen.json()).toMatchObject({ kind: 'terminal', created: true });
+      expect(commands[0]?.args).not.toContain('--resume');
+      expect((await engine.summary(manager.id))?.home).toBe(repoRoot);
       ptys[0]?.exit();
     });
 

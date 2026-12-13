@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { MemoryRouter, Route, Routes, useNavigate } from 'react-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { managerKeys } from '@/api/managers'
 import { queryKeys, workspaceQueryKeys } from '@/api/queries'
 import type { ManagerMessage, ManagerSummary } from '@open-mercato/cezar-api-client'
 
@@ -10,16 +11,15 @@ import { ManagerChatRoute, forgetChatPlaces } from './manager-chat'
 import { managerFixture } from './manager-fixtures'
 import { managerViewStorageKey, readManagerView, writeManagerView } from './manager-view-state'
 
-const terminal = vi.hoisted(() => ({ ready: false }))
-const terminalCalls = vi.hoisted(() => [] as Array<{ id: string; connect: boolean; poll: boolean }>)
+const terminalCalls = vi.hoisted(() => [] as Array<{ id: string; poll: boolean }>)
 const phone = vi.hoisted(() => ({ value: false }))
 
 vi.mock('./manager-native-terminal', () => ({
-  useManagerTerminal: (id: string, options: { connect: boolean; poll: boolean }) => {
+  useManagerTerminal: (id: string, options: { poll: boolean }) => {
     terminalCalls.push({ id, ...options })
-    return { ...terminal }
+    return {}
   },
-  ManagerTerminalBody: ({ id }: { id: string }) => <div>Terminal body {id}</div>,
+  ManagerTerminalBody: ({ manager }: { manager: { id: string } }) => <div>Terminal body {manager.id}</div>,
   ManagerNativeTerminal: () => <button type="button">Manager terminal</button>,
 }))
 const dockProps = vi.hoisted(() => [] as Array<{ height: number; autoFocus?: boolean }>)
@@ -86,8 +86,10 @@ const tab = (name: string) => screen.getByRole('tab', { name })
 // Radix tabs select on mousedown, as the settings tab tests do.
 const pick = (element: HTMLElement) => fireEvent.mouseDown(element, { button: 0, ctrlKey: false })
 
+/** A Start session in the cockpit's terminal holds every listed manager. */
+const started = () => server.managers.forEach((manager) => { manager.session = { where: 'cockpit' } })
+
 beforeEach(() => {
-  terminal.ready = false
   terminalCalls.length = 0
   dockProps.length = 0
   phone.value = false
@@ -113,13 +115,44 @@ afterEach(() => {
 })
 
 describe('manager Chat and Terminal tabs', () => {
-  it('opens the terminal tab on a desktop visit once the terminal is ready', async () => {
-    terminal.ready = true
+  it('opens the terminal tab on a desktop visit when a Start session runs', async () => {
+    started()
     renderAt('/manager/m1')
     expect(await screen.findByText('Terminal body m1')).toBeTruthy()
     expect(tab('Terminal').getAttribute('aria-selected')).toBe('true')
     expect(screen.queryByRole('button', { name: 'Manager terminal' })).toBeNull()
-    expect(terminalCalls.at(-1)).toEqual({ id: 'm1', connect: true, poll: true })
+    expect(terminalCalls.at(-1)).toEqual({ id: 'm1', poll: true })
+  })
+
+  it('opens no session on a visit: no session shows Start and "3 waiting"', async () => {
+    server.managers = [managerFixture({ id: 'm1', name: 'One', projects: ['beta'], waiting: 3 })]
+    renderAt('/manager/m1')
+    const start = await screen.findByRole('button', { name: 'Start' })
+    expect(start.closest('header')).toBeTruthy()
+    expect(screen.getByText('3 waiting')).toBeTruthy()
+    expect(tab('Chat').getAttribute('aria-selected')).toBe('true')
+    const fetches = vi.mocked(fetch).mock.calls.map(([url]) => String(url))
+    expect(fetches.some((url) => url.includes('connect-terminal'))).toBe(false)
+  })
+
+  it('hides Start while a session holds the manager', async () => {
+    server.managers = [managerFixture({ id: 'm1', name: 'One', projects: ['beta'], waiting: 3, session: { where: 'external', pid: 9 } })]
+    renderAt('/manager/m1')
+    await screen.findByRole('heading', { name: 'One' })
+    expect(screen.queryByRole('button', { name: 'Start' })).toBeNull()
+  })
+
+  it('header shows the home', async () => {
+    server.managers = [managerFixture({ id: 'm1', name: 'One', projects: ['beta'], home: '/src/beta' })]
+    renderAt('/manager/m1')
+    const home = await screen.findByText('/src/beta')
+    expect(home.closest('header')).toBeTruthy()
+  })
+
+  it('gives a manager that is not autonomous the terminal tab too', async () => {
+    server.managers = [managerFixture({ id: 'm1', name: 'One', projects: ['beta'], autonomous: false })]
+    renderAt('/manager/m1')
+    expect(await screen.findByRole('tab', { name: 'Terminal' })).toBeTruthy()
   })
 
   it('ties each tab to the region it shows', async () => {
@@ -131,8 +164,7 @@ describe('manager Chat and Terminal tabs', () => {
   })
 
   it('stays on chat when a decision is waiting, and badges the tab', async () => {
-    terminal.ready = true
-    server.managers = [managerFixture({ id: 'm1', autonomous: true, projects: ['beta'], pendingActions: 1, pendingQuestions: 1 })]
+    server.managers = [managerFixture({ id: 'm1', autonomous: true, projects: ['beta'], pendingActions: 1, pendingQuestions: 1, session: { where: 'cockpit' } })]
     renderAt('/manager/m1')
     expect(await screen.findByRole('tab', { name: 'Chat, 2 waiting' })).toBeTruthy()
     expect(screen.queryByText('Terminal body m1')).toBeNull()
@@ -140,7 +172,7 @@ describe('manager Chat and Terminal tabs', () => {
   })
 
   it('remembers the tab the user picked for that manager only', async () => {
-    terminal.ready = true
+    started()
     renderAt('/manager/m1')
     await screen.findByText('Terminal body m1')
     pick(tab('Chat'))
@@ -186,9 +218,8 @@ describe('manager Chat and Terminal tabs', () => {
   it('does not move a focused composer to the terminal when it becomes ready', async () => {
     const client = renderAt('/manager/m1')
     fireEvent.focus(await screen.findByRole('textbox'))
-    terminal.ready = true
-    // Any re-render picks up the now-ready terminal; a health refresh is one.
-    act(() => client.setQueryData(queryKeys.health, { capabilities: { managers: true, terminal: true }, defaultRunner: 'claude', bootProject: 'alpha', checks: [] }))
+    started()
+    act(() => client.setQueryData(managerKeys.list, { managers: server.managers.map((manager) => ({ ...manager })) }))
     await waitFor(() => expect(terminalCalls.at(-1)?.poll).toBe(false))
     expect(tab('Chat').getAttribute('aria-selected')).toBe('true')
     expect(screen.queryByText('Terminal body m1')).toBeNull()
@@ -197,8 +228,8 @@ describe('manager Chat and Terminal tabs', () => {
   it('moves an untouched chat to the terminal when it becomes ready', async () => {
     const client = renderAt('/manager/m1')
     await screen.findByRole('textbox')
-    terminal.ready = true
-    act(() => client.setQueryData(queryKeys.health, { capabilities: { managers: true, terminal: true }, defaultRunner: 'claude', bootProject: 'alpha', checks: [] }))
+    started()
+    act(() => client.setQueryData(managerKeys.list, { managers: server.managers.map((manager) => ({ ...manager })) }))
     expect(await screen.findByText('Terminal body m1')).toBeTruthy()
     expect(readManagerView('m1').tab).toBeUndefined()
   })
@@ -219,8 +250,8 @@ describe('manager Chat and Terminal tabs', () => {
     ['inactive manager', false, false],
   ])("keeps today's single view for a %s", async (_, isPhoneValue, active) => {
     phone.value = isPhoneValue
-    terminal.ready = true
     server.managers = [managerFixture({
+      session: { where: 'cockpit' },
       id: 'm1',
       name: 'One',
       projects: ['beta'],

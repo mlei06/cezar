@@ -70,6 +70,7 @@ import { answersShownOnCard, ManagerChatActionsContext, ManagerMessageRow, PrTit
 import { useManagerMyMessages } from './use-manager-my-messages'
 import type { ManagerPatch } from './manager-pickers'
 import { ManagerNativeTerminal, ManagerTerminalBody, useManagerTerminal } from './manager-native-terminal'
+import { ManagerStart } from './manager-start'
 import { chooseManagerTab, managerShellScope, readManagerView, writeManagerView, type ManagerTab, type ManagerViewState } from './manager-view-state'
 import { ManagerSettings, useCheckNow, type ManagerSettingsHandle } from './manager-settings'
 import { ManagerListRail } from './manager-sidebar'
@@ -652,18 +653,21 @@ function ManagerChat({ manager }: { manager: ManagerSummary }) {
 
   // Desktop Chat | Terminal tabs replace the terminal pop-up (spec 2026-12-06-manager-terminal-tabs-design.md).
   const caps = useHealth().data?.capabilities
-  const tabbed = manager.autonomous === true && !manager.inactive && caps?.terminal === true && !caps.singleProject && !(isPhone() || isCezarShell())
+  // Every manager runs in a terminal session (spec 2026-12-08-terminal-only-managers).
+  const tabbed = !manager.inactive && caps?.terminal === true && !caps.singleProject && !(isPhone() || isCezarShell())
   const preferChat = waiting > 0 || !!draft || focusComposer || !!location.hash || !!location.search || opensManagerSettings(location.state)
   const [storedTab] = useState(() => readManagerView(id).tab)
   const [tab, setTab] = useState<ManagerTab>(() => chooseManagerTab({ stored: storedTab, preferChat, terminalReady: false }))
   const tabPicked = useRef(false)
   // Once the composer has been focused or typed in, the page never jumps away from a draft.
   const composerUsed = useRef(false)
-  const terminal = useManagerTerminal(id, { connect: tabbed, poll: tabbed && tab === 'terminal' })
+  const terminal = useManagerTerminal(id, { poll: tabbed && tab === 'terminal' })
+  // A Start session shows in the Terminal tab; visiting the page never opens one.
+  const terminalReady = manager.session?.where === 'cockpit'
   useEffect(() => {
     if (tabPicked.current || composerUsed.current) return
-    setTab(chooseManagerTab({ stored: storedTab, preferChat, terminalReady: terminal.ready && !composerUsed.current }))
-  }, [terminal.ready]) // re-evaluated only when the terminal comes or goes
+    setTab(chooseManagerTab({ stored: storedTab, preferChat, terminalReady: terminalReady && !composerUsed.current }))
+  }, [terminalReady]) // re-evaluated only when the terminal comes or goes
   const selectTab = useCallback((next: ManagerTab) => {
     tabPicked.current = true
     setTab(next)
@@ -793,6 +797,7 @@ function ManagerChat({ manager }: { manager: ManagerSummary }) {
             {manager.status === 'unknown' && <span role="status" className="text-meta text-muted-foreground">Terminal status unavailable</span>}
           </div>
           <p data-slot="manager-watching-line" className="truncate text-xs text-muted-foreground max-md:hidden">{inactive ? inactiveLine(manager) : subline}</p>
+          {manager.home ? <p data-slot="manager-home" title={manager.home} className="truncate font-mono text-xs text-muted-foreground max-md:hidden">{manager.home}</p> : null}
           {inactive ? <p className="text-xs text-muted-foreground md:hidden">Inactive</p> : null}
           {manager.modelIssue ? (
             <p role="alert" data-slot="manager-model-issue" className="flex min-w-0 flex-wrap items-center gap-x-2 text-xs text-warning">
@@ -802,6 +807,8 @@ function ManagerChat({ manager }: { manager: ManagerSummary }) {
           ) : null}
           <CacheStatusChip queryKey={managerKeys.messages(id)} isFetching={chat.isFetching} isError={chat.isError} className="mt-0.5 max-w-full" />
         </div>
+        {/* The Terminal tab carries its own Start where the session will appear. */}
+        {terminalShown ? null : <ManagerStart manager={manager} {...(tabbed ? { onStarted: () => selectTab('terminal') } : {})} />}
         {usageProps ? <ManagerUsageChip {...usageProps} /> : null}
         <Button variant="outline" size="sm" className="max-md:hidden" data-slot="manager-check-now" disabled={inactive} title={inactive ? 'Reactivate to check' : undefined} onClick={checkNow}>
           <RefreshCwIcon aria-hidden="true" className="size-3.5" />
@@ -864,7 +871,7 @@ function ManagerChat({ manager }: { manager: ManagerSummary }) {
             <TerminalIcon aria-hidden="true" />
           </Button>
         ) : null}
-        {!tabbed && manager.autonomous && !manager.inactive && <ManagerNativeTerminal id={manager.id} preferChat={preferChat} />}
+        {!tabbed && !manager.inactive && <ManagerNativeTerminal manager={manager} />}
         <ManagerSettings ref={settings} manager={manager} onPatch={onPatch} />
       </header>
 
@@ -1067,7 +1074,7 @@ function ManagerChat({ manager }: { manager: ManagerSummary }) {
           aria-labelledby={`${tabIds}-terminal`}
           className="flex min-h-0 flex-1 flex-col p-3 md:px-5"
         >
-          <ManagerTerminalBody id={manager.id} terminal={terminal} fill />
+          <ManagerTerminalBody manager={manager} terminal={terminal} fill onStarted={() => selectTab('terminal')} />
         </div>
       ) : null}
       {shellScope && dock.open ? (

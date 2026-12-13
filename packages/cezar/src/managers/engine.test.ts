@@ -183,7 +183,7 @@ describe('ManagerEngine', () => {
       { hooks: [{ type: 'command', command: hookCommand() }] },
     ] } }));
     const handle = vi.fn(async () => undefined);
-    const screen = { ownsCapability: () => true, generation: 'screen-1', deliveryGeneration: 'claude:binding:screen-1', handle };
+    const screen = { ownsCapability: () => true, generation: 'screen-1', deliveryGeneration: 'claude:binding:screen-1', handle, location: () => ({ where: 'cockpit' as const }) };
     const engine = makeEngine({ projects: async () => [{ ...connected, root }], claudeScreen: (() => screen) as never });
     const manager = await engine.create({ instructions: 'Lead', projects: ['alpha'], autonomous: true, cronMinutes: 0, runner: 'claude' });
     if ('error' in manager) throw new Error(manager.error);
@@ -1756,7 +1756,7 @@ describe('ManagerEngine', () => {
       let answer: unknown = { deny: 'Finish the plan step first.' };
       const screen = {
         ownsCapability: () => true, generation: 'screen-1', deliveryGeneration: 'claude:binding:screen-1',
-        handle: vi.fn(async () => answer), takeRecapHeld: () => undefined, takeAgentErrors: () => [],
+        handle: vi.fn(async () => answer), takeRecapHeld: () => undefined, takeAgentErrors: () => [], location: () => ({ where: 'cockpit' as const }),
       };
       const engine = makeEngine({ claudeScreen: (() => screen) as never });
       const lead = await named(engine, 'Alpha Lead');
@@ -2128,7 +2128,7 @@ describe('ManagerEngine', () => {
     it('start-manager creates and starts a missing project manager; already-running answer', async () => {
       const managerSession = { close: vi.fn(async () => 'closed' as const), start: vi.fn(async () => ({ opened: true as const })) };
       let live: string | undefined;
-      const screen = { deliveryGeneration: 'claude:binding:screen-1', generation: 'screen-1', matches: () => true };
+      const screen = { deliveryGeneration: 'claude:binding:screen-1', generation: 'screen-1', matches: () => true, location: () => ({ where: 'cockpit' as const }) };
       const engine = makeEngine({ managerSession, claudeScreen: ((manager: { id: string }) => (manager.id === live ? screen : undefined)) as never });
       const workspace = (await engine.ensureWorkspaceManager())!;
       expect(engine.resolveTarget('project:alpha')).toMatchObject({ status: 404 });
@@ -4388,7 +4388,7 @@ describe('ManagerEngine', () => {
     describe('holding work for the session (spec 2026-12-08-terminal-only-managers § Holding work for the session)', () => {
       const claudeSession = () => ({
         ownsCapability: () => true, generation: 'screen-1', deliveryGeneration: 'claude:binding:screen-1',
-        handle: vi.fn(async () => undefined), syncHistory: vi.fn(async () => undefined),
+        handle: vi.fn(async () => undefined), syncHistory: vi.fn(async () => undefined), location: () => ({ where: 'cockpit' as const }),
       });
 
       it('a followed task settling with no session holds a followup; with a session it is delivered as one wake', async () => {

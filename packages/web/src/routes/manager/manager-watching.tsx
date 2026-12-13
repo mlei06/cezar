@@ -330,7 +330,7 @@ function WatchingSections({
       {tasksFirst ? tasks : null}
       <Section
         title="Watching"
-        action={(
+        action={manager.workspace ? undefined : (
           <ProjectsPicker
             value={manager.projects}
             access={manager.access}

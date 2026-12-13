@@ -2176,18 +2176,15 @@ export async function getOpenTargets(opts?: ReadOptions): Promise<OpenTargetsRes
   )
 }
 
-export async function connectManagerTerminal(id: string, experimentalClaude?: true) {
-  return unwrap(await cez.api.v1.workspace.managers[':id']['connect-terminal'].$post({ param: { id }, json: { experimentalClaude } }), '/workspace/managers/connect-terminal')
+/** **Start** (`fresh`), **Continue last conversation** (`resume`), or joining a terminal that is already open (neither). */
+export async function connectManagerTerminal(id: string, options: { experimentalClaude?: true; fresh?: true; resume?: true } = {}) {
+  return unwrap(await cez.api.v1.workspace.managers[':id']['connect-terminal'].$post({ param: { id }, json: options }), '/workspace/managers/connect-terminal')
 }
 
 const managerNativeTerminal = cez.api.v1.workspace.managers[':id']['native-terminal']
 
 export async function getManagerNativeTerminal(id: string): Promise<TerminalState> {
   return unwrap(await managerNativeTerminal.$get({ param: { id } }), '/workspace/managers/native-terminal')
-}
-
-export async function openManagerNativeTerminal(id: string, fullAccess: boolean): Promise<TerminalSession> {
-  return unwrap(await managerNativeTerminal.$post({ param: { id }, query: fullAccess ? { fullAccess: '1' } : {} }), '/workspace/managers/native-terminal')
 }
 
 export function managerNativeTerminalIo(id: string, sessionId: string) {

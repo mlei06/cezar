@@ -4,7 +4,9 @@ import * as React from 'react'
 import { Link, MemoryRouter, useLocation, useNavigate, type InitialEntry } from 'react-router'
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 
+import { managerKeys } from '@/api/managers'
 import { queryKeys, workspaceQueryKeys } from '@/api/queries'
+import type { ManagerSummary } from '@open-mercato/cezar-api-client'
 import { LAST_LOCATION_STORAGE_KEY } from '@/lib/last-location'
 
 import { AppShell, useShellTasksTab, type AppShellProps } from './app-shell'
@@ -34,9 +36,10 @@ function At() {
   )
 }
 
-function renderShell(entry: InitialEntry | InitialEntry[], props: Partial<AppShellProps> = {}) {
+function renderShell(entry: InitialEntry | InitialEntry[], { managers, ...props }: Partial<AppShellProps> & { managers?: Array<Partial<ManagerSummary>> } = {}) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } })
   client.setQueryData(queryKeys.health, { bootProject: 'boot', capabilities: { managers: true } })
+  if (managers) client.setQueryData(managerKeys.list, { managers })
   client.setQueryData(workspaceQueryKeys.projects, {
     projects: [{ id: 'boot', status: 'ok' }, { id: 'other', status: 'ok' }],
     bootProject: 'boot',
@@ -146,6 +149,18 @@ describe('PhoneBottomBar', () => {
     renderShell('/p/boot/')
     expect(within(bar()!).queryByRole('link', { name: 'New task' })).toBeNull()
     expect([...bar()!.children]).toHaveLength(4)
+  })
+
+  it('phone bar has Workspace', () => {
+    device()
+    renderShell('/p/boot/', { managers: [{ id: 'ws-1', name: 'Workspace', workspace: true }] })
+    const workspace = within(bar()!).getByRole('link', { name: 'Workspace' })
+    expect(workspace.getAttribute('href')).toBe('/manager/ws-1')
+    expect([...bar()!.children]).toHaveLength(5)
+    cleanup()
+    renderShell('/manager/ws-1', { managers: [{ id: 'ws-1', name: 'Workspace', workspace: true }] })
+    expect(within(bar()!).getByRole('link', { name: 'Workspace' }).getAttribute('aria-current')).toBe('page')
+    expect(within(bar()!).getByRole('link', { name: 'Manager' }).getAttribute('aria-current')).toBeNull()
   })
 
   it('returns to a clean manager from a consumed direct sheet link without popping unrelated history', async () => {

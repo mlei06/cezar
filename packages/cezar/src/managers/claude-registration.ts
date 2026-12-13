@@ -10,7 +10,8 @@ const registered = claudeCheckpoint.extend({ generation: z.string(), projectId: 
 
 /** The last session a manager's Claude screen recorded: what **Continue last conversation** resumes (Task 14). */
 export function registeredClaude(manager: Manager, dir: string, includeInactive = false) {
-  const mainId = mainProjectId(manager);
+  // The Workspace manager's screen records no project.
+  const mainId = manager.workspace ? '' : mainProjectId(manager);
   if ((manager.inactive && !includeInactive) || !manager.autonomous || mainId === undefined
     || (manager.runner && manager.runner !== 'claude')) return;
   let raw: string;
@@ -20,7 +21,7 @@ export function registeredClaude(manager: Manager, dir: string, includeInactive 
   const result = registered.safeParse(JSON.parse(raw));
   if (!result.success) return;
   const saved = result.data;
-  if (mainId !== saved.projectId || manager.agentProfile !== saved.profile || managerAccessOf(manager, saved.projectId) !== 'write'
+  if (mainId !== saved.projectId || manager.agentProfile !== saved.profile || (mainId !== '' && managerAccessOf(manager, saved.projectId) !== 'write')
     || existsSync(terminalOptOutFile(saved.root))) return;
   return { ...saved, runner: 'claude' as const, sessionId: saved.session };
 }

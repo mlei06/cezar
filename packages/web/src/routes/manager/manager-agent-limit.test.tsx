@@ -55,7 +55,7 @@ describe('the Restart on another agent card', () => {
     expect(String(url instanceof Request ? url.url : url)).toContain('/api/v1/workspace/managers/sales/restart-on')
     expect(init.method ?? (url as Request).method).toBe('POST')
     expect(JSON.parse(String(init.body))).toEqual({ runner: 'codex', agentProfile: 'work' })
-    await waitFor(() => expect(invalidate).toHaveBeenCalledWith({ queryKey: ['manager', 'sales', 'connect-terminal'] }))
+    await waitFor(() => expect(invalidate).toHaveBeenCalledWith({ queryKey: ['manager', 'sales', 'native-terminal'] }))
   })
 
   it('shows the note when the agent switched but no session opened', async () => {

@@ -1,4 +1,4 @@
-import { CheckCheckIcon, CircleDotIcon, EllipsisIcon, MessageCircleQuestionIcon, MessageSquareIcon, PlayIcon, PlusIcon, PowerIcon, SettingsIcon, Trash2Icon } from 'lucide-react'
+import { CheckCheckIcon, CircleDotIcon, EllipsisIcon, LayoutGridIcon, MessageCircleQuestionIcon, MessageSquareIcon, PlayIcon, PlusIcon, PowerIcon, SettingsIcon, Trash2Icon } from 'lucide-react'
 import { Fragment, memo, useMemo, useState, type ReactNode } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router'
 
@@ -95,9 +95,11 @@ function ManagerRowMenu({ manager, open, onOpenChange, trigger }: { manager: Man
           <DropdownMenuItem data-slot="manager-row-menu-activity" onSelect={() => void activity.toggle(manager)}>
             <Icon aria-hidden="true" />{label}
           </DropdownMenuItem>
-          <DropdownMenuItem variant="destructive" onSelect={() => setDeleting(true)}>
-            <Trash2Icon aria-hidden="true" />Delete…
-          </DropdownMenuItem>
+          {manager.workspace ? null : (
+            <DropdownMenuItem variant="destructive" onSelect={() => setDeleting(true)}>
+              <Trash2Icon aria-hidden="true" />Delete…
+            </DropdownMenuItem>
+          )}
         </DropdownMenuContent>
       </DropdownMenu>
       {activity.dialog}
@@ -190,11 +192,20 @@ export const ManagerRow = memo(function ManagerRow({
   )
 })
 
+/** The Workspace manager leads the list (spec 2026-12-08-terminal-only-managers rule 10); turned off, it leads the inactive ones. */
+function pinWorkspace(ordered: ManagerSummary[]): ManagerSummary[] {
+  const workspace = ordered.find((manager) => manager.workspace === true)
+  if (!workspace) return ordered
+  const rest = ordered.filter((manager) => manager !== workspace)
+  const at = workspace.inactive === undefined ? 0 : rest.findIndex((manager) => manager.inactive !== undefined)
+  return at === -1 ? [...rest, workspace] : [...rest.slice(0, at), workspace, ...rest.slice(at)]
+}
+
 function useOrderedManagers(): { ordered: ManagerSummary[]; loading: boolean; hasData: boolean; isFetching: boolean; isError: boolean } {
   const capability = useHealth().data?.capabilities.managers
   const query = useManagers(capability === true)
   const managers = query.data?.managers
-  const ordered = useMemo(() => orderManagers(managers ?? []), [managers])
+  const ordered = useMemo(() => pinWorkspace(orderManagers(managers ?? [])), [managers])
   // Health still loading counts as pending; managers switched off or a failed list do not.
   return { ordered, loading: query.isPending && capability !== false, hasData: managers !== undefined, isFetching: query.isFetching, isError: query.isError }
 }
@@ -457,15 +468,29 @@ export function ManagerSidebar({ nowTo = '/manager/now', nowCount = null }: {
   const active = activeId === undefined || activeId === 'new' ? undefined : ordered.find((manager) => manager.id === decodeURIComponent(activeId))
   const waiting = ordered.reduce((sum, manager) => sum + manager.pendingActions, 0)
   const approvalsActive = pathname === '/manager/approvals'
+  const workspaceManager = ordered.find((manager) => manager.workspace === true)
   return (
     <>
-      <div className="px-3 pb-2">
+      <div className="flex flex-col gap-1.5 px-3 pb-2">
         <Button asChild variant="primary" className="w-full justify-center">
           <Link to="/manager/new" data-slot="new-manager" onClick={onNavigate}>
             <PlusIcon className="size-[15px]" aria-hidden="true" />
             New manager
           </Link>
         </Button>
+        {workspaceManager ? (
+          <Button asChild variant="outline" className="w-full justify-center">
+            <Link
+              to={`/manager/${encodeURIComponent(workspaceManager.id)}`}
+              data-slot="sidebar-workspace-manager"
+              aria-current={active?.id === workspaceManager.id ? 'page' : undefined}
+              onClick={onNavigate}
+            >
+              <LayoutGridIcon className="size-[15px]" aria-hidden="true" />
+              Workspace
+            </Link>
+          </Button>
+        ) : null}
       </div>
       <div data-slot="manager-sidebar" className="min-h-0 flex-1 overflow-y-auto overscroll-contain pb-2">
         <nav aria-label="Managers" className="flex flex-col gap-0.5 px-2.5">

@@ -149,6 +149,23 @@ describe('ManagerSidebar', () => {
   const rows = () => [...document.querySelectorAll<HTMLAnchorElement>('[data-slot="manager-row"]')]
   const workspace = () => screen.getByRole('navigation', { name: 'Workspace' })
 
+  it('Workspace button links to /manager/<id>; Workspace first in the list', () => {
+    renderSidebar([
+      managerFixture({ id: 'shop', name: 'Shop Manager', lastActivityAt: new Date(Date.now() - 60_000).toISOString() }),
+      managerFixture({ id: 'ws-1', name: 'Workspace', workspace: true, lastActivityAt: new Date(Date.now() - 9 * 3_600_000).toISOString() }),
+      managerFixture({ id: 'off', name: 'Off Manager', inactive: { since: '2026-12-01T00:00:00.000Z' } }),
+    ])
+    const button = document.querySelector<HTMLAnchorElement>('[data-slot="sidebar-workspace-manager"]')!
+    expect(button.textContent).toBe('Workspace')
+    expect(button.getAttribute('href')).toBe('/manager/ws-1')
+    expect(rows().map((row) => row.getAttribute('href'))).toEqual(['/manager/ws-1', '/manager/shop', '/manager/off'])
+  })
+
+  it('has no Workspace button when there is no Workspace manager', () => {
+    renderSidebar([managerFixture({ id: 'shop', name: 'Shop Manager' })])
+    expect(document.querySelector('[data-slot="sidebar-workspace-manager"]')).toBeNull()
+  })
+
   it('leads with New manager, then "Managers · N" and one row per manager, most recent first', () => {
     renderSidebar([
       managerFixture({ lastActivityAt: new Date(Date.now() - 3 * 3_600_000).toISOString() }),

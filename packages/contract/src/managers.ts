@@ -333,6 +333,11 @@ export const managerSummarySchema = managerSchema.extend({
   waiting: z.number().int().optional(),
   /** The pinned model its agent cannot run, e.g. `Model gpt-6.2-sol isn't available on Claude`. */
   modelIssue: z.string().optional(),
+  /** The manager's home folder: its main project's root, or the Workspace manager's folder. Absent without one. */
+  home: z.string().optional(),
+  /** The session holding the manager: a **Start** session in the cockpit's terminal, or one the owner started in their own
+   *  terminal (`pid` its process). Absent when no session is open (spec 2026-12-08-terminal-only-managers rule 6). */
+  session: z.object({ where: z.enum(['cockpit', 'external']), pid: z.number().int().positive().optional() }).optional(),
   /** `GET /workspace/managers` only: its approvals and questions Now still lists, after dismissals, snoozes
    *  and Probably done; Notify off keeps them (spec 2026-11-23-needs-you-triage). The notch reads this. */
   needsYou: z.object({ approvals: z.number().int().min(0), questions: z.number().int().min(0) }).optional(),
@@ -1074,6 +1079,20 @@ export const managerSwitchTaskInputSchema = managerRetryTaskInputSchema.refine(
   { message: 'choose a runner, account, model or effort' },
 );
 export type ManagerSwitchTaskInput = z.infer<typeof managerSwitchTaskInputSchema>;
+
+/**
+ * `POST /workspace/managers/:id/connect-terminal`: joins the manager's open terminal, or opens one (**Start**). `fresh`
+ * starts a new conversation; `resume` is **Continue last conversation**. Without either, a Codex lease left by a
+ * cockpit restart is recovered, as before.
+ */
+export const managerConnectTerminalInputSchema = z.object({
+  codexArgs: z.array(z.string().max(200)).max(32).optional(),
+  shellRunner: z.enum(['opencode', 'claude']).optional(),
+  experimentalClaude: z.literal(true).optional(),
+  fresh: z.literal(true).optional(),
+  resume: z.literal(true).optional(),
+});
+export type ManagerConnectTerminalInput = z.infer<typeof managerConnectTerminalInputSchema>;
 
 /** `POST /workspace/managers/:id/restart-on`: end the session and start a fresh one on this agent through **Start**. */
 export const managerRestartOnInputSchema = z.object({

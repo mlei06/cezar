@@ -290,8 +290,15 @@ export function ManagerSettings({ manager, onPatch, ref }: { manager: ManagerSum
           </Button>
         </PopoverTrigger>
         <PopoverContent align="end" className="flex w-64 flex-col items-stretch gap-0.5 p-2" data-slot="manager-settings-menu">
-          <ProjectsPicker value={manager.projects} access={manager.access} projectAccess={manager.projectAccess} onAccess={onPatch} onChange={(projects) => onPatch({ projects })} />
-          <MainProjectSelect manager={manager} onPatch={(patch) => update.mutateAsync(patch)} />
+          {/* The Workspace manager always covers every project, from its own folder (spec 2026-12-08-terminal-only-managers rule 9). */}
+          {manager.workspace ? (
+            <p data-slot="manager-projects-locked" className="flex min-h-8 items-center gap-1.5 px-1.5 text-sm text-muted-foreground pointer-coarse:min-h-11">All projects</p>
+          ) : (
+            <>
+              <ProjectsPicker value={manager.projects} access={manager.access} projectAccess={manager.projectAccess} onAccess={onPatch} onChange={(projects) => onPatch({ projects })} />
+              <MainProjectSelect manager={manager} onPatch={(patch) => update.mutateAsync(patch)} />
+            </>
+          )}
           <MenuRow icon={<BotIcon aria-hidden="true" />} onClick={() => openDialog('agent')}>Manager agent…</MenuRow>
           <RefreshPicker minutes={manager.cronMinutes} onChange={onPatch} />
           <label className="flex min-h-8 w-full items-center gap-1.5 px-1.5 text-sm text-muted-foreground pointer-coarse:min-h-11">
@@ -344,7 +351,7 @@ export function ManagerSettings({ manager, onPatch, ref }: { manager: ManagerSum
           >
             {activityLabel}
           </MenuRow>
-          <MenuRow icon={<Trash2Icon aria-hidden="true" />} danger onClick={() => openDialog('delete')}>Delete…</MenuRow>
+          {manager.workspace ? null : <MenuRow icon={<Trash2Icon aria-hidden="true" />} danger onClick={() => openDialog('delete')}>Delete…</MenuRow>}
           {manager.costUsd > 0 ? (
             <p className="px-1.5 pt-1 text-meta text-muted-foreground">Spent ${manager.costUsd.toFixed(2)}</p>
           ) : null}

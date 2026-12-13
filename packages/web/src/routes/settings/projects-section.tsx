@@ -4,9 +4,8 @@ import { useMemo, useRef, useState, type ReactElement } from 'react'
 import { Link as RouterLink } from 'react-router'
 
 import { putWorkspaceConfig } from '@/api/client'
-import { useManagers } from '@/api/managers'
+import { useWorkspaceManager } from '@/api/managers'
 import {
-  useHealth,
   useProjects,
   useRegisterProject,
   useUpdateProject,
@@ -139,8 +138,7 @@ function ProjectsPane({
 
 /** Settings' door to the Workspace manager (spec 2026-12-08-terminal-only-managers): the button waits for the manager to exist, so a cockpit that opted out keeps only the text. */
 function WorkspaceManagerRow() {
-  const managersOn = useHealth().data?.capabilities?.managers === true
-  const workspace = useManagers(managersOn).data?.managers.find((manager) => manager.workspace === true)
+  const workspace = useWorkspaceManager()
   return (
     <SettingsCard id="workspace-manager" title="Workspace">
       <FormRow label="Workspace manager — one manager over all your projects.">

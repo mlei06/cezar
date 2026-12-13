@@ -31,6 +31,7 @@ import { useMemo } from 'react'
 import { uuidv7 } from '@/lib/sid'
 
 import { bounded } from './bounded'
+import { useHealth } from './queries'
 import { ApiError, cez, unwrap } from './client'
 import { cachedAt } from './query-persist'
 
@@ -578,6 +579,12 @@ export function useManagers(enabled = true) {
   })
 }
 
+/** The Workspace manager (spec 2026-12-08-terminal-only-managers rule 10); undefined while loading, or when opted out. */
+export function useWorkspaceManager(): ManagerSummary | undefined {
+  const managersOn = useHealth().data?.capabilities?.managers === true
+  return useManagers(managersOn).data?.managers.find((manager) => manager.workspace === true)
+}
+
 export function useManagerMessages(id: string) {
   return useInfiniteQuery({
     queryKey: managerKeys.messages(id),
@@ -644,7 +651,7 @@ export function useRestartManagerOn(id: string) {
     mutationFn: (input: ManagerRestartOnInput) => restartManagerOn(id, input),
     onSuccess: ({ opened: _opened, note: _note, ...manager }) => {
       queryClient.setQueryData<ManagerListResponse>(managerKeys.list, (list) => applyManagerChange(list, id, manager, false))
-      void queryClient.invalidateQueries({ queryKey: ['manager', id, 'connect-terminal'] })
+      void queryClient.invalidateQueries({ queryKey: ['manager', id, 'native-terminal'] })
     },
   })
 }

@@ -1276,14 +1276,10 @@ export class ManagerEngine {
     if (ids.length) this.emitChange(id);
   }
 
-  /** Where the manager's session runs, for the summary (Task 14). */
+  /** Where the manager's session runs: the summary's `session`. */
   sessionLocation(id: string): ClaudeSessionLocation | undefined {
     const manager = this.deps.store.get(id);
-    if (!manager) return;
-    const claude = this.deps.claudeScreen?.(manager)?.location();
-    if (claude) return claude;
-    const codex = eligibleTerminalOwner(manager, this.deps.store.dir(id));
-    return codex?.plain ? { where: 'external', pid: codex.pid } : undefined;
+    return manager ? this.sessionHolder(manager) : undefined;
   }
 
   canOpenProjectTerminal(id: string): boolean {
@@ -1365,12 +1361,17 @@ export class ManagerEngine {
       message.kind === 'assistant' && message.important && !message.streaming && unseen(state, message) ? [message] : []);
     const superseded = supersededAskIds(messages);
     const runner = manager.model ? await this.runnerOf(manager) : undefined;
+    const known = projects ?? await this.deps.projects();
+    const home = managerHome(manager, known.map((source) => ({ id: source.id, root: source.root, status: source.available ? undefined : 'missing' })));
+    const session = this.sessionHolder(manager);
     return {
       ...manager,
+      ...(home ? { home: home.root } : {}),
+      ...(session ? { session } : {}),
       ...(manager.model && runner && modelConflictsWithRunner(manager.model, runner) ? { modelIssue: `Model ${manager.model} isn't available on ${RUNNER_LABEL[runner]}` } : {}),
       status: working ? 'working' : terminal === 'unknown' ? 'unknown' : lastAssistant?.kind === 'assistant' && lastAssistant.error ? 'error' : 'idle',
       ...(terminal === 'busy' ? { turnControl: 'terminal' as const } : {}),
-      connectedProjectIds: (await this.sources(manager, projects)).map((source) => source.id),
+      connectedProjectIds: (await this.sources(manager, known)).map((source) => source.id),
       ...(last ? { lastActivityAt: last.at } : {}),
       ...(preview ? { preview } : {}),
       unread: messages.filter((message) => unseen(state, message) && message.kind !== 'user' && !(message.kind === 'assistant' && message.streaming)).length,
@@ -2217,9 +2218,20 @@ export class ManagerEngine {
 
   /** A live session holds the manager: a Start terminal or a plain one, on any agent. */
   private sessionLive(manager: Manager): boolean {
-    return this.deps.claudeScreen?.(manager) !== undefined
-      || eligibleTerminalOwner(manager, this.deps.store.dir(manager.id)) !== undefined
-      || this.deps.openCodeScreens?.get(manager) !== undefined;
+    return this.sessionHolder(manager) !== undefined;
+  }
+
+  /**
+   * Where the session holding the manager runs: `cockpit` for a **Start** session in this cockpit's terminal,
+   * `external` for one in the owner's own terminal (or another process's), with its pid.
+   */
+  private sessionHolder(manager: Manager): ClaudeSessionLocation | undefined {
+    const screen = this.deps.claudeScreen?.(manager);
+    if (screen) return screen.location();
+    const owner = eligibleTerminalOwner(manager, this.deps.store.dir(manager.id));
+    // A Start Codex's lease is held by this cockpit's own process; a plain one names its TUI.
+    if (owner) return owner.plain || owner.pid !== process.pid ? { where: 'external', pid: owner.pid } : { where: 'cockpit' };
+    return this.deps.openCodeScreens?.get(manager) ? { where: 'cockpit' } : undefined;
   }
 
   /**

@@ -65,6 +65,7 @@ import {
   managerRetryTaskInputSchema,
   managerSwitchTaskInputSchema,
   managerRestartOnInputSchema,
+  managerConnectTerminalInputSchema,
   managerTaskBudgetInputSchema,
   runsListQuerySchema,
   managerAttachmentParamSchema,
@@ -85,6 +86,7 @@ import { claimTerminalOwner, managerLeaseHeld, processBirth, terminalRecoveryArg
 import { ambiguousCopy, clearedByHolder, codexAdoptRequest, sessionTui, type CodexAdoptInput, type CodexAdoptReply } from '../managers/codex-adopt.ts';
 import { codexDaemonSocket, withCodexTerminal } from '../managers/codex-terminal.ts';
 import { ClaudeScreen, claudeBridgeRequest, type ClaudeAdoptRequest } from '../managers/claude-screen.ts';
+import { registeredClaude } from '../managers/claude-registration.ts';
 import { installFolderHooks } from '../managers/folder-hooks.ts';
 import { OpenCodeScreens } from '../managers/opencode-screens.ts';
 import { eligibleTerminalOwner } from '../managers/terminal-delivery.ts';
@@ -10641,11 +10643,14 @@ export function createAppParts(deps: ServerDeps) {
     }
     return await managerEngine.adoptCodex(id, { project, generation, session: input.session, source: input.source, readopt: input.readopt, ...(switchFrom ? { switchFrom } : {}) }) ?? {};
   }
+  const NOTHING_TO_CONTINUE = 'There is no earlier conversation to continue. Press Start for a new one.';
   type ScreenRequest = {
     shell?: { runner: 'codex'; args: string[] } | { runner: 'opencode' | 'claude' };
     experimentalClaude?: true;
-    /** Restart on another agent: a new conversation, never the last one resumed. */
+    /** **Start** and Restart on another agent: a new conversation, never the last one resumed. */
     fresh?: true;
+    /** **Continue last conversation**: the manager's last saved conversation (spec 2026-12-08-terminal-only-managers rule 5a). */
+    resume?: true;
   };
   /**
    * Restart on another agent (spec 2026-12-08-terminal-only-managers § Usage limit on the manager's own agent): a **Start**
@@ -10678,7 +10683,7 @@ export function createAppParts(deps: ServerDeps) {
       default: return { opened: false, reason: 'experimentalClaude' in screen ? 'this Claude Code version needs the experimental terminal' : "terminals aren't available here" };
     }
   }
-  async function connectManagerScreen(id: string, { shell, experimentalClaude, fresh }: ScreenRequest) {
+  async function connectManagerScreen(id: string, { shell, experimentalClaude, fresh, resume }: ScreenRequest) {
     if (ownerTerminalRefusal(undefined)) return { kind: 'ordinary' as const };
     const selection = await screenProject(id);
     if (!selection || (shell && selection.configured !== shell.runner)) return { kind: 'ordinary' as const };
@@ -10714,6 +10719,8 @@ export function createAppParts(deps: ServerDeps) {
       if (shell?.runner !== 'claude' && !experimentalClaude && !await ClaudeScreen.supportsAutomaticLaunch(root, profile.env)) {
         return { kind: 'ordinary' as const, experimentalClaude: true as const };
       }
+      const saved = resume ? registeredClaude(manager, managerStore.dir(id)) : undefined;
+      if (resume && !saved?.resumable) return { kind: 'waiting' as const, reason: NOTHING_TO_CONTINUE };
       const origin = await localCockpitOrigin(process.env);
       if (!origin) throw new Error('Cannot locate this local cockpit for the Claude inbox.');
       // The launch gets its hooks from the home's folder file, like a plain one.
@@ -10721,7 +10728,8 @@ export function createAppParts(deps: ServerDeps) {
       let pty: string | undefined;
       const { screen, program, env } = await ClaudeScreen.open(project, profile.env, origin,
         () => pty ? terminalSessions.livePid(pty) : undefined, () => { if (pty) terminalSessions.kill(pty); },
-        { onChange: () => { if (pty) managerEngine.terminalChanged(id); }, syncPlans: () => managerEngine.syncManagerPlans(id) });
+        { onChange: () => { if (pty) managerEngine.terminalChanged(id); }, syncPlans: () => managerEngine.syncManagerPlans(id),
+          ...(saved ? { resume: saved.sessionId } : {}) });
       try {
         const result = await terminalSessions.create({ runId, cwd: root, label: 'Project manager · Claude (experimental)', program,
           env: { ...profile.env, ...env, CLAUDECODE: '', CLAUDE_CODE_SESSION_ID: '', CEZ_MANAGER_ID: '', CEZ_TASK_ID: '', CEZ_RUN_ID: '' } });
@@ -10738,6 +10746,7 @@ export function createAppParts(deps: ServerDeps) {
       } catch (error) { await screen.close(); throw error; }
     }
     if (runner === 'opencode') {
+      if (resume) return { kind: 'waiting' as const, reason: "Continue last conversation isn't available for OpenCode. Press Start." };
       if (manager.agentProfile && manager.agentProfile !== DEFAULT_AGENT_ACCOUNT_ID && !Object.keys(profile.env).length) throw new Error('OpenCode named accounts are unavailable for a managed terminal.');
       let pty: string | undefined;
       const screen = await openCodeScreens.open(project, profile.env, () => { if (pty) terminalSessions.kill(pty); },
@@ -10754,6 +10763,7 @@ export function createAppParts(deps: ServerDeps) {
       } catch (error) { await screen.close(); throw error; }
     }
     const prior = fresh ? undefined : eligibleTerminalOwner(manager, managerStore.dir(id), 'recoverable');
+    if (resume && !prior) return { kind: 'waiting' as const, reason: NOTHING_TO_CONTINUE };
     if (!await configureTerminalHook(root, 'auto')) return { kind: 'ordinary' as const };
     let pty: string | undefined;
     let lost = false;
@@ -10794,7 +10804,7 @@ export function createAppParts(deps: ServerDeps) {
     if (existing) {
       const state = await existing.ready;
       if (existing.request.shell?.runner !== request.shell?.runner || existing.request.experimentalClaude !== request.experimentalClaude
-        || existing.request.fresh !== request.fresh) return joinManagerScreen(id, request);
+        || existing.request.fresh !== request.fresh || existing.request.resume !== request.resume) return joinManagerScreen(id, request);
       return state.kind === 'terminal' ? { ...state, created: false } : state;
     }
     const ready = connectManagerScreen(id, request).finally(() => connectingScreens.delete(id));
@@ -10887,16 +10897,16 @@ export function createAppParts(deps: ServerDeps) {
         return c.json({ ok: true as const });
       })
     .post('/workspace/managers/:id/connect-terminal', paramZodValidator(managerIdParamSchema),
-      jsonZodValidator(z.object({ codexArgs: z.array(z.string().max(200)).max(32).optional(), shellRunner: z.enum(['opencode', 'claude']).optional(), experimentalClaude: z.literal(true).optional() })), async (c) => {
+      jsonZodValidator(managerConnectTerminalInputSchema), async (c) => {
       const refusal = ownerTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
       if (refusal) return c.json({ kind: 'ordinary' as const });
       const { id } = c.req.valid('param');
-      const { codexArgs, shellRunner, experimentalClaude } = c.req.valid('json');
-      if (codexArgs && (shellRunner || !terminalRecoveryArgs(codexArgs))) return c.json({ error: 'Unsupported terminal launch options.' }, 400);
+      const { codexArgs, shellRunner, experimentalClaude, fresh, resume } = c.req.valid('json');
+      if ((codexArgs && (shellRunner || !terminalRecoveryArgs(codexArgs))) || (fresh && resume)) return c.json({ error: 'Unsupported terminal launch options.' }, 400);
       const shell: ScreenRequest['shell'] = codexArgs ? { runner: 'codex', args: codexArgs } : shellRunner && { runner: shellRunner };
       let result;
       try {
-        result = await joinManagerScreen(id, { shell, experimentalClaude });
+        result = await joinManagerScreen(id, { shell, experimentalClaude, fresh, resume });
         if (result.kind !== 'external') return c.json(result);
       } catch (error) {
         if (!(error instanceof Error && 'code' in error && error.code === 'ELOCKED')) {

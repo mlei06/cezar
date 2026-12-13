@@ -1,9 +1,10 @@
-import { BotIcon, CircleDotIcon, EllipsisIcon, ListChecksIcon } from 'lucide-react'
+import { BotIcon, CircleDotIcon, EllipsisIcon, LayoutGridIcon, ListChecksIcon } from 'lucide-react'
 import * as React from 'react'
 import { Link, matchPath, useLocation, useNavigate } from 'react-router'
 
 import type { ManagerTasksTab } from '@/components/app-shell'
 
+import { useWorkspaceManager } from '@/api/managers'
 import { useHealth, useProjects } from '@/api/queries'
 import { activeNavPath } from '@/components/nav-items'
 import { useKeyboardOpen } from '@/lib/keyboard-inset'
@@ -74,6 +75,7 @@ export function PhoneBottomBar({
   const runId = matchPath({ path: '/tasks/:id/*', end: true }, stripProjectPrefix(location.pathname))?.params.id
   const origin = useThreadOrigin(runId, location.state)
   const quick = useTabQuickActions()
+  const workspaceManager = useWorkspaceManager()
   const slots = React.useRef<Partial<Record<QuickTab, HTMLElement | null>>>({})
   // Navigating (a menu choice, Back) closes it.
   const { setOpen: setQuickOpen } = quick
@@ -86,7 +88,9 @@ export function PhoneBottomBar({
   // In Manager mode Now is the managers' own (spec 2026-11-23-needs-you-triage), never a project's.
   const managerNow = manager && location.pathname === MANAGER_NOW_PATH
   const active = origin ? null : managerNow ? '/' : manager ? null : activeNavPath(stripProjectPrefix(location.pathname))
-  const managerCurrent = (manager && !managerNow) || origin !== undefined
+  const workspaceHref = workspaceManager ? `/manager/${encodeURIComponent(workspaceManager.id)}` : undefined
+  const workspaceCurrent = workspaceHref !== undefined && location.pathname === workspaceHref && origin === undefined
+  const managerCurrent = (manager && !managerNow && !workspaceCurrent) || origin !== undefined
   // Straight from that chat, Back is the way: the chat keeps its place and history stays linear.
   const backToOrigin = (location.state as Record<string, unknown> | null)?.managerHistoryBack !== false && origin !== undefined && managerOriginOf(location.state)?.id === origin.id && location.key !== 'default'
   const managerHref = origin
@@ -107,7 +111,7 @@ export function PhoneBottomBar({
     <div ref={(node) => { slots.current[tab] = node }} data-slot="bottom-bar-tab" data-held={quick.open === tab || undefined} className="relative flex min-w-0 flex-1 rounded-xl data-held:bg-accent/60">
       {element}
       {quickMenu}
-      {/* Once per bar, inside a tab slot so the bar's children stay its four tabs. */}
+      {/* Once per bar, inside a tab slot so the bar's children stay its tabs. */}
       {tab === 'now' ? <><QuickActionsHint /><QuickActionsBackdrop open={quick.open !== null} /></> : null}
     </div>
   )
@@ -193,6 +197,18 @@ export function PhoneBottomBar({
         </Link>,
         menu('manager', 'center', <ManagerQuickActions />),
       )}
+      {/* The Workspace manager's own button (spec 2026-12-08-terminal-only-managers rule 10); absent when opted out. */}
+      {workspaceHref ? (
+        <Link
+          to={workspaceHref}
+          aria-current={workspaceCurrent ? 'page' : undefined}
+          data-slot="bottom-bar-workspace"
+          className={cn(ITEM, workspaceCurrent && CURRENT)}
+        >
+          <LayoutGridIcon className="size-5" aria-hidden="true" />
+          Workspace
+        </Link>
+      ) : null}
       {/* Not a SheetTrigger: Radix keeps one trigger ref, and this one unmounts with the keyboard,
           which would strand the top bar's focus return. */}
       {slot(

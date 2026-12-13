@@ -116,6 +116,16 @@ describe('ManagerSettings', () => {
     await waitFor(() => expect(document.activeElement).toBe(trigger))
   })
 
+  it('gives the Workspace manager no Delete and locked projects', async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(<QueryClientProvider client={client}><ManagerSettings manager={managerFixture({ name: 'Workspace', workspace: true })} onPatch={vi.fn()} /></QueryClientProvider>)
+    fireEvent.click(screen.getByRole('button', { name: 'Manager settings' }))
+    await screen.findByRole('button', { name: 'Persona…' })
+    expect(screen.queryByRole('button', { name: 'Delete…' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Connected projects' })).toBeNull()
+    expect(document.querySelector('[data-slot="manager-projects-locked"]')?.textContent).toBe('All projects')
+  })
+
   it('counts granted connectors and opens their dialog', async () => {
     vi.stubGlobal('fetch', vi.fn(() => new Promise(() => {})))
     try {
