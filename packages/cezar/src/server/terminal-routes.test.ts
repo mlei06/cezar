@@ -617,6 +617,22 @@ describe('the workspace terminal routes', () => {
       expect(engine.sessionLocation(manager.id)).toEqual({ where: 'external', pid: second.pid });
     });
 
+    it('once the holder process exits, no session holds the manager and a sent message waits for the next one', async () => {
+      const { engine } = await cockpit();
+      const manager = await created(engine);
+      const holder = live();
+      const session = randomUUID();
+      foreground([holder.pid!, session]);
+      expect((await start(session, holder.pid!)).context).toContain('You are "Manager"');
+      holder.kill('SIGKILL');
+      await once(holder, 'exit');
+      expect(engine.sessionLocation(manager.id)).toBeUndefined();
+      expect(engine.send(manager.id, 'Codeword: marmalade')).toBe(true);
+      const summary = await engine.summary(manager.id);
+      expect(summary?.session).toBeUndefined();
+      expect(summary?.waiting).toBe(1);
+    });
+
     it('a plain claude in workspaceDir adopts the Workspace manager', async () => {
       const workspace = join(repoRoot, 'workspace');
       vi.stubEnv('CEZ_WORKSPACE_DIR', workspace);

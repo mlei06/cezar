@@ -10117,7 +10117,8 @@ export function createAppParts(deps: ServerDeps) {
     terminalActivity: id => claudeScreens.get(id)?.activity() ?? openCodeScreens.activity(id),
     store: managerStore, openCodeScreens, claudeScreen: manager => {
       const screen = claudeScreens.get(manager.id);
-      return screen?.matches(manager) ? screen : undefined;
+      // A plain `claude` that exited holds nothing: its messages wait for the next session (rule 6).
+      return screen?.matches(manager) && screen.alive() ? screen : undefined;
     },
     // Every manager acts like the user's own agent, and every project gets one (opt out with 0).
     autonomousDefault: process.env.CEZ_MANAGER_AUTONOMOUS_DEFAULT !== '0',
