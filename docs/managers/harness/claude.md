@@ -1,6 +1,6 @@
 # Claude Code manager adapter
 
-Tested version: Claude Code 2.1.337 (`~/.local/share/claude/versions/2.1.337`), checked on 2026-12-05. Folder hooks checked live on 2.1.339 on 2026-12-13 (see Known gaps).
+Tested version: Claude Code 2.1.337 (`~/.local/share/claude/versions/2.1.337`), checked on 2026-12-05. Folder hooks checked live on Claude Code 2.1.346 on 2026-12-13 (see Known gaps).
 
 This note follows Firstmate's harness reference notes (`.agents/skills/harness-adapters/references/harness/*.md` at `23e5584714e6765cc223a1740d385d0e85f8ad8e`, MIT).
 
@@ -117,3 +117,4 @@ Either surface can answer, and the other closes: the card closes when the termin
 - Claude's `kind: "text"` and `kind: "number"` questions become cards with no options, answered with free text. A cockpit answer to a number question reaches Claude as text.
 - Cezar's automatic launch accepts Claude Code 2.1.333, 2.1.336 and 2.1.337. On 2026-12-06 a launched 2.1.337 manager passed spec cases 1 to 9 (results in `docs/superpowers/plans/2026-12-03-terminal-first-managers.md`). Automatic compaction and a paired-phone answer were not exercised.
 - The turn-end check reads the last paragraph with a word list. Live turns ended on `Reply "offline" or "online"…`, `When you've decided, reply…` and `as soon as you say…`, which the first list missed. A phrasing it still misses lets that turn end without a push back.
+- Folder hooks on Claude Code 2.1.346 (2026-12-13, plain launches, sandboxed cockpit): adoption, the recap with waiting items, the holder copy for a second session, the worker-finished wake and a manager-to-manager reply all worked. **Start** still treats 2.1.346 as unverified and offers the experimental terminal, so `cez manager start` on a Claude manager fails there. Notes: `.superpowers/sdd/2026-12-08-terminal-only-managers/live-checks.md`.
