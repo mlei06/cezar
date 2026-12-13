@@ -77,6 +77,7 @@ This design targets exactly one setup. Cases outside it are not designed for. Th
     - Commands: list managers, read one's recent chat, and message one. Messages are delivered into the recipient's session, or wait for it. Replies come back to the sender's session.
     - A Workspace message carries the client's authority.
     - Any other manager's message is marked as coming from that manager, not the client. The recipient still acts on it without the client's go-ahead.
+    - Secrets, logins and payments asked for in a message between managers still go to the client. This does not limit the Workspace manager's card decisions (rule 9).
     - Identity is trusted from the `cez manager` tool (owner).
 12. **The stale model is fixed.**
     - Switching agent clears a model the new agent can't use.
