@@ -2151,6 +2151,11 @@ describe('ManagerEngine', () => {
       expect(await engine.decideFor(workspace, lead, 'card-2', 'reject', 'CI is red')).toEqual({ status: 'rejected', result: 'Rejected: CI is red' });
       expect(actions(lead).find((message) => message.id === 'card-2')).toMatchObject({ status: 'rejected', decidedBy: { managerId: workspace, name: 'Workspace' } });
       expect(store.state(lead).notes.at(-1)).toContain('Rejected: CI is red');
+      // Every card type, a connector call included (owner, 2026-12-13).
+      store.persistMessage(lead, { id: 'call', seq: store.nextSeq(lead), at: new Date().toISOString(), kind: 'action', status: 'pending',
+        action: { type: 'connector-call', connector: 'claude_ai_Gmail', tool: 'send_message', args: { to: 'a@example.com' } }, sourceTasks: [] } as ManagerMessage);
+      expect(await engine.decideFor(workspace, lead, 'call', 'reject')).toEqual({ status: 'rejected', result: 'Rejected' });
+      expect(actions(lead).find((message) => message.id === 'call')).toMatchObject({ status: 'rejected', decidedBy: { managerId: workspace, name: 'Workspace' } });
       // Its own cards are the client's to decide.
       mergeCard(workspace, 'own');
       expect(await engine.decideFor(workspace, workspace, 'own', 'approve')).toMatchObject({ status: 409 });
@@ -2172,7 +2177,11 @@ describe('ManagerEngine', () => {
       expect(store.get(started.manager.id)).toMatchObject({ instructions: 'Lead alpha from the client\'s brief through verified delivery.', cancelAnyTask: true });
       expect(managerSession.start).toHaveBeenCalledWith(started.manager.id);
       // A live session is not opened twice.
+      const sessionOpen = async () => (await engine.managersOverview()).find((entry) => entry.id === started.manager.id)?.sessionOpen;
+      expect(await sessionOpen()).toBe(false);
       live = started.manager.id;
+      // The overview and Start read one definition of an open session.
+      expect(await sessionOpen()).toBe(true);
       expect(await engine.startManager(workspace, 'alpha')).toMatchObject({ status: 'already-running', manager: { id: live } });
       expect(managerSession.start).toHaveBeenCalledTimes(1);
       expect(store.list().filter((manager) => manager.projects !== 'all' && manager.projects[0] === 'alpha')).toHaveLength(1);
@@ -2189,8 +2198,21 @@ describe('ManagerEngine', () => {
       expect(managerSession.start).toHaveBeenCalledTimes(2);
     });
 
-    it('create-project registers the project and its manager gets folder hooks', async () => {
-      const betaRoot = mkdtempSync(join(tmpdir(), 'cez-beta-'));
+    it('an explicit request still gives a scratch-folder project no manager', async () => {
+      const scratch: ManagerProjectSource = { id: 'tmp-proj', name: 'tmp-proj', root: join(tmpdir(), 'cez-scratch'), available: true, runs: () => [], automationFailures: () => [] };
+      const engine = makeEngine({ projects: async () => [connected, scratch] });
+      expect(await engine.ensureProjectManagerFor('tmp-proj')).toBeUndefined();
+      expect(store.list()).toEqual([]);
+      // A project offered before (its manager since deleted) is offered again when asked for.
+      mkdirSync(join(home, 'managers'), { recursive: true });
+      writeFileSync(join(home, 'managers', 'auto-projects.json'), JSON.stringify({ projects: ['alpha'], created: {}, recordDirs: {} }));
+      expect(await engine.ensureProjectManagers()).toEqual([]);
+      expect(await engine.ensureProjectManagerFor('alpha')).toEqual(expect.any(String));
+    });
+
+    // A project root outside every temp folder: a temp-folder project never gets a manager (`isScratchRoot`).
+    it.skipIf(!existsSync('/dev/shm'))('create-project registers the project and its manager gets folder hooks', async () => {
+      const betaRoot = mkdtempSync('/dev/shm/cez-beta-');
       try {
         const beta: ManagerProjectSource = { id: 'beta', name: 'beta', root: betaRoot, available: true, runs: () => [], automationFailures: () => [] };
         let registered = false;

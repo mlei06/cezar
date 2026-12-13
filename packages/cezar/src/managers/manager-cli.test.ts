@@ -36,7 +36,10 @@ function harness(env: Record<string, string> = {}, manager: Record<string, unkno
       }
       if (String(url).endsWith('/task-retry')) return Response.json({ projectId: 'alpha', runId: 'retried' }, { status: 201 });
       if (String(url).endsWith('/workflows')) return Response.json(workflows);
-      if (String(url).endsWith('/start-manager')) return Response.json({ status: body?.target === 'Beta' ? 'already-running' : 'started', manager: { id: 'm2', name: body?.target === 'Beta' ? 'Beta' : 'Alpha Lead' } });
+      if (String(url).endsWith('/start-manager')) {
+        if (body?.target === 'Gamma') return Response.json({ status: 'not-started', manager: { id: 'm4', name: 'Gamma' }, note: "Gamma's session didn't open: terminals aren't available here. Open it from the Terminal tab." });
+        return Response.json({ status: body?.target === 'Beta' ? 'already-running' : 'started', manager: { id: 'm2', name: body?.target === 'Beta' ? 'Beta' : 'Alpha Lead' } });
+      }
       if (String(url).endsWith('/decide-other')) return Response.json({ status: 'rejected', result: 'Rejected: CI is red' });
       if (String(url).endsWith('/create-project')) return Response.json({ project: { id: 'beta', root: '/projects/beta' }, managerId: 'm3' });
       if (String(url).endsWith('/say')) return Response.json({ messageId: 'm9', queued: true, note: 'queued until Alpha Lead starts' });
@@ -508,6 +511,10 @@ describe('cez manager', () => {
       expect(logs.at(-1)).toBe('started Alpha Lead');
       expect(await run('start', 'Beta')).toBe(0);
       expect(logs.at(-1)).toBe('Beta is already running');
+      const quiet = harness();
+      expect(await quiet.run('start', 'Gamma')).toBe(1);
+      expect(quiet.errors).toEqual(["Gamma's session didn't open: terminals aren't available here. Open it from the Terminal tab."]);
+      expect(quiet.logs).toEqual([]);
       expect(await run('decide', 'Alpha Lead', '--action', 'c1', 'reject', '--reason', 'CI is red')).toBe(0);
       expect(calls.at(-1)).toEqual({ url: 'http://x/api/v1/workspace/managers/m1/decide-other', method: 'POST',
         body: { managerId: 'Alpha Lead', actionId: 'c1', decision: 'reject', reason: 'CI is red' } });
@@ -522,6 +529,7 @@ describe('cez manager', () => {
       expect(await run('start')).toBe(1);
       expect(await run('decide', 'Alpha Lead', 'approve')).toBe(1);
       expect(await run('decide', 'Alpha Lead', '--action', 'c1', 'dismiss')).toBe(1);
+      expect(await run('decide', 'Alpha Lead', '--action', 'c1', 'approve', '--reason', 'fine')).toBe(1);
       expect(await run('projects', 'create')).toBe(1);
       expect(calls).toEqual([]);
       for (const env of [{ CEZ_TASK_ID: 't1' }, { CEZ_RUN_ID: 'r1' }] as Array<Record<string, string>>) {

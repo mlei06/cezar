@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -703,6 +703,9 @@ describe('the managers routes', () => {
         expect((await post('missing', route, body)).status, route).toBe(404);
       }
       expect((await post(workspace, 'decide-other', { managerId: peer.id, actionId: 'a1', decision: 'dismiss' })).status).toBe(400);
+      const reasoned = await post(workspace, 'decide-other', { managerId: peer.id, actionId: 'a1', decision: 'approve', reason: 'Looks fine' });
+      expect(reasoned.status).toBe(400);
+      expect(await reasoned.json()).toMatchObject({ error: expect.stringContaining('--reason goes with reject only') });
       expect((await post(workspace, 'decide-other', { managerId: peer.id, actionId: 'a1', decision: 'approve' })).status).toBe(404);
     });
 
@@ -728,8 +731,9 @@ describe('the managers routes', () => {
       expect((await request(`${BASE}/${workspace}/start-manager`, { method: 'POST', body: { target: 'nobody' } })).status).toBe(404);
     });
 
-    it('create-project registers the project and its manager gets folder hooks', async () => {
-      const projectsDir = mkdtempSync(join(tmpdir(), 'cez-managers-projects-'));
+    // Outside every temp folder: a temp-folder project never gets a manager (`isScratchRoot`).
+    it.skipIf(!existsSync('/dev/shm'))('create-project registers the project and its manager gets folder hooks', async () => {
+      const projectsDir = mkdtempSync('/dev/shm/cez-managers-projects-');
       const previous = process.env.CEZ_PROJECTS_DIR;
       process.env.CEZ_PROJECTS_DIR = projectsDir;
       try {

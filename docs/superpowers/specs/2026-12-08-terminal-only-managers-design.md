@@ -71,13 +71,12 @@ This design targets exactly one setup. Cases outside it are not designed for. Th
    - It always exists. It is named **Workspace**, covers `projects: 'all'`, and its home is `~/cezar/workspace`.
    - It can't be deleted.
    - It replaces the workspace operator, which is removed.
-   - Only it can decide another manager's approval cards, create projects, and start another manager's session without being asked.
+   - Only it can decide another manager's approval cards (any type, connector calls included; owner, 2026-12-13), create projects, and start another manager's session without being asked.
 10. **A first-class Workspace button (owner).** It is pinned first in the managers list, and there is a button in the main navigation on desktop and phone.
 11. **Any manager can talk to any other (owner).**
     - Commands: list managers, read one's recent chat, and message one. Messages are delivered into the recipient's session, or wait for it. Replies come back to the sender's session.
     - A Workspace message carries the client's authority.
     - Any other manager's message is marked as coming from that manager, not the client. The recipient still acts on it without the client's go-ahead.
-    - Secrets, logins and payments always go to the client.
     - Identity is trusted from the `cez manager` tool (owner).
 12. **The stale model is fixed.**
     - Switching agent clears a model the new agent can't use.

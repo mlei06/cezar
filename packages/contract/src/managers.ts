@@ -1256,8 +1256,9 @@ export const managerDecideOtherInputSchema = z.strictObject({
   managerId: managerTargetSchema,
   actionId: z.string().trim().min(1).max(200),
   decision: z.enum(['approve', 'reject']),
+  /** Why it was rejected; refused with `approve`. */
   reason: z.string().trim().min(1).max(2000).optional(),
-});
+}).refine((input) => input.decision === 'reject' || input.reason === undefined, { message: '--reason goes with reject only' });
 export type ManagerDecideOtherInput = z.infer<typeof managerDecideOtherInputSchema>;
 export const managerDecideOtherResponseSchema = z.object({ status: managerActionStatusSchema, result: z.string().optional() });
 export type ManagerDecideOtherResponse = z.infer<typeof managerDecideOtherResponseSchema>;

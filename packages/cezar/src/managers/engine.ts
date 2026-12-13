@@ -743,7 +743,7 @@ export class ManagerEngine {
 
   /**
    * The Workspace manager asked for `projectId`'s manager (`cez manager start`, `projects create`): the automatic
-   * creation path for that one project, even one it would skip on its own (offered before, a temp folder). Returns
+   * creation path for that one project, even one offered before (a scratch folder still gets none). Returns
    * the new manager's id, or `undefined` when the project already has one or is not available.
    */
   async ensureProjectManagerFor(projectId: string): Promise<string | undefined> {
@@ -798,8 +798,8 @@ export class ManagerEngine {
         }
       }
       if (known.has(source.id) && only === undefined) continue;
-      // A throwaway project (a test sandbox under the temp folder, a task worktree) gets no manager unless asked for.
-      if (isScratchRoot(source.root) && only === undefined) continue;
+      // A throwaway project (a test sandbox under the temp folder, a task worktree) gets no manager, even when asked for.
+      if (isScratchRoot(source.root)) continue;
       if (named.has(source.id)) {
         known.add(source.id);
         changed = true;
@@ -2229,7 +2229,7 @@ export class ManagerEngine {
         ...(home ? { home: home.root } : {}),
         ...(main ? { mainProject: main } : {}),
         projects: manager.workspace || manager.projects === 'all' ? sources.map((source) => source.id) : manager.projects,
-        sessionOpen: this.deliveryTarget(manager) !== undefined,
+        sessionOpen: this.sessionLive(manager),
         waiting: store.state(manager.id).held?.length ?? 0,
         pendingCards,
       };

@@ -85,7 +85,7 @@ const USAGE = `cez manager — the tools of a cezar manager's agent (CEZ_MANAGER
   Only the Workspace manager:
   cez manager start <manager|--project id>      open that manager's session, as Start does
   cez manager decide <manager> --action <id> approve|reject [--reason "…"]
-                                                 decide another manager's approval card
+                                                 decide another manager's card (--reason only with reject)
   cez manager projects create <name> [--github <owner>]
                                                  create a project; it gets its own manager
 
@@ -285,7 +285,7 @@ manager gets one first. A session already open is left alone.
 Only the Workspace manager. Approves or rejects another manager's pending card (cez manager managers lists them).
 The card then reads "Approved by Workspace" or "Rejected by Workspace".
   --action <id>      the card's action id
-  --reason <text>    why, for a rejection`,
+  --reason <text>    why; only with reject`,
   messages: `cez manager messages <manager|--project id> [--limit n]
 
 The messages between you and that manager, both ways, oldest first, each with the reply that answered it.
@@ -1216,8 +1216,12 @@ export async function runManagerCommand(
         if (!target || positionals.length > (values.project === undefined ? 1 : 0)) fail('usage: cez manager start <manager|--project id>');
         const started = await call<ManagerStartResponse>('/start-manager', { method: 'POST', body: { target } });
         const name = started.manager.name;
-        io.log(started.status === 'started' ? `started ${name}` : started.status === 'already-running' ? `${name} is already running` : started.note ?? `${name} did not start`);
-        return started.status === 'not-started' ? 1 : 0;
+        if (started.status === 'not-started') {
+          io.error(started.note ?? `${name} did not start`);
+          return 1;
+        }
+        io.log(started.status === 'started' ? `started ${name}` : `${name} is already running`);
+        return 0;
       }
 
       case 'decide': {
@@ -1227,6 +1231,7 @@ export async function runManagerCommand(
         if (!managerId || !values.action || (decision !== 'approve' && decision !== 'reject') || positionals.length !== 2) {
           fail('usage: cez manager decide <manager> --action <id> approve|reject [--reason "…"]');
         }
+        if (decision === 'approve' && values.reason !== undefined) fail('--reason goes with reject only');
         const decided = await call<ManagerDecideOtherResponse>('/decide-other', { method: 'POST',
           body: { managerId, actionId: values.action, decision, ...(values.reason ? { reason: values.reason } : {}) } });
         io.log(`${values.action}: ${decided.status}${decided.result ? ` — ${decided.result}` : ''}`);
