@@ -1,5 +1,5 @@
 import { runMigrations } from './migrations.ts';
-import { registerProject, shouldAutoRegisterProject, shouldRegisterProject } from './projects.ts';
+import { registerProject, shouldAutoRegisterProject, shouldRegisterProject, workspaceFolderRefusal } from './projects.ts';
 
 /**
  * Boot-time workspace bookkeeping (spec 2026-07-20-multi-project-workspace,
@@ -29,7 +29,7 @@ import { registerProject, shouldAutoRegisterProject, shouldRegisterProject } fro
 export async function initWorkspace(repoRoot: string): Promise<string | undefined> {
   try {
     await runMigrations({ bootRepoRoot: repoRoot });
-    if (await shouldAutoRegisterProject(repoRoot)) return (await registerProject(repoRoot)).id;
+    if (await shouldAutoRegisterProject(repoRoot) && !await workspaceFolderRefusal(repoRoot)) return (await registerProject(repoRoot)).id;
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     console.warn(`[cez] workspace registry unavailable (${message}) — continuing without it`);
@@ -44,7 +44,7 @@ export async function initWorkspace(repoRoot: string): Promise<string | undefine
 export async function initServeWorkspace(repoRoot: string): Promise<string | undefined> {
   try {
     await runMigrations({ bootRepoRoot: repoRoot });
-    if (await shouldRegisterProject(repoRoot)) return (await registerProject(repoRoot)).id;
+    if (await shouldRegisterProject(repoRoot) && !await workspaceFolderRefusal(repoRoot)) return (await registerProject(repoRoot)).id;
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     console.warn(`[cez] workspace registry unavailable (${message}) — continuing without it`);

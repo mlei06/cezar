@@ -1,7 +1,7 @@
 import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Manager } from '@open-mercato/cezar-contract';
 import { ensureWorkspaceDir, homeConflict, mainProjectId, managerForHome, managerHome } from './home.ts';
 import { assertWorkspaceWriteIsSandboxed, workspaceDir } from '../paths.ts';
@@ -20,10 +20,10 @@ const registry = [
 let dir: string;
 beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), 'cezar-home-'));
-  process.env.CEZ_WORKSPACE_DIR = join(dir, 'workspace');
+  vi.stubEnv('CEZ_WORKSPACE_DIR', join(dir, 'workspace'));
 });
 afterEach(async () => {
-  delete process.env.CEZ_WORKSPACE_DIR;
+  vi.unstubAllEnvs();
   await rm(dir, { recursive: true, force: true });
 });
 

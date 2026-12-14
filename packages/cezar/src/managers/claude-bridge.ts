@@ -26,6 +26,13 @@ const BINDING_WAIT_MS = 4 * ADOPT_MS;
 
 type Body = ClaudeBridgeRequest extends infer R ? R extends { generation: string } ? Omit<R, 'generation'> : never : never;
 
+/** The cockpit did not answer at all: it is stopped or restarting. */
+class CockpitUnreachable extends Error {}
+
+/** How long an idle session's watch keeps looking for a restarted cockpit, and its longest pause between looks. */
+const REACH_AGAIN_MS = 10 * 60_000;
+const REACH_AGAIN_MAX_DELAY_MS = 30_000;
+
 /** One cockpit generation as a hook process sees it. `adopt` replaces it after a cockpit restart. */
 class Link {
   private token?: string;
@@ -42,6 +49,9 @@ class Link {
 
   get apiOrigin() { return this.url.origin; }
 
+  /** A restarted cockpit may listen on another port. */
+  async refreshOrigin() { this.origin = await localCockpitOrigin(process.env) ?? this.origin; }
+
   async loadToken() {
     this.token = await readFile(join(new ManagerStore().dir(this.managerId), 'terminal', this.generation + '-claude-token'), 'utf8').catch(() => undefined);
     return this.token !== undefined;
@@ -52,7 +62,8 @@ class Link {
     for (;;) {
       // A closed screen deletes its token, like a restarted cockpit that never issued it.
       const res = this.token === undefined ? undefined : await fetch(this.url, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(ms),
-        headers: { 'content-type': 'application/json', 'x-cezar-claude-screen': this.token }, body: JSON.stringify({ ...body, generation: this.generation }) });
+        headers: { 'content-type': 'application/json', 'x-cezar-claude-screen': this.token }, body: JSON.stringify({ ...body, generation: this.generation }) })
+        .catch((error: unknown) => { throw new CockpitUnreachable(error instanceof Error ? error.message : String(error)); });
       if (res?.ok) return reply.parse(await res.json());
       if (res && res.status !== 410) return undefined;
       // The cockpit restarted, or its screen closed: re-adopt this session once, without a new recap (spec rule 5b).
@@ -228,13 +239,29 @@ async function hookEvent(action: string, link: Link, payload: unknown): Promise<
   const event = hook.parse(payload);
   const watcher = randomUUID();
   let start = true;
+  let unreachableSince: number | undefined;
+  let pause = 1000;
   for (;;) {
     const generation = link.generation;
-    // An unreachable cockpit ends the watch; the next Stop starts another.
-    const result = await link.call({ action, session: event.session_id, watcher, start }).catch(() => undefined);
-    if (!result || result.finished) return 0;
-    // A re-adopted generation knows no watcher yet.
+    let result: Reply | undefined;
+    try {
+      result = await link.call({ action, session: event.session_id, watcher, start });
+    } catch (error) {
+      // A restarting cockpit: keep looking for a while, then re-adopt through the link once it answers.
+      if (!(error instanceof CockpitUnreachable)) return 0;
+      unreachableSince ??= Date.now();
+      if (Date.now() - unreachableSince >= REACH_AGAIN_MS) return 0;
+      await delay(pause);
+      pause = Math.min(pause * 2, REACH_AGAIN_MAX_DELAY_MS);
+      await link.refreshOrigin();
+      continue;
+    }
+    unreachableSince = undefined;
+    pause = 1000;
+    // A re-adopted generation knows no watcher yet: the call it retried says finished, and the next one registers it.
     start = link.generation !== generation;
+    if (start && result?.finished) continue;
+    if (!result || result.finished) return 0;
     if (result.ticket) {
       console.error('Cezar cockpit inbox ticket ' + result.ticket + '. Read and acknowledge this ticket using the manager tool in your project charter.');
       return 2;

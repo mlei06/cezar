@@ -1,6 +1,7 @@
 import { realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, join, resolve, sep } from 'node:path';
+import { workspaceDir } from '../paths.ts';
 import {
   PROJECT_TAGS_MAX,
   PROJECT_TAG_MAX_LENGTH,
@@ -173,11 +174,19 @@ export async function shouldAutoRegisterProject(
  * concurrent `cezar projects add` — which is the same last-writer-wins window
  * every registry write already lives with.
  */
+/** The Workspace manager's folder (`~/cezar/workspace`) is its home and never a project: why `root` is refused, if it is. */
+export async function workspaceFolderRefusal(root: string): Promise<string | undefined> {
+  if (await normalizeRoot(root) !== await normalizeRoot(workspaceDir())) return undefined;
+  return `${root} is the Workspace manager's folder, not a project. Keep each project in its own folder.`;
+}
+
 export async function registerProject(
   root: string,
   source: 'local' | 'checkout' = 'local',
   reservedIds: Iterable<string> = [],
 ): Promise<WorkspaceProject> {
+  const refused = await workspaceFolderRefusal(root);
+  if (refused) throw new Error(refused);
   const real = await normalizeRoot(root);
   const now = new Date().toISOString();
   let entry: WorkspaceProject | undefined;

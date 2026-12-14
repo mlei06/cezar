@@ -64,6 +64,13 @@ export function liveTerminalOwner(dir: string): TerminalOwner | undefined {
   return owner && !owner.endedAt && processBirth(owner.pid) === owner.processBirth ? owner : undefined;
 }
 
+/** A session generation recorded on disk whose process ended: messages queued for it reach nobody. */
+export function endedTerminalGeneration(dir: string, generation: string): boolean {
+  let owner: TerminalOwner;
+  try { owner = ownerSchema.parse(JSON.parse(readFileSync(generationFile(dir, generation), 'utf8'))); } catch { return false; }
+  return !!owner.endedAt || processBirth(owner.pid) !== owner.processBirth;
+}
+
 export { terminalRecoveryArgs } from './terminal-options.ts';
 
 /** A plain session's TUI, which the claiming cockpit stands in for. A re-adoption keeps its generation and threads. */

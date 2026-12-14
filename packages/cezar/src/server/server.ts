@@ -79,7 +79,7 @@ import {
   workspaceLayoutsResponseSchema,
   workspaceLayoutsSchema,
 } from '@open-mercato/cezar-contract';
-import { describeAction, ensureManagerShim, ManagerEngine, MANAGER_INACTIVE, type ManagerEngineDeps } from '../managers/engine.ts';
+import { describeAction, ManagerEngine, MANAGER_INACTIVE, type ManagerEngineDeps } from '../managers/engine.ts';
 import { ManagerRecordError, ProjectManagerRecords } from '../managers/records.ts';
 import { withLifecycleFileLock } from '../worktree-lifecycle/store.ts';
 import { claimTerminalOwner, managerLeaseHeld, processBirth, terminalRecoveryArgs } from '../managers/terminal-owner.ts';
@@ -141,7 +141,7 @@ import { trackerAutomationOptionsSchema, trackerAutomationOptionsQuerySchema, sc
 import type { IncomingMessage } from 'node:http';
 import { access, constants as fsConstants, lstat, mkdir, readdir, readFile, realpath, stat, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { isAbsolute, basename, delimiter, dirname, extname, join, posix, relative, resolve, sep } from 'node:path';
+import { isAbsolute, basename, dirname, extname, join, posix, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Hono, type Context } from 'hono';
 import { createMiddleware } from 'hono/factory';
@@ -481,6 +481,7 @@ import {
   normalizeProjectTags,
   probeProjectStatus,
   registerProject,
+  workspaceFolderRefusal,
   removeProject,
   shouldRegisterProject,
   type ProjectListEntry,
@@ -524,8 +525,6 @@ import { ensureFactoryAutomation, FACTORY_AUTOMATION, runFactoryAutomation } fro
 import { ensureDataGitignore } from '../data-gitignore.ts';
 import { fetchGithub, fetchGithubChecks, fetchGithubComments, fetchGithubPrDiff, fetchGithubRefStatus, forgetRefStatus, readCachedPrEnds, readCachedRefStatuses, refNumberFromUrl, searchGithubItems, GithubPrNotFoundError, GH_CHECKS_MAX, GH_SEARCH_MAX, GH_REF_STATUS_MAX, forgetGithubListCache } from './github.ts';
 import { ensureLaunchKey } from './launch-key.ts';
-import { resolveClaudeExecutable } from '../core/claude-cli-runner.ts';
-import { resolveCodexExecutable } from '../core/codex-app-server-transport.ts';
 import { findHostedManagerTerminal, localCockpitOrigin, localCockpitRuntimes } from '../workspace/local-cockpit.ts';
 import { openInTerminal } from './open-in-terminal.ts';
 import { AGENT_SETUP_OWNER, agentSetupRoutes, withoutHostPaths } from './agent-setup-routes.ts';
@@ -4000,6 +3999,9 @@ export function createAppParts(deps: ServerDeps) {
         },
       };
     }
+    // The Workspace manager's folder is its home, never a project.
+    const workspaceFolder = await workspaceFolderRefusal(requested);
+    if (workspaceFolder) return { status: 400, body: { error: workspaceFolder } };
     // Asked BEFORE the write, because `registerProject` is idempotent and
     // cannot tell us afterwards whether it appended or just bumped
     // `lastOpenedAt`. Same realpath key the registry dedupes on.
@@ -10509,7 +10511,7 @@ export function createAppParts(deps: ServerDeps) {
       const tab = terminalSessions.listFor(managerTerminalOwner(id)).some(session => session.exitCode === null);
       if (codex) return input.readopt ? {} : { notice: holderCopy(manager.name, tab ? 'cockpit' : 'external', codex.pid) };
       const origin = await localCockpitOrigin(process.env);
-      if (!origin || !managerEngine.canOpenProjectTerminal(id)) return {};
+      if (!origin) return {};
       // A Claude session beside a manager on Codex becomes its agent once verified; any other agent stays ordinary (Task 7).
       const configured = manager.runner ?? (await loadConfig(project.root)).defaultRunner;
       if (configured !== 'claude' && (configured !== 'codex' || input.readopt)) return {};
@@ -10629,7 +10631,7 @@ export function createAppParts(deps: ServerDeps) {
       }
       generation = owner.generation;
     } else {
-      if (input.readopt || !managerEngine.canOpenProjectTerminal(id)) return {};
+      if (input.readopt) return {};
       const found = await daemonView(undefined);
       const pid = found && sessionTui(input.pids, found.thread, found.home, input.source);
       if (pid === 'ambiguous') return { notice: ambiguousCopy(manager.name) };
@@ -10716,11 +10718,8 @@ export function createAppParts(deps: ServerDeps) {
       const held = await liveClaudeScreen(id);
       if (held?.where === 'external') return { kind: 'waiting' as const, reason: `Running in your terminal (pid ${held.location().pid})` };
     }
-    if (!managerEngine.canOpenProjectTerminal(id)) {
-      return { kind: 'waiting' as const, reason: 'Your manager is finishing its current work. The terminal will connect automatically.' };
-    }
     if (deps.semaphore?.releaseHold?.current() || deps.semaphore?.restartGate.holding) {
-      return { kind: 'waiting' as const, reason: 'The cockpit is preparing to restart. The terminal will connect when it is ready.' };
+      return { kind: 'waiting' as const, reason: 'The cockpit is preparing to restart. Press Start again in a moment.' };
     }
     const profile = await handoffEnv(runner, manager.agentProfile);
     if ('error' in profile) throw new Error(profile.error);
@@ -10921,7 +10920,7 @@ export function createAppParts(deps: ServerDeps) {
         if (!(error instanceof Error && 'code' in error && error.code === 'ELOCKED')) {
           return c.json({ error: error instanceof Error ? error.message : 'Could not open the manager terminal.' }, 409);
         }
-        result = { kind: 'waiting' as const, reason: 'The previous manager terminal still holds its lease. The terminal will reconnect automatically.' };
+        result = { kind: 'waiting' as const, reason: 'The previous manager terminal still holds its lease. Press Start again in a moment.' };
       }
       const peer = isLoopbackHostHeader(c.req.header('host')) && await peerManagerTerminal(id);
       return peer ? c.json(peer) : c.json(result);
@@ -10948,47 +10947,6 @@ export function createAppParts(deps: ServerDeps) {
         return c.json({ ...state, runtimeId, projectSessionId });
       }
       return c.json(state);
-    })
-    .post('/workspace/managers/:id/native-terminal', paramZodValidator(managerIdParamSchema),
-      queryZodValidator(z.object({ fullAccess: z.literal('1').optional() })), async (c) => {
-      const refusal = ownerTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
-      if (refusal) return c.json({ error: refusal }, 409);
-      const { id } = c.req.valid('param');
-      const claim = await managerEngine.claimNativeChat(id);
-      if ('error' in claim) return c.json({ error: claim.error }, claim.status);
-      let sessionId: string | undefined;
-      try {
-        const profile = await handoffEnv(claim.runner, claim.profile);
-        if ('error' in profile) return c.json({ error: profile.error }, 409);
-        const fullAccess = c.req.valid('query').fullAccess === '1';
-        const program = claim.runner === 'codex'
-          ? { file: resolveCodexExecutable(), args: [
-            ...(fullAccess ? ['--sandbox', 'danger-full-access', '--ask-for-approval', 'never'] : []), 'resume', claim.sessionId,
-          ] }
-          : { file: resolveClaudeExecutable(), args: [
-            ...(fullAccess ? ['--permission-mode', 'bypassPermissions'] : []), '--resume', claim.sessionId,
-          ] };
-        const env = { ...profile.env, CEZ_MANAGER_ID: id, CEZ_MANAGER_TURN: 'chat', CEZ_PROJECT_ID: '',
-          PATH: `${ensureManagerShim()}${delimiter}${process.env.PATH ?? ''}`,
-        };
-        const result = await terminalSessions.create({
-          runId: managerTerminalOwner(id), cwd: claim.cwd, label: `Manager · ${claim.runner} · ${fullAccess ? 'Full access' : 'Harness permissions'}`,
-          program, env,
-        });
-        if (!result.ok) return c.json({ error: result.reason }, 409);
-        sessionId = result.session.id;
-        terminalSessions.subscribe(sessionId, () => {
-          const current = terminalSessions.get(result.session.id);
-          if (!current || current.exitCode !== null) claim.release();
-        });
-        if (result.session.exitCode !== null) claim.release();
-        registerTerminalTopic(sessionId);
-        return c.json(terminalSessionSchema.parse(withTopic(result.session)), 201);
-      } catch (error) {
-        return c.json({ error: error instanceof Error ? error.message : String(error) }, 409);
-      } finally {
-        if (!sessionId) claim.release();
-      }
     })
     .get('/workspace/managers/:id/native-terminal/:sessionId/output', paramZodValidator(managerTerminalParams),
       queryZodValidator(terminalOutputQuerySchema.extend({ wait: z.literal('1').optional() })), async (c) => {
@@ -11039,7 +10997,9 @@ export function createAppParts(deps: ServerDeps) {
       if (refused) return c.json({ error: refused.error }, refused.status);
       const refusal = ownerTerminalRefusal(c.req.header(MANAGER_AGENT_HEADER));
       if (refusal) return c.json({ error: refusal }, 409);
-      const created = await terminalSessions.create({ runId: managerShellOwner(id), cwd: await ensureWorkspaceDir(managerStore.dir(id)), ...c.req.valid('json') });
+      // An opted-out Workspace manager keeps its shell but gets no folder hooks back.
+      const hooksFor = process.env.CEZ_WORKSPACE_MANAGER === '0' ? undefined : managerStore.dir(id);
+      const created = await terminalSessions.create({ runId: managerShellOwner(id), cwd: await ensureWorkspaceDir(hooksFor), ...c.req.valid('json') });
       if (!created.ok) return c.json({ error: created.reason }, 409);
       registerTerminalTopic(created.session.id);
       return c.json(terminalSessionSchema.parse(withTopic(created.session)), 201);
@@ -11122,7 +11082,7 @@ export function createAppParts(deps: ServerDeps) {
         if (connection) {
           try {
             const target = await connection;
-            if (target.kind === 'waiting' && !askId && managerEngine.canOpenProjectTerminal(id)) {
+            if (target.kind === 'waiting' && !askId) {
               return c.json({ error: target.reason }, 409);
             }
           } catch (error) {
@@ -11156,8 +11116,10 @@ export function createAppParts(deps: ServerDeps) {
       const path = join(managerStore.attachmentsDir(id), file);
       return existsSync(path) ? attachmentFileResponse(path, file) : c.json(MANAGER_NOT_FOUND, 404);
     })
-    .post('/workspace/managers/:id/stop', paramZodValidator(managerIdParamSchema), (c) =>
-      managerEngine.stop(c.req.valid('param').id) ? c.json({ ok: true as const }) : c.json(MANAGER_NOT_FOUND, 404))
+    .post('/workspace/managers/:id/stop', paramZodValidator(managerIdParamSchema), (c) => {
+      const refused = managerEngine.stop(c.req.valid('param').id);
+      return refused.status === 404 ? c.json(MANAGER_NOT_FOUND, 404) : c.json({ error: refused.error }, 409);
+    })
     .post('/workspace/managers/:id/check', paramZodValidator(managerIdParamSchema), (c) => {
       const checked = managerEngine.check(c.req.valid('param').id);
       return 'error' in checked ? c.json({ error: checked.error }, checked.status) : c.json({ ok: true as const });

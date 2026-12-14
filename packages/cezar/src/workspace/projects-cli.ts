@@ -8,6 +8,7 @@ import {
   registerProject,
   removeProject,
   shouldRegisterProject,
+  workspaceFolderRefusal,
 } from './projects.ts';
 import { track } from '../telemetry.ts';
 
@@ -139,6 +140,11 @@ async function addCommand(root: string, io: ProjectsCommandIo): Promise<number> 
   // not buy an exemption.
   if (!(await shouldRegisterProject(root))) {
     io.error(`refusing to register ${root} — cezar task worktrees and your home directory are not projects`);
+    return 1;
+  }
+  const workspaceFolder = await workspaceFolderRefusal(root);
+  if (workspaceFolder) {
+    io.error(workspaceFolder);
     return 1;
   }
   const known = new Set((await loadWorkspaceConfig()).projects.map((p) => p.id));

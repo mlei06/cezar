@@ -276,7 +276,7 @@ Its reply comes back to you as a follow-up. One message per manager is unanswere
   start: `cez manager start <manager|--project id>
 
 Only the Workspace manager. Opens that manager's session as the client's Start does, with a fresh recap. A project with no
-manager gets one first. A session already open is left alone.
+manager gets one first (not for scratch folders). A session already open is left alone.
   <manager>          its id or name (cez manager managers lists them)
   --project <id>     the manager whose main project it is`,
   decide: `cez manager decide <manager> --action <id> approve|reject [--reason "…"]

@@ -211,7 +211,10 @@ describe('ManagerEngine', () => {
     owner.bind(randomUUID(), 'fixture-policy');
     owner.close();
     engine.send(manager.id, 'Please finish the approved work');
-    expect(store.messages(manager.id).at(-1)).toMatchObject({ terminalDelivery: { status: 'queued', generation: owner.generation } });
+    // The closed terminal takes nothing: the message is held for the next session's recap.
+    expect(store.messages(manager.id).at(-1)).toMatchObject({ terminalDelivery: { status: 'queued' } });
+    expect(store.messages(manager.id).at(-1)).not.toHaveProperty('terminalDelivery.generation');
+    expect(store.state(manager.id).held?.map((item) => item.text)).toEqual(['Please finish the approved work']);
     engine.recover();
     expect(store.messages(manager.id).at(-1)?.kind).toBe('user');
     hold = false;
@@ -547,22 +550,11 @@ describe('ManagerEngine', () => {
 
     it('restart-on that switched the agent but opened no session says so', async () => {
       const managerSession = { close: vi.fn(async () => 'closed' as const),
-        start: vi.fn(async () => ({ opened: false as const, reason: 'The cockpit is preparing to restart. The terminal will connect when it is ready.' })) };
+        start: vi.fn(async () => ({ opened: false as const, reason: 'The cockpit is preparing to restart. Press Start again in a moment.' })) };
       const engine = makeEngine({ managerSession });
       const id = await claudeManager(engine);
       expect(await engine.restartOn(id, 'codex')).toMatchObject({ runner: 'codex', opened: false,
-        note: "Switched to Codex, but the session didn't open: The cockpit is preparing to restart. The terminal will connect when it is ready. Open it from the Terminal tab." });
-    });
-
-    it('restart-on refuses a switch update would refuse before the session closes', async () => {
-      const managerSession = { close: vi.fn(async () => 'closed' as const), start: vi.fn(async () => ({ opened: true as const })) };
-      const engine = makeEngine({ managerSession });
-      const created = await engine.create({ instructions: 'Lead', projects: 'all', cronMinutes: 0, runner: 'claude', backups: [{ runner: 'codex' }] });
-      if ('error' in created) throw new Error(created.error);
-      // Codex is already the backup: the same agent and account twice in the chain.
-      expect(await engine.restartOn(created.id, 'codex')).toMatchObject({ status: 400 });
-      expect(managerSession.close).not.toHaveBeenCalled();
-      expect(store.get(created.id)).toMatchObject({ runner: 'claude' });
+        note: "Switched to Codex, but the session didn't open: The cockpit is preparing to restart. Press Start again in a moment. Open it from the Terminal tab." });
     });
 
     it('a limit read again inside its open window posts no second card', async () => {
@@ -2206,6 +2198,21 @@ describe('ManagerEngine', () => {
   });
 
   describe('jobs', () => {
+    it('a saved non-autonomous or read-access manager runs autonomous with write on its main project after start', async () => {
+      const engine = makeEngine({ projects: async () => [connected, { ...connected, id: 'beta', name: 'beta', root: '/beta' }] });
+      const made = await engine.create({ instructions: 'x', projects: ['alpha', 'beta'], autonomous: false });
+      if ('error' in made) throw made;
+      store.mutate((managers) => managers.map((manager) => manager.id === made.id ? { ...manager, access: 'read' as const } : manager));
+      expect(store.get(made.id)?.autonomous).toBeUndefined();
+      const restarted = makeEngine({ projects: async () => [connected, { ...connected, id: 'beta', name: 'beta', root: '/beta' }] });
+      restarted.start();
+      const migrated = store.get(made.id)!;
+      expect(migrated.autonomous).toBe(true);
+      expect(managerAccessOf(migrated, 'alpha')).toBe('write');
+      // Only the main project: another stays as the owner set it.
+      expect(managerAccessOf(migrated, 'beta')).toBe('read');
+    });
+
     it('starts new managers autonomous when the cockpit says so, unless asked not to', async () => {
       const engine = makeEngine({ autonomousDefault: true });
       const on = await create(engine);
@@ -2275,6 +2282,30 @@ describe('ManagerEngine', () => {
         expect(await engine.update(manager.id, { projects: ['beta', 'alpha'] })).toMatchObject({ id: manager.id });
         expect(await engine.propose(manager.id, { action: { type: 'detach-project', projectId: 'alpha' } })).toMatchObject({ status: 'done' });
         expect(store.get(manager.id)?.projects).toEqual(['beta']);
+      });
+
+      it('a paused manager leaving a home, or deleted, keeps the folder hooks of the manager that lives there now', async () => {
+        const alphaRoot = join(home, 'alpha-root');
+        const betaRoot = join(home, 'beta-root');
+        mkdirSync(alphaRoot);
+        mkdirSync(betaRoot);
+        const engine = makeEngine({ projects: async () => [{ ...connected, root: alphaRoot }, { ...beta, root: betaRoot }] });
+        const old = await engine.create({ name: 'Old', instructions: '', projects: ['alpha'], autonomous: true });
+        if ('error' in old) throw old;
+        await engine.update(old.id, { active: false });
+        const current = await engine.create({ name: 'Current', instructions: '', projects: ['alpha'], autonomous: true });
+        if ('error' in current) throw current;
+        const hooks = join(alphaRoot, '.claude', 'settings.local.json');
+        const tool = join(store.dir(current.id), 'terminal', 'cez-manager');
+        expect(readFileSync(hooks, 'utf8')).toContain(tool);
+        // The paused manager moves to beta: alpha's hooks stay, still for the manager living there.
+        expect(await engine.update(old.id, { projects: ['beta'] })).toMatchObject({ id: old.id });
+        expect(readFileSync(hooks, 'utf8')).toContain(tool);
+        expect(readFileSync(join(alphaRoot, '.codex', 'hooks.json'), 'utf8')).toContain('manager');
+        await engine.update(old.id, { projects: ['alpha'] });
+        expect(await engine.remove(old.id)).toBe(true);
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        expect(readFileSync(hooks, 'utf8')).toContain(tool);
       });
 
       it('a second manager cannot take a used main project', async () => {
@@ -2396,7 +2427,7 @@ describe('ManagerEngine', () => {
       let now = Date.parse('2026-10-31T12:00:00.000Z');
       const engine = makeEngine({ now: () => now });
       const id = await create(engine, 0);
-      await engine.update(id, { jobs: [{ name: 'Off', prompt: 'x', everyMinutes: 5, enabled: false }] });
+      store.update(id, (manager) => ({ ...manager, jobs: [{ id: 'off', name: 'Off', prompt: 'x', everyMinutes: 5, enabled: false }] }));
       now += 60 * 60_000;
       engine.tick();
       await settled(engine);
@@ -3159,15 +3190,6 @@ describe('ManagerEngine', () => {
       expect(await engine.taskMessage(id, { projectId: 'alpha', runId: 'r', text: 'more' })).toEqual({ ok: true, steeringId: expect.any(String) });
       expect(requests.at(-1)?.path).toBe('/api/v1/p/alpha/runs/r/continue');
     });
-  });
-
-  it('the system prompt tells the manager to write PRs, issues and tasks in a card as markers (#2306)', async () => {
-    const created = await makeEngine().create({ instructions: '', projects: 'all', cronMinutes: 0 });
-    if ('error' in created) throw created;
-    const prompt = managerSystemPrompt(created, [{ id: 'alpha', name: 'Alpha' }]);
-    expect(prompt).toContain('Add task, PR and issue links using the markers below');
-    expect(prompt).toContain('[[pr:<projectId>/<number>]]');
-    expect(prompt).toContain('Use a short plain header');
   });
 
   describe('retried task creation', () => {
@@ -4059,16 +4081,12 @@ describe('ManagerEngine', () => {
       expect(summary?.costUsd).toBe(0);
     });
 
-    it('clears an optional key with null, and keeps lastRunAt across a jobs edit', async () => {
+    it('clears an optional key with null', async () => {
       const engine = makeEngine();
       const created = await engine.create({ instructions: '', projects: 'all', model: 'opus' });
       if ('error' in created) throw created;
-      const { id } = created;
-      store.update(id, (manager) => ({ ...manager, jobs: [{ id: 'j', name: 'n', prompt: 'p', everyMinutes: 5, enabled: true, lastRunAt: 'then' }] }));
-      await engine.update(id, { model: null, jobs: [{ id: 'j', name: 'renamed', prompt: 'p', everyMinutes: 5, enabled: true }] });
-      const manager = store.get(id);
-      expect(manager?.model).toBeUndefined();
-      expect(manager?.jobs[0]).toMatchObject({ name: 'renamed', lastRunAt: 'then' });
+      await engine.update(created.id, { model: null });
+      expect(store.get(created.id)?.model).toBeUndefined();
     });
 
     it('refuses an unknown runner and an unusable account', async () => {
@@ -4215,7 +4233,8 @@ describe('ManagerEngine', () => {
       await engine.update(id, { cronMinutes: 60 });
       expect(rec.tracked).toEqual([]);
       await engine.update(id, { projects: ['alpha'], jobs: [{ name: 'Digest', prompt: SECRET, everyMinutes: 60, enabled: true }] });
-      expect(rec.tracked.map((entry) => entry.label)).toEqual(['projects', 'jobs']);
+      // Jobs are gone: an edit to them is not written, so it is no settings change.
+      expect(rec.tracked.map((entry) => entry.label)).toEqual(['projects']);
     });
 
     it('buckets a deleted manager by age', async () => {
@@ -4508,7 +4527,9 @@ describe('ManagerEngine', () => {
         expect(liveTerminalOwner(store.dir(id))).toBeUndefined();
         expect(runnerFor).not.toHaveBeenCalled();
         expect(backend.specs).toHaveLength(0);
-        expect(store.messages(id).find((message) => message.kind === 'user')).toMatchObject({ terminalDelivery: { status: 'queued', generation: owner.generation } });
+        // Held for the next session's recap, not queued for the closed terminal.
+        expect(store.messages(id).find((message) => message.kind === 'user')).toMatchObject({ terminalDelivery: { status: 'queued' } });
+        expect(store.messages(id).find((message) => message.kind === 'user')).not.toHaveProperty('terminalDelivery.generation');
       }, 15_000);
     });
 
@@ -4861,7 +4882,7 @@ describe('ManagerEngine', () => {
       let now = T0;
       const engine = makeEngine({ now: () => now, github: readyPrGithub });
       const id = await create(engine, 15);
-      await engine.update(id, { jobs: [{ name: 'Digest', prompt: 'x', everyMinutes: 60, enabled: true }, { name: 'Sweep', prompt: 'y', everyMinutes: 30, enabled: true }] });
+      store.update(id, (manager) => ({ ...manager, jobs: [{ id: 'd', name: 'Digest', prompt: 'x', everyMinutes: 60, enabled: true }, { id: 's', name: 'Sweep', prompt: 'y', everyMinutes: 30, enabled: true }] }));
       store.updateState(id, (state) => ({ ...state, lastCheckAt: '2026-01-01T00:00:00.000Z' }));
       await engine.update(id, { active: false });
       now += 10 * 60 * 60_000;
@@ -4892,7 +4913,7 @@ describe('ManagerEngine', () => {
       let now = T0;
       const engine = makeEngine({ now: () => now });
       const id = await create(engine, 15);
-      await engine.update(id, { jobs: [{ name: 'Digest', prompt: 'Summarize', everyMinutes: 60, enabled: true }] });
+      store.update(id, (manager) => ({ ...manager, jobs: [{ id: 'd', name: 'Digest', prompt: 'Summarize', everyMinutes: 60, enabled: true }] }));
       await engine.update(id, { active: false });
       now += 5 * 60 * 60_000;
       expect(engine.reportAutomationRun({
@@ -4994,25 +5015,37 @@ describe('ManagerEngine', () => {
     });
   });
 
-  describe('agent chain (spec 2026-11-25-manager-agent-chain)', () => {
-
-    const withBackup = async (engine: ManagerEngine, extra: Parameters<ManagerEngine['update']>[1] = {}) => {
-      const id = await create(engine, 0);
-      const updated = await engine.update(id, { backups: [{ runner: 'codex', model: 'gpt-5.5', effort: 'medium' }], ...extra });
-      if ('error' in updated) throw new Error(updated.error);
-      return id;
-    };
-
-    it('an emptied chain is stored as none, and a duplicate row is refused', async () => {
+  describe('create with effort max (found by Task 8)', () => {
+    // TODO(pre-existing since b75b727d): a manager's effort is low|medium|high (`managerEffortSchema`). The route refuses
+    // `max` with 400, but `engine.create` called directly stores it, and the store then drops the row it cannot parse.
+    it.skip('stores the manager it answers for', async () => {
       const engine = makeEngine();
-      const id = await withBackup(engine);
-      expect(store.get(id)?.backups).toEqual([{ runner: 'codex', model: 'gpt-5.5', effort: 'medium' }]);
-      const duplicate = await engine.update(id, { backups: [{ runner: 'codex' }, { runner: 'codex' }] });
-      expect(duplicate).toMatchObject({ status: 400 });
-      const sameAsFirst = await engine.update(id, { backups: [{ runner: 'claude' }] });
-      expect(sameAsFirst).toMatchObject({ status: 400 });
-      await engine.update(id, { backups: [] });
+      const created = await engine.create({ instructions: '', projects: 'all', runner: 'claude', model: 'opus', effort: 'max' as never, cronMinutes: 0 });
+      if ('error' in created) throw created;
+      expect(created.effort).toBe('max');
+      expect(store.get(created.id)).toMatchObject({ effort: 'max' });
+    });
+  });
+
+  describe('removed settings (spec 2026-12-08-terminal-only-managers)', () => {
+    it('backups, failback, the shell allow-list and jobs are no longer written; stored values still parse', async () => {
+      const engine = makeEngine();
+      const created = await engine.create({ instructions: '', projects: 'all', cronMinutes: 0, runner: 'claude', backups: [{ runner: 'codex' }], failback: 'manual' });
+      if ('error' in created) throw created;
+      const { id } = created;
       expect(store.get(id)).not.toHaveProperty('backups');
+      expect(store.get(id)).not.toHaveProperty('failback');
+      const job = { id: 'j', name: 'Digest', prompt: 'p', everyMinutes: 5, enabled: true, lastRunAt: 'then' };
+      store.update(id, (manager) => ({ ...manager, backups: [{ runner: 'codex' }], failback: 'manual', bashAllow: ['gh run view'], jobs: [job] }));
+      store.updateState(id, (state) => ({ ...state, bashDenials: [{ command: 'rm -rf /', reason: 'refused', at: 'then', count: 1 }] }));
+      const updated = await engine.update(id, { backups: [], failback: 'available', bashAllow: ['gh pr view'], clearBashDenials: true,
+        jobs: [{ name: 'Other', prompt: 'x', everyMinutes: 60, enabled: true }], cronMinutes: 30 });
+      expect(updated).toMatchObject({ id, cronMinutes: 30 });
+      expect(store.get(id)).toMatchObject({ backups: [{ runner: 'codex' }], failback: 'manual', bashAllow: ['gh run view'], jobs: [job] });
+      expect(store.state(id).bashDenials).toHaveLength(1);
+      // A saved backup no longer stands in the way of Restart on that agent.
+      const managerSession = { close: vi.fn(async () => 'closed' as const), start: vi.fn(async () => ({ opened: true as const })) };
+      expect(await makeEngine({ managerSession }).restartOn(id, 'codex')).toMatchObject({ runner: 'codex', opened: true });
     });
   });
 

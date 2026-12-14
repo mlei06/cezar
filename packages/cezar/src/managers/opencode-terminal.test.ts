@@ -41,39 +41,6 @@ describe('managed OpenCode terminal', () => {
     await expect(readFile(join(state, 'cezar-manager-session.ts'))).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
-  it('reopens only a pending input belonging to the saved project, account and session', async () => {
-    const home = await mkdtemp(join(tmpdir(), 'cez-open-recovery-'));
-    dirs.push(home);
-    vi.stubEnv('CEZ_HOME', home);
-    try {
-      const store = new ManagerStore();
-      const now = new Date().toISOString();
-      store.mutate(() => [{ id: 'sales', name: 'Sales', instructions: '', avatar: 0, projects: ['sales'], agentProfile: 'team',
-        autonomous: true, runner: 'opencode', cronMinutes: 0, jobs: [], createdAt: now, updatedAt: now }]);
-      const manager = store.get('sales')!;
-      const dir = join(store.dir('sales'), 'terminal');
-      await mkdir(dir, { recursive: true });
-      const saved = { generation: randomUUID(), sessionId: 'ses_sales', root: home, projectId: 'sales', profile: 'team' };
-      await writeFile(join(dir, 'opencode-managed.json'), JSON.stringify(saved));
-      const screens = new OpenCodeScreens(store);
-      const message = { id: 'order', seq: 0, at: now, kind: 'user' as const, text: 'Order' };
-      expect(screens.pendingSession(manager)).toBeUndefined();
-      store.persistMessage('sales', { ...message, terminalDelivery: { status: 'queued', generation: saved.generation, threadId: 'ses_elsewhere' } });
-      expect(screens.pendingSession(manager)).toBeUndefined();
-      const delivery = { generation: saved.generation, threadId: saved.sessionId };
-      store.persistMessage('sales', { ...message, terminalDelivery: { status: 'submitting', ...delivery } });
-      expect(screens.pendingSession(manager)).toEqual(saved);
-      expect(screens.pendingSession({ ...manager, agentProfile: 'other' })).toBeUndefined();
-      expect(screens.pendingSession({ ...manager, projects: ['other'] })).toBeUndefined();
-      store.persistMessage('sales', { ...message, terminalDelivery: { status: 'uncertain', ...delivery } });
-      expect(screens.pendingSession(manager)).toBeUndefined();
-      store.persistMessage('sales', { ...message, terminalDelivery: { status: 'delivered', ...delivery } });
-      expect(screens.pendingSession(manager)).toBeUndefined();
-    } finally {
-      vi.unstubAllEnvs();
-    }
-  });
-
   it('sync names each completed input as an ended turn with its last reply', async () => {
     const home = await mkdtemp(join(tmpdir(), 'cez-open-turns-'));
     dirs.push(home);

@@ -97,16 +97,6 @@ export class OpenCodeScreens {
     }
   }
 
-  pendingSession(manager: Manager) {
-    const { store } = this;
-    const saved = this.registered(manager, store.dir(manager.id));
-    if (!saved || !('root' in saved)) return;
-    const wake = store.state(manager.id).terminalWake;
-    if (wake && (wake.threadId === saved.sessionId || saved.retired?.some(old => old.id === wake.threadId)) && wake.status !== 'uncertain' && terminalWakeEnabled(manager, wake)) return saved;
-    return store.messages(manager.id).some(m => m.kind === 'user' && m.terminalDelivery && (m.terminalDelivery.threadId === saved.sessionId || saved.retired?.some(old => old.id === m.terminalDelivery?.threadId))
-      && m.terminalDelivery.status !== 'delivered' && m.terminalDelivery.status !== 'uncertain') ? saved : undefined;
-  }
-
   async dispose() {
     await Promise.all([...this.screens.values()].map(screen => screen.close()));
   }

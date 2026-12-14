@@ -131,6 +131,15 @@ describe('cezar projects CLI', () => {
       expect((await loadWorkspaceConfig()).projects).toEqual([]);
     });
 
+    it("refuses the Workspace manager's folder with a clear message, here and in registerProject", async () => {
+      const workspace = join(home, 'workspace');
+      mkdirSync(workspace, { recursive: true });
+      expect(await run('add', workspace)).toBe(1);
+      expect(io.err.join('\n')).toContain("is the Workspace manager's folder, not a project");
+      await expect(registerProject(workspace)).rejects.toThrow("is the Workspace manager's folder, not a project");
+      expect((await loadWorkspaceConfig()).projects).toEqual([]);
+    });
+
     it('refuses a task worktree and $HOME, exactly like boot registration', async () => {
       const worktree = makeDir('host', '.ai', 'cezar', 'worktrees', 'abc12345');
       expect(await run('add', worktree)).toBe(1);

@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -370,12 +370,6 @@ describe('the workspace terminal routes', () => {
       expect(commands).toHaveLength(0);
       const previous = new ManagerStore();
       previous.updateState(manager.id, state => ({ ...state, sessionId: 'previous-chat', sessionKey: 'codex|' }));
-      const handoff = await engine.claimNativeChat(manager.id);
-      if ('error' in handoff) throw Error(handoff.error);
-      try {
-        expect(await (await connect()).json()).toMatchObject({ kind: 'waiting' });
-        expect(commands).toHaveLength(0);
-      } finally { handoff.release(); }
       let startDaemon!: (path: string) => void;
       const socket = new Promise<string>(resolve => { startDaemon = resolve; });
       vi.mocked(codexDaemon.codexDaemonSocket).mockReturnValueOnce(socket);
@@ -468,8 +462,32 @@ describe('the workspace terminal routes', () => {
       expect(await response.json()).toMatchObject({ kind: 'terminal', created: true });
       expect(commands).toHaveLength(1);
       expect(commands[0]?.args.slice(-2)).toEqual(['resume', previousThread]);
-      expect(records.messages(manager.id).at(-1)).toMatchObject({ text: 'Finish the approved work', terminalDelivery: { status: 'queued' } });
+      // Held for the session's recap, not queued for the closed one.
+      const held = records.messages(manager.id).at(-1);
+      expect(held).toMatchObject({ text: 'Finish the approved work', terminalDelivery: { status: 'queued' } });
+      expect(held?.kind === 'user' && held.terminalDelivery?.generation).toBeFalsy();
+      expect(records.state(manager.id).held?.map(item => item.text)).toContain('Finish the approved work');
     } finally { ptys[0]?.exit(); await engine.shutdown(); vi.unstubAllEnvs(); }
+  });
+
+  it('the Workspace shell of an opted-out Workspace manager installs no folder hooks', async () => {
+    vi.stubEnv('CEZ_HOME', join(repoRoot, 'home'));
+    vi.stubEnv('CEZ_WORKSPACE_DIR', join(repoRoot, 'workspace'));
+    let engine!: ManagerEngine;
+    try {
+      makeApp({ onManagerEngine: (created) => { engine = created; } });
+      const id = (await engine.ensureWorkspaceManager())!;
+      await engine.shutdown();
+      rmSync(join(repoRoot, 'workspace', '.claude'), { recursive: true, force: true });
+      rmSync(join(repoRoot, 'workspace', '.codex'), { recursive: true, force: true });
+      vi.stubEnv('CEZ_WORKSPACE_MANAGER', '0');
+      const app = makeApp({ onManagerEngine: (created) => { engine = created; } });
+      const opened = await apiRequest(app, `/api/v1/workspace/managers/${id}/shell`, { method: 'POST', body: JSON.stringify({}), headers: { 'content-type': 'application/json' } });
+      expect(opened.status).toBe(201);
+      expect(spawned[0]?.cwd).toBe(join(repoRoot, 'workspace'));
+      expect(existsSync(join(repoRoot, 'workspace', '.claude', 'settings.local.json'))).toBe(false);
+      expect(existsSync(join(repoRoot, 'workspace', '.codex', 'hooks.json'))).toBe(false);
+    } finally { ptys[0]?.exit(); await engine?.shutdown(); vi.unstubAllEnvs(); }
   });
 
   it('shell route opens in the home; refused for project managers', async () => {
@@ -510,38 +528,33 @@ describe('the workspace terminal routes', () => {
     } finally { ptys[0]?.exit(); await engine?.shutdown(); vi.unstubAllEnvs(); }
   });
 
-  it('opens the saved manager chat in its own terminal and releases it on native exit', async () => {
+  it('Stop refuses: a manager session is stopped in its terminal', async () => {
     vi.stubEnv('CEZ_HOME', join(repoRoot, 'home'));
+    let engine!: ManagerEngine;
     try {
-      let engine!: ManagerEngine;
       const app = makeApp({ onManagerEngine: (created) => { engine = created; } });
       const manager = await engine.create({ instructions: 'Lead', projects: 'all', autonomous: true, cronMinutes: 0 });
       if ('error' in manager) throw manager;
-      const managers = new ManagerStore();
-      managers.updateState(manager.id, (state) => ({ ...state, sessionId: 'chat-fixture', sessionKey: 'codex|' }));
+      const stopped = await apiRequest(app, `/api/v1/workspace/managers/${manager.id}/stop`, { method: 'POST' });
+      expect(stopped.status).toBe(409);
+      expect(await stopped.json()).toEqual({ error: 'Stop it in its terminal.' });
+      expect((await apiRequest(app, '/api/v1/workspace/managers/missing/stop', { method: 'POST' })).status).toBe(404);
+    } finally { await engine?.shutdown(); vi.unstubAllEnvs(); }
+  });
+
+  it('the old open-the-saved-chat route is gone (404); nothing resumes a headless session', async () => {
+    vi.stubEnv('CEZ_HOME', join(repoRoot, 'home'));
+    let engine!: ManagerEngine;
+    try {
+      const app = makeApp({ onManagerEngine: (created) => { engine = created; } });
+      const manager = await engine.create({ instructions: 'Lead', projects: 'all', autonomous: true, cronMinutes: 0 });
+      if ('error' in manager) throw manager;
+      new ManagerStore().updateState(manager.id, (state) => ({ ...state, sessionId: 'chat-fixture', sessionKey: 'claude|' }));
       const path = `/api/v1/workspace/managers/${manager.id}/native-terminal`;
-      const opened = await apiRequest(app, path, { method: 'POST' });
-      expect(opened.status).toBe(201);
-      const { id } = await opened.json() as { id: string };
-      expect(commands[0]?.args).toEqual(['resume', 'chat-fixture']);
-      expect(spawned[0]?.cwd).toBe(managers.workdir(manager.id));
-      expect(spawned[0]?.env.CEZ_MANAGER_ID).toBe(manager.id);
-      expect(engine.hasNativeChat(manager.id)).toBe(true);
-      expect((await apiRequest(app, path, { method: 'POST' })).status).toBe(409);
-      ptys[0]?.emit('native chat output');
-      expect(await (await apiRequest(app, `${path}/${id}/output`)).json()).toMatchObject({ data: 'native chat output' });
-      expect((await apiRequest(app, `/api/v1/workspace/operator/terminal/${id}/output`)).status).toBe(404);
-      ptys[0]?.exit();
-      expect(engine.hasNativeChat(manager.id)).toBe(false);
-      const full = await apiRequest(app, `${path}?fullAccess=1`, { method: 'POST' });
-      expect(full.status).toBe(201);
-      expect(await full.json()).toMatchObject({ label: 'Manager · codex · Full access' });
-      expect(commands[1]?.args).toEqual(['--sandbox', 'danger-full-access', '--ask-for-approval', 'never', 'resume', 'chat-fixture']);
-      ptys[1]?.exit();
-      await engine.shutdown();
-    } finally {
-      vi.unstubAllEnvs();
-    }
+      expect((await apiRequest(app, path, { method: 'POST' })).status).toBe(404);
+      expect((await apiRequest(app, `${path}?fullAccess=1`, { method: 'POST' })).status).toBe(404);
+      expect(commands).toHaveLength(0);
+    } finally { await engine?.shutdown(); vi.unstubAllEnvs(); }
   });
 
   describe.runIf(process.platform === 'linux')('a plain claude in the home', () => {
@@ -635,6 +648,19 @@ describe('the workspace terminal routes', () => {
       const summary = await engine.summary(manager.id);
       expect(summary?.session).toBeUndefined();
       expect(summary?.waiting).toBe(1);
+    });
+
+    it('settings change while an adopted claude holds the manager; they apply to the next session', async () => {
+      const { app, engine } = await cockpit();
+      const manager = await created(engine);
+      const holder = live();
+      const session = randomUUID();
+      foreground([holder.pid!, session]);
+      expect((await start(session, holder.pid!)).context).toContain('You are "Manager"');
+      const patched = await apiRequest(app, '/api/v1/workspace/managers/' + manager.id, { method: 'PATCH',
+        headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'haiku', cronMinutes: 30 }) });
+      expect(patched.status).toBe(200);
+      expect(new ManagerStore().get(manager.id)).toMatchObject({ model: 'haiku', cronMinutes: 30 });
     });
 
     it('the sweep reaps an adopted claude whose process died: lease freed, session ended, a stale busy record is not a turn', async () => {
@@ -760,6 +786,33 @@ describe('the workspace terminal routes', () => {
       expect(new ManagerStore().state(manager.id).held ?? []).toEqual([]);
       await after.stop();
     });
+
+    it('an idle session waiting through a cockpit restart re-adopts once the cockpit is back, with no owner input', async () => {
+      const before = await cockpit();
+      const manager = await created(before.engine);
+      const claude = live();
+      const session = randomUUID();
+      foreground([claude.pid!, session]);
+      expect((await start(session, claude.pid!)).context).toContain('You are "Manager"');
+      vi.spyOn(process, 'stdin', 'get').mockReturnValue(Readable.from([Buffer.from(JSON.stringify({ session_id: session, cwd: repoRoot }))]) as typeof process.stdin);
+      const quiet = vi.spyOn(console, 'error').mockImplementation(() => {});
+      try {
+        const waiting = runClaudeHook(['wait'], { pid: () => claude.pid! });
+        await new Promise(resolve => setTimeout(resolve, 300));
+        // The cockpit goes away entirely: its port answers nothing.
+        await before.stop();
+        const server = servers.at(-1)!;
+        await new Promise(resolve => { server.close(resolve); (server as { closeAllConnections?: () => void }).closeAllConnections?.(); });
+        await new Promise(resolve => setTimeout(resolve, 1_500));
+        const after = await cockpit();
+        try {
+          await vi.waitFor(() => expect(after.engine.sessionLocation(manager.id)).toEqual({ where: 'external', pid: claude.pid }),
+            { timeout: 12_000, interval: 200 });
+          after.engine.holdForSession(manager.id, { kind: 'attention', text: 'A PR needs review', ledger: 'attention:pr' });
+          expect(await waiting).toBe(2);
+        } finally { await after.stop(); }
+      } finally { quiet.mockRestore(); }
+    }, 25_000);
 
     const adoptRoute = (app: Awaited<ReturnType<typeof cockpit>>['app'], id: string, session: string, pid: number) =>
       apiRequest(app, `/api/v1/workspace/managers/${id}/claude-bridge`, { method: 'POST', headers: { 'content-type': 'application/json' },
@@ -1257,6 +1310,28 @@ describe('the workspace terminal routes', () => {
       expect(new ManagerStore().state(manager.id).held?.map(item => item.id)).not.toContain(first!.id);
       expect((await route(after.app, { action: 'recap', session: codex.thread, generation: adopted.generation })).status).toBe(409);
       await after.stop();
+    });
+
+    it('once the Codex session exits, a sent message is held and arrives in the next session\'s recap', async () => {
+      const { engine } = await cockpit();
+      const manager = await created(engine);
+      const codex = tui();
+      expect((await start(codex.thread, [codex.pid])).context).toContain('You are "Manager"');
+      // While it is open, a message is queued for it.
+      expect(engine.send(manager.id, 'First codeword: kiwi')).toBe(true);
+      const records = new ManagerStore();
+      expect(records.messages(manager.id).at(-1)).toMatchObject({ terminalDelivery: { status: 'queued', generation: expect.any(String) } });
+      const child = children.find(row => row.pid === codex.pid)!;
+      child.kill('SIGKILL');
+      await once(child, 'exit');
+      daemon.threads.delete(codex.thread);
+      expect(engine.send(manager.id, 'Codeword: papaya')).toBe(true);
+      expect(records.messages(manager.id).at(-1)?.kind === 'user' && records.messages(manager.id).at(-1)).toMatchObject({ terminalDelivery: { status: 'queued' } });
+      const last = records.messages(manager.id).at(-1);
+      expect(last?.kind === 'user' ? last.terminalDelivery?.generation : 'none').toBeUndefined();
+      expect((await engine.summary(manager.id))?.waiting).toBe(1);
+      const next = tui();
+      expect((await start(next.thread, [next.pid])).context).toContain('Codeword: papaya');
     });
 
     it('a Start launch goes through the same adopt and gets the recap', async () => {

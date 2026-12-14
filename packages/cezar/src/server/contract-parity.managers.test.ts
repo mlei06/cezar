@@ -70,7 +70,7 @@ describe('src/contract/managers.ts matches the managers routes exactly', () => {
     Assert<Mutual<Ok, InferResponseType<One['$delete'], 200>>>,
     Assert<Mutual<z.infer<typeof managerMessagesResponseSchema>, InferResponseType<One['messages']['$get'], 200>>>,
     Assert<Mutual<z.infer<typeof managerSendResponseSchema>, InferResponseType<One['messages']['$post'], 200>>>,
-    Assert<Mutual<Ok, InferResponseType<One['stop']['$post'], 200>>>,
+    // `stop` answers no 200 any more: it refuses (409), a session is stopped in its terminal.
     Assert<Mutual<Ok, InferResponseType<One['check']['$post'], 200>>>,
     Assert<Mutual<Ok, InferResponseType<One['read']['$post'], 200>>>,
     Assert<Mutual<z.infer<typeof managerConnectorsResponseSchema>, InferResponseType<One['connectors']['$get'], 200>>>,

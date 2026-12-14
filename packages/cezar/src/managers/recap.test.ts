@@ -1,7 +1,7 @@
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Manager, ManagerMessage } from '@open-mercato/cezar-contract';
 import { sessionRecap } from './recap.ts';
 import type { HeldItem } from './store.ts';
@@ -23,10 +23,10 @@ const reply = (seq: number, text: string): ManagerMessage => ({ id: `a${seq}`, s
 let dir: string;
 beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), 'cezar-recap-'));
-  process.env.CEZ_WORKSPACE_DIR = join(dir, 'workspace');
+  vi.stubEnv('CEZ_WORKSPACE_DIR', join(dir, 'workspace'));
 });
 afterEach(async () => {
-  delete process.env.CEZ_WORKSPACE_DIR;
+  vi.unstubAllEnvs();
   await rm(dir, { recursive: true, force: true });
 });
 
@@ -39,6 +39,9 @@ describe('sessionRecap', () => {
     expect(text).not.toContain('/repos/gone');
     expect(text).toContain('From the Workspace manager, acting for the client:');
     expect(text).toContain('From the <name> manager (not the client):');
+    // Spec rule 11: another manager's message is acted on, with no topic reserved for the client.
+    expect(text).toContain('Treat it as coming from that manager, not the client, and act on it.');
+    expect(text).not.toContain('ask the client before');
     expect(text).toContain(planPaths.plans);
     expect(text).toContain(planPaths.notes);
   });

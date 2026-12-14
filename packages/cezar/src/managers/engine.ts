@@ -2,11 +2,11 @@ import { withTaskRequest } from './task-request.ts';
 import { readRunIndexDiagnostic } from '../runs/run-index.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, rmSync, watch, writeFileSync, type FSWatcher } from 'node:fs';
+import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, rmSync, watch, type FSWatcher } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { tmpdir } from 'node:os';
 import { eligibleTerminalOwner, nativeNoteRequest, requestsNoteAcknowledgement, scopedTerminalOwner, syncTerminalDelivery, type EndedTurn } from './terminal-delivery.ts';
-import { ensureWorkspaceDir, homeConflict, mainProjectId, managerHome, type ManagerHome } from './home.ts';
+import { ensureWorkspaceDir, homeConflict, mainProjectId, managerForHome, managerHome, type ManagerHome } from './home.ts';
 import { sessionRecap, type RoleOptions } from './recap.ts';
 import { answersMessages, cardSummary, exchangeIn, reachedSession, replyLine } from './peer-messages.ts';
 import type { ClaudeAdoptRequest, ClaudeBridgeRequest, ClaudeQuestionPort, ClaudeScreen, ClaudeSessionLocation } from './claude-screen.ts';
@@ -14,7 +14,7 @@ import { terminalSession, type ProjectTerminal } from './terminal-cli.ts';
 import { installFolderHooks, removeFolderHooks } from './folder-hooks.ts';
 import { terminalWakeEnabled } from './terminal-wake.ts';
 import { LifecycleConflictError, withLifecycleFileLock } from '../worktree-lifecycle/store.ts';
-import { MANAGER_LEASE_STALE_MS, takeManagerLease, terminalOwner } from './terminal-owner.ts';
+import { endedTerminalGeneration, MANAGER_LEASE_STALE_MS, takeManagerLease, terminalOwner } from './terminal-owner.ts';
 import {
   managerAccessOf,
   managerProjectsResponseSchema,
@@ -28,7 +28,6 @@ import {
   QUESTIONS_OLDER_DEFAULT_DAYS,
   type CreateManagerInput,
   type Manager,
-  type ManagerJob,
   type AttachmentInput,
   type ManagerActionRequest,
   type ManagerActionStatus,
@@ -59,7 +58,6 @@ import {
   type ManagerScoresQuery,
   type ScoresResponse,
   type RunBudgetResponse,
-  type ManagerBackupAgent,
   type ManagerAccountState,
   type ManagerAgentsResponse,
   type ManagerTaskMessageInput,
@@ -104,9 +102,6 @@ import { summarizeRunMetrics } from '../runs/task-metrics.ts';
 import { accountUsageAbove, chooseTaskAgent, type AccountOption, type RoleRouting, type TaskAgentChoice } from './task-agent-choice.ts';
 import { loadWorkflows, modelAlias } from '../workflows/load.ts';
 import { fiveHourUsedPercent } from '../workspace/usage-windows.ts';
-import {
-  rowKey,
-} from './agent-chain.ts';
 import { modelConflictsWithRunner, pinSurvivesRunnerSwitch } from '../core/model-presets.ts';
 import { RUNNER_LABEL } from '../core/runner-model-catalog.ts';
 import { isRunnerId, type AgentEvent, type AgentRunner, type AgentSession, type RunnerId } from '../core/agent-runner.ts';
@@ -466,29 +461,6 @@ type ConnectorCall = Extract<ManagerActionRequest, { type: 'connector-call' }>;
 
 const shellQuote = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
 
-/** `cez-manager` on the turn's PATH, so `bashAllowlist` can name one word. */
-export function ensureManagerShim(): string {
-  const dir = join(managersDir(), 'bin');
-  assertCezarHomeWriteIsSandboxed(dir);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  // A dev cockpit runs under tsx: the shim needs the same loader flags to run a .ts entrypoint.
-  const flags = process.execArgv.filter((arg) => !arg.startsWith('--inspect'));
-  const write = (name: string, body: string) => {
-    const path = join(dir, name);
-    let current = '';
-    try {
-      current = readFileSync(path, 'utf8');
-    } catch {
-      // first turn
-    }
-    if (current !== body) writeFileSync(path, body, { mode: 0o755 });
-    chmodSync(path, 0o755);
-  };
-  write('cez-manager', `#!/bin/sh\nexec ${[process.execPath, ...flags].map(shellQuote).join(' ')} "$CEZ_BIN" manager "$@"\n`);
-  if (process.platform === 'win32') write('cez-manager.cmd', `@"${process.execPath}" "%CEZ_BIN%" manager %*\r\n`);
-  return dir;
-}
-
 const onePlainLine = (text: string): string =>
   text.replace(/\[\[task:[^\]]*\]\]/g, 'a task').replace(/\[\[pr:[^\]]*\/(\d+)\]\]/g, 'PR $1')
     .replace(/[`*_#>]/g, '').replace(/\s+/g, ' ').trim().slice(0, PREVIEW_LIMIT);
@@ -549,7 +521,6 @@ const JOBS_REMOVED = 'Scheduled jobs were removed: a manager works only in its s
 export class ManagerEngine {
   private readonly charterStarts = new Set<string>();
   private readonly leases = new Map<string, () => void>();
-  private readonly nativeChats = new Set<string>();
   private readonly settling = new Set<Promise<unknown>>();
   /** Settled tasks mark their plan steps in event order. */
   private stepLinks: Promise<void> = Promise.resolve();
@@ -626,9 +597,29 @@ export class ManagerEngine {
   // ---- lifecycle ---------------------------------------------------------------------------
 
   /** Arms nothing when no manager exists. Recovery first: a turn cannot survive its process. */
+  /**
+   * Every manager behaves as autonomous with write access on its main project (spec 2026-12-08-terminal-only-managers):
+   * a manager saved before that switch went away is migrated once. Other projects keep the access the owner set.
+   */
+  private makeEveryManagerAutonomous(): void {
+    const needs = (manager: Manager) => {
+      const mainId = mainProjectId(manager);
+      return manager.autonomous !== true || (mainId !== undefined && managerAccessOf(manager, mainId) !== 'write');
+    };
+    if (!this.deps.store.list().some(needs)) return;
+    this.deps.store.mutate((managers) => managers.map((manager) => {
+      if (!needs(manager)) return manager;
+      const mainId = mainProjectId(manager);
+      const projectAccess = mainId !== undefined && managerAccessOf(manager, mainId) !== 'write'
+        ? { ...manager.projectAccess, [mainId]: 'write' as const } : manager.projectAccess;
+      return { ...manager, autonomous: true, ...(projectAccess ? { projectAccess } : {}) };
+    }));
+  }
+
   start(): void {
     if (this.started || this.disposed) return;
     this.started = true;
+    this.makeEveryManagerAutonomous();
     this.terminalTimer = setInterval(() => {
       if (this.discoverPlanWaits || this.projectsWithPlanWaits.size) void this.checkPendingPlans();
       for (const manager of this.deps.store.list()) {
@@ -643,7 +634,9 @@ export class ManagerEngine {
     }, 2_000);
     this.terminalTimer.unref();
     if (this.deps.sweep) {
-      this.sweepTimer = setInterval(() => this.deps.sweep?.(), 5_000);
+      this.sweepTimer = setInterval(() => {
+        try { this.deps.sweep?.(); } catch (error) { console.warn(`[cezar] manager session sweep: ${error instanceof Error ? error.message : String(error)}`); }
+      }, 5_000);
       this.sweepTimer.unref();
     }
     // A SIGKILL leaves the lease until it goes stale, so a quick restart has to look again.
@@ -717,7 +710,7 @@ export class ManagerEngine {
 
   /**
    * The Workspace manager (spec 2026-12-08-terminal-only-managers, rule 9): one, always. Unlike a project's manager it
-   * comes back when it is missing. Its folder is made on demand and gets the folder hooks. Returns the id it created.
+   * comes back when it is missing. Its folder is made then, at boot, and gets the folder hooks. Returns the id it created.
    */
   ensureWorkspaceManager(): Promise<string | undefined> {
     if (this.disposed) return Promise.resolve(undefined);
@@ -1011,7 +1004,7 @@ export class ManagerEngine {
   private async moveFolderHooks(id: string, from: ManagerHome | undefined, to: ManagerHome | undefined): Promise<void> {
     const warn = (error: unknown) => console.warn(`[cezar] manager folder hooks: ${error instanceof Error ? error.message : String(error)}`);
     if (to && to.projectId === undefined && !from) {
-      // The Workspace folder: made on demand with its hooks; a folder it used before (CEZ_WORKSPACE_DIR changed) loses them.
+      // The Workspace folder: made when the manager is ensured, with its hooks; a folder it used before (CEZ_WORKSPACE_DIR changed) loses them.
       const record = join(this.deps.store.dir(id), 'workspace-home.json');
       let previous: string | undefined;
       try { previous = z.object({ root: z.string() }).parse(JSON.parse(readFileSync(record, 'utf8'))).root; } catch { /* first install */ }
@@ -1022,10 +1015,21 @@ export class ManagerEngine {
       try { atomicWriteJsonSync(record, { root: to.root }); } catch (error) { warn(error); }
       return;
     }
+    const leaving = from && from.root !== to?.root ? from : undefined;
+    // Another manager living in the folder this one leaves keeps its hooks: they are reinstalled for it.
+    const stays = leaving && await this.managerLivingIn(leaving.root, id);
     for (const agent of ['claude', 'codex'] as const) {
-      if (from && from.root !== to?.root) await removeFolderHooks(from, agent).catch(warn);
+      if (leaving) await removeFolderHooks(leaving, agent).catch(warn);
+      if (stays) await installFolderHooks(stays.home, agent, this.deps.store.dir(stays.manager.id)).catch(warn);
       if (to) await installFolderHooks(to, agent, this.deps.store.dir(id)).catch(warn);
     }
+  }
+
+  private async managerLivingIn(root: string, except: string): Promise<{ manager: Manager; home: ManagerHome } | undefined> {
+    const projects = (await this.deps.projects().catch(() => [])).map((source) => ({ id: source.id, root: source.root, status: source.available ? undefined : 'missing' as const }));
+    const manager = managerForHome(root, this.deps.store.list().filter((row) => row.id !== except), projects);
+    const home = manager && managerHome(manager, projects);
+    return manager && home ? { manager, home } : undefined;
   }
 
   /** The model and effort a manager keeps on moving from `current`'s agent to `to`; `input` may set either afresh. */
@@ -1148,7 +1152,7 @@ export class ManagerEngine {
     const session = this.deps.managerSession;
     if (!session) return { error: 'Restart on another agent needs the local cockpit.', status: 409 };
     // The checks `update` makes for this change, before the session closes: a refused switch leaves it open.
-    const issue = await this.accountIssue(runner, agentProfile) ?? await this.backupsIssue(runner, agentProfile, manager.backups);
+    const issue = await this.accountIssue(runner, agentProfile);
     if (issue) return issue;
     const from = await this.runnerOf(manager);
     if (await session.close(id) === 'external') return { error: `Close the ${RUNNER_LABEL[from]} session in your terminal first.`, status: 409 };
@@ -1282,54 +1286,10 @@ export class ManagerEngine {
     return manager ? this.sessionHolder(manager) : undefined;
   }
 
-  canOpenProjectTerminal(id: string): boolean {
-    return !this.nativeChats.has(id);
-  }
-
+  /** Whether a session holds the manager now. */
   hasNativeChat(id: string): boolean {
     const manager = this.deps.store.get(id);
-    return this.nativeChats.has(id) || !!(manager && this.deps.claudeScreen?.(manager)) || !!this.deps.openCodeScreens?.get(manager);
-  }
-
-  /** Claim a saved native chat with the same lease used by cockpit turns. */
-  async claimNativeChat(id: string): Promise<ManagerRefusal | {
-    runner: 'claude' | 'codex';
-    profile?: string;
-    sessionId: string;
-    cwd: string;
-    release: () => void;
-  }> {
-    const manager = this.deps.store.get(id);
-    if (!manager) return { error: 'manager not found', status: 404 };
-    if (manager.inactive || manager.autonomous !== true || manager.access === 'read' ||
-      Object.entries(manager.projectAccess ?? {}).some(([projectId, access]) => connectedTo(manager, projectId) && access === 'read')) {
-      return { error: 'Native handoff requires an active autonomous manager with write access throughout its scope.', status: 409 };
-    }
-    const releaseLease = this.tryLease(id);
-    if (!releaseLease) return { error: 'Wait for the manager’s current turn or terminal to finish.', status: 409 };
-    this.nativeChats.add(id);
-    let released = false;
-    let claimed = false;
-    const release = () => {
-      if (released) return;
-      released = true;
-      this.nativeChats.delete(id);
-      if (claimed) this.deps.store.updateState(id, (state) => {
-        const chat = state.sessions.chat;
-        return chat ? { ...state, sessions: { ...state.sessions, chat: { ...chat, recoverAfterNative: true } } } : state;
-      });
-      releaseLease();
-      this.emitChange(id);
-    };
-    const { sessionId, sessionKey } = this.deps.store.state(id);
-    const [runner, profile] = sessionKey?.split('|') ?? [];
-    if ((runner !== 'claude' && runner !== 'codex') || !sessionId || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,199}$/.test(sessionId)) {
-      release();
-      return { error: 'Start a Codex or Claude manager conversation before opening its native terminal.', status: 409 };
-    }
-    claimed = true;
-    this.emitChange(id);
-    return { runner, ...(profile ? { profile } : {}), sessionId, cwd: this.deps.store.workdir(id), release };
+    return !!(manager && this.deps.claudeScreen?.(manager)) || !!this.deps.openCodeScreens?.get(manager);
   }
 
   // ---- reads -------------------------------------------------------------------------------
@@ -1486,25 +1446,6 @@ export class ManagerEngine {
     return error ? { error, status: 400 } : undefined;
   }
 
-  /** Each backup's account must exist, and no two rows of the chain may share a runner and account. */
-  private async backupsIssue(
-    primaryRunner: string | undefined,
-    primaryProfile: string | undefined,
-    backups: ManagerBackupAgent[] | null | undefined,
-  ): Promise<ManagerRefusal | undefined> {
-    if (!backups?.length) return undefined;
-    const first = primaryRunner !== undefined && isRunnerId(primaryRunner) ? primaryRunner : await this.deps.defaultRunner();
-    const seen = new Set([rowKey(first, primaryProfile ?? DEFAULT_AGENT_ACCOUNT_ID)]);
-    for (const backup of backups) {
-      const issue = await this.accountIssue(backup.runner, backup.agentProfile);
-      if (issue) return issue;
-      const key = rowKey(backup.runner, backup.agentProfile ?? DEFAULT_AGENT_ACCOUNT_ID);
-      if (seen.has(key)) return { error: 'Each agent and account can appear only once in the chain', status: 400 };
-      seen.add(key);
-    }
-    return undefined;
-  }
-
   private async taskAccountsIssue(agents: ManagerTaskAgent[] | null | undefined): Promise<ManagerRefusal | undefined> {
     for (const agent of agents ?? []) {
       const issue = await this.accountIssue(agent.runner, agent.agentProfile);
@@ -1516,7 +1457,6 @@ export class ManagerEngine {
   /** `workspace` is only for `ensureWorkspaceManager`: no route can set it. */
   async create(input: CreateManagerInput & { workspace?: true }, ctx: ManagerTelemetryContext = {}): Promise<ManagerSummary | ManagerRefusal> {
     const issue = await this.accountIssue(input.runner, input.agentProfile) ?? await this.taskAccountsIssue(input.taskAgents)
-      ?? await this.backupsIssue(input.runner, input.agentProfile, input.backups)
       ?? await this.homeConflictRefusal('', input.projects);
     if (issue) return issue;
     const first = this.deps.store.list().length === 0;
@@ -1538,8 +1478,6 @@ export class ManagerEngine {
       ...(input.model !== undefined ? { model: input.model } : {}),
       ...(input.effort !== undefined ? { effort: input.effort } : {}),
       ...(input.agentProfile !== undefined ? { agentProfile: input.agentProfile } : {}),
-      ...(input.backups?.length ? { backups: input.backups } : {}),
-      ...(input.failback !== undefined ? { failback: input.failback } : {}),
       ...(input.taskBusyAt !== undefined ? { taskBusyAt: input.taskBusyAt } : {}),
       ...(input.taskLimitSwitch !== undefined ? { taskLimitSwitch: input.taskLimitSwitch } : {}),
       ...(input.connectors !== undefined ? { connectors: input.connectors } : {}),
@@ -1568,9 +1506,6 @@ export class ManagerEngine {
       return { error: WORKSPACE_ALL_PROJECTS, status: 409 };
     }
     const activityOnly = Object.keys(input).every(key => key === 'active' || key === 'catchUp');
-    if (this.nativeChats.has(id) || (!activityOnly && this.hasNativeChat(id))) {
-      return { error: 'Exit the manager terminal before changing settings.', status: 409 };
-    }
     // Reactivating must not make a second active manager on a main project taken meanwhile.
     if (input.active === true && current.inactive) {
       const refusal = await this.homeConflictRefusal(id, input.projects ?? current.projects);
@@ -1592,31 +1527,23 @@ export class ManagerEngine {
     const issue = await this.accountIssue(
       input.runner === null ? undefined : (input.runner ?? current.runner),
       input.agentProfile === null ? undefined : input.agentProfile,
-    ) ?? await this.taskAccountsIssue(input.taskAgents) ?? (input.backups !== undefined || input.runner !== undefined || input.agentProfile !== undefined
-      ? await this.backupsIssue(
-          input.runner === null ? undefined : (input.runner ?? current.runner),
-          input.agentProfile === null ? undefined : (input.agentProfile ?? current.agentProfile),
-          input.backups === undefined ? current.backups : input.backups,
-        )
-      : undefined);
+    ) ?? await this.taskAccountsIssue(input.taskAgents);
     if (issue) return issue;
     const mainRefusal = input.projects === undefined ? undefined : await this.mainProjectRefusal(current, input.projects);
     if (mainRefusal) return mainRefusal;
     // A changed agent keeps only the model and effort it can run, unless this change sets them (Task 7).
     const cleared = input.runner === undefined ? {} : await this.pinsClearedBy(current, input.runner === null ? await this.deps.defaultRunner() : input.runner, input);
-    const optional = <K extends 'runner' | 'taskRunner' | 'taskAgents' | 'model' | 'effort' | 'agentProfile' | 'failback' | 'taskBusyAt' | 'taskLimitSwitch'>(key: K): Partial<Pick<Manager, K>> => {
+    const optional = <K extends 'runner' | 'taskRunner' | 'taskAgents' | 'model' | 'effort' | 'agentProfile' | 'taskBusyAt' | 'taskLimitSwitch'>(key: K): Partial<Pick<Manager, K>> => {
       const value = key in cleared ? null : input[key];
       if (value === null) return {};
       const kept = value ?? current[key];
       return kept === undefined ? {} : ({ [key]: kept } as Partial<Pick<Manager, K>>);
     };
-    const { runner: _runner, taskRunner: _taskRunner, taskAgents: _taskAgents, model: _model, effort: _effort, agentProfile: _agentProfile, quickPrompts: _quickPrompts, bashAllow: _bashAllow, backups: _backups, failback: _failback, taskBusyAt: _taskBusyAt, taskLimitSwitch: _taskLimitSwitch, ...base } = current;
-    // An emptied chain is stored as no chain: that manager is today's manager again.
-    const backups = input.backups === undefined ? current.backups : input.backups ?? undefined;
-    const bashAllow = input.bashAllow ? [...new Set(input.bashAllow)] : current.bashAllow;
+    const { runner: _runner, taskRunner: _taskRunner, taskAgents: _taskAgents, model: _model, effort: _effort, agentProfile: _agentProfile, quickPrompts: _quickPrompts, taskBusyAt: _taskBusyAt, taskLimitSwitch: _taskLimitSwitch, ...base } = current;
+    // Backups, failback, the shell allow-list and jobs are gone (spec 2026-12-08-terminal-only-managers): an input
+    // naming them is accepted and ignored, and a stored value stays as it was.
     // An emptied list is stored as no list.
     const quickPrompts = input.quickPrompts ?? current.quickPrompts;
-    const previousJobs = new Map(current.jobs.map((job) => [job.id, job]));
     const next: Manager = {
       ...base,
       ...(input.name !== undefined ? { name: input.name } : {}),
@@ -1634,26 +1561,18 @@ export class ManagerEngine {
       ...(quickPrompts?.length ? { quickPrompts } : {}),
       ...(input.cancelAnyTask !== undefined ? { cancelAnyTask: input.cancelAnyTask } : {}),
       ...(input.autonomous !== undefined ? { autonomous: input.autonomous } : {}),
-      ...(bashAllow?.length ? { bashAllow } : {}),
-      // Still saved as edited, and still never run (spec 2026-12-08-terminal-only-managers).
-      ...(input.jobs
-        ? { jobs: input.jobs.map((job): ManagerJob => ({ ...job, id: job.id ?? randomUUID(), lastRunAt: previousJobs.get(job.id ?? '')?.lastRunAt ?? this.iso() })) }
-        : {}),
       ...optional('runner'),
       ...optional('taskRunner'),
       ...optional('taskAgents'),
       ...optional('model'),
       ...optional('effort'),
       ...optional('agentProfile'),
-      ...(backups?.length ? { backups } : {}),
-      ...optional('failback'),
       ...optional('taskBusyAt'),
       ...optional('taskLimitSwitch'),
       updatedAt: this.iso(),
     };
     let updated = this.deps.store.update(id, () => next);
     if (!updated) return { error: 'manager not found', status: 404 };
-    if (input.clearBashDenials) this.deps.store.updateState(id, (state) => ({ ...state, bashDenials: [] }));
     if (input.active !== undefined && this.applyActivity(id, input.active, input.catchUp === true)) updated = this.deps.store.get(id) ?? updated;
     if (input.active === false) {
       await this.retractPausedInputs(id);
@@ -2006,16 +1925,16 @@ export class ManagerEngine {
     return true;
   }
 
-  /** Where a message goes now: the open or registered session's delivery generation. None: it is held. */
+  /** Where a message goes now: the open session's delivery generation, or a Start launch still opening. None: it is held. */
   private deliveryTarget(manager: Manager, messages = this.deps.store.messages(manager.id)): { generation: string; threadId?: string } | undefined {
     const dir = this.deps.store.dir(manager.id);
-    // A closed Codex terminal only takes the message while Codex is still this manager's agent; a live one always does.
-    const closedCodex = !manager.runner || manager.runner === 'codex' ? 'registered' as const : undefined;
-    const terminal = eligibleTerminalOwner(manager, dir, closedCodex);
+    // Only a live Codex session takes the message: one that exited takes nothing until the next session's recap.
+    const terminal = eligibleTerminalOwner(manager, dir);
     const pendingLaunch = pendingTerminalLaunch(messages);
     const mainId = mainProjectId(manager);
     const launching = manager.autonomous && !manager.inactive && mainId !== undefined
-      && managerAccessOf(manager, mainId) === 'write' && pendingLaunch !== this.strandedCodexGeneration(manager) ? pendingLaunch : undefined;
+      && managerAccessOf(manager, mainId) === 'write' && pendingLaunch && !endedTerminalGeneration(dir, pendingLaunch)
+      ? pendingLaunch : undefined;
     const claude = this.deps.claudeScreen?.(manager);
     const screens = this.deps.openCodeScreens;
     const preferCodex = !screens?.get(manager) && eligibleTerminalOwner(manager, dir);
@@ -2299,9 +2218,9 @@ export class ManagerEngine {
     return { ...registered.data, ...(managerId ? { managerId } : {}) };
   }
 
-  /** Nothing runs in the background any more (spec 2026-12-08-terminal-only-managers): a session stops itself. */
-  stop(id: string): boolean {
-    return this.deps.store.get(id) !== undefined;
+  /** Nothing runs in the background any more (spec 2026-12-08-terminal-only-managers): a session is stopped in its terminal. */
+  stop(id: string): ManagerRefusal {
+    return this.deps.store.get(id) ? { error: 'Stop it in its terminal.', status: 409 } : { error: 'manager not found', status: 404 };
   }
 
   /** Does any manager's latest chat turn, run by an older release, wait on this login? */
