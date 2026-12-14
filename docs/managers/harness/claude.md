@@ -37,7 +37,7 @@ Whichever agent starts becomes the manager's agent: a plain `claude` in the home
 
 **Start** opens a plain `claude` in the home, in a cockpit-owned pty. It uses the same folder file and adds only `--add-dir <root>` for each of the manager's other projects, plus `--model` and `--effort`. **Continue last conversation** adds `--resume <session>`. A plain launch reaches the other projects by path, because the role lists each project with its path. Skills come through the role's skill index and `cez manager guide <name>`, not `--plugin-dir`.
 
-**Start** launches only Claude Code 2.1.333, 2.1.336 or 2.1.337 automatically (`ClaudeScreen.supportsAutomaticLaunch`). Any other version gets **Open experimental Claude project terminal**. A plain launch does not go through that check.
+**Start** launches only Claude Code 2.1.333, 2.1.336, 2.1.337 or 2.1.346 automatically (`ClaudeScreen.supportsAutomaticLaunch`). Any other version gets **Open experimental Claude project terminal**. A plain launch does not go through that check.
 
 ### Identity
 
@@ -115,6 +115,6 @@ Either surface can answer, and the other closes: the card closes when the termin
 - The cockpit card lives in cockpit memory. After a cockpit restart the old screen is gone, the bridge's poll gets 409 and stops, and only the terminal can answer.
 - While a question is open, the `wait` hook offers no inbox ticket, so a worker report or cockpit message reaches the session after the answer.
 - Claude's `kind: "text"` and `kind: "number"` questions become cards with no options, answered with free text. A cockpit answer to a number question reaches Claude as text.
-- Cezar's automatic launch accepts Claude Code 2.1.333, 2.1.336 and 2.1.337. On 2026-12-06 a launched 2.1.337 manager passed spec cases 1 to 9 (results in `docs/superpowers/plans/2026-12-03-terminal-first-managers.md`). Automatic compaction and a paired-phone answer were not exercised.
+- Cezar's automatic launch accepts Claude Code 2.1.333, 2.1.336, 2.1.337 and 2.1.346. On 2026-12-06 a launched 2.1.337 manager passed spec cases 1 to 9 (results in `docs/superpowers/plans/2026-12-03-terminal-first-managers.md`). Automatic compaction and a paired-phone answer were not exercised.
 - The turn-end check reads the last paragraph with a word list. Live turns ended on `Reply "offline" or "online"…`, `When you've decided, reply…` and `as soon as you say…`, which the first list missed. A phrasing it still misses lets that turn end without a push back.
-- Folder hooks on Claude Code 2.1.346 (2026-12-13, plain launches, sandboxed cockpit): adoption, the recap with waiting items, the holder copy for a second session, the worker-finished wake and a manager-to-manager reply all worked. **Start** still treats 2.1.346 as unverified and offers the experimental terminal, so `cez manager start` on a Claude manager fails there. Notes: `.superpowers/sdd/2026-12-08-terminal-only-managers/live-checks.md`.
+- Folder hooks on Claude Code 2.1.346 (2026-12-13, plain launches, sandboxed cockpit): adoption, the recap with waiting items, the holder copy for a second session, the worker-finished wake and a manager-to-manager reply all worked. A live **Start** on 2.1.346 (2026-12-13) opened the session in the cockpit terminal, which adopted and answered a cockpit message, so 2.1.346 joined the verified list. Notes: `.superpowers/sdd/2026-12-08-terminal-only-managers/live-checks.md`.

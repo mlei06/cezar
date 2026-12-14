@@ -104,7 +104,7 @@ This design targets exactly one setup. Cases outside it are not designed for. Th
   - a Workspace manager can approve merges and enables;
   - the managers entry is rewritten. Manager model calls now happen only inside a session the owner or a manager started. The cadence check makes no model call.
   - The 2026-11-25 manager agent chain entry and the 2026-11-16 `cez-manager` sandbox exclusion entry are retired with the background turns they describe.
-- The supported Claude Code versions (2.1.333, 2.1.336, 2.1.337) and the Codex rules in `docs/managers/harness/*.md` still apply.
+- The supported Claude Code versions (2.1.333, 2.1.336, 2.1.337, 2.1.346) and the Codex rules in `docs/managers/harness/*.md` still apply.
 - HTTP invariants: zod first, chained routes, middleware validation, `/api/v1`. Every removed or added route is recorded in `BACKWARD_COMPATIBILITY.md` §2.
 - `~/cezar/workspace` is created at boot, when Cezar ensures the Workspace manager. It is not a git repository, and registering it as a project is refused.
 
