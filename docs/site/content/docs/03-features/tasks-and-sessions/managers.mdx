@@ -146,7 +146,7 @@ Only the Workspace manager can:
 
 - decide any manager's approval cards, of every type, connector calls included, with `cez manager decide <manager> --action <id> approve|reject`. It decides its own cards the same way. The card then reads `Approved by Workspace` or `Rejected by Workspace`;
 - create a project with `cez manager projects create <name> [--github <owner>]`. A GitHub repository it creates is private, and the new project gets its own manager;
-- start another manager's session with `cez manager start <manager|--project id>`. A project with no manager gets one first. A session already open is left alone.
+- start another manager's session with `cez manager start <manager|--project id>`. A project with no manager gets one first (not for scratch folders, such as one under `/tmp`). A session already open is left alone.
 
 ## Messages between managers
 

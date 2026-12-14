@@ -93,7 +93,7 @@ This design targets exactly one setup. Cases outside it are not designed for. Th
 
 - Never write into `~/.claude` or `~/.codex`. Never edit `~/.claude/settings.json`.
 - Never start a manager session without the owner, a manager command, or the owner's click.
-- No message loops between managers.
+- A routed reply never starts anything by itself.
 - A hook must never turn a worker's session, or the owner's second session, into the manager.
 
 ## Constraints
@@ -106,7 +106,7 @@ This design targets exactly one setup. Cases outside it are not designed for. Th
   - The 2026-11-25 manager agent chain entry and the 2026-11-16 `cez-manager` sandbox exclusion entry are retired with the background turns they describe.
 - The supported Claude Code versions (2.1.333, 2.1.336, 2.1.337) and the Codex rules in `docs/managers/harness/*.md` still apply.
 - HTTP invariants: zod first, chained routes, middleware validation, `/api/v1`. Every removed or added route is recorded in `BACKWARD_COMPATIBILITY.md` §2.
-- `~/cezar/workspace` is created on demand, is not a git repository, and is never registered as a project.
+- `~/cezar/workspace` is created at boot, when Cezar ensures the Workspace manager. It is not a git repository, and registering it as a project is refused.
 
 ## Approaches considered
 
