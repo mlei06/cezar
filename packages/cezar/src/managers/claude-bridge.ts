@@ -64,9 +64,13 @@ class Link {
       const res = this.token === undefined ? undefined : await fetch(this.url, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(ms),
         headers: { 'content-type': 'application/json', 'x-cezar-claude-screen': this.token }, body: JSON.stringify({ ...body, generation: this.generation }) })
         .catch((error: unknown) => { throw new CockpitUnreachable(error instanceof Error ? error.message : String(error)); });
-      if (res?.ok) return reply.parse(await res.json());
+      if (res?.ok) {
+        // The re-adopted generation answers: a later restart may re-adopt again.
+        this.readopted = false;
+        return reply.parse(await res.json());
+      }
       if (res && res.status !== 410) return undefined;
-      // The cockpit restarted, or its screen closed: re-adopt this session once, without a new recap (spec rule 5b).
+      // The cockpit restarted, or its screen closed: re-adopt this session once per answer, without a new recap (spec rule 5b).
       if (!this.readopt || this.readopted) throw new Error('The Claude screen has closed.');
       this.readopted = true;
       const generation = await this.readopt();

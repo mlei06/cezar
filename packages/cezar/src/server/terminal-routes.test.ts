@@ -814,6 +814,38 @@ describe('the workspace terminal routes', () => {
       } finally { quiet.mockRestore(); }
     }, 25_000);
 
+    it('an idle session waiting through two cockpit restarts re-adopts after each one', async () => {
+      const first = await cockpit();
+      const manager = await created(first.engine);
+      const claude = live();
+      const session = randomUUID();
+      foreground([claude.pid!, session]);
+      expect((await start(session, claude.pid!)).context).toContain('You are "Manager"');
+      vi.spyOn(process, 'stdin', 'get').mockReturnValue(Readable.from([Buffer.from(JSON.stringify({ session_id: session, cwd: repoRoot }))]) as typeof process.stdin);
+      const quiet = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const goAway = async (gone: Awaited<ReturnType<typeof cockpit>>) => {
+        await gone.stop();
+        const server = servers.at(-1)!;
+        await new Promise(resolve => { server.close(resolve); (server as { closeAllConnections?: () => void }).closeAllConnections?.(); });
+      };
+      try {
+        const waiting = runClaudeHook(['wait'], { pid: () => claude.pid! });
+        await new Promise(resolve => setTimeout(resolve, 300));
+        await goAway(first);
+        const second = await cockpit();
+        await vi.waitFor(() => expect(second.engine.sessionLocation(manager.id)).toEqual({ where: 'external', pid: claude.pid }),
+          { timeout: 12_000, interval: 200 });
+        await goAway(second);
+        const third = await cockpit();
+        try {
+          await vi.waitFor(() => expect(third.engine.sessionLocation(manager.id)).toEqual({ where: 'external', pid: claude.pid }),
+            { timeout: 15_000, interval: 200 });
+          third.engine.holdForSession(manager.id, { kind: 'attention', text: 'A PR needs review', ledger: 'attention:pr' });
+          expect(await waiting).toBe(2);
+        } finally { await third.stop(); }
+      } finally { quiet.mockRestore(); }
+    }, 40_000);
+
     const adoptRoute = (app: Awaited<ReturnType<typeof cockpit>>['app'], id: string, session: string, pid: number) =>
       apiRequest(app, `/api/v1/workspace/managers/${id}/claude-bridge`, { method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ action: 'adopt', session, pid, cwd: repoRoot, source: 'startup' }) });

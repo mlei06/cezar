@@ -172,6 +172,9 @@ describe('ActionCard', () => {
     expect(sheet.getByText('Nightly')).toBeTruthy()
     expect(sheet.getByText('Every 60 min')).toBeTruthy()
     expect(document.querySelector('[data-slot="manager-action-full"]')?.textContent).toBe(job.prompt)
+    // Jobs are gone: the sheet must not promise one runs.
+    expect(sheet.getByText('Scheduled jobs no longer run; approving this does nothing.')).toBeTruthy()
+    expect(sheet.queryByText(/runs unattended/)).toBeNull()
   })
 
   it('restates a connector call: connector, tool, one argument per line on the card, the full JSON in the sheet', async () => {

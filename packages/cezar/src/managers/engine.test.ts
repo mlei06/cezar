@@ -479,7 +479,9 @@ describe('ManagerEngine', () => {
         { id: 'home', provider: 'codex', label: 'Home', configDir: join(home, 'codex-home'), addedAt: '' },
       ] }));
       const screen = claudeScreen([{ key: 'row-1', text: LIMIT }, { key: 'row-2', text: LIMIT }]);
-      const engine = makeEngine({ claudeScreen: (() => screen) as never, installedRunners: async () => ['claude', 'codex'] });
+      // A fixed noon in New York: "resets 8pm" is then hours away, whatever the wall clock says.
+      const noon = Date.parse('2026-12-13T12:00:00-05:00');
+      const engine = makeEngine({ claudeScreen: (() => screen) as never, installedRunners: async () => ['claude', 'codex'], now: () => noon });
       const id = await claudeManager(engine);
       await stop(engine, id);
       await vi.waitFor(() => expect(cards(id)).toHaveLength(1));

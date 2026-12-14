@@ -52,7 +52,7 @@ const SHEET_COPY: Record<string, { title: string; confirm: string; effect: strin
   'add-project': { title: 'Add this project?', confirm: 'Add project', effect: 'This registers the project, grants this manager write access, and starts a charter task if needed.' },
   'attach-project': { title: 'Attach this project?', confirm: 'Attach project', effect: 'This adds the project to this manager’s scope with the access shown.' },
   'detach-project': { title: 'Detach this project?', confirm: 'Detach project', effect: 'This removes the project from this manager’s scope.' },
-  'add-job': { title: 'Add this job?', confirm: 'Add job', effect: 'It runs unattended on this interval until you remove it.' },
+  'add-job': { title: 'Add this job?', confirm: 'Add job', effect: 'Scheduled jobs no longer run; approving this does nothing.' },
   'connector-call': { title: 'Make this call?', confirm: 'Make call', effect: 'cezar makes exactly this call with these arguments, and nothing else.' },
 }
 
