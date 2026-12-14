@@ -1,6 +1,9 @@
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
-import { showsFolderTrustPrompt, watchFolderTrust } from './folder-trust.js';
+import { showsFolderTrustPrompt, trustClaudeFolder, trustCodexFolder, watchFolderTrust } from './folder-trust.js';
 
 describe('showsFolderTrustPrompt', () => {
   it("sees Claude's prompt through colours and cursor moves", () => {
@@ -55,5 +58,53 @@ describe('watchFolderTrust', () => {
     fake.exit();
     expect(calls).toBe(0);
     expect(fake.listeners.size).toBe(0);
+  });
+});
+
+describe('trustClaudeFolder', () => {
+  const dir = () => mkdtempSync(join(tmpdir(), 'cez-trust-'));
+
+  it('marks the folder trusted and keeps everything else', () => {
+    const file = join(dir(), '.claude.json');
+    writeFileSync(file, JSON.stringify({ oauthAccount: { email: 'x' }, projects: { '/a': { allowedTools: ['Bash'] }, '/other': { hasTrustDialogAccepted: false } } }));
+    expect(trustClaudeFolder(file, '/a')).toBe(true);
+    const state = JSON.parse(readFileSync(file, 'utf8'));
+    expect(state.oauthAccount).toEqual({ email: 'x' });
+    expect(state.projects['/a']).toEqual({ allowedTools: ['Bash'], hasTrustDialogAccepted: true });
+    expect(state.projects['/other']).toEqual({ hasTrustDialogAccepted: false });
+    expect(trustClaudeFolder(file, '/a')).toBe(false);
+  });
+
+  it('adds the projects map when there is none, and skips a missing file', () => {
+    const base = dir();
+    const file = join(base, '.claude.json');
+    writeFileSync(file, '{}');
+    expect(trustClaudeFolder(file, '/new')).toBe(true);
+    expect(JSON.parse(readFileSync(file, 'utf8')).projects).toEqual({ '/new': { hasTrustDialogAccepted: true } });
+    expect(trustClaudeFolder(join(base, 'missing.json'), '/new')).toBe(false);
+  });
+});
+
+describe('trustCodexFolder', () => {
+  it('appends a trusted table and keeps the file text', () => {
+    const home = mkdtempSync(join(tmpdir(), 'cez-codex-'));
+    writeFileSync(join(home, 'config.toml'), '# mine\nmodel = "gpt-5"');
+    expect(trustCodexFolder(home, '/home/u/my.project')).toBe(true);
+    expect(readFileSync(join(home, 'config.toml'), 'utf8')).toBe('# mine\nmodel = "gpt-5"\n\n[projects."/home/u/my.project"]\ntrust_level = "trusted"\n');
+    expect(trustCodexFolder(home, '/home/u/my.project')).toBe(false);
+  });
+
+  it("leaves a folder the owner already set, even as untrusted", () => {
+    const home = mkdtempSync(join(tmpdir(), 'cez-codex-'));
+    const text = '[projects."/p"]\ntrust_level = "untrusted"\n';
+    writeFileSync(join(home, 'config.toml'), text);
+    expect(trustCodexFolder(home, '/p')).toBe(false);
+    expect(readFileSync(join(home, 'config.toml'), 'utf8')).toBe(text);
+  });
+
+  it('creates the file in an existing Codex home', () => {
+    const home = mkdtempSync(join(tmpdir(), 'cez-codex-'));
+    expect(trustCodexFolder(home, '/p')).toBe(true);
+    expect(readFileSync(join(home, 'config.toml'), 'utf8')).toBe('[projects."/p"]\ntrust_level = "trusted"\n');
   });
 });

@@ -4494,7 +4494,10 @@ describe('ManagerEngine', () => {
         expect(runnerFor).not.toHaveBeenCalled();
         expect(backend.specs).toHaveLength(0);
         const held = store.state(id).held ?? [];
-        expect(held.filter((item) => item.kind === 'message').map((item) => item.messageId).sort()).toEqual(['cut', 'parked', expect.any(String)].sort());
+        // The third is the new chat's random id: match it without sorting, which a UUID would reorder.
+        const heldMessages = held.filter((item) => item.kind === 'message').map((item) => item.messageId);
+        expect(heldMessages).toHaveLength(3);
+        expect(heldMessages).toEqual(expect.arrayContaining(['cut', 'parked']));
         expect(held.some((item) => item.kind === 'followup')).toBe(true);
         expect(held.some((item) => item.kind === 'attention')).toBe(true);
         expect(store.state(id).resume).toBeUndefined();

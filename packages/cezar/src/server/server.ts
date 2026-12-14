@@ -260,7 +260,7 @@ import { DashboardReader } from '../workspace/dashboard.ts';
 import { dashboardRoutes } from './dashboard.ts';
 import { planUsageRoutes } from './plan-usage.ts';
 import { managerAccountLimit } from '../managers/account-limit.ts';
-import { FOLDER_TRUST_NOTICE, watchFolderTrust } from '../managers/folder-trust.ts';
+import { FOLDER_TRUST_NOTICE, trustClaudeFolder, trustCodexFolder, watchFolderTrust } from '../managers/folder-trust.ts';
 
 /** Authenticates the manager engine's in-process calls that assign or switch a task's agent. */
 const MANAGER_AGENT_HEADER = 'x-cezar-manager-agent';
@@ -509,7 +509,7 @@ import { fetchRepo, pullRepo, pushRepo, repoSyncStatus, syncRepo, type SyncActio
 import type { RepoSync } from '@open-mercato/cezar-contract';
 import { assessedWithoutChanges, reviewGateEnabled } from '../runs/review-gate.ts';
 import { readUiState, uiStatePath } from '../ui-state.ts';
-import { agentHomePaths, cezarHomeDir, expandTilde, isAbsolutePath } from '../paths.ts';
+import { agentHomePaths, cezarHomeDir, claudeStateFilePath, expandTilde, isAbsolutePath } from '../paths.ts';
 import { renameWithRetry } from '../fs-rename.ts';
 import { narrowForRelay, inRelayScope, outsideRelayScope, relayDeviceId } from '../relay/scope.ts';
 import { PairingStartError, RelayAccountActionError, RelayAddressError, RelayService, pushBlocked } from '../relay/service.ts';
@@ -10734,6 +10734,10 @@ export function createAppParts(deps: ServerDeps) {
       if (!origin) throw new Error('Cannot locate this local cockpit for the Claude inbox.');
       // The launch gets its hooks from the home's folder file, like a plain one.
       await installFolderHooks(project.home, 'claude', managerStore.dir(id));
+      // Cezar set up this home and its hooks: Claude's folder-trust prompt would only block the session (the notice below stays for a refused write).
+      const claudeEnv = { ...process.env, ...profile.env };
+      const claudeAccount = agentHomePaths(claudeEnv).claude;
+      try { trustClaudeFolder(claudeStateFilePath(claudeAccount, claudeEnv), root); } catch { /* The prompt shows, and the notice explains it. */ }
       let pty: string | undefined;
       const { screen, program, env } = await ClaudeScreen.open(project, profile.env, origin,
         () => pty ? terminalSessions.livePid(pty) : undefined, () => { if (pty) terminalSessions.kill(pty); },
@@ -10778,6 +10782,7 @@ export function createAppParts(deps: ServerDeps) {
     let pty: string | undefined;
     let lost = false;
     const env = { ...process.env, ...profile.env };
+    try { trustCodexFolder(agentHomePaths(env).codex, root); } catch { /* The prompt shows, and the notice explains it. */ }
     const owner = await openCodexManager(project, shell?.runner === 'codex' ? shell.args : [], prior, env, () => {
       lost = true;
       if (pty) terminalSessions.kill(pty);
