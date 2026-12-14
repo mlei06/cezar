@@ -17,7 +17,6 @@ import { CardNote, FormRow, SettingsCard, useSavedFlash } from './form-row'
 const COPY: Record<(typeof MANAGER_CONFIRM_TYPES)[number], { label: string; description: string }> = {
   'merge-pr': { label: 'Merges', description: 'Show the project, pull request, method and head commit first.' },
   'enable-automation': { label: 'Automations', description: 'Show the name, revision and definition first.' },
-  'add-job': { label: 'Jobs', description: 'Show the name, interval and full prompt first.' },
   'connector-call': { label: 'Connector calls', description: 'Show the connector, tool and full arguments first.' },
 }
 const SWITCHES = MANAGER_CONFIRM_TYPES.map((type) => ({ type, ...COPY[type] }))

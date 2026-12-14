@@ -147,6 +147,8 @@ describe('ManagerSettings', () => {
     await screen.findByRole('button', { name: 'Attention check cadence' })
     expect(screen.queryByRole('switch', { name: 'Act without asking' })).toBeNull()
     expect(screen.queryByRole('button', { name: /^Jobs/ })).toBeNull()
+    // The shell allow-list was for background turns; a terminal session asks in its own terminal.
+    expect(screen.queryByRole('button', { name: /^Shell access/ })).toBeNull()
   })
 
   it('offers the main project once two are listed and shows the server\'s refusal inline', async () => {

@@ -296,8 +296,10 @@ describe('actionConfirms', () => {
   })
 
   it('skips the step only for the type switched off', () => {
-    const setting = { 'add-job': false }
-    expect(actionConfirms(setting, 'add-job')).toBe(false)
+    const setting = { 'connector-call': false }
+    expect(actionConfirms(setting, 'connector-call')).toBe(false)
+    // Jobs are gone: a stored answer for them no longer skips anything.
+    expect(actionConfirms({ 'add-job': false }, 'add-job')).toBe(true)
     expect(actionConfirms(setting, 'merge-pr')).toBe(true)
     expect(actionConfirms(setting, 'enable-automation')).toBe(true)
   })

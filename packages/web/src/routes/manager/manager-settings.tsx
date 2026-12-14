@@ -1,4 +1,4 @@
-import { BellIcon, BotIcon, BrainIcon, MessageSquareTextIcon, OctagonXIcon, PlugIcon, PlusIcon, RefreshCwIcon, ReplyIcon, SettingsIcon, TerminalIcon, Trash2Icon, UserRoundIcon } from 'lucide-react'
+import { BellIcon, BotIcon, BrainIcon, MessageSquareTextIcon, OctagonXIcon, PlugIcon, PlusIcon, RefreshCwIcon, ReplyIcon, SettingsIcon, Trash2Icon, UserRoundIcon } from 'lucide-react'
 import { useCallback, useImperativeHandle, useRef, useState, type ReactNode, type Ref } from 'react'
 
 import { checkManager, useDeleteManager, useUpdateManager } from '@/api/managers'
@@ -31,7 +31,6 @@ import { MascotPicker } from './mascot-picker'
 import { SheetContent } from './manager-approval'
 import { ConnectorsDialog } from './manager-connectors'
 import { MemoryDialog } from './manager-memory'
-import { ShellAccessDialog } from './manager-shell-access'
 import { MainProjectSelect, PICKER_TRIGGER, RefreshPicker, ProjectsPicker, type ManagerPatch } from './manager-pickers'
 import { ManagerAgentDialog } from './manager-agent-dialog'
 import { activityMenuLabel, useManagerActivityActions } from './manager-activity'
@@ -245,7 +244,7 @@ export interface ManagerSettingsHandle {
 export function ManagerSettings({ manager, onPatch, ref }: { manager: ManagerSummary; onPatch: (patch: ManagerPatch) => void; ref?: Ref<ManagerSettingsHandle> }) {
   const update = useUpdateManager(manager.id)
   const remove = useDeleteManager(manager.id)
-  const [dialog, setDialog] = useState<'agent' | 'rename' | 'connectors' | 'memory' | 'shell' | 'prompts' | 'delete' | null>(null)
+  const [dialog, setDialog] = useState<'agent' | 'rename' | 'connectors' | 'memory' | 'prompts' | 'delete' | null>(null)
   const [menuOpen, setMenuOpen] = useState(false)
   const connectorCount = Object.values(manager.connectors ?? {}).filter((grant) => grant.level !== 'off').length
   const trigger = useRef<HTMLButtonElement>(null)
@@ -259,7 +258,7 @@ export function ManagerSettings({ manager, onPatch, ref }: { manager: ManagerSum
     openAgent: () => { setFocusAccount(false); setMenuOpen(false); setDialog('agent') },
     openMenu: () => setMenuOpen(true),
   }), [])
-  const openDialog = (next: 'agent' | 'rename' | 'connectors' | 'memory' | 'shell' | 'prompts' | 'delete') => {
+  const openDialog = (next: 'agent' | 'rename' | 'connectors' | 'memory' | 'prompts' | 'delete') => {
     setFocusAccount(false)
     setMenuOpen(false)
     setDialog(next)
@@ -334,9 +333,6 @@ export function ManagerSettings({ manager, onPatch, ref }: { manager: ManagerSum
             Connectors{connectorCount > 0 ? ` (${connectorCount})` : ''}…
           </MenuRow>
           <MenuRow icon={<BrainIcon aria-hidden="true" />} onClick={() => openDialog('memory')}>Memory…</MenuRow>
-          <MenuRow icon={<TerminalIcon aria-hidden="true" />} onClick={() => openDialog('shell')}>
-            Shell access{manager.bashDenials?.length ? ` (${manager.bashDenials.length} refused)` : ''}…
-          </MenuRow>
           <MenuRow icon={<MessageSquareTextIcon aria-hidden="true" />} onClick={() => openDialog('prompts')}>
             Prompt buttons{manager.quickPrompts?.length ? ` (${manager.quickPrompts.length})` : ''}…
           </MenuRow>
@@ -365,9 +361,6 @@ export function ManagerSettings({ manager, onPatch, ref }: { manager: ManagerSum
         <ConnectorsDialog manager={manager} open onOpenChange={closeDialog} onCloseAutoFocus={returnFocus} onSave={(connectors) => update.mutateAsync({ connectors })} />
       ) : null}
       {dialog === 'memory' ? <MemoryDialog manager={manager} open onOpenChange={closeDialog} onCloseAutoFocus={returnFocus} /> : null}
-      {dialog === 'shell' ? (
-        <ShellAccessDialog manager={manager} open onOpenChange={closeDialog} onCloseAutoFocus={returnFocus} onUpdate={(patch) => update.mutateAsync(patch)} />
-      ) : null}
       {dialog === 'prompts' ? (
         <QuickPromptsDialog manager={manager} open onOpenChange={closeDialog} onCloseAutoFocus={returnFocus} onSave={(quickPrompts) => update.mutateAsync({ quickPrompts })} />
       ) : null}

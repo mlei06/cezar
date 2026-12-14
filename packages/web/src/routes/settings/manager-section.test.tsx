@@ -34,39 +34,41 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-const all = (overrides: ManagerConfirm) => ({ 'merge-pr': true, 'enable-automation': true, 'add-job': true, 'connector-call': true, ...overrides })
+const all = (overrides: ManagerConfirm) => ({ 'merge-pr': true, 'enable-automation': true, 'connector-call': true, ...overrides })
 
 describe('Settings → Manager', () => {
-  it('has all four on by default for a manager that never set them', () => {
+  it('has all three on by default for a manager that never set them, and no Jobs switch (jobs are gone)', () => {
     renderSection([{ id: 'm1', name: 'Notes' }])
-    for (const name of ['Merges', 'Automations', 'Jobs', 'Connector calls']) expect(box(name).getAttribute('aria-checked')).toBe('true')
+    for (const name of ['Merges', 'Automations', 'Connector calls']) expect(box(name).getAttribute('aria-checked')).toBe('true')
+    expect(screen.queryByRole('switch', { name: 'Jobs' })).toBeNull()
+    expect(screen.getAllByRole('switch')).toHaveLength(3)
   })
 
   it("inherits the old global answer for a type the manager never set", () => {
-    renderSection([{ id: 'm1', name: 'Notes', confirm: { 'merge-pr': true } }], { 'merge-pr': false, 'add-job': false })
+    renderSection([{ id: 'm1', name: 'Notes', confirm: { 'merge-pr': true } }], { 'merge-pr': false, 'connector-call': false })
     expect(box('Merges').getAttribute('aria-checked')).toBe('true')
-    expect(box('Jobs').getAttribute('aria-checked')).toBe('false')
+    expect(box('Connector calls').getAttribute('aria-checked')).toBe('false')
   })
 
   it('writes the whole map to that manager only', async () => {
-    renderSection([{ id: 'm1', name: 'Notes', confirm: { 'add-job': false } }, { id: 'm2', name: 'Release' }])
+    renderSection([{ id: 'm1', name: 'Notes', confirm: { 'connector-call': false } }, { id: 'm2', name: 'Release' }])
     fireEvent.click(box('Merges'))
     await waitFor(() => expect(patches).toHaveLength(1))
     expect(patches[0]!.url).toContain('/workspace/managers/m1')
-    expect(patches[0]!.body).toEqual({ confirm: all({ 'merge-pr': false, 'add-job': false }) })
+    expect(patches[0]!.body).toEqual({ confirm: all({ 'merge-pr': false, 'connector-call': false }) })
     expect(box('Merges').getAttribute('aria-checked')).toBe('false')
   })
 
   it('keeps the first of two switches tapped before a re-render', async () => {
     renderSection([{ id: 'm1', name: 'Notes' }])
     const merges = box('Merges')
-    const jobs = box('Jobs')
+    const jobs = box('Connector calls')
     act(() => {
       merges.click()
       jobs.click()
     })
     await waitFor(() => expect(patches).toHaveLength(2))
-    expect(patches[1]!.body).toEqual({ confirm: all({ 'merge-pr': false, 'add-job': false }) })
+    expect(patches[1]!.body).toEqual({ confirm: all({ 'merge-pr': false, 'connector-call': false }) })
   })
 
   it('says so when there is no manager yet', () => {

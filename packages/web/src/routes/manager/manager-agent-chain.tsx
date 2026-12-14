@@ -2,10 +2,8 @@ import { ArrowLeftRightIcon, BotIcon, ChevronLeftIcon, CircleAlertIcon, CircleCh
 import { useEffect, useId, useRef, useState, type FocusEvent, type PointerEvent } from 'react'
 
 import { useAgentProfiles, useRunnerModels } from '@/api/queries'
-import { useUpdateManager } from '@/api/managers'
 import { Button } from '@/components/ui/button'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
-import { toast } from '@/components/ui/toaster'
 import { effortLabel } from '@/lib/managers'
 import { PHONE_QUERY, useMediaQuery } from '@/lib/use-media-query'
 import { cn } from '@/lib/utils'
@@ -250,7 +248,6 @@ const REASON: Record<string, string> = {
 
 /** The quiet (i) by the Manager's name while a backup answers; the details live in its popover. */
 export function ActiveAgentInfo({ manager, onOpenSettings }: { manager: ManagerSummary; onOpenSettings: () => void }) {
-  const update = useUpdateManager(manager.id)
   const runner = useManagerRunner(manager.runner)
   const profiles = useAgentProfiles().data
   const active = manager.activeAgent
@@ -277,12 +274,8 @@ export function ActiveAgentInfo({ manager, onOpenSettings }: { manager: ManagerS
         <p>
           {primary} {REASON[active.reason] ?? 'is unavailable'}
           {active.primaryBackAt ? <> until <b>{clock(active.primaryBackAt)}</b></> : null}.
-          {manager.failback === 'manual' ? ' The Manager stays on the backup until you switch back.' : ' The Manager goes back to it then.'}
         </p>
         <div className="flex flex-wrap gap-2 pt-1">
-          <Button size="sm" variant="outline" className="pointer-coarse:h-11" disabled={update.isPending} onClick={() => update.mutate({ switchToPrimary: true }, { onError: (error) => toast(error.message, { tone: 'danger' }) })}>
-            Switch back now
-          </Button>
           <Button size="sm" variant="outline" className="pointer-coarse:h-11" onClick={onOpenSettings}>Agent settings</Button>
         </div>
       </PopoverContent>
@@ -303,8 +296,7 @@ export function ReplyAgentLabel({ message }: { message: Extract<ManagerMessage, 
 }
 
 /** A switch notice: why the chain moved and to whom. */
-export function AgentSwitchNotice({ message, managerId }: { message: Extract<ManagerMessage, { kind: 'notice' }>; managerId: string }) {
-  const update = useUpdateManager(managerId)
+export function AgentSwitchNotice({ message }: { message: Extract<ManagerMessage, { kind: 'notice' }> }) {
   const change = message.agentSwitch!
   const back = change.reason === 'back' || change.reason === 'manual'
   const Icon = back ? CircleCheckIcon : change.reason === 'auth' ? CircleAlertIcon : ArrowLeftRightIcon
@@ -324,11 +316,6 @@ export function AgentSwitchNotice({ message, managerId }: { message: Extract<Man
             </>
           )}
         </p>
-        {!back ? (
-          <Button size="sm" variant="outline" className="pointer-coarse:h-11" disabled={update.isPending} onClick={() => update.mutate({ switchToPrimary: true }, { onError: (error) => toast(error.message, { tone: 'danger' }) })}>
-            Switch back now
-          </Button>
-        ) : null}
       </div>
     </div>
   )

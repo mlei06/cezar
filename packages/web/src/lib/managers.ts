@@ -427,8 +427,8 @@ export function actionTitle(action: ManagerActionRequest): string {
 }
 
 /** The types Settings → Manager can switch off. Anything else, including a type from a newer
- *  server, always confirms. */
-export const MANAGER_CONFIRM_TYPES = ['merge-pr', 'enable-automation', 'add-job', 'connector-call'] as const
+ *  server or the removed `add-job` (a stored answer still parses), always confirms. */
+export const MANAGER_CONFIRM_TYPES = ['merge-pr', 'enable-automation', 'connector-call'] as const
 
 /** Fails safe (mobile spec, Confirmation setting): only an explicit `false` on a known type skips
  *  the step. It removes a step in the cockpit; the card and its tap stay. */

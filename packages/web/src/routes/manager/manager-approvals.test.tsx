@@ -207,14 +207,15 @@ it.each(['action', 'summary', 'both', 'reconnect'])('keeps a %s event that arriv
 })
 
 it('keeps a running decision and its failed result visible after pending count reaches zero', async () => {
-  managers = [managerFixture({ id: 'shop', name: 'Shop', pendingActions: 1, confirm: { 'add-job': false } })]
+  managers = [managerFixture({ id: 'shop', name: 'Shop', pendingActions: 1, confirm: { 'merge-pr': false } })]
+  messages = { shop: [actionMessage(2)] }
   const client = renderApprovals()
   let release!: () => void
   const held = new Promise<void>((resolve) => { release = resolve })
-  const failure = { ...job(2), status: 'failed' as const, result: 'Required checks are failing.' }
+  const failure = actionMessage(2, { status: 'failed', result: 'Required checks are failing.' })
   onDecision = async () => {
     act(() => {
-      applyManagerEvent(client, 'manager-message', JSON.stringify({ managerId: 'shop', message: { ...job(2), status: 'running' } }))
+      applyManagerEvent(client, 'manager-message', JSON.stringify({ managerId: 'shop', message: actionMessage(2, { status: 'running' }) }))
       applyManagerEvent(client, 'manager-change', JSON.stringify({ id: 'shop', manager: managers[0] }))
     })
     await held

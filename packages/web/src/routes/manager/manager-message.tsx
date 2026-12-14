@@ -609,7 +609,7 @@ function MessageBody({
       return <ActionCard origin={origin} message={message} onDecide={onDecide} />
     case 'notice':
       if (message.activity) return <ActivityNotice at={message.at} activity={message.activity} />
-      if (message.agentSwitch) return <AgentSwitchNotice message={message} managerId={origin.id} />
+      if (message.agentSwitch) return <AgentSwitchNotice message={message} />
       if (message.agentLimit) return <AgentLimitNotice message={message} managerId={origin.id} />
       return <p data-slot="manager-notice" className="text-center text-xs text-muted-foreground">{message.text}</p>
   }

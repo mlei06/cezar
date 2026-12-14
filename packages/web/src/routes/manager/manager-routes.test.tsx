@@ -1911,7 +1911,7 @@ describe('/manager/:id', () => {
       await waitFor(() => expect(patches()).toContainEqual({ runner: 'claude' }))
     })
 
-    it('a backup answering shows a quiet (i) whose popover explains it and switches back', async () => {
+    it('a backup answering shows a quiet (i) whose popover explains it, with no Switch back (failback is gone)', async () => {
       seedChat({
         backups: [{ runner: 'codex' }],
         runner: 'claude',
@@ -1935,8 +1935,8 @@ describe('/manager/:id', () => {
       fireEvent.click(info)
       const popover = await waitFor(() => document.querySelector<HTMLElement>('[data-slot="manager-active-agent-popover"]')!)
       expect(popover.textContent).toContain('#1 claude · Automations is out of usage limits until')
-      fireEvent.click(within(popover).getByRole('button', { name: 'Switch back now' }))
-      await waitFor(() => expect(patches()).toContainEqual({ switchToPrimary: true }))
+      expect(screen.queryByRole('button', { name: 'Switch back now' })).toBeNull()
+      expect(popover.textContent).not.toContain('Switch back now')
     })
 
     it('replaces the non-Claude "no connectors" pill with an accessible info popover that opens on hover, focus, and tap', async () => {
