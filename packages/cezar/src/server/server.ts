@@ -260,6 +260,7 @@ import { DashboardReader } from '../workspace/dashboard.ts';
 import { dashboardRoutes } from './dashboard.ts';
 import { planUsageRoutes } from './plan-usage.ts';
 import { managerAccountLimit } from '../managers/account-limit.ts';
+import { FOLDER_TRUST_NOTICE, watchFolderTrust } from '../managers/folder-trust.ts';
 
 /** Authenticates the manager engine's in-process calls that assign or switch a task's agent. */
 const MANAGER_AGENT_HEADER = 'x-cezar-manager-agent';
@@ -10743,6 +10744,7 @@ export function createAppParts(deps: ServerDeps) {
           env: { ...profile.env, ...env, CLAUDECODE: '', CLAUDE_CODE_SESSION_ID: '', CEZ_MANAGER_ID: '', CEZ_TASK_ID: '', CEZ_RUN_ID: '' } });
         if (!result.ok) throw new Error(result.reason);
         pty = result.session.id;
+        watchFolderTrust(terminalSessions, pty, () => managerEngine.terminalNotice(id, FOLDER_TRUST_NOTICE));
         claudeScreens.set(id, screen);
         terminalSessions.onClose(pty, () => {
           if (claudeScreens.get(id) === screen) claudeScreens.delete(id);
@@ -10785,6 +10787,7 @@ export function createAppParts(deps: ServerDeps) {
         env: { ...profile.env, CODEX_THREAD_ID: '', CLAUDECODE: '', CEZ_MANAGER_ID: '', CEZ_TASK_ID: '', CEZ_RUN_ID: '' } });
       if (!result.ok) throw new Error(result.reason);
       pty = result.session.id;
+      watchFolderTrust(terminalSessions, pty, () => managerEngine.terminalNotice(id, FOLDER_TRUST_NOTICE));
       try { await owner.ready; }
       catch (error) { terminalSessions.kill(pty); throw error; }
       if (lost || terminalSessions.get(pty)?.exitCode !== null) {

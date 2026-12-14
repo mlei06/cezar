@@ -1286,6 +1286,12 @@ export class ManagerEngine {
     return manager ? this.sessionHolder(manager) : undefined;
   }
 
+  /** A note in the chat about the manager's own terminal, such as a prompt only someone at the terminal can answer. */
+  terminalNotice(id: string, text: string): void {
+    if (this.disposed || !this.deps.store.get(id)) return;
+    this.addNotice(id, text);
+  }
+
   /** Whether a session holds the manager now. */
   hasNativeChat(id: string): boolean {
     const manager = this.deps.store.get(id);

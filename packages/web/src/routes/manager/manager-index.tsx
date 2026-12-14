@@ -143,5 +143,11 @@ export function ManagerIndexRoute() {
   if (params.get('all') === '1' || (!desktop && ordered.length > 1)) return <ManagerListScreen managers={ordered} isFetching={managers.isFetching} isError={managers.isError} />
   noteManagerChatSource('auto', { ifUnset: true })
   // A delete lands here on its way to the next chat, as does a first-run create: pass focus on.
-  return <Navigate to={`/manager/${encodeURIComponent(ordered[0]!.id)}`} replace {...(firstRun || carriesComposerFocus(location.state) ? { state: FOCUS_COMPOSER } : {})} />
+  return <Navigate to={`/manager/${encodeURIComponent(landingManager(ordered).id)}`} replace {...(firstRun || carriesComposerFocus(location.state) ? { state: FOCUS_COMPOSER } : {})} />
+}
+
+/** The most recent chat; before any manager has talked, the Workspace manager (spec 2026-12-08 rule 10). */
+export function landingManager(ordered: readonly ManagerSummary[]): ManagerSummary {
+  const quiet = ordered.every((manager) => !manager.lastActivityAt)
+  return (quiet ? ordered.find((manager) => manager.workspace === true && manager.inactive === undefined) : undefined) ?? ordered[0]!
 }

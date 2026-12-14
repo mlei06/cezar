@@ -9,7 +9,8 @@ import { questionKeys } from '@/api/questions'
 import type { ManagerSummary } from '@open-mercato/cezar-api-client'
 
 import { managerFixture } from './manager-fixtures'
-import { ManagerListRail, ManagerRail, ManagerRow, ManagerSidebar } from './manager-sidebar'
+import { landingManager } from './manager-index'
+import { ManagerListRail, ManagerRail, ManagerRow, ManagerSidebar, WorkspaceManagerNavLink } from './manager-sidebar'
 
 afterEach(cleanup)
 
@@ -348,5 +349,48 @@ describe('ManagerListRail', () => {
     const rail = renderRail()
     expect(rail.querySelector('[data-slot="manager-sidebar-loading"]')).not.toBeNull()
     expect(rail.querySelector('[data-slot="manager-rail-summary"]')).toBeNull()
+  })
+})
+
+describe('WorkspaceManagerNavLink', () => {
+  function renderLink(managers: ManagerSummary[], entry = '/p/x/tasks') {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } })
+    client.setQueryData(queryKeys.health, { capabilities: { managers: true } })
+    client.setQueryData(managerKeys.list, { managers })
+    render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={[entry]}>
+          <WorkspaceManagerNavLink />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+    return document.querySelector<HTMLAnchorElement>('[data-slot="nav-workspace-manager"]')
+  }
+
+  it('links the project nav to the Workspace manager', () => {
+    const link = renderLink([managerFixture({ id: 'shop' }), managerFixture({ id: 'ws-1', name: 'Workspace', workspace: true })])!
+    expect(link.getAttribute('href')).toBe('/manager/ws-1')
+    expect(link.textContent).toBe('Workspace manager')
+    expect(link.getAttribute('aria-current')).toBeNull()
+  })
+
+  it('marks itself current on the Workspace chat', () => {
+    expect(renderLink([managerFixture({ id: 'ws-1', workspace: true })], '/manager/ws-1')!.getAttribute('aria-current')).toBe('page')
+  })
+
+  it('renders nothing without a Workspace manager', () => {
+    expect(renderLink([managerFixture({ id: 'shop' })])).toBeNull()
+  })
+})
+
+describe('landingManager', () => {
+  it('lands on the Workspace manager before any chat has activity', () => {
+    const ordered = [managerFixture({ id: 'seed' }), managerFixture({ id: 'ws-1', workspace: true })]
+    expect(landingManager(ordered).id).toBe('ws-1')
+  })
+
+  it('lands on the most recent chat once one has talked', () => {
+    const ordered = [managerFixture({ id: 'seed', lastActivityAt: '2026-12-13T10:00:00.000Z' }), managerFixture({ id: 'ws-1', workspace: true })]
+    expect(landingManager(ordered).id).toBe('seed')
   })
 })

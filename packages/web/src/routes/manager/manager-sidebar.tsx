@@ -1,8 +1,8 @@
-import { CheckCheckIcon, CircleDotIcon, EllipsisIcon, LayoutGridIcon, MessageCircleQuestionIcon, MessageSquareIcon, PlayIcon, PlusIcon, PowerIcon, SettingsIcon, Trash2Icon } from 'lucide-react'
+import { BotIcon, CheckCheckIcon, CircleDotIcon, EllipsisIcon, LayoutGridIcon, MessageCircleQuestionIcon, MessageSquareIcon, PlayIcon, PlusIcon, PowerIcon, SettingsIcon, Trash2Icon } from 'lucide-react'
 import { Fragment, memo, useMemo, useState, type ReactNode } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router'
 
-import { managerKeys, orderManagers, useDeleteManager, useManagers } from '@/api/managers'
+import { managerKeys, orderManagers, useDeleteManager, useManagers, useWorkspaceManager } from '@/api/managers'
 import { useInactiveQuestionCount, useLiveQuestionCount } from '@/api/questions'
 import { CacheStatusChip } from '@/components/cache-status'
 import { useHealth } from '@/api/queries'
@@ -420,6 +420,23 @@ export function QuestionsNavLink({ to, onNavigate, className }: { to: string; on
 }
 
 /** The project sidebar's Questions row, for a cockpit with managers off. */
+/** The project nav's Workspace row: one click to the Workspace manager from any page (spec 2026-12-08 rule 10). */
+export function WorkspaceManagerNavLink() {
+  const workspaceManager = useWorkspaceManager()
+  const onNavigate = useSidebarNavigate()
+  const { pathname } = useLocation()
+  if (!workspaceManager) return null
+  const to = `/manager/${encodeURIComponent(workspaceManager.id)}`
+  const active = pathname === to
+  return (
+    <Link to={to} data-slot="nav-workspace-manager" aria-current={active ? 'page' : undefined} onClick={onNavigate}
+      className={cn(NAV_ROW_CLASS, active && NAV_ROW_ACTIVE_CLASS)}>
+      <BotIcon className="size-4 shrink-0" aria-hidden="true" />
+      Workspace manager
+    </Link>
+  )
+}
+
 export function ProjectQuestionsLink() {
   return <QuestionsNavLink to="/questions" onNavigate={useSidebarNavigate()} />
 }
